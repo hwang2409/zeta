@@ -1,20 +1,59 @@
-"""Provenance projection for project inbox records."""
+"""Delegation rules and provenance projection for project inbox records."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 from .core.session import SessionLoopThreadLockError, read_session_metadata_locked
 from .core.session_files import SessionError
 from .project_registry import ProjectRegistry
-from .storage_format import StorageFeature, feature_enabled
+from .storage_format import (
+    StorageFeature,
+    feature_enabled,
+    reject_unknown_keys,
+    require_closed_variant,
+)
 
 
 def delegation_enabled(registry: ProjectRegistry) -> bool:
     return feature_enabled(
         registry.observed_storage_epoch, StorageFeature.INBOX_DELEGATION
     )
+
+
+def read_delegations(path: Path) -> set[tuple[str, str]]:
+    from .project_inbox import InboxError
+
+    try:
+        with path.open(encoding="utf-8") as stream:
+            value = json.load(stream)
+    except FileNotFoundError:
+        return set()
+    except ValueError as exc:
+        raise InboxError("invalid inbox delegations") from exc
+    if not isinstance(value, dict) or set(value) != {"schema_version", "delegations"}:
+        raise InboxError("invalid inbox delegations")
+    if value["schema_version"] != 1 or not isinstance(value["delegations"], list):
+        raise InboxError("invalid inbox delegations")
+    result: set[tuple[str, str]] = set()
+    for item in value["delegations"]:
+        if not isinstance(item, dict):
+            raise InboxError("invalid inbox delegations")
+        try:
+            reject_unknown_keys(item, "inbox_delegation")
+        except ValueError as exc:
+            raise InboxError("invalid inbox delegations") from exc
+        source, kind = item.get("from_project"), item.get("kind")
+        if not isinstance(source, str) or not isinstance(kind, str):
+            raise InboxError("invalid inbox delegations")
+        try:
+            require_closed_variant("inbox.kind", kind)
+        except ValueError as exc:
+            raise InboxError("invalid inbox delegations") from exc
+        result.add((source, kind))
+    return result
 
 
 def is_trusted(record: dict[str, Any]) -> bool:

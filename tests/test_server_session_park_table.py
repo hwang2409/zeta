@@ -226,9 +226,14 @@ async def _failed_delivery_closes_and_reopen_recovers(
 
 async def x1_exit_sink_fails(run: Run) -> None:
     def fail(parked: ServeControl, hit: asyncio.Event) -> None:
-        async def sink(_item: object) -> None:
-            hit.set()
-            raise OSError("session store write failed")
+        original = _registry(parked)._notification_sink
+        assert original is not None
+
+        async def sink(item) -> None:
+            if not hit.is_set():
+                hit.set()
+                raise OSError("session store write failed")
+            await original(item)
 
         # test-contract: seam the exit sink is the delivery step a store write failure breaks
         run.monkeypatch.setattr(_registry(parked), "_notification_sink", sink)
@@ -239,16 +244,20 @@ async def x1_exit_sink_fails(run: Run) -> None:
 async def x2_receipt_commit_fails(run: Run) -> None:
     def fail(parked: ServeControl, hit: asyncio.Event) -> None:
         registry = _registry(parked)
-        original = registry._commit_notice
+        original = registry._persist
+        loop = asyncio.get_running_loop()
+        failed = False
 
-        async def commit(notice: object) -> None:
-            if notice is None and not hit.is_set():
-                hit.set()
+        def persist(rows):
+            nonlocal failed
+            if not failed and any(not row["running"] and not row["receipt_pending"] for row in rows):
+                failed = True
+                loop.call_soon_threadsafe(hit.set)
                 raise OSError("background task rows write failed")
-            await original(notice)
+            original(rows)
 
-        # test-contract: seam the receipt commit is the publish step a disk failure breaks
-        run.monkeypatch.setattr(registry, "_commit_notice", commit)
+        # test-contract: seam fail the pending-bit clear before it reaches disk.
+        run.monkeypatch.setattr(registry, "_persist", persist)
 
     # the exit was appended before the failed commit: the reopen must not add one
     await _failed_delivery_closes_and_reopen_recovers(run, fail)
@@ -397,9 +406,14 @@ async def c2_cancel_resume_waiting_for_close(run: Run) -> None:
 
 async def c3_cancel_exit_delivery(run: Run) -> None:
     def fail(parked: ServeControl, hit: asyncio.Event) -> None:
-        async def sink(_item: object) -> None:
-            hit.set()
-            raise asyncio.CancelledError
+        original = _registry(parked)._notification_sink
+        assert original is not None
+
+        async def sink(item) -> None:
+            if not hit.is_set():
+                hit.set()
+                raise asyncio.CancelledError
+            await original(item)
 
         # test-contract: seam the exit sink is the delivery step a cancel interrupts
         run.monkeypatch.setattr(_registry(parked), "_notification_sink", sink)

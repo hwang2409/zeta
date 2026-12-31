@@ -35,6 +35,7 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
+from ..input_redaction import redact_oauth_callbacks
 from ..protocol.types import Message, StreamEvent
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
@@ -65,8 +66,6 @@ from .composer import (
 from .fork_session import ForkRuntimeMixin, OwnedApproval, own_approvals
 from .hyperlinks import link_wrapped
 from .layout import CONTENT_MARGIN, content_width, status_toolbar
-from .models import MODEL_CATALOGS
-from .models import load_model_catalog as _load_model_catalog
 from .overlay import OverlayControl
 from .paste_runtime import PasteRuntime
 from .runtime.overlay_opener import OverlayOpenerMixin
@@ -86,7 +85,7 @@ from .slash_handlers.mcp_manager import MCPManagerMixin
 from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
 from .slash_handlers.tasks_panel import BackgroundTasksMixin
-from .theme import RICH_THEME
+from .theme import RICH_THEME, prompt_style_with_background
 from .todo import TodoWidget
 from .transcript import TranscriptPresenter, TranscriptWidget
 from .transcript.finder_runtime import FinderRuntimeMixin
@@ -140,19 +139,6 @@ def _status_card_lines(
         overlay.hint("↑/↓ or j/k scroll · pgup/pgdn page · home/end jump · esc close"),
     ]
 
-def _prompt_style_with_background(
-    foreground: str, background: str, *, background_first: bool = False
-) -> str:
-    """Build a prompt-toolkit style without emitting an empty ``bg:`` token."""
-
-    background_style = f"bg:{background}" if background else ""
-    parts = (
-        (background_style, foreground)
-        if background_first
-        else (foreground, background_style)
-    )
-    return " ".join(part for part in parts if part)
-
 class TUIApp(
     SubmissionMixin,
     TurnConsumerMixin,
@@ -195,7 +181,6 @@ class TUIApp(
         vim_mode: bool = True,
         on_vim_mode_change: Callable[[bool], Awaitable[None]] | None = None,
         on_budget_change: Callable[[int], Awaitable[None]] | None = None,
-        model_catalog_loader: Callable[[str], frozenset[str] | None] | None = None,
         startup_notices: Sequence[str] = (),
         startup_warnings: Sequence[str] = (),
         startup_alerts: Sequence[str] = (),
@@ -320,15 +305,6 @@ class TUIApp(
         self.vim_mode = vim_mode
         self._on_vim_mode_change = on_vim_mode_change
         self._on_budget_change = on_budget_change
-        account_context = getattr(loop, "account_context", None)
-        self._model_catalog_loader = model_catalog_loader or (lambda provider: _load_model_catalog(provider, account_context=account_context))
-        self._model_catalog: frozenset[str] | None = MODEL_CATALOGS.get(provider)
-        self._model_catalog_loaded = self._model_catalog is not None
-        self._model_catalog_task: asyncio.Task[None] | None = None
-        self._model_catalog_refresh_requested = False
-        self._model_catalog_load_finished = asyncio.Event()
-        if self._model_catalog_loaded:
-            self._model_catalog_load_finished.set()
         self._model_picker: ModelPicker | None = None
         self._accounts_picker: AccountsPicker | None = None
         self._picker_loading: asyncio.Future[Any] | None = None
@@ -396,7 +372,7 @@ class TUIApp(
         self._agent_navigation.transcript_control.approval_cards = lambda path: (
             app.child_approval_cards(app._agent_navigation.child_handle(path))
         )
-        self._agent_navigation._on_view_change = lambda: app._viewed_session_changed()
+        self._agent_navigation._on_view_change = lambda: app._decisions_viewed_session_changed()
         self._agent_navigation.transcript_control.configure_history(
             root_path=self.loop.store.session_dir,
             root_source=self._history_source,
@@ -472,39 +448,6 @@ class TUIApp(
     def approval_policy(self) -> ApprovalPolicy | None:
         return self._approval_policy
 
-    def _start_model_catalog_load(self) -> None:
-        if self._model_catalog_task is not None:
-            self._model_catalog_refresh_requested = True
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        self._model_catalog_loaded = False
-        self._model_catalog_load_finished.clear()
-        self._model_catalog_task = loop.create_task(
-            self._load_model_catalog_in_background()
-        )
-
-    async def _load_model_catalog_in_background(self) -> None:
-        try:
-            catalog = await asyncio.to_thread(
-                self._model_catalog_loader, self.provider
-            )
-            if catalog is not None:
-                self._model_catalog = catalog
-        except Exception:  # noqa: S110 - catalog refresh must not affect the TUI
-            pass
-        finally:
-            self._model_catalog_loaded = True
-            self._model_catalog_task = None
-            self._model_catalog_load_finished.set()
-            if not (self._closing or self._closed):
-                self.refresh_model_picker()
-                if self._model_catalog_refresh_requested:
-                    self._model_catalog_refresh_requested = False
-                    self._start_model_catalog_load()
-
     def _prompt_style(self) -> Style:
         focused = get_app().current_buffer.name == "DEFAULT_BUFFER"
         style = self._prompt_styles.get(focused)
@@ -521,36 +464,36 @@ class TUIApp(
                         if focused
                         else f"fg:{theme.COMPOSER_BORDER}"
                     ),
-                    "text-area": _prompt_style_with_background(
+                    "text-area": prompt_style_with_background(
                         f"fg:{theme.BODY}", theme.COMPOSER_FILL
                     ),
-                    "text-area.prompt": _prompt_style_with_background(
+                    "text-area.prompt": prompt_style_with_background(
                         f"fg:{theme.ACCENT} bold", theme.COMPOSER_FILL
                     ),
                     # Prompt-toolkit's gray default is unreadable on a dark terminal.
                     # Rows use the highlight background; the current row takes
                     # the accent so the pick is unmistakable.
-                    "completion-menu": _prompt_style_with_background(
+                    "completion-menu": prompt_style_with_background(
                         f"fg:{theme.BODY}", theme.MENU_BG, background_first=True
                     ),
-                    "completion-menu.completion": _prompt_style_with_background(
+                    "completion-menu.completion": prompt_style_with_background(
                         f"fg:{theme.BODY}", theme.MENU_BG, background_first=True
                     ),
-                    "completion-menu.completion.current": _prompt_style_with_background(
+                    "completion-menu.completion.current": prompt_style_with_background(
                         f"fg:{theme.ON_ACCENT} bold",
                         theme.ACCENT,
                         background_first=True,
                     ),
-                    "completion-menu.meta.completion": _prompt_style_with_background(
+                    "completion-menu.meta.completion": prompt_style_with_background(
                         f"fg:{theme.DIM}", theme.MENU_BG, background_first=True
                     ),
-                    "completion-menu.meta.completion.current": _prompt_style_with_background(
+                    "completion-menu.meta.completion.current": prompt_style_with_background(
                         f"fg:{theme.ON_ACCENT}", theme.ACCENT, background_first=True
                     ),
-                    "scrollbar.background": _prompt_style_with_background(
+                    "scrollbar.background": prompt_style_with_background(
                         "", theme.MENU_BG
                     ),
-                    "scrollbar.button": _prompt_style_with_background("", theme.DIM),
+                    "scrollbar.button": prompt_style_with_background("", theme.DIM),
                     **agent_navigation_style_rules(),
                 }
             )
@@ -577,7 +520,7 @@ class TUIApp(
             tasks_active=lambda: app.tasks_panel_active,
             on_tasks_key=lambda key: app._tasks_key(key),
             decisions_active=lambda: app.decisions_panel_active,
-            decisions_answering=lambda: app._decisions_panel.mode == "answer",
+            decisions_answering=lambda: app._decisions_panel.mode in {"answer", "form"},
             on_decisions_open=lambda: app.open_decisions_panel(),
             on_decisions_key=lambda key: app._decisions_key(key),
             telemetry_active=lambda: app.telemetry_panel_active,
@@ -742,6 +685,7 @@ class TUIApp(
         self._render_resident_history()
         if self.pending_approvals:
             self._approval_units.clear()
+            self._approval_warnings.clear()
             self._present_pending_approvals()
 
     def _request_history_edge(self, direction: str, *, keep_view: bool = False) -> None:
@@ -1149,13 +1093,6 @@ class TUIApp(
 
         asyncio.create_task(load())
 
-    def _record_prompt(self, value: str, draft_revision: int | None = None) -> None:
-        self._agent_navigation.transcript_control.prompt_history.append(self._viewed_session_path(), value)
-        if draft_revision is None:
-            self._draft.clear()
-        else:
-            self._draft.clear_submitted(draft_revision)
-
     def _insert_paste_token(self, token: str) -> None:
         if isinstance(self._active_session, FullScreenPromptSession):
             self._active_session.app.current_buffer.insert_text(token)
@@ -1175,6 +1112,7 @@ class TUIApp(
             self.resume_choices.dismiss()
         if not internal and self._open_panel_command(value):
             return True
+        value = redact_oauth_callbacks(value)
         if self._startup_replay_active and self._input_loop_active:
             self._startup_submissions.append((value, internal, steer))
             return True

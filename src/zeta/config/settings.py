@@ -119,6 +119,8 @@ _TOP_KEYS = frozenset(
         "agents",
         "mcp",
         "retention",
+        # Global only: [sandbox] children and write (the child write sandbox).
+        "sandbox",
         "otel",
         "voice",
         "subscription_proxy",
@@ -324,6 +326,8 @@ class Settings:
     memory_idle_minutes: int | None = None
     command_niceness: int = 10
     retention_days: int = 30
+    sandbox_children: bool = True
+    sandbox_write: tuple[str, ...] = ()
     mcp_call_deadline_seconds: float = 300.0
     mcp_max_wire_bytes: int = 64 * 1024 * 1024
     mcp_spill_after_bytes: int = 256 * 1024
@@ -332,6 +336,9 @@ class Settings:
     voice_model: str = DEFAULT_VOICE_MODEL
     redacted_keys: tuple[str, ...] = ()
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
+
+
+DEFAULT_MEMORY_MODEL = "gpt-5.6-luna"
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,7 +370,7 @@ class ResolvedConfig:
     allow_hooks: bool = False
     allow_external_tools: bool = False
     memory_auto: bool = True
-    memory_model: str = "gpt-5.6-luna"
+    memory_model: str = DEFAULT_MEMORY_MODEL
     memory_token_threshold: int = 50_000
     memory_idle_minutes: int = 10
     command_niceness: int = 10
@@ -376,6 +383,8 @@ class ResolvedConfig:
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
     configured_model: str | None = None
+    # ``model`` came from the command line (or a serve client), not settings or a default
+    model_explicit: bool = False
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
     # idle-time compaction size for root sessions; 0 is off
     idle_compaction_tokens: int = 0
@@ -617,7 +626,7 @@ def resolve(
             if cli_auto_memory is None
             else cli_auto_memory
         ),
-        memory_model=settings.memory_model or "gpt-5.6-luna",
+        memory_model=settings.memory_model or DEFAULT_MEMORY_MODEL,
         memory_token_threshold=settings.memory_token_threshold or 50_000,
         memory_idle_minutes=settings.memory_idle_minutes or 10,
         command_niceness=settings.command_niceness,
@@ -630,6 +639,7 @@ def resolve(
         voice_engine=settings.voice_engine,
         voice_model=settings.voice_model,
         configured_model=settings.model,
+        model_explicit=cli_model is not None,
         openai_endpoints=settings.openai_endpoints,
         idle_compaction_tokens=settings.idle_compaction_tokens or 0,
     )
@@ -910,6 +920,7 @@ def _validate(
     command_niceness = _validated_int_range(
         commands, "command_niceness", notices, minimum=0, maximum=19
     )
+    sandbox_children, sandbox_write = _validated_sandbox(data, notices)
     otel = data.get("otel", {})
     if not isinstance(otel, Mapping) or set(otel) - {"endpoint"}:
         raise SettingsError("invalid otel settings")
@@ -969,6 +980,8 @@ def _validate(
         memory_token_threshold=memory_token_threshold,
         memory_idle_minutes=memory_idle_minutes,
         retention_days=30 if retention_days is None else retention_days,
+        sandbox_children=sandbox_children,
+        sandbox_write=sandbox_write,
         command_niceness=10 if command_niceness is None else command_niceness,
         mcp_call_deadline_seconds=mcp_limits.deadline_seconds,
         mcp_max_wire_bytes=mcp_limits.max_wire_bytes,
@@ -978,6 +991,27 @@ def _validate(
         voice_model=voice_model,
         openai_endpoints=_openai_endpoints(data.get("openai", {})),
     )
+
+
+def _validated_sandbox(
+    data: Mapping[str, Any], notices: list[str]
+) -> tuple[bool, tuple[str, ...]]:
+    """``[sandbox]``: ``children`` (default on) and ``write``, extra absolute or ``~`` roots."""
+
+    table = data.get("sandbox", {})
+    if not isinstance(table, Mapping):
+        notices.append("settings · ignored key 'sandbox': expected table")
+        table = {}
+    for key in table.keys() - {"children", "write"}:
+        notices.append(f"settings · ignored unknown key 'sandbox.{key}'")
+    children = _validated_bool(table, "children", notices)
+    extras = []
+    for path in _validated_str_list("sandbox.write", table.get("write"), notices):
+        if path.startswith(("/", "~")):
+            extras.append(path)
+        else:
+            notices.append(f"settings · ignored sandbox.write entry {path!r}: expected an absolute or ~ path")
+    return children is not False, tuple(extras)
 
 
 def _validated_env_passthrough(

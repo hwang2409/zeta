@@ -12,11 +12,13 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from ..accounts.model_admission import configured_model
 from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.checkpoints import _now
 from ..core.child_spawn_operation import ChildSpawnLockKind, track_child_spawn_lock
 from ..core.context_parts.code_audit import nested_call_data
+from ..core.process.os_sandbox import describe_sandbox
 from ..core.session_files import SessionFileIntegrityError
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._async_writes import (
@@ -526,6 +528,10 @@ async def _run_child(
         preset = admission.preset
         effective_model = admission.effective_model
         assert preset is not None and effective_model is not None
+        if preset.harness is None and admission.requested_model is None and effective_model == preset.model:
+            # the profile's own model, not a named one: run on its successor when no account can serve it
+            effective_model, notice = configured_model(effective_model, "profile")
+            loop.show_model_notice(notice)
         if preset.harness and (refusal := await external_spawn_refusal(loop, controller=external)) is not None:
             return refusal
         if (
@@ -598,6 +604,10 @@ async def _run_child(
                     )
             if external and isinstance(backend_error, ChildControlError):
                 raise backend_error
+            if isinstance(backend_error, ChildControlError) and backend_error.refusal is not None:
+                # the selected account's fresh listing omits the model: nothing is allocated;
+                # the text's first line is the catalog error that receipts and classifiers read
+                return failure(backend_error.detail or backend_error.code, refusal="model_unavailable")
             if backend_error is not None:  # an in-loop failure ignores code; it only shows the text
                 return failure(str(getattr(backend_error, "detail", None) or backend_error), code="state_unavailable", refusal="backend_resolution")
             if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
@@ -613,6 +623,8 @@ async def _run_child(
     except ChildControlError as exc:
         if idempotent_op is not None and idempotent_op.is_reserved and exc.code != "operation_busy":
             await run_shielded(idempotent_op.mark_failed("setup_failed", directory))
+            if exc.refusal is not None:
+                raise  # this call names the refusal; a replay of the failed operation reads state_unavailable
             raise ChildControlError("state_unavailable") from None
         raise
     accepts_follow_ups = has_follow_up_loop(accepts_follow_ups=preset.accepts_follow_ups, background=background)
@@ -693,7 +705,7 @@ async def _run_child(
             await run_shielded(idempotent_op.mark_failed("setup_failed", directory))
             raise ChildControlError("state_unavailable") from None
         raise
-    loop._background_owner.store_leases.enter_context(child_store)
+    loop._background_owner.leases(child_store).enter_context(child_store)
     loop._background_owner.track_store(child_store)
     child_path = str(child_store.session_dir)
     explicit_finish = explicit_finish_eligible(
@@ -1342,6 +1354,7 @@ async def _run_installed_child(
         loop._tracked_tasks.discard(watcher)
         if activation is not None:
             return child_instance_id
+        scope = child_loop.tool_registry.write_scope
         running_result = child_result(
             (
                 f"background agent started: handle={child_instance_id} "
@@ -1349,6 +1362,7 @@ async def _run_installed_child(
                 "while you run, after your current tool call and before your "
                 "next model call; while you are idle, at your next turn. Use "
                 "agent_status or agent_output only for on-demand inspection."
+                + (f"\nsandbox: {describe_sandbox(scope.state, scope.reason)}" if scope is not None else "")
             ),
             error=False,
             status="running",

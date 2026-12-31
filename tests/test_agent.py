@@ -6721,6 +6721,7 @@ async def test_explore_child_has_read_only_tools_and_rejects_exec(
         "agent_status",
         "fetch",
         "read",
+        "search",
         "skill",
         "websearch",
     }
@@ -6826,6 +6827,7 @@ async def test_plan_child_includes_todo_and_only_read_only_tools(
         "agent_status",
         "fetch",
         "read",
+        "search",
         "skill",
         "todo",
         "websearch",
@@ -10437,8 +10439,8 @@ async def test_agent_model_override_with_custom_profile(
     from zeta.models import catalog
 
     # test-contract: seam isolate published live models from other tests
-    monkeypatch.setattr(catalog, "_LIVE_MODELS", {})
-    catalog.update_live_catalog("codex", frozenset({"live-review"}))
+    monkeypatch.setattr(catalog, "_LISTINGS", {})
+    catalog.publish_listing(catalog.ModelListing("codex", frozenset({"live-review"})))
     preset = replace(GENERAL_PRESET, model="gpt-5.4", source="user")
     call = _agent_call()
     call.arguments["background"] = False
@@ -10466,8 +10468,9 @@ async def test_agent_model_override_with_custom_profile(
             schema = next(schema for schema in backend.calls[0][1] if schema["name"] == "agent")
             description = schema["description"]
             assert "Any provider model may be passed" in description
-            assert "Suggested native models: gpt-5.6-luna, gpt-5.6-sol, gpt-5.4." in description
-            if model is not None:
+            # the configured, inherited, and profile models, then the parent provider's live listing
+            assert "Suggested native models: gpt-5.6-luna, gpt-5.6-sol, gpt-5.4, live-review." in description
+            if model is not None and model != "live-review":
                 assert model not in description
         finally:
             await loop.close()
@@ -22734,7 +22737,7 @@ async def test_finish_accepted_after_follow_up_attempt_is_accepted(
 
 
 @pytest.mark.asyncio
-async def test_unread_follow_up_still_blocks_finish(
+async def test_finish_returns_only_the_follow_up_not_already_delivered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     backend = FollowUpFinishBackend()
@@ -22743,44 +22746,39 @@ async def test_unread_follow_up_still_blocks_finish(
     monkeypatch.setitem(
         AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
     )
-    store = ConversationStore(tmp_path)
-    loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
-    loop.explicit_finish = True
-
-    await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
-    await asyncio.wait_for(backend.child_started.wait(), timeout=2)
-    handle = _run_handle_from_receipt(store)
-    await _send_follow_up(loop, handle, "first follow-up")
-    child_path = Path(str(store.agent_children()[handle]["child_session_path"]))
-    backend.release_child.set()
-    await asyncio.wait_for(backend.finish_context_seen.wait(), timeout=10)
-    child_store = ConversationStore(child_path.parent, session_id=child_path.name)
-    assert len(await asyncio.to_thread(child_store.pending_prompts)) == 1
-    await _send_follow_up(loop, handle, "second follow-up")
-    backend.release_finish.set()
-    await asyncio.wait_for(backend.finish_generated.wait(), timeout=2)
-    await wait_background_owner(loop)
-    assert (
-        store.agent_notifications(pending_only=False)[-1].data["status"] == "completed"
-    )
-
-    assert backend.finish_attempts == 2
-    child_store = ConversationStore(child_path.parent, session_id=child_path.name)
-    assert any(
-        message.tool_result is not None
-        and message.tool_result.is_error
-        and "pending notification" in message.tool_result.content
-        for message in branch_messages(child_store)
-    ), [
-        message.tool_result.content
-        for message in branch_messages(child_store)
-        if message.tool_result is not None
-    ]
-    await loop.close()
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+        loop.explicit_finish = True
+        try:
+            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+            await await_or_fail(backend.child_started.wait(), what="child starts")
+            handle = _run_handle_from_receipt(store)
+            await _send_follow_up(loop, handle, "first follow-up")
+            child_path = Path(str(store.agent_children()[handle]["child_session_path"]))
+            backend.release_child.set()
+            await await_or_fail(backend.finish_context_seen.wait(), what="first follow-up in finish context")
+            with ConversationStore(child_path.parent, session_id=child_path.name) as child:
+                assert len(await asyncio.to_thread(child.pending_prompts)) == 1
+            await _send_follow_up(loop, handle, "second follow-up")
+            backend.release_finish.set()
+            await await_or_fail(backend.finish_generated.wait(), what="child generates finish")
+            await wait_background_owner(loop)
+            terminal, = store.agent_notifications(pending_only=False)
+            assert terminal.data["status"] == "completed"
+            assert backend.finish_attempts == 1
+            assert backend.child_prompts.count("first follow-up") == 1
+            assert "second follow-up" not in backend.child_prompts
+            with ConversationStore(child_path.parent, session_id=child_path.name) as child:
+                report = await asyncio.to_thread(child.pending_prompt_queue.explicit_finish_report)
+                assert report is not None and report["summary"].startswith("Unhandled follow-ups (1): ")
+        finally:
+            backend.release_child.set()
+            backend.release_finish.set()
+            await loop.close()
 
 
 class FinishDraftBackend(OfflineBackend):
-    """Child finishes twice while a follow-up is queued, then with no summary."""
+    """Child can retry a refused finish with no summary."""
 
     report = "long report " * 40
 
@@ -22845,6 +22843,198 @@ class FinishDraftBackend(OfflineBackend):
 
 
 @pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("surface", ["tui", "serve"])
+async def test_finish_returns_unread_follow_up_in_one_terminal_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str,
+) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from rich.text import Text
+
+    from tests.support.owned import owned_app
+    from tests.support.replay_transport import connect_replay, negotiate, replay_server
+
+    monkeypatch.setitem(
+        AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
+    )
+    child_call = _run_agent_call()
+    task = child_call.arguments["prompt"]
+    backend = PerActorFakeBackend(
+        [ScriptedTurn(tool_calls=[child_call]), ScriptedTurn([TextContent("ok")]), ScriptedTurn([TextContent("ok")])],
+        {task: [ScriptedTurn(tool_calls=[ToolCall(
+            "finish-1", "finish", {"status": "done", "summary": "finished work"},
+        )])]},
+        parent_prompt="start", parent_waits_for_children=False,
+    )
+    body = "synthetic unread follow-up body"
+
+    def queued_prompts(child_path):
+        with ConversationStore(child_path.parent, session_id=child_path.name, _read_only=True) as child:
+            return [entry for entry in branch_entries(child) if entry.type == "pending_prompt"]
+
+    async def read_unread(child_path):
+        async with asyncio.timeout(hang_guard()):
+            while not (pending := await asyncio.to_thread(queued_prompts, child_path)):
+                # test-contract: latency observe the queued TUI send before releasing finish.
+                await asyncio.sleep(0.01)
+        [prompt] = pending
+        assert prompt.data["text"] == body
+        return prompt.id
+
+    if surface == "tui":
+        with ConversationStore(tmp_path / "sessions") as store:
+            loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+            loop.explicit_finish = True
+            app = TUIApp(
+                loop,
+                provider="codex", model="offline",
+                console=Console(file=StringIO(), width=160, color_system=None),
+            )
+            async with owned_app(app) as owner:
+                owner.release_with(backend.release_children.set)
+                pipe = owner.enter_context(create_pipe_input())
+                owner.enter_context(create_app_session(input=pipe, output=DummyOutput()))
+                run = owner.task(asyncio.create_task(app.run()))
+                pipe.send_text("start\r")
+                await await_or_fail(backend.child_started[task].wait(), what="TUI starts child")
+                [handle] = store.agent_children()
+                child_path = Path(store.agent_children()[handle]["child_session_path"])
+                pipe.send_text(f"/send {handle} {body}\r")
+                prompt_id = await read_unread(child_path)
+                backend.release_children.set()
+                # test-contract: check the live transcript paint, not a standalone card renderer.
+                async with asyncio.timeout(hang_guard()):
+                    while "Unhandled follow-ups (1)" not in (rendered := Text.from_ansi(
+                        app._viewed_transcript().render(160)
+                    ).plain):
+                        # test-contract: latency observe the live TUI transcript paint.
+                        await asyncio.sleep(0.01)
+                assert prompt_id in rendered
+                assert body not in rendered.split("Unhandled follow-ups (1)")[-1]
+                pipe.send_text("\x04")
+                await await_or_fail(run, what="exit TUI")
+    else:
+        (tmp_path / "settings.toml").write_text("[agents]\nexplicit_finish = true\n")
+        server = replay_server(tmp_path, "unix", lambda provider, model, home: (backend, model or "offline"))
+        await server.start()
+        try:
+            async with AsyncExitStack() as stack:
+                client = await connect_replay(server, "unix")
+                stack.push_async_callback(client.close)
+                await negotiate(client, protocol_version="1.2", extra=("child_runs", "session_history_fidelity"))
+                created = await client.request(2, "new_session", {"provider": "codex"})
+                session_id = created["result"]["session"]["session_id"]
+                scope = {"session_id": session_id}
+                assert "result" in await client.request(3, "send", {"text": "start"})
+                await await_or_fail(backend.child_started[task].wait(), what="serve starts child")
+                listed = await client.request(4, "child_run_list", scope)
+                [row] = listed["result"]["runs"]
+                handle = row["run_id"]
+                child_path = tmp_path / "sessions" / session_id / "agents" / handle.rsplit(":", 1)[-1]
+                sent = await client.request(5, "child_run_send", {**scope, "run_id": handle, "text": body})
+                assert sent["result"]["accepted"] is True
+                prompt_id = await read_unread(child_path)
+                backend.release_children.set()
+                terminal = await client.event("sub_agent_receipt", {"data.child_instance_id": handle})
+                assert terminal["data"]["status"] == "completed"
+                live = terminal["data"]["summary"]
+                assert "Unhandled follow-ups (1)" in live
+                assert live.count(prompt_id) == 1 and body not in live
+                history = await client.request(6, "session_history", scope)
+                [replay] = [
+                    row["notification"] for row in history["result"]["messages"]
+                    if row.get("notification", {}).get("kind") == "agent_completion"
+                ]
+                assert replay["summary"] == live
+        finally:
+            backend.release_children.set()
+            await server.close()
+
+    assert backend.child_calls[task] == 1, "unread follow-up forced a second child model turn"
+    with ConversationStore(child_path.parent, session_id=child_path.name, _read_only=True) as child:
+        report = child.pending_prompt_queue.explicit_finish_report_snapshot()
+        assert report is not None
+        assert report["summary"].count(prompt_id) == 1 and body not in report["summary"]
+        assert not any(entry.type == "pending_prompt_ack" for entry in child.branch_refs())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_commits_first", [True, False])
+async def test_finish_and_racing_send_have_one_durable_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, send_commits_first: bool,
+) -> None:
+    backend = FinishDraftBackend()
+    monkeypatch.setitem(
+        AGENT_PRESETS, "run", replace(AGENT_PRESETS["run"], explicit_finish=True)
+    )
+    reached, resume, admitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    commit = ConversationStore.commit_delivery_input
+    accept = ConversationStore.accept_explicit_finish
+    body = "synthetic racing follow-up"
+
+    async def hold_send(candidate, item, **kwargs):
+        if not isinstance(item, pending_delivery_module.PromptInput) or item.text != body:
+            return await commit(candidate, item, **kwargs)
+        if send_commits_first:
+            result = await commit(candidate, item, **kwargs)
+        reached.set()
+        await await_or_fail(resume.wait(), what="release racing send")
+        return result if send_commits_first else await commit(candidate, item, **kwargs)
+
+    async def observe_finish(candidate, *args, **kwargs):
+        result = await accept(candidate, *args, **kwargs)
+        if result is None:
+            admitted.set()
+        return result
+
+    # test-contract: order the real child-store writes, but not the send receipt.
+    monkeypatch.setattr(ConversationStore, "commit_delivery_input", hold_send)
+    # test-contract: let finish commit while the already-registered send is in flight.
+    monkeypatch.setattr(ConversationStore, "accept_explicit_finish", observe_finish)
+    with ConversationStore(tmp_path) as store:
+        loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
+        loop.explicit_finish = True
+        send_task = None
+        try:
+            await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
+            await await_or_fail(backend.child_paused.wait(), what="child ready to finish")
+            handle = _run_handle_from_receipt(store)
+            child_path = Path(str(store.agent_children()[handle]["child_session_path"]))
+            # Keep the flow to verify no late send continuation re-arms it.
+            flow = loop._background_owner.conversation_channel._delivery_targets[handle].flow
+            send_task = asyncio.create_task(loop.tool_registry.execute(ToolCall(
+                "racing-send", "agent_send", {"child_instance_id": handle, "message": body},
+            )))
+            await await_or_fail(reached.wait(), what="send at child-store seam")
+            backend.release_finish.set()
+            await await_or_fail(admitted.wait(), what="finish durably admitted")
+            resume.set()
+            send = await await_or_fail(send_task, what="racing send returns")
+            await wait_background_owner(loop)
+
+            assert backend.child_turns == 1
+            assert not flow.has_pending_edge
+            assert send["isError"] == (not send_commits_first)
+            with ConversationStore(child_path.parent, session_id=child_path.name) as child:
+                report = await asyncio.to_thread(child.pending_prompt_queue.explicit_finish_report)
+                assert report is not None and body not in report["summary"]
+                assert await asyncio.to_thread(child.pending_prompts) == []
+            if send_commits_first:
+                prompt_id = send["structuredContent"]["prompt_id"]
+                assert report["summary"].count(prompt_id) == 1
+            else:
+                assert "Unhandled follow-ups" not in report["summary"]
+        finally:
+            resume.set()
+            backend.release_finish.set()
+            if send_task is not None and not send_task.done():
+                await await_or_fail(send_task, what="drain held send")
+            await loop.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("retry_summary", ["", "NOT READY: macos run failed"])
 async def test_finish_refusal_shows_notice_and_keeps_draft_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_summary: str
@@ -22862,7 +23052,12 @@ async def test_finish_refusal_shows_notice_and_keeps_draft_report(
         await asyncio.wait_for(backend.child_paused.wait(), timeout=10)
         handle = _run_handle_from_receipt(store)
         child_path = Path(str(store.agent_children()[handle]["child_session_path"]))
-        await _send_follow_up(loop, handle, "notice: also check the macos run")
+        # A non-follow-up prompt remains a delivery blocker.
+        await loop._background_owner.conversation_channel.produce_to(
+            handle, pending_delivery_module.PromptInput(
+                "notice: also check the macos run", MessageOrigin.UNKNOWN, None,
+            ),
+        )
         backend.release_finish.set()
         await wait_background_owner(loop)
 
@@ -23470,32 +23665,33 @@ async def test_unrelated_send_does_not_close_open_question(
 
 
 @pytest.mark.asyncio
-async def test_reviewer_follow_up_committed_at_finish_boundary_is_read(
+async def test_finish_bounds_unhandled_references_without_acknowledging_them(
     tmp_path: Path,
 ) -> None:
     store, registry, _loop = _explicit_finish_registry(tmp_path)
-    await asyncio.to_thread(
-        store.pending_prompt_queue.append,
-        "review this first",
-        origin=MessageOrigin.AGENT_SEND,
-    )
-    refused = await registry.execute(
-        ToolCall("finish-1", "finish", {"status": "done", "summary": "done"})
-    )
-    assert refused["isError"] is True
-    pending = (await asyncio.to_thread(store.pending_prompts))[0]
-    await asyncio.to_thread(store.acknowledge_pending_prompt, pending.id)
-    accepted = await registry.execute(
-        ToolCall("finish-2", "finish", {"status": "done", "summary": "done"})
-    )
-    assert accepted["isError"] is False
-    with pytest.raises(PendingPromptsClosedError):
-        await asyncio.to_thread(
-            store.pending_prompt_queue.append,
-            "too late",
-            origin=MessageOrigin.AGENT_SEND,
+    try:
+        prompts = [await asyncio.to_thread(
+            store.pending_prompt_queue.append, f"synthetic body {i}", origin=MessageOrigin.AGENT_SEND,
+        ) for i in range(5)]
+        result = await registry.execute(
+            ToolCall("finish-1", "finish", {"status": "done", "summary": "work " * 1600})
         )
-    await registry.close()
+        assert not result["isError"]
+        report = result["structuredContent"]["summary"]
+        assert len(report) <= 8000
+        assert report.startswith("Unhandled follow-ups (5): ") and "+2 more" in report
+        assert all(report.count(prompt.id) == 1 for prompt in prompts[:3])
+        assert all(prompt.id not in report for prompt in prompts[3:])
+        assert "synthetic body" not in report
+        assert await asyncio.to_thread(store.pending_prompts) == []
+        assert not any(entry.type == "pending_prompt_ack" for entry in store.branch_refs())
+        with pytest.raises(PendingPromptsClosedError):
+            await asyncio.to_thread(
+                store.pending_prompt_queue.append, "too late", origin=MessageOrigin.AGENT_SEND,
+            )
+    finally:
+        await registry.close()
+        store.close()
 
 
 @pytest.mark.asyncio

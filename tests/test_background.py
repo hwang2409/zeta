@@ -37,7 +37,7 @@ from tests.support.notification_fixtures import (
     seed_child_idle,
     seed_completion,
 )
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import (
     _group_exists,
     kill_group_if_present,
@@ -224,9 +224,7 @@ async def test_background_exit_persists_task_notification(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_registry_close_persists_specific_kill_cause(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_registry_close_persists_specific_kill_cause(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path / "session")
     wakes = 0
 
@@ -245,27 +243,16 @@ async def test_registry_close_persists_specific_kill_cause(
         lambda item: flow.produce(_task_notification(item))
     )
     task_id, _ = await registry.start(_python("import time; time.sleep(30)"), Path.cwd())
-    terminate_processes = process_module._terminate_processes
-
-    async def assert_cause_before_signal(
-        processes, term_grace, *, finish
-    ):
-        rows = json.loads((store.session_dir / "background_tasks.json").read_text())
-        row = next(row for row in rows if row["task_id"] == task_id)
-        assert row["running"] is True
-        assert row["terminal_phase"] == "session_shutdown"
-        assert row["note"] == "tool registry closed"
-        return await terminate_processes(processes, term_grace, finish=finish)
-
-    # test-contract: seam inspect the durable record immediately before signaling
-    monkeypatch.setattr(
-        process_module, "_terminate_processes", assert_cause_before_signal
-    )
     try:
         registry.begin_shutdown("tool registry closed")
         killed = await asyncio.wait_for(tools.close(), 10)
 
         assert task_id in killed
+        rows = json.loads((store.session_dir / "background_tasks.json").read_text())
+        row = next(row for row in rows if row["task_id"] == task_id)
+        assert row["running"] is False
+        assert row["terminal_phase"] == "session_shutdown"
+        assert row["note"] == "tool registry closed"
         notifications = store.agent_notifications(pending_only=False)
         assert len(notifications) == 1
         assert notifications[0].data["task_id"] == task_id
@@ -653,7 +640,7 @@ async def _cancel_close_at(
         "cancel-evidence-submit",
         "cancel-notice",
         "cancel-close-snapshot",
-        "cancel-close-finish-owners",
+        "cancel-close-persist-intent",
         "cancel-close-terminate",
         "cancel-close-wait-until-durable",
         "cancel-close-aggregate-notice",
@@ -709,13 +696,16 @@ async def test_background_task_owner_state_table(
                     pending.add_done_callback(
                         registry.background_tasks._pending_starts.discard
                     )
-                elif row == "cancel-close-finish-owners":
-                    original = owner.finish_for_close
-                    async def finish(cause):
+                elif row == "cancel-close-persist-intent":
+                    # test-contract: seam cancel the close caller during owned intent persistence.
+
+                    original = owner._persist_intent
+                    async def finish(claim):
                         entered.set()
-                        await await_or_fail(release.wait(), what="finish release")
-                        return await original(cause)
-                    monkeypatch.setattr(owner, "finish_for_close", finish)
+                        await await_or_fail(release.wait(), what="intent release")
+                        return await original(claim)
+                    # test-contract: seam hold the intent writer while cancelling close.
+                    monkeypatch.setattr(owner, "_persist_intent", finish)
                 elif row == "cancel-close-terminate":
                     original = registry.background_tasks._terminate_owned
                     async def terminate(*args, **kwargs):
@@ -985,6 +975,10 @@ async def test_background_task_owner_state_table(
             assert by_id[suppressed]["notify_on_exit"] is False
             assert store.agent_notifications(pending_only=False) == []
 
+            # Release the old registry without a sink: a crashed runtime
+            # cannot deliver the pending rows before recovery opens them.
+            registry.background_tasks.set_notification_sink(None)
+            await registry.close()
             store.close()
             resumed_store = ConversationStore(
                 tmp_path / row, session_id=store.session_id
@@ -1309,14 +1303,12 @@ async def test_background_task_owner_state_table(
             task_id = await start_registered(
                 _python("import sys; sys.stdin.read(1); raise SystemExit(7)")
             )
+            # test-contract: seam use the same wait that observes the safe reap.
+            process = registry.background_tasks._owners[task_id].process
+            assert process is not None
             termination_entered = asyncio.Event()
             release_termination = asyncio.Event()
-            terminator_name = (
-                "_terminate_processes"
-                if hasattr(process_module, "_terminate_processes")
-                else "_terminate_process"
-            )
-            terminator = getattr(process_module, terminator_name)
+            terminator = process_module._terminate_processes
 
             async def gated_terminator(*args, **kwargs):
                 termination_entered.set()
@@ -1324,7 +1316,7 @@ async def test_background_task_owner_state_table(
                 return await terminator(*args, **kwargs)
 
             # test-contract: seam hold the shared group terminator while the process exits
-            monkeypatch.setattr(process_module, terminator_name, gated_terminator)
+            monkeypatch.setattr(process_module, "_terminate_processes", gated_terminator)
             killing = asyncio.create_task(
                 registry.execute(ToolCall("kill", "task_kill", {"task_id": task_id}))
             )
@@ -1333,10 +1325,7 @@ async def test_background_task_owner_state_table(
                 await asyncio.wait_for(
                     registry.background_tasks.input(task_id, "x", eof=True), 10
                 )
-                terminal = await asyncio.wait_for(
-                    registry.background_tasks.wait(task_id), 10
-                )
-                assert terminal["exit_code"] == 7
+                assert await asyncio.wait_for(process.wait(), hang_guard()) == 7
             finally:
                 release_termination.set()
             result = await asyncio.wait_for(killing, 10)
@@ -1396,63 +1385,26 @@ def _fail_archive_append(tasks: BackgroundTaskRegistry, monkeypatch: pytest.Monk
 
 
 @pytest.mark.asyncio
-async def test_kill_cause_leads_archive_note_published_first(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_kill_cause_leads_archive_failure_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ConversationStore(tmp_path / "session")
-    tools = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
-    tasks = tools.background_tasks
-    flow = pending_delivery_module.StepDeliveryFlow(store)
-    tasks.set_notification_sink(lambda item: flow.produce(_task_notification(item)))
-    cause = "test kill after archive failure"
-    archive_noted = asyncio.Event()
-    claimed = asyncio.Event()
-    release_terminal = asyncio.Event()
-    original_finish = owner_module._BackgroundTaskOwner._finish_terminal
-    original_claim = owner_module._BackgroundTaskOwner._claim_termination
-
-    async def gated_finish(self, exit_code):
-        archive_noted.set()
-        await await_or_fail(release_terminal.wait(), what="terminal release")
-        return await original_finish(self, exit_code)
-
-    async def signalled_claim(self, *args, **kwargs):
-        result = await original_claim(self, *args, **kwargs)
-        claimed.set()
-        return result
-
-    _fail_archive_append(tasks, monkeypatch)
-    # test-contract: seam hold the owner between archive-note publication and terminal commit
-    monkeypatch.setattr(owner_module._BackgroundTaskOwner, "_finish_terminal", gated_finish)
-    # test-contract: seam signal once the concurrent kill has published its cause
-    monkeypatch.setattr(owner_module._BackgroundTaskOwner, "_claim_termination", signalled_claim)
-    killer: asyncio.Task[dict[str, object]] | None = None
-    try:
-        task_id, _ = await tasks.start("true", tmp_path)
-        await await_or_fail(archive_noted.wait(), what="archive note published")
-        assert tasks._owners[task_id].record.note == _ARCHIVE_NOTE
-        killer = asyncio.create_task(tasks.kill(task_id, cause=cause))
-        await await_or_fail(claimed.wait(), what="kill cause published")
-        release_terminal.set()
-        with pytest.raises(OSError, match="forced archive failure"):
-            await await_or_fail(killer, what="kill completion")
-        rows = json.loads((store.session_dir / "background_tasks.json").read_text())
-        receipts = [
-            entry
-            for entry in store.agent_notifications(pending_only=False)
-            if entry.data.get("kind") == "task_exited"
-        ]
-        assert rows[0]["note"] == f"{cause}; {_ARCHIVE_NOTE}"
-        assert len(receipts) == 1
-        assert receipts[0].data["note"] == f"{cause}; {_ARCHIVE_NOTE}"
-        # the precedence state is runtime-only: the real stored row never carries it
-        assert "note_priority" not in rows[0]
-    finally:
-        release_terminal.set()
-        if killer is not None:
-            await asyncio.wait_for(asyncio.gather(killer, return_exceptions=True), 10)
-        await asyncio.wait_for(tools.close(), 10)
-        store.close()
+    with ConversationStore(tmp_path / "session") as store:
+        tools = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
+        tasks = tools.background_tasks
+        flow = pending_delivery_module.StepDeliveryFlow(store)
+        tasks.set_notification_sink(lambda item: flow.produce(_task_notification(item)))
+        cause = "test kill before archive failure"
+        try:
+            _fail_archive_append(tasks, monkeypatch)
+            task_id, _ = await tasks.start("sleep 30", tmp_path)
+            with pytest.raises(OSError, match="forced archive failure"):
+                await await_or_fail(tasks.kill(task_id, cause=cause), what="kill and archive")
+            row, = json.loads((store.session_dir / "background_tasks.json").read_text())
+            receipt, = store.agent_notifications(pending_only=False)
+            assert row["note"] == receipt.data["note"] == f"{cause}; {_ARCHIVE_NOTE}"
+            assert "note_priority" not in row
+        finally:
+            await await_or_fail(tools.close(), what="close after archived terminal failure")
 
 
 @pytest.mark.asyncio
@@ -3397,32 +3349,33 @@ async def test_close_cancelled_midway_still_terminates_all_groups(
 async def test_close_terminates_many_tasks_in_one_grace_period(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    termination_batches: list[int] = []
-    # test-contract: complexity no public process-termination batch seam exists
-    terminate_processes = process_module._terminate_processes
-
-    async def record_batch(processes, term_grace, *, finish):
-        termination_batches.append(len(processes))
-        return await terminate_processes(processes, term_grace, finish=finish)
-
-    # test-contract: complexity shutdown must expose one bounded termination batch
-    monkeypatch.setattr(process_module, "_terminate_processes", record_batch)
     tasks = BackgroundTaskRegistry(term_grace=0.25)
-    task_ids = [
-        await tasks.start(
-            _direct_python_worker(
-                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
-            ),
-            tmp_path,
-        )
-        for _ in range(20)
-    ]
+    owned: set[int] = set()
+    termed: set[int] = set()
+    first_escalation: list[set[int]] = []
+    real_killpg = os.killpg
 
-    await tasks.close()
+    def signal_group(pgid, signum):
+        if pgid in owned and signum == signal.SIGTERM:
+            # Force escalation without relying on whether Python installed a handler yet.
+            assert pgid not in termed
+            termed.add(pgid)
+            return
+        if pgid in owned and signum == signal.SIGKILL and not first_escalation:
+            first_escalation.append(termed.copy())
+        real_killpg(pgid, signum)
 
-    # test-contract: complexity shutdown cost is one batch, not one grace per task
-    assert termination_batches == [len(task_ids)]
-    assert all(not _group_exists(tasks.records[index].pid) for index in range(len(task_ids)))
+    try:
+        for _ in range(20):
+            _, pgid = await tasks.start("sleep 30", tmp_path)
+            owned.add(pgid)
+        # test-contract: complexity all owner stop jobs must reach TERM before the first grace ends.
+        monkeypatch.setattr(os, "killpg", signal_group)
+        await await_or_fail(tasks.close(), what="close all owners in one grace period")
+        assert first_escalation == [owned]
+        assert all(not _group_exists(group) for group in owned)
+    finally:
+        await await_or_fail(tasks.close(), what="clean up task owners")
 
 
 @pytest.mark.asyncio
@@ -3853,3 +3806,536 @@ async def test_loop_close_still_closes_hooks_and_mcp_when_close_children_fails(
                 asyncio.gather(registration, return_exceptions=True), what="cleanup"
             )
             await await_or_fail(loop.close(), what="close loop after the registration settles")
+
+
+def _term_worker(tag: str, *, signal_exit: bool = False) -> str:
+    exit_code = (" signal.signal(signal.SIGTERM,signal.SIG_DFL)\n os.kill(os.getpid(),signal.SIGTERM)\n"
+                 if signal_exit else " sys.exit(0)\n")
+    return _direct_python_worker(
+        "import os,pathlib,signal,sys\n"
+        "def stop(*_):\n"
+        f" pathlib.Path('{tag}.term').write_text('1')\n"
+        " print('drained',flush=True)\n"
+        + exit_code +
+        "signal.signal(signal.SIGTERM,stop)\n"
+        f"pathlib.Path('{tag}.ready').write_text('1')\n"
+        "while True: signal.pause()\n"
+    )
+
+
+async def _launch_limited(tools: ToolRegistry, command: str, **limits) -> str:
+    result = await tools.execute(ToolCall("launch-limited", "run_background", {
+        "command": command, **limits,
+    }))
+    assert not result.get("isError"), "run_background must accept valid limits"
+    return result["structuredContent"]["task_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_background_max_output_pages_utf8_through_archive_resume(tmp_path: Path) -> None:
+    with ConversationStore(tmp_path / "archive", cwd=tmp_path) as store:
+        tools = ToolRegistry(tmp_path, session_store=store, skill_catalog=SkillCatalog.empty())
+        tasks = tools.background_tasks
+        tasks.output_limit = 4
+        try:
+            task_id = await _launch_limited(tools, "printf '\\377\\360\\237\\230\\200A'", max_output=4)
+            await _wait_for_exit(tasks, task_id)
+            first = await tasks.output(task_id)
+            assert (first["output"], first["cursor"]) == ("�", 1)
+        finally:
+            await tools.close()
+        resumed = process_module.background_tasks_for_session(store, command_niceness=10)
+        try:
+            cursor = 0
+            for text, end in (("�", 1), ("😀", 5), ("A", 6), ("", 6)):
+                page = await resumed.output(task_id, cursor)
+                assert (page["output"], page["cursor"]) == (text, end)
+                assert page["total_bytes"] == 6
+                assert page["remaining_bytes"] == 6 - end
+                assert page["has_more"] == (end < 6)
+                assert page["output_location"] == f"task-output://{task_id}"
+                cursor = end
+        finally:
+            await resumed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_background_timeout_sends_term_while_registry_write_is_held(tmp_path, monkeypatch):
+    tools = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    tasks = tools.background_tasks
+    release = threading.Event()
+    entered = threading.Event()
+    persisted = []
+    real_persist = tasks._persist
+    writer = None
+    try:
+        task_id = await _launch_limited(tools, _term_worker("deadline"), timeout=1)
+        await read_pid_file(tmp_path / "deadline.ready")
+
+        def persist(rows):
+            if len(rows) == 2 and not entered.is_set():
+                entered.set()
+                assert release.wait(hang_guard())
+            real_persist(rows)
+            persisted.extend((row["terminal_phase"], row["running"])
+                             for row in rows if row["task_id"] == task_id)
+
+        # test-contract: durability hold the actual write before publication.
+        monkeypatch.setattr(tasks, "_persist", persist)
+        writer = asyncio.create_task(tasks.start("true", tmp_path, notify_on_exit=False))
+        assert await asyncio.to_thread(entered.wait, hang_guard())
+        try:
+            await read_pid_file(tmp_path / "deadline.term", timeout=3)
+        except AssertionError:
+            pytest.fail("deadline must send TERM before the unrelated registry write finishes")
+        # test-contract: durability inspect committed state at the persistence barrier.
+        assert tasks._records[task_id].terminal_phase is None
+        killer = asyncio.create_task(tasks.kill(task_id, cause="late kill"))
+        killer.cancel()
+        await await_or_fail(asyncio.gather(killer, return_exceptions=True), what="cancel the late kill")
+        release.set()
+        await asyncio.wait_for(writer, hang_guard())
+        await _wait_for_exit(tasks, task_id)
+        # test-contract: durability inspect committed state at the persistence barrier.
+        assert tasks._records[task_id].exit_code == 0
+        # test-contract: durability inspect committed state at the persistence barrier.
+        assert tasks._records[task_id].note == "timed out after 1s"
+        assert persisted.index(("task_timeout", True)) < persisted.index(("task_timeout", False))
+        assert (await tasks.output(task_id))["output"] == "drained\n"
+    finally:
+        release.set()
+        if writer is not None:
+            await asyncio.wait_for(asyncio.gather(writer, return_exceptions=True), hang_guard())
+        await tools.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("trigger", ["deadline", "close"])
+async def test_spawned_task_gets_term_before_its_initial_row_commits(tmp_path, monkeypatch, trigger):
+    with ConversationStore(tmp_path / "session") as store:
+        tasks = process_module.background_tasks_for_session(store, command_niceness=10)
+        entered = threading.Event()
+        release = threading.Event()
+        writes = []
+        stops = []
+        notices = []
+        real_persist = tasks._persist
+        real_terminate = tasks._terminate_owned
+        closing = None
+
+        def persist(rows):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(2 * hang_guard())
+            real_persist(rows)
+            writes.extend((row["task_id"], row["running"], row["terminal_phase"]) for row in rows)
+
+        async def terminate(processes):
+            stops.extend(process.pid for process in processes)
+            await real_terminate(processes)
+
+        # test-contract: durability hold the real initial row write before publication.
+        monkeypatch.setattr(tasks, "_persist", persist)
+        # test-contract: seam count group-stop ownership at the terminator.
+        monkeypatch.setattr(tasks, "_terminate_owned", terminate)
+        # test-contract: seam capture notices at the registry publication boundary.
+        tasks._notice_sink = notices.append
+        limits = {"timeout": 2} if trigger == "deadline" else {}
+        starting = asyncio.create_task(tasks.start(
+            _term_worker("initial", signal_exit=trigger == "close"), tmp_path, **limits,
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, hang_guard())
+            await read_pid_file(tmp_path / "initial.ready")
+            if trigger == "close":
+                closing = asyncio.create_task(tasks.close())
+            try:
+                await read_pid_file(tmp_path / "initial.term", timeout=hang_guard())
+            except AssertionError:
+                pytest.fail(f"{trigger} must send TERM before its own initial write finishes")
+            assert not starting.done() and not writes and not notices
+            assert not tasks.snapshot()
+            if closing is not None:
+                assert not closing.done()
+            release.set()
+            task_id, pid = await await_or_fail(starting, what="initial row commit")
+            if closing is not None:
+                assert await await_or_fail(closing, what="close spawned task") == (task_id,)
+            else:
+                assert (await await_or_fail(tasks.wait(task_id), what="deadline terminal"))["exit_code"] == 0
+                await await_or_fail(tasks.close(), what="close after deadline")
+            phase = "task_timeout" if trigger == "deadline" else "session_shutdown"
+            assert writes[:3] == [(task_id, True, None), (task_id, True, phase), (task_id, False, phase)]
+            assert [notice.phase for notice in notices if getattr(notice, "task_id", None) == task_id] == [
+                "started", phase,
+            ]
+            assert stops == [pid]
+        finally:
+            release.set()
+            jobs = [job for job in (starting, closing) if job is not None]
+            await await_or_fail(asyncio.gather(*jobs, return_exceptions=True), what="finish start and close")
+            await await_or_fail(tasks.close(), what="close initial-write test registry")
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_close_sends_term_while_pending_start_write_is_held(tmp_path, monkeypatch):
+    receipts = []
+
+    async def receipt(item):
+        receipts.append(item)
+
+    tasks = BackgroundTaskRegistry(notification_sink=receipt)
+    real_persist = tasks._persist
+    real_register = tasks._register_start
+    entered = threading.Event()
+    release_write = threading.Event()
+    published = asyncio.Event()
+    release_start = asyncio.Event()
+    rows_seen = []
+    pending = closing = None
+    try:
+        a, _ = await tasks.start(_term_worker("a", signal_exit=True), tmp_path)
+        await read_pid_file(tmp_path / "a.ready")
+
+        def persist(rows):
+            if len(rows) == 2 and not entered.is_set():
+                entered.set()
+                assert release_write.wait(hang_guard())
+            real_persist(rows)
+            rows_seen.extend((row["task_id"], row["terminal_phase"], row["running"]) for row in rows)
+
+        async def register(*args, **kwargs):
+            await real_register(*args, **kwargs)
+            published.set()
+            await asyncio.wait_for(release_start.wait(), hang_guard())
+
+        # test-contract: durability hold the actual write before publication.
+        monkeypatch.setattr(tasks, "_persist", persist)
+        # test-contract: durability hold the pending start after publication.
+        monkeypatch.setattr(tasks, "_register_start", register)
+        pending = asyncio.create_task(tasks.start(_term_worker("b", signal_exit=True), tmp_path))
+        assert await asyncio.to_thread(entered.wait, hang_guard())
+        await read_pid_file(tmp_path / "b.ready")
+        closing = asyncio.create_task(tasks.close())
+        try:
+            await read_pid_file(tmp_path / "a.term", timeout=3)
+            await read_pid_file(tmp_path / "b.term", timeout=3)
+        except AssertionError:
+            pytest.fail("close must send TERM to both tasks while the start write is held")
+        assert not closing.done() and not published.is_set()
+        # test-contract: durability inspect committed state at the persistence barrier.
+        assert tasks._records[a].terminal_phase is None
+        release_write.set()
+        await asyncio.wait_for(published.wait(), hang_guard())
+        assert not pending.done() and not closing.done()
+        release_start.set()
+        b, _ = await asyncio.wait_for(pending, hang_guard())
+        assert await asyncio.wait_for(closing, hang_guard()) == (a, b)
+        assert [(item.task_id, item.exit_code, item.output_tail.strip())
+                for item in sorted(receipts, key=lambda item: item.task_id)] == sorted(
+                    [(a, -signal.SIGTERM, "drained"), (b, -signal.SIGTERM, "drained")]
+                )
+        for item in receipts:
+            assert rows_seen.index((item.task_id, item.phase, True)) < rows_seen.index(
+                (item.task_id, item.phase, False)
+            )
+    finally:
+        release_write.set()
+        release_start.set()
+        jobs = [job for job in (pending, closing) if job is not None]
+        await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), hang_guard())
+        await tasks.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_background_drain_keeps_chunk_in_flight_to_log(tmp_path, monkeypatch):
+    with ConversationStore(tmp_path / "session") as store:
+        tasks = process_module.background_tasks_for_session(store, command_niceness=10)
+        tasks.output_limit = 4
+        write_entered = threading.Event()
+        release_write = threading.Event()
+        reader_cut = asyncio.Event()
+        holder_file = tmp_path / "holder.pid"
+        holder_pid = closing = None
+        handles = []
+        init_writer = _OrderedLogWriter.__init__
+        read_output = tasks._read_output
+
+        def init(self, handle):
+            handles.append(handle)
+
+            def write(data):
+                write_entered.set()
+                assert release_write.wait(hang_guard())
+                return handle.write(data)
+
+            init_writer(self, SimpleNamespace(write=write, flush=handle.flush))
+
+        async def read(*args):
+            reader = asyncio.current_task()
+            cancel = reader.cancel
+
+            def cancel_reader(*args, **kwargs):
+                reader_cut.set()
+                return cancel(*args, **kwargs)
+
+            reader.cancel = cancel_reader
+            await read_output(*args)
+
+        # test-contract: seam hold the actual queued write and observe the pipe cutoff.
+        monkeypatch.setattr(_OrderedLogWriter, "__init__", init)
+        # test-contract: seam observe reader cancellation before releasing the write.
+        monkeypatch.setattr(tasks, "_read_output", read)
+        # test-contract: seam expire the pipe drain without a wall-clock delay.
+        monkeypatch.setattr(process_module, "BACKGROUND_OUTPUT_DRAIN_TIMEOUT", 0.0)
+        command = _direct_python_worker(
+            "import pathlib, signal, subprocess, sys; "
+            "holder = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "start_new_session=True); "
+            f"pathlib.Path({str(holder_file)!r}).write_text(str(holder.pid)); "
+            "print('abcdefgh', end='', flush=True); "
+            "signal.pause()"
+        )
+        try:
+            task_id, _ = await tasks.start(command, tmp_path, max_output=4)
+            holder_pid = await read_pid_file(holder_file)
+            assert await asyncio.to_thread(write_entered.wait, hang_guard())
+            closing = asyncio.create_task(tasks.close())
+            await await_or_fail(reader_cut.wait(), what="cut off the held pipe before releasing the writer")
+            assert not closing.done() and not handles[0].closed
+            release_write.set()
+            assert await await_or_fail(closing, what="join writer before closing log and archive") == (task_id,)
+            assert handles[0].closed
+            assert not (store.session_dir / f"background-{task_id}.log").exists()
+        finally:
+            release_write.set()
+            if holder_pid is None and holder_file.exists():
+                holder_pid = await read_pid_file(holder_file)
+            if holder_pid is not None:
+                kill_group_if_present(holder_pid)
+            if closing is not None:
+                await await_or_fail(asyncio.gather(closing, return_exceptions=True), what="settle close")
+            await await_or_fail(tasks.close(), what="close drain test registry")
+
+        resumed = process_module.background_tasks_for_session(store, command_niceness=10)
+        try:
+            first = await resumed.output(task_id)
+            assert (first["output"], first["cursor"], first["total_bytes"]) == ("abcd", 4, 8), (
+                "pipe cutoff must not lose bytes already read and queued to the log"
+            )
+            last = await resumed.output(task_id, first["cursor"])
+            assert (last["output"], last["cursor"], last["has_more"]) == ("efgh", 8, False)
+            assert owner_module.OUTPUT_CUTOFF_NOTE in last["note"]
+        finally:
+            await await_or_fail(resumed.close(), what="close resumed registry")
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_close_drains_terminal_receipt_pending_during_shutdown(tmp_path, monkeypatch):
+    with ConversationStore(tmp_path / "receipts", cwd=tmp_path) as store:
+        flow = pending_delivery_module.StepDeliveryFlow(store)
+        entered = threading.Event()
+        release_terminal = threading.Event()
+        delivery = asyncio.Event()
+        release_delivery = asyncio.Event()
+
+        async def sink(item):
+            delivery.set()
+            await asyncio.wait_for(release_delivery.wait(), hang_guard())
+            await flow.produce(_task_notification(item))
+
+        tasks = process_module.background_tasks_for_session(store, command_niceness=10)
+        tasks.set_notification_sink(sink)
+        original = tasks._persist
+        closing = None
+
+        def persist(rows):
+            if rows[0]["receipt_pending"]:
+                entered.set()
+                assert release_terminal.wait(hang_guard())
+            original(rows)
+
+        # test-contract: durability hold the actual write before publication.
+        monkeypatch.setattr(tasks, "_persist", persist)
+        try:
+            task_id, _ = await tasks.start("exit 7", tmp_path)
+            assert await asyncio.to_thread(entered.wait, hang_guard())
+
+            closing = asyncio.create_task(tasks.close())
+            await asyncio.sleep(0)  # close claims synchronously before its first await
+            release_terminal.set()
+            try:
+                await asyncio.wait_for(delivery.wait(), hang_guard())
+            except TimeoutError:
+                pytest.fail("close must deliver rows committed terminal while closing")
+            # test-contract: durability inspect committed state at the persistence barrier.
+            assert not closing.done() and tasks._directory_fd is not None
+            release_delivery.set()
+            assert await asyncio.wait_for(closing, hang_guard()) == ()
+            # test-contract: durability inspect committed state at the persistence barrier.
+            assert not tasks._records[task_id].receipt_pending
+            assert len(store.agent_notifications(pending_only=False)) == 1
+        finally:
+            release_terminal.set()
+            release_delivery.set()
+            if closing is not None:
+                await asyncio.wait_for(asyncio.gather(closing, return_exceptions=True), hang_guard())
+            await tasks.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("winner", ["exit", "kill", "close", "deadline"])
+async def test_background_timeout_claim_races_exit_kill_and_close(tmp_path, winner):
+    receipts = []
+
+    async def receipt(item):
+        receipts.append(item)
+
+    tools = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    tasks = tools.background_tasks
+    tasks._notification_sink = receipt
+    try:
+        command = "exit 0" if winner == "exit" else _term_worker("race")
+        task_id = await _launch_limited(tools, command, timeout=1 if winner == "deadline" else 3600)
+        if winner != "exit":
+            await read_pid_file(tmp_path / "race.ready")
+        if winner == "kill":
+            await tasks.kill(task_id, cause="explicit winner")
+        elif winner == "close":
+            assert await tasks.close() == ()  # handled TERM; no signal exit
+        elif winner == "deadline":
+            try:
+                await read_pid_file(tmp_path / "race.term", timeout=3)
+            except AssertionError:
+                pytest.fail("the deadline must win without a kill or close")
+            assert await tasks.close() == ()
+        else:
+            await _wait_for_exit(tasks, task_id)
+        assert len(receipts) == 1
+        assert receipts[0].exit_code == 0
+        assert receipts[0].phase == {
+            "deadline": "task_timeout", "exit": "natural_exit", "kill": "task_kill",
+            "close": "session_shutdown",
+        }[winner]
+    finally:
+        await tools.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_background_timeout_reaps_owned_group_once(tmp_path, monkeypatch):
+    tools = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    tasks = tools.background_tasks
+    signals = []
+    real_killpg = os.killpg
+    try:
+        task_id = await _launch_limited(tools, _direct_python_worker(
+            "import pathlib,signal\n"
+            "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+            "pathlib.Path('ignore.ready').write_text('1')\n"
+            "while True: signal.pause()\n"
+        ), timeout=1)
+        pgid = tasks._records[task_id].pid
+        await read_pid_file(tmp_path / "ignore.ready")
+
+        def killpg(group, signum):
+            if group == pgid and signum:
+                signals.append(signum)
+            return real_killpg(group, signum)
+
+        monkeypatch.setattr(os, "killpg", killpg)
+        try:
+            await asyncio.wait_for(tasks.wait(task_id), hang_guard())
+        except TimeoutError:
+            pytest.fail("deadline must escalate and reap a TERM-ignoring process")
+        # test-contract: durability inspect committed state at the persistence barrier.
+        assert tasks._records[task_id].exit_code == -signal.SIGKILL
+        assert await tasks.close() == ()
+        assert signals == [signal.SIGTERM, signal.SIGKILL]
+    finally:
+        await tools.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("running", [True, False])
+async def test_background_timeout_receipt_recovers_once(tmp_path, running):
+    with ConversationStore(tmp_path, session_id="timeout-restart", cwd=tmp_path) as store:
+        (store.session_dir / "background_tasks.json").write_text(json.dumps([{
+            "task_id": "task-timeout", "command": "true", "pid": 1, "running": running,
+            "started_at": 1, "ended_at": None if running else 2,
+            "exit_code": None if running else 0, "note": "timed out after 1s",
+            "terminal_phase": "task_timeout", "receipt_pending": not running,
+            "notify_on_exit": True,
+        }]))
+
+    expected_note = "timed out after 1s"
+    if running:
+        expected_note += "; exit not observed (zeta restarted)"
+    # Reopen the store and activate a fresh owner on both resumes, as at startup.
+    for prior_receipts in (0, 1):
+        with ConversationStore(tmp_path, session_id="timeout-restart", cwd=tmp_path) as store:
+            loop = AgentLoop(FakeBackend([]), store, max_turns=1, skill_catalog=SkillCatalog.empty())
+            try:
+                assert len(store.agent_notifications(pending_only=False)) == prior_receipts
+                await loop.activate()
+                assert loop.tool_registry.background_tasks.terminal_metadata("task-timeout") == (
+                    "run_background", "task_timeout",
+                )
+                (receipt,) = store.agent_notifications(pending_only=False)
+                assert receipt.data["kind"] == "task_exited"
+                assert receipt.data["task_id"] == "task-timeout"
+                assert receipt.data["background_phase"] == "task_timeout"
+                assert receipt.data["exit_code"] == (None if running else 0)
+                assert receipt.data["note"] == expected_note
+            finally:
+                await loop.close()
+            assert len(store.agent_notifications(pending_only=False)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("finish_scalar", [True, False])
+async def test_background_output_holds_live_partial_utf8_until_append_or_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finish_scalar: bool,
+) -> None:
+    tasks = BackgroundTaskRegistry()
+    ready = asyncio.Event()
+    # test-contract: seam observe the real reader consuming the partial scalar.
+    original_append = tasks._append
+
+    def append(record, chunk):
+        original_append(record, chunk)
+        if record.total_bytes == 2:
+            ready.set()
+
+    # test-contract: seam observe the real reader consuming the partial scalar.
+    monkeypatch.setattr(tasks, "_append", append)
+    command = _direct_python_worker(
+        "import sys\n"
+        "print('',end='')\n"
+        "sys.stdout.buffer.write(bytes((240,159))); sys.stdout.flush()\n"
+        "if sys.stdin.read(): sys.stdout.buffer.write(bytes((152,128)))\n"
+    )
+    try:
+        task_id, _ = await tasks.start(command, tmp_path, max_output=4, notify_on_exit=False)
+        await asyncio.wait_for(ready.wait(), hang_guard())
+        partial = await tasks.output_page(task_id, since=0, text_budget=8000)
+        assert partial.result["cursor"] == 0 and partial.result["output"] == ""
+        assert partial.result["remaining_bytes"] == 2 and partial.result["has_more"]
+        assert partial.result["no_new_output"] is True
+        assert "Completion wakes" in partial.content and "next_cursor" not in partial.content
+        await tasks.input(task_id, "complete" if finish_scalar else "", eof=True)
+        await _wait_for_exit(tasks, task_id)
+        terminal = await tasks.output(task_id, partial.result["cursor"])
+        assert (terminal["output"], terminal["cursor"]) == (("😀", 4) if finish_scalar else ("�", 2))
+        assert not terminal["has_more"]
+    finally:
+        await tasks.close()
