@@ -7,6 +7,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,7 +23,7 @@ _LONG_WHY = ("L" + "长问题文本" * 20 + "\n") * 260  # > 64 KiB UTF-8, < 32,
 
 
 def seed(home):
-    from zeta.attention_records import AttentionStore
+    from zeta.attention_records import AttentionStore, encode_record
     from zeta.core.session import SessionManager
     from zeta.storage_format import WRITER_EPOCH
 
@@ -50,10 +51,13 @@ def seed(home):
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
                               entry_seq=None, title="Waiting for reply", why="Synthetic queue detail", kind="decision"),
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
-                              entry_seq=None, title="Long why decision", why=_LONG_WHY,
+                              entry_seq=None, title="Long why decision", why="Short until rewritten",
                               options=["Option one " + "o" * 300, "Option two"],
                               recommendation="Recommend option two " + "r" * 200, kind="decision"),
             ]
+            # New requests cap why; a longer why exists only in a record an older writer stored.
+            records[-1] = replace(records[-1], why=_LONG_WHY)
+            (store.directory / f"{records[-1].id}.json").write_bytes(encode_record(records[-1]))
         finally:
             session.store.close()
     return project.project_id, root, owner, [item.id for item in records]
