@@ -124,7 +124,7 @@ _DISCOVERY_ROW_TYPES = frozenset(
 class _CallerFold:
     """Discovery facts folded over one prefix of a live caller's branch."""
 
-    source: tuple[int, int]
+    source: tuple[int, int] | None
     refs: tuple[RowRef, ...]
     started: tuple[ConversationEntry, ...]
     calls: dict[str, ToolCall]
@@ -147,12 +147,16 @@ def _caller_discovery(
     current branch in the same transcript file; any rewrite, branch switch, or
     replaced file folds the whole branch again.
     """
-    source = store.transcript_rows(()).source_identity
+    try:
+        source: tuple[int, int] | None = store.transcript_rows(()).source_identity
+    except OSError:
+        source = None
     refs = tuple(ref for ref in store.branch_refs() if ref.type in _DISCOVERY_ROW_TYPES)
     with _CALLER_FOLDS_LOCK:
         fold = _CALLER_FOLDS.get(store)
     if (
         fold is None
+        or source is None
         or fold.source != source
         or len(fold.refs) > len(refs)
         or refs[: len(fold.refs)] != fold.refs
