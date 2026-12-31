@@ -384,7 +384,7 @@ class SessionStartupMixin:
 
     async def _activate_role(self) -> None:
         for prepare in self._role_opened.sources:
-            source, cancelled = await join_offload(prepare)
+            source, cancelled = await join_offload(prepare, self.tool_registry.enforce_approvals)
             self._child_recovery_sources += (source,)
             if cancelled is not None:
                 raise cancelled

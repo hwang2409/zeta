@@ -112,7 +112,8 @@ class RoleResume:
 @dataclass(frozen=True, slots=True)
 class RoleOpenedSession(OpenedSession):
     record: RoleRecord
-    sources: tuple[Callable[[], SourceRecovery], ...]
+    # Each takes the host's live `enforce_approvals`, so a source never drifts from its running root.
+    sources: tuple[Callable[[bool], SourceRecovery], ...]
     watches: RoleWatches | None = field(repr=False, compare=False)
     owned_homes: AccountHomes | None = field(repr=False, compare=False)
     _lifetime: ExitStack = field(repr=False, compare=False)
@@ -137,7 +138,7 @@ def close_opened(opened: OpenedSession) -> None:
 def _open_source(
     lifetime: ExitStack, manager: SessionManager, project: ProjectRegistry, root: str,
     execution: SessionExecutionLease, homes: AccountHomes, permit: Permit,
-) -> Callable[[], SourceRecovery]:
+) -> Callable[[bool], SourceRecovery]:
     metadata = manager.read_metadata(root)
     store = lifetime.enter_context(ConversationStore(
         manager.sessions_dir, session_id=root, _must_exist=True, _execution_lease=execution,
@@ -150,7 +151,7 @@ def _open_source(
 
 def _prepare_source(
     manager: SessionManager, project: ProjectRegistry, metadata: SessionMetadata,
-    store: ConversationStore, homes: AccountHomes, permit: Permit,
+    store: ConversationStore, homes: AccountHomes, permit: Permit, enforce_approvals: bool,
 ) -> SourceRecovery:
     from ..durable_roles.source_execution import SourceExecution
 
@@ -164,8 +165,9 @@ def _prepare_source(
         settings = load_settings(home=home, project_dir=project_dir).settings
     except SettingsError as exc:
         raise RoleError(f"role source settings invalid: {exc}") from exc
-    # The home's approval rules apply as they do in a resident. This checkpoint has no source
-    # approval routing, so an ask denies; do not inherit the successor's grants.
+    # The home's approval rules apply as they do in a resident, under the host's enforcement, not a
+    # settings re-read. This checkpoint has no source approval routing, so an ask denies; do not
+    # inherit the successor's grants.
     policy = ApprovalPolicy(
         store=store, sessions_dir=manager.sessions_dir, persistent_grants_allowed=False,
         always_allow=settings.approval_allow, always_deny=settings.approval_deny, always_ask=settings.approval_ask,
@@ -179,7 +181,7 @@ def _prepare_source(
     )
     registry = ToolRegistry(
         store.cwd, session_store=store, project_id=metadata.project_id, project_registry=project,
-        approval_policy=policy, account_context=accounts, enforce_approvals=settings.enforce_approvals,
+        approval_policy=policy, account_context=accounts, enforce_approvals=enforce_approvals,
         tool_allow=metadata.tool_allow, tool_deny=metadata.tool_deny, tool_allow_layers=metadata.tool_allow_layers,
         skill_catalog=discover_session_skills(home=home, project_dir=project_dir),
         agent_catalog=discover_session_agents(home=home, project_dir=project_dir),
