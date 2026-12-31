@@ -19,6 +19,7 @@ from tests.support.server_client import open_serve_tcp, request
 from tests.support.sockets import short_socket_path
 from tests.test_watch_host_authority import write_watch_home
 from zeta.core.slash import create_slash_registry
+from zeta.mcp.forms import SessionForms
 from zeta.project_registry import ProjectRegistry
 from zeta.runtime.loop.idle_compaction import IdleCompaction
 from zeta.server.handlers.projects import ProjectRequests
@@ -78,6 +79,7 @@ def _documented_slash_error_codes(document: str) -> set[str]:
 # Each key is either a legacy method or feature:method for a resource method.
 _EXPECTED_OWNERSHIP = {
     Resolve.OWNED: """
+        attention_form_v1:attention_form
         notification_context_v1:notification_context_register
         new_session resume send steer delete_session send_images slash_list account_list
         account_logout account_refresh account_switch login_start login_cancel run_work_list
@@ -213,6 +215,10 @@ _REVISION = "0" * 64
 _MCP_OWNER = "zeta.mcp.management.MCPManagementService"
 # Valid inputs and the owner entry point each registered method must reach.
 _OWNER_FAILURE_CASES = {
+    "attention_form": (
+        "zeta.mcp.forms.SessionForms.detail",
+        {"session_id": "test-session", "id": "0" * 32, "operation": "detail"},
+    ),
     "notification_context_register": (
         "zeta.core.store.notification_context.NotificationContextRegistry.register",
         {"session_id": "test-session", "work": {"kind": "child_run", "id": "test-session:1"},
@@ -343,6 +349,8 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     registry = ProjectRegistry.for_state_read(tmp_path / "projects", 0)
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
+        role="controller",
+        peer_closed=lambda: False,
         features=frozenset(),
         connections=SimpleNamespace(
             run_blocking=run_blocking, run_read=run_read, peer_gone=lambda _client: asyncio.sleep(hang_guard()),
@@ -351,19 +359,22 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
+            controllers=SimpleNamespace(require_current=lambda *_args: None),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
             manager=manager, read_scope=lambda: ReadScope("test-project"),
         ),
     )
     controller = SimpleNamespace(
+        is_current_binding=lambda _client: True,
         runtime=SimpleNamespace(
             opened=SimpleNamespace(store=object(), metadata=SimpleNamespace(project_id="test-project", cwd=tmp_path)),
             project_dir=tmp_path, session_id="test-session", attachment_generation=0,
             manager=manager, launch_scope=ReadScope("test-project"),
             state=SimpleNamespace(home_instruction_revision=None),
             loop=SimpleNamespace(
-                _mcp_project_dir_value=tmp_path, tool_registry=None,
+                _mcp_project_dir_value=tmp_path,
+                tool_registry=SimpleNamespace(mcp_forms=SessionForms()),
                 idle_compaction=IdleCompaction.__new__(IdleCompaction),
                 store=SimpleNamespace(session_id="test-session"),
             ),
@@ -376,6 +387,19 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     )
     failure = RuntimeError("unexpected test exception at /private/test-config with test-secret-canary")
     with patch(target, side_effect=failure) as owner:
+        if method == "attention_form":
+            # This handler fixture bypasses hello and the lifecycle commit. Model
+            # their committed result only after checking the closed paths.
+            client.features = frozenset({"attention_form_v1"})
+            for attachment in (None, SessionForms()):
+                client._attention_forms = attachment
+                with pytest.raises(ProtocolError) as refused:
+                    await handler(client, 7, params, controller)
+                assert refused.value.descriptor is ErrorDescriptor.NO_ACTIVE_SESSION
+            # test-contract: seam prove denied requests never reached the owner
+            owner.assert_not_called()
+            client._attention_forms = controller.runtime.loop.tool_registry.mcp_forms
+
         with pytest.raises(ProtocolError) as caught:
             await handler(client, 7, params, controller)
         # test-contract: seam prove the injected failure came from the owner, not adapter setup
@@ -626,6 +650,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
     }
     assert safe == {
         "accounts",
+        "brief",
         "decisions",
         "help",
         "inbox",
@@ -2028,6 +2053,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
+        StorageFeature.REPLY_CAUSE,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
@@ -2042,6 +2068,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS, StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+        StorageFeature.REPLY_CAUSE,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1",
@@ -2050,21 +2077,28 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_25 is not None
     assert upgrade_25.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
-        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1", "watch_v1"]
     upgrade_26 = storage_upgrade(26)
     assert upgrade_26 is not None and upgrade_26.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+        StorageFeature.REPLY_CAUSE,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["watch_v1"]
-    # epoch 28 (main+1) owns both CHILD_PARK, which gates watch_v1, and WATCH_INPUT, which gates no serve feature
-    assert FEATURE_EPOCHS[StorageFeature.CHILD_PARK] == FEATURE_EPOCHS[StorageFeature.WATCH_INPUT] == 28
-    assert STORAGE_GATED_FEATURES[FeatureDescriptor.WATCH_V1] is StorageFeature.CHILD_PARK
     upgrade_27 = storage_upgrade(27)
-    assert upgrade_27 is not None and upgrade_27.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
+    assert upgrade_27 is not None and upgrade_27.features == (
+        StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.REPLY_CAUSE,
+    )
+    # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["watch_v1"]
-    assert storage_upgrade(28) is None
+    # epoch 29 (main+1) owns both CHILD_PARK, which gates watch_v1, and WATCH_INPUT, which gates no serve feature
+    assert FEATURE_EPOCHS[StorageFeature.CHILD_PARK] == FEATURE_EPOCHS[StorageFeature.WATCH_INPUT] == 29
+    assert STORAGE_GATED_FEATURES[FeatureDescriptor.WATCH_V1] is StorageFeature.CHILD_PARK
+    upgrade_28 = storage_upgrade(28)
+    assert upgrade_28 is not None and upgrade_28.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
+    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["watch_v1"]
+    assert storage_upgrade(29) is None
 
 
 @pytest.mark.asyncio

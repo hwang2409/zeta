@@ -101,6 +101,10 @@ class AccountError(RuntimeError):
     """A credential-safe account-store error."""
 
 
+class AccountUnavailableError(AccountError):
+    """The account has no usable credential: the operator must sign in again."""
+
+
 class AccountRegistryMissingError(AccountError):
     """Adding an account would create a registry that orphans existing ones."""
 

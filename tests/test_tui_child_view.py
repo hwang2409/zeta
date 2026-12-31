@@ -2925,7 +2925,7 @@ async def test_child_status_bar_shows_parked_count_without_parking_parent(
                 from zeta.agent.pending_delivery import send_to_run
                 from zeta.core.store._async_writes import _ChildSuspensionCommand
                 from zeta.protocol.types import MessageOrigin
-                from zeta.server.handlers.resources.watch import watch as serve_watch
+                from zeta.server.handlers.watch import watch as serve_watch
                 from zeta.watch.effects import WatchEffects
                 from zeta.watch.ledger import new_operation_id
                 from zeta.watch.service import WatchService

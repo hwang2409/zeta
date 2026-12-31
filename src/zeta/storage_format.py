@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 28
+WRITER_EPOCH: Final = 29
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -73,6 +73,7 @@ class StorageFeature(StrEnum):
     MODEL_CATALOG_TERMINAL_ERROR = "model_catalog_terminal_error"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
     EVICTION_VIEW_ZLIB = "eviction_view_zlib"
+    REPLY_CAUSE = "reply_cause"  # resident reply_intent rows and relay inbox records
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -88,8 +89,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
-    StorageFeature.CHILD_PARK: 28,
-    StorageFeature.WATCH_INPUT: 28,
+    StorageFeature.CHILD_PARK: 29,
+    StorageFeature.WATCH_INPUT: 29,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,
@@ -110,6 +111,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 22,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: 26,
     StorageFeature.MODEL_CATALOG_TERMINAL_ERROR: 27,
+    StorageFeature.REPLY_CAUSE: 28,
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
@@ -314,6 +316,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "approval_display": frozenset({"effective_cwd", "resolved_path", "utf8_bytes"}),
     "child_run": frozenset({"run_id", "parent_run_id", "name", "task", "started_at"}),
     "inbox_delegation": frozenset({"from_project", "kind"}),
+    "provider_cause": frozenset({"code", "resets_at"}),
     "pending_queue_closed": frozenset(),
     "client_delivery_accepted_outcome": frozenset({"accepted", "session_id", "delivery_tool_policy"}),
     "client_delivery_steer_accepted_outcome": frozenset({"accepted", "delivery_tool_policy"}),
@@ -460,6 +463,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         {"bug_report", "change_request", "question", "info", "reply"}
     ),
     "inbox.schema_version": frozenset({1}),
+    "provider_cause.code": frozenset({"logged_out", "usage_limit", "provider_error"}),
     "memory.format": frozenset({1, 2}),
     "project.repo_agents": frozenset({"include", "ignore"}),
     "project.schema_version": frozenset({1}),

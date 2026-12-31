@@ -1,4 +1,4 @@
-"""Validators for the stored session-retention records (shapes live in the storage registry)."""
+"""Stored retention record validators: each checks its registered key shape first."""
 
 from __future__ import annotations
 

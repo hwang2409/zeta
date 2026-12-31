@@ -7,10 +7,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ..config.settings import resolve_approval_default
+from ....config.settings import resolve_approval_default
 
 if TYPE_CHECKING:
-    from .connections import ConnectionRegistry
+    from ...connections import ConnectionRegistry
 
 
 @dataclass(frozen=True)

@@ -43,7 +43,7 @@ from ._values import (
     _ResidentMutationBaseline,
     _SubmittedMutationOutcome,
 )
-from ._write_gate import _MutationCancellation
+from ._write_gate import ConversationStoreClosedError, _MutationCancellation
 
 if TYPE_CHECKING:
     from ...checkpoints import ConversationEntry
@@ -1138,7 +1138,7 @@ class AsyncDurableWritesMixin:
     def _before_mutation_submit(self: ConversationStore) -> None:
         with self._durable_write_condition:
             if self._closing or self._closed:
-                raise ValueError("session store is closed")
+                raise ConversationStoreClosedError("session store is closed")
             self._durable_writes_in_flight += 1
 
     def _mutation_submission_failed(self: ConversationStore) -> None:

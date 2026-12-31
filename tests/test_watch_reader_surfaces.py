@@ -38,7 +38,7 @@ from zeta.protocol.types import (
     user_message_for_turn,
 )
 from zeta.runtime.loop import AgentLoop
-from zeta.server.handlers.resources.watch import watch as serve_watch
+from zeta.server.handlers.watch import watch as serve_watch
 from zeta.session_incarnation import current_owner
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp

@@ -2681,3 +2681,98 @@ async def test_long_cas_contention_streak_does_not_kill_the_worker(
     assert [
         entry.text for entry in await asyncio.to_thread(_entries, registry, project_id)
     ] == ["The project uses SQLite."]
+
+
+_HARNESS_ROW_SHAPES = (
+    lambda seq: {"seq": seq, "type": "notification", "data": {"text": f"child {seq} done"}},
+    lambda seq: {"seq": seq, "type": "pending_prompt", "data": {"origin": "agent_send", "text": "go"}},
+    lambda seq: {"seq": seq, "type": "pending_prompt", "data": {"text": "queued"}},
+    lambda seq: _row(seq, f"Always use branch b{seq}.", origin="agent_prompt"),
+    lambda seq: _row(seq, f"Decided: keep b{seq}.", origin="agent_send"),
+    lambda seq: _row(seq, "Never stop.", origin="harness_nudge"),
+    lambda seq: _row(seq, "Run the nightly job.", origin="automation_prompt"),
+    lambda seq: _row(seq, "Untagged user text.", origin="unknown"),
+    lambda seq: {
+        "seq": seq,
+        "type": "message",
+        "data": {"message": {
+            "role": "user",
+            "tool_result": {"tool_use_id": f"t{seq}", "content": "ok"},
+            "content": [{"type": "text", "text": "ok"}],
+        }},
+    },
+    lambda seq: {
+        "seq": seq,
+        "type": "message",
+        "data": {"message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Interrupted."}],
+            "metadata": {"response_state": "synthetic"},
+        }},
+    },
+)
+
+
+def test_no_model_proposal_over_harness_only_rows_is_accepted(tmp_path: Path) -> None:
+    """Fixed-seed property: the skip predicate holds only when the old path
+    accepts nothing, whatever the model returns over these rows."""
+    import random
+
+    from zeta.memory.entry_reconciler import (
+        _model_cannot_change_state,
+        _parse,
+        _ProposalError,
+        _select_groups,
+    )
+
+    registry, project_id = _registry(tmp_path)
+    snapshot = registry._entry_memory_state(project_id)
+    seeded = registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=snapshot.digest,
+        operations=(
+            AddOperation(
+                "state",
+                "The deploy target is staging.",
+                (MemorySource(SESSION, 1, 1, ("user",), "2026-10-01T00:00:00.000000Z", 2),),
+            ),
+        ),
+        reconciliation_key=_key("seed"),
+        now="2026-10-01T00:00:00.000000Z",
+    ).state
+    target = next(iter(seeded.entries))
+    rng = random.Random(625)
+    accepted_runs = 0
+    for _ in range(300):
+        count = rng.randint(1, 6)
+        first = rng.randint(1, 50)
+        rows = tuple(
+            rng.choice(_HARNESS_ROW_SHAPES)(seq) for seq in range(first, first + count)
+        )
+        transcript = _transcript(*rows)
+        assert _model_cannot_change_state(rows)
+        request = _prepare_request_with_digest(transcript, seeded, as_of=date(2026, 10, 9))
+        operations = []
+        for _ in range(rng.randint(1, 5)):
+            start = rng.randint(first - 2, first + count + 1)
+            source = [{"seq_start": start, "seq_end": start + rng.randint(0, count)}]
+            op = rng.choice(("add", "update", "supersede", "resolve"))
+            if op == "add":
+                operations.append({"op": "add", "kind": "decisions", "text": "Use branch b1.", "sources": source, "reason": "r"})
+            elif op == "update":
+                operations.append({"op": "update", "target": target, "text": "The deploy target is prod.", "sources": source, "reason": "r"})
+            elif op == "supersede":
+                operations.append({"op": "supersede", "targets": [target], "kind": "state", "text": "Deploy to prod.", "sources": source, "reason": "r"})
+            else:
+                operations.append({"op": "resolve", "target": target, "sources": source, "reason": "r"})
+        try:
+            parsed = _parse(json.dumps({"operations": operations}), seeded, request.transcript, NOW)
+        except _ProposalError:
+            continue
+        accepted, _targets, rejected = _select_groups(
+            parsed, seeded, _key("fuzz"), NOW, request.visible_entry_ids
+        )
+        assert accepted == (), (rows, operations)
+        assert len(rejected) >= 1
+        accepted_runs += 1
+    assert accepted_runs > 50
