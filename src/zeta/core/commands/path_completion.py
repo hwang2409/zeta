@@ -21,6 +21,19 @@ class PathCompletion:
     kind: str
 
 
+def _cursor_line_start(text: str) -> int:
+    # `$` matches at EOF or before one trailing `\n`; neither branch of
+    # `_PATH_TOKEN_RE` can match `\n`, so any match starts on that line.
+    end = len(text) - 1 if text.endswith("\n") else len(text)
+    return text.rfind("\n", 0, end) + 1
+
+
+def _search_path_token(text_before_cursor: str) -> re.Match[str] | None:
+    return _PATH_TOKEN_RE.search(
+        text_before_cursor, _cursor_line_start(text_before_cursor)
+    )
+
+
 def complete_paths(
     text_before_cursor: str,
     base_dir: str | Path,
@@ -29,7 +42,7 @@ def complete_paths(
 ) -> tuple[list[PathCompletion], bool]:
     """Complete one filesystem directory level for the active ``@`` token."""
 
-    match = _PATH_TOKEN_RE.search(text_before_cursor)
+    match = _search_path_token(text_before_cursor)
     if match is None:
         return [], False
     quoted = match.group("quoted") is not None
