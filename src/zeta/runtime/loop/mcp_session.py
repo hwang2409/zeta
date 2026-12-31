@@ -270,9 +270,20 @@ class MCPSession:
         self._mcp_schema_names = current_names
 
     async def ensure_mcp_servers(self) -> None:
-        """Connect MCP servers before a direct tool resume."""
+        """Connect MCP servers and wait until every initial start settled.
+
+        For required-tool checks and direct tool resumes, which need the full
+        catalog; a turn uses ``_ensure_mcp_servers`` and its first-turn budget.
+        """
 
         await self._ensure_mcp_servers()
+        await self.wait_for_mcp_starts()
+
+    async def wait_for_mcp_starts(self) -> None:
+        """Wait for the mounted servers' initial starts (each within its setup timeout)."""
+
+        if self._mcp_mount is not None:
+            await self._mcp_mount.wait_for_starts()
 
     async def refresh_mcp_tools(self, server: str | None = None) -> tuple[str, ...]:
         await self._ensure_mcp_servers()

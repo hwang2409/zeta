@@ -154,6 +154,8 @@ class MCPMount:
         self._prompt_refresh: Callable[[MCPMount], None] | None = None
         self._closed = False
         self._close_task: CloseOnce | None = None
+        # Initial server starts; each settles within its setup timeout.
+        self._starts: tuple[asyncio.Future[MCPServerStatus], ...] = ()
 
     async def call_tool(
         self,
@@ -318,6 +320,11 @@ class MCPMount:
     @property
     def tool_refresh_pending(self) -> bool:
         return any(actor._tool_refresh.pending for actor in self._actors.values())
+
+    async def wait_for_starts(self) -> None:
+        """Wait until every initial server start settled (mounted or failed)."""
+        if self._starts:
+            await asyncio.wait(self._starts)
 
     async def wait_for_tool_refreshes(self) -> None:
         waits = [
@@ -706,7 +713,7 @@ async def mount_mcp_servers(
         actor.start()
         actors.append(actor)
     mount._notice_skipped(tuple(skipped), notice_sink)
-    started = [actor.request_start(notice_sink) for actor in actors]
+    mount._starts = started = tuple(actor.request_start(notice_sink) for actor in actors)
     try:
         if started:
             done, _ = await asyncio.wait(started, timeout=wait_seconds)

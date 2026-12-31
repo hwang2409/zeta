@@ -236,24 +236,12 @@ class MCPServerActor(MCPDefinitionPublisher):
             self._task = asyncio.create_task(self._run())
         return self._task
 
-    async def wait_started(
-        self,
-        notice_sink: NoticeSink | None = None,
-    ) -> MCPServerStatus:
+    async def wait_started(self, notice_sink: NoticeSink | None = None) -> MCPServerStatus:
         return await asyncio.shield(self.request_start(notice_sink))
 
-    def request_start(
-        self,
-        notice_sink: NoticeSink | None = None,
-    ) -> asyncio.Future[MCPServerStatus]:
-        """Queue the initial setup; the future resolves when it settles.
-
-        The actor owns the setup: nobody has to await the future for the
-        server to mount and publish its tools.
-        """
-        future: asyncio.Future[MCPServerStatus] = (
-            asyncio.get_running_loop().create_future()
-        )
+    def request_start(self, notice_sink: NoticeSink | None = None) -> asyncio.Future[MCPServerStatus]:
+        # The actor owns the setup; the future only reports when it settled.
+        future: asyncio.Future[MCPServerStatus] = asyncio.get_running_loop().create_future()
         if self.is_terminal:
             future.set_result(_unavailable_status(self.name, self.config))
             return future

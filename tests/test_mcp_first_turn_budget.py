@@ -13,7 +13,7 @@ import pytest
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import MessageOrigin, TextContent
+from zeta.protocol.types import MessageOrigin, TextContent, ToolCall
 from zeta.runtime.loop import AgentLoop, mcp_session
 from zeta.skills import SkillCatalog
 
@@ -60,10 +60,12 @@ def _home(tmp_path: Path, servers: dict[str, Path | None]) -> Path:
 
 @asynccontextmanager
 async def _loop(
-    tmp_path: Path, home: Path, turns: int
+    tmp_path: Path, home: Path, turns: int | list[ScriptedTurn]
 ) -> AsyncIterator[tuple[AgentLoop, FakeBackend]]:
     backend = FakeBackend(
-        [ScriptedTurn([TextContent(f"done {index}")]) for index in range(turns)]
+        turns
+        if isinstance(turns, list)
+        else [ScriptedTurn([TextContent(f"done {index}")]) for index in range(turns)]
     )
     store = ConversationStore(tmp_path / "sessions")
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
@@ -168,3 +170,54 @@ async def test_close_during_pending_mount_stops_the_server(
         assert not [task for task in leftover if not task.done()], leftover
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_require_tools_waits_for_a_server_slower_than_the_turn_budget(
+    tmp_path: Path,
+) -> None:
+    gate = tmp_path / "release-slow"
+    home = _home(tmp_path, {"slow": gate})
+    async with _loop(tmp_path, home, turns=0) as (loop, _):
+        loop.tool_registry._required_tool_names = ("slow__echo",)
+        asyncio.get_running_loop().call_later(
+            2 * mcp_session.MCP_FIRST_TURN_MOUNT_WAIT_SECONDS, gate.write_text, "go"
+        )
+        await await_or_fail(loop.ensure_mcp_servers(), what="MCP setup", timeout=30)
+        loop.require_allowed_tools()
+        assert loop._mcp_mount.statuses["slow"].state == "mounted"
+
+
+@pytest.mark.asyncio
+async def test_child_spawned_while_a_server_starts_gets_its_tools(
+    tmp_path: Path,
+) -> None:
+    gate = tmp_path / "release-slow"
+    home = _home(tmp_path, {"fast": None, "slow": gate})
+    agent_call = ToolCall(
+        "agent-1", "agent", {"prompt": "inspect the task", "description": "task research"}
+    )
+    turns = [
+        ScriptedTurn(tool_calls=[agent_call]),
+        ScriptedTurn([TextContent("child done")]),
+        ScriptedTurn([TextContent("parent done")]),
+    ]
+    async with _loop(tmp_path, home, turns) as (loop, backend):
+        complete = backend.complete
+
+        def release_after_first_request(*args, **kwargs):
+            # Late enough that a child built without waiting is already built.
+            asyncio.get_running_loop().call_later(1.0, gate.write_text, "go")
+            return complete(*args, **kwargs)
+
+        backend.complete = release_after_first_request
+        await await_or_fail(_turn(loop, "hello"), what="parent turn", timeout=30)
+        assert "slow__echo" not in _mcp_names(backend.calls[0][1])
+        child_request = next(
+            schemas
+            for messages, schemas in backend.calls[1:]
+            if messages[-1].metadata.get("zeta.origin") == "agent_prompt"
+        )
+        assert "slow__echo" in _mcp_names(child_request), (
+            "a child spawned while an MCP server was starting never got its tools"
+        )

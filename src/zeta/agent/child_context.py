@@ -481,6 +481,10 @@ async def _build_child_loop(
             if recovered_explicit_finish is None
             else recovered_explicit_finish
         )
+        if preset.harness is None:
+            # The clone copies only tools the parent holds now; a server still
+            # starting would never reach this child.
+            await loop.wait_for_mcp_starts()
         runtime_tool_names = {"ask_parent"} if follow_up_loop and preset.harness is None else set()
         if explicit_finish and preset.harness is None:
             runtime_tool_names.update(("finish", "agent_handoff"))
