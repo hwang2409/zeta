@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import errno
 import json
 import logging
 import os
@@ -28,6 +30,9 @@ _LAUNCHER_START_TIMEOUT_SECONDS = 10.0
 # Allow signaled members to exit after the leader has been reaped.
 _GROUP_EXIT_SECONDS = 1.0
 _GROUP_POLL_SECONDS = 0.005
+_PROC_PGRP_ONLY = 2
+_PROC_BSDINFO_SIZE = 136
+_SZOMB = 5
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
 
 _LAUNCHER = """
@@ -313,19 +318,46 @@ class _ToolSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: i
 
 
 def _group_has_no_live_members(pgid: int) -> bool:
-    # Darwin can report EPERM for a group with only zombies. An independent
-    # process-table check can distinguish that case; failure is not proof.
+    # Darwin can report EPERM for a group with only zombies. Enumerate the
+    # group without exec (sandboxed hosts may deny /bin/ps); failure is not proof.
     try:
-        result = subprocess.run(
-            ["/bin/ps", "-axo", "pgid=,stat="], check=True, capture_output=True,
-            timeout=0.25, env=subprocess_env(),
-        )
-        rows = [line.split() for line in result.stdout.splitlines() if line.strip()]
-        return bool(rows) and all(
-            int(group) != pgid or state.startswith(b"Z") for group, state in rows
-        )
-    except (OSError, ValueError, subprocess.SubprocessError):
+        if sys.platform == "darwin":
+            return not any(_darwin_live(pid) for pid in _darwin_group_pids(pgid))
+        if sys.platform == "linux":
+            return not any(_linux_live_member(pid, pgid) for pid in filter(str.isdigit, os.listdir("/proc")))
+    except OSError:
+        pass
+    return False
+
+
+def _darwin_group_pids(pgid: int) -> list[int]:
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    buffer = (ctypes.c_int * 4096)()
+    size = libproc.proc_listpids(_PROC_PGRP_ONLY, ctypes.c_uint32(pgid), buffer, ctypes.sizeof(buffer))
+    if size < 0 or size >= ctypes.sizeof(buffer):
+        raise OSError("cannot list process group")
+    return [pid for pid in buffer[: size // ctypes.sizeof(ctypes.c_int)] if pid > 0]
+
+
+def _darwin_live(pid: int) -> bool:
+    # PROC_PIDTBSDINFO: pbi_status is the second uint32; a zombie fails with ESRCH or reports SZOMB.
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    info = ctypes.create_string_buffer(_PROC_BSDINFO_SIZE)
+    ctypes.set_errno(0)
+    if libproc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, _PROC_BSDINFO_SIZE) != _PROC_BSDINFO_SIZE:
+        if ctypes.get_errno() == errno.ESRCH:
+            return False
+        raise OSError("cannot read process status")
+    return int.from_bytes(info.raw[4:8], sys.byteorder) != _SZOMB
+
+
+def _linux_live_member(pid: str, pgid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as file:
+            fields = file.read().rsplit(b") ", 1)[1].split()
+    except FileNotFoundError:
         return False
+    return int(fields[2]) == pgid and fields[0] not in {b"Z", b"X"}
 
 
 async def _wait_group_gone(pgid: int) -> bool:
