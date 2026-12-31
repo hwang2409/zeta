@@ -2996,6 +2996,8 @@ def check_browser(
         aborted_root = check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
         nav_inbox = runpy.run_path(str(Path(__file__).with_name("smoke_web_nav_inbox.py")))
         nav_inbox["check_nav_and_m1"](browser, base, tokens, release, live_sid=aborted_root)
+        notify = runpy.run_path(str(Path(__file__).with_name("smoke_web_notify.py")))
+        notify["check_notifications"](browser, base, tokens, artifacts, live_sid=aborted_root)
 
 
 def main(artifacts: Path) -> None:

@@ -3,9 +3,10 @@ import {cwdBasename, sessionTitle} from "./transcript.js";
 import {workspace, workFeatures} from "./workspace.js";
 import {inboxView, inboxFeatures} from "./inbox.js";
 import {childrenView} from "./children.js";
+import {notifyView, notifyFeatures} from "./notify.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures];
+const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...notifyFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 const sessionIdPattern = /^[a-f0-9]{32}$/;
@@ -64,6 +65,7 @@ const inbox = inboxView((panel) => {
 const children = childrenView((panel, child, options) => {
   pushNav({session: work.viewingSession ? work.id : null, panel, child}, options);
 });
+const notify = notifyView((sessionId) => openSessionRoute(sessionId));
 const work = workspace((reload) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
@@ -74,6 +76,8 @@ const work = workspace((reload) => {
   setConnection(reclaiming ? "Session reconnecting…" : "Connected", reclaiming ? "pending" : "online");
 }, inbox.access, children.update, inbox.setProject, (route) => {
   pushNav(route);
+}, (frame, session) => {
+  notify.receive(frame, session);
 });
 
 async function findSessionRow(state, sessionId) {
@@ -152,6 +156,18 @@ async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
     suppressHistory = false;
   }
   if (shown.panel !== route.panel) pushNav(shown, {replace: true});
+  return shown;
+}
+
+async function openSessionRoute(sessionId) {
+  if (typeof sessionId !== "string" || !sessionIdPattern.test(sessionId)) return null;
+  const shown = await applyRoute({session: sessionId, panel: null, child: null});
+  if (shown) {
+    const hash = buildHash(shown);
+    if (location.hash !== hash) {
+      history.pushState({zetaNav: true, ...shown}, "", location.pathname + location.search + hash);
+    }
+  }
   return shown;
 }
 
@@ -258,6 +274,7 @@ function offline(message = "", focus = false, keepRows = false) {
   current = undefined;
   previous?.rpc.close();
   inbox.attach(null);
+  notify.attach(null);
   work.offline();
   setConnection("Offline", "offline");
   $("role").textContent = "Not connected";
@@ -479,6 +496,7 @@ async function negotiate(state, role, restoring = false) {
     state.connected = true;
     work.attach(state);
     inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role});
+    notify.attach({features: state.features});
     setConnection("Connected", "online");
     $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
     $("refresh").disabled = false;

@@ -60,6 +60,17 @@
         </div>
       </div>
       <p role="status" id="project-status" class="help"></p>
+      <div class="alerts-control" id="alerts-control" hidden>
+        <button type="button" id="enable-alerts">Enable alerts</button>
+        <p id="alerts-status" class="help" role="status"></p>
+      </div>
+      <section id="live-notices" class="live-notices" aria-label="Live notices" hidden>
+        <div class="live-notices-head">
+          <h3>Recent notices</h3>
+          <button type="button" id="clear-notices">Clear</button>
+        </div>
+        <ul id="live-notices-rows" aria-label="Recent session notices"></ul>
+      </section>
       <details id="project-inbox" hidden>
         <summary>Project attention and inbox</summary>
         <div class="panel-head" id="inbox-panel-head">

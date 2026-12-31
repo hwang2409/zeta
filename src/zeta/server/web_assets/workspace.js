@@ -72,7 +72,7 @@ const failed = (error) => {
   }[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
 };
 
-export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged, projectChanged, navChanged) {
+export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged, projectChanged, navChanged, onNotice = null) {
   const view = transcriptView(() => saveReading(selected), (text) => {
     const s = selected;
     if (!s?.session_id || !controller()) return;
@@ -825,7 +825,15 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     close();
     s.live = false;
     const target = connection.open((closed) => lost(s, closed, kind), (frame, source) => {
-      if (link === source && active(s)) receiver?.(frame);
+      if (link === source && active(s)) {
+        if (frame?.event === "operator_notification") {
+          if (hasFeature(source, "operator_notification_v1") && frame.session_id === s.session_id) {
+            onNotice?.(frame, s);
+          }
+          return;
+        }
+        receiver?.(frame);
+      }
     }, reclaim?.id);
     link = target;
     let upgraded = false;

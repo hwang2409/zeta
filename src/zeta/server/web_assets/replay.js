@@ -407,6 +407,7 @@ export function replay(session, invalidate, updated) {
     }
   }
   function receive(frame) {
+    if (frame?.event === "operator_notification") return;
     if (frame?.session_id !== sessionId || typeof frame.stream_id !== "string") return;
     if (!stream) {
       if (waiting && !overflow) {
