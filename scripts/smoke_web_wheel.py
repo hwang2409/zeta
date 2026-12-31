@@ -3405,6 +3405,7 @@ def check_browser(
         retire_resident_sessions(base, tokens, keep_ids=(aborted_root,))
         notify = runpy.run_path(str(Path(__file__).with_name("smoke_web_notify.py")))
         notify["check_notifications"](browser, base, tokens, artifacts, live_sid=aborted_root)
+        runpy.run_path(str(Path(__file__).with_name("smoke_web_turn_error.py")))["check_turn_error"](browser, base, tokens, artifacts, live_sid=aborted_root)
         retire_resident_sessions(base, tokens)
 
 
