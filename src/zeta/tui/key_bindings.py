@@ -27,7 +27,7 @@ from prompt_toolkit.filters import (
 )
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.vi import load_vi_bindings
-from prompt_toolkit.key_binding.key_processor import KeyPressEvent, KeyProcessor
+from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.keys import ALL_KEYS, Keys
 from prompt_toolkit.layout import Dimension
@@ -36,6 +36,7 @@ from prompt_toolkit.output import Output
 from ..input_redaction import redact_oauth_callbacks
 from . import hyperlinks, scroll_diff
 from .errors import TerminalRenderError
+from .key_redraw import InputFirstKeyProcessor
 from .word_wrap import WordWrapWindow
 
 # --- keybinding remap layer ------------------------------------------------
@@ -236,33 +237,6 @@ def _report_modified_keys_with_paste(output: Output) -> None:
     output.disable_bracketed_paste = disable_both
 
 
-# A key's own follow-up tasks (completer, suggestion, validation) finish within
-# a few fast loop passes and invalidate again. This short postpone lets them
-# join the key's draw (one draw per key; with no postpone a held key draws
-# twice per key), but stops the 10 ms wait behind child streams or a history
-# scan.
-KEY_REDRAW_POSTPONE: Final = 0.0005
-
-
-class _InputFirstKeyProcessor(KeyProcessor):
-    """Draw what the user typed without waiting behind background work.
-
-    prompt-toolkit postpones a redraw for up to `max_render_postpone_time`
-    while other loop callbacks are ready, so a key's glyph can wait 10 ms.
-    Invalidations made while keys are processed use `KEY_REDRAW_POSTPONE`;
-    background invalidations keep the default postpone and its coalescing.
-    """
-
-    def process_keys(self) -> None:
-        app = get_app()
-        postpone = app.max_render_postpone_time
-        app.max_render_postpone_time = KEY_REDRAW_POSTPONE
-        try:
-            super().process_keys()
-        finally:
-            app.max_render_postpone_time = postpone
-
-
 def _guard_redraw(application: Application[str]) -> None:
     """Stop painting after a failure, including prompt-toolkit's final redraw."""
 
@@ -332,7 +306,7 @@ class FullScreenPromptSession(PromptSession[str]):
         )
         _report_modified_keys_with_paste(application.output)
         _guard_redraw(application)
-        application.key_processor.__class__ = _InputFirstKeyProcessor
+        application.key_processor.__class__ = InputFirstKeyProcessor
         return application
 
     def restore_terminal(self) -> None:

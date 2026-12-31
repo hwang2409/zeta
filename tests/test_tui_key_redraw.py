@@ -20,8 +20,8 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.output import DummyOutput
 
 from tests.support.owned import await_or_fail
-from zeta.tui import key_bindings as key_bindings_module
 from zeta.tui.key_bindings import FullScreenPromptSession
+from zeta.tui.key_redraw import KEY_REDRAW_POSTPONE
 
 # Each spin is one event-loop pass with this coroutine ready, so the loop is
 # never idle and a postponed redraw waits for its deadline. The postpone clock
@@ -104,5 +104,5 @@ async def test_postpone_is_restored_after_a_failing_key_handler(
                 processor.process_keys()
 
         assert len(seen) == 1 and seen[0] < 0.01, "the key ran with the background postpone"
-        assert seen == [key_bindings_module.KEY_REDRAW_POSTPONE]
+        assert seen == [KEY_REDRAW_POSTPONE]
         assert app.max_render_postpone_time == 0.01
