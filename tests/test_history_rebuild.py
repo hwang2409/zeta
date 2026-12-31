@@ -14,6 +14,7 @@ from tests.support.notification_fixtures import seed_completion
 from zeta.core import history_status
 from zeta.core.store import ConversationStore, _row_history
 from zeta.core.store._history_index import HistoryIndex
+from zeta.core.store._history_rebuild import join_history_index
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -612,3 +613,46 @@ def test_successful_ack_index_work_does_not_scan_history(tmp_path, monkeypatch):
     assert small[:2] == large[:2], "ack ref visits and SQL statement count must not grow with history"
     assert small[0] <= 10, "ack must touch only a bounded number of refs"
     assert not small[2] and not large[2], "ack must not run a full SQL row count"
+
+
+async def test_wake_turn_after_warm_open_does_not_rebuild_history_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A root that resumes with only plain messages opens from the warm sidecar.
+    with ConversationStore(tmp_path, session_id="s") as store:
+        store.append_many([("message", {"message": _user(f"m{i}").to_dict()}) for i in range(40)])
+    with ConversationStore(tmp_path, session_id="s", _must_exist=True) as store:
+        assert join_history_index(store)
+
+    rebuilds = 0
+    original = HistoryIndex._rebuild
+
+    def count_rebuild(index: HistoryIndex, *args: object) -> None:
+        nonlocal rebuilds
+        rebuilds += 1
+        original(index, *args)
+
+    # test-contract: seam observe whole index passes, not elapsed time
+    monkeypatch.setattr(HistoryIndex, "_rebuild", count_rebuild)
+    resumed = await asyncio.to_thread(ConversationStore, tmp_path, session_id="s", _must_exist=True)
+    try:
+        await resumed.append_message_async(_user("before the wake"))
+        assert resumed._history_index.available
+        opened = rebuilds
+        # The wake turn: child notifications arrive, the turn acks them, then
+        # the assistant reply lands.
+        cards = [
+            await asyncio.to_thread(
+                seed_completion, resumed, f"root:{k}", child_session_path=str(tmp_path / f"c{k}"),
+                description="worker", status="completed", text="child done",
+            )
+            for k in range(3)
+        ]
+        await asyncio.to_thread(
+            resumed._acknowledge_staged_delivery, None, tuple(card.id for card in cards)
+        )
+        await resumed.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("reply")]))
+        assert rebuilds == opened, "a wake turn must extend the history index, not rebuild it"
+        assert resumed._history_index.available
+    finally:
+        await asyncio.to_thread(resumed.close)
