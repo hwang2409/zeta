@@ -275,7 +275,7 @@ _OWNER_FAILURE_CASES = {
     }),
     "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
     "state_attention_detail": (
-        "zeta.server.handlers.project_state.snapshot", {"project_id": "test-project", "attention_id": "0" * 32},
+        "zeta.server.handlers.project_state.snapshot", {"project_id": "p_" + "0" * 32, "attention_id": "0" * 32},
     ),
     "resident_health": (
         "zeta.server.handlers.resources.resident_health.read_resident_health",

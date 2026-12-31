@@ -60,7 +60,7 @@ async def _connect(server, *, observer=False):
             "protocol_version": "1.2", "features": features, "role": "observer" if observer else "controller",
         })
         assert set(FEATURES) <= set(hello["result"]["capabilities"]["features"])
-        assert METHOD in hello["result"]["capabilities"]["requests"]
+        assert (METHOD in hello["result"]["capabilities"]["requests"]) is not observer
         yield client
 
 
