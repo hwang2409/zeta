@@ -52,7 +52,9 @@ from .engine import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
 
+    from ...accounts.pool import Choice
     from ...accounts.store import AccountStore
     from ...core.store import ConversationStore
     from ...runtime.loop import AgentLoop
@@ -124,18 +126,9 @@ class ChildFailover:
             return False
 
     async def wait_bound(self) -> tuple[float, bool]:
-        """When a waiting child decides again: the earliest pool mark or flap guard end, else ``MAX_WAIT_SECONDS``.
-
-        The flag says whether that is a known reset (a flap guard's end is only a re-check).
-        """
         context = self._parent.account_context
         assert context is not None
-        state = await asyncio.to_thread(context.store.pool.read)
-        now = time.time()
-        resets = [mark.until for mark in (state.marks.values() if state is not None else ()) if mark.until > now]
-        guards = [at + FLAP_GUARD_SECONDS for at in self._left.values() if at + FLAP_GUARD_SECONDS > now]
-        deadline = min((*resets, *guards), default=now + MAX_WAIT_SECONDS)
-        return deadline, deadline in resets
+        return await pool_wait_bound(context.store, self._left)
 
     def wake_stamp(self) -> object:
         """The pool's wake stamp, taken before a Deciding pass so no wake after it is missed."""
@@ -146,9 +139,7 @@ class ChildFailover:
         """Wait until the pool's wake stamp leaves ``stamp`` or ``deadline``; one stat per poll on the loop."""
         context = self._parent.account_context
         assert context is not None
-        home = context.store.home
-        while (left := deadline - time.time()) > 0 and pool_wake_stamp(home) == stamp:
-            await asyncio.sleep(min(WAIT_POLL_SECONDS, left))
+        await wait_for_pool(context.store.home, deadline, stamp)
 
     def held_account(self) -> AccountId | None:
         """The child's pinned account for its current model's provider."""
@@ -230,21 +221,7 @@ class ChildFailover:
         self, store: AccountStore, cause: Cause, walk: tuple[str, ...], held: AccountId | None, provider: str,
         from_model: str, failed: frozenset[AccountId], exclude_held: bool,
     ) -> Step:
-        """Deciding, off the event loop: pool files only, never the network."""
-        try:
-            current = held or store.default(provider)
-        except (AccountError, OSError, ValueError):
-            current = None
-        if current is None:
-            return Exhausted(walk)
-        for query in plan(cause, walk, held, self._left, time.time(), exclude_held=exclude_held):
-            try:
-                choice = store.pool.choose(query.models, current, query.exclude | failed)
-            except (AccountError, OSError, ValueError):
-                choice = None
-            if choice is not None:
-                return decide(from_model, choice, walk)
-        return Exhausted(walk)
+        return deciding(store, cause, walk, held, provider, from_model, failed, exclude_held, self._left)
 
     async def _commit(
         self, step: Move | Switch, base: Mapping[str, str | None], held: AccountId | None,
@@ -358,6 +335,65 @@ class ChildFailover:
         if owner is not None and owner.provider_recovery_enabled:
             owner.bind_provider_recovery(backend)
         return retired
+
+
+async def pool_wait_bound(store: AccountStore, left: Mapping[AccountId, float]) -> tuple[float, bool]:
+    """When a waiting session decides again: the earliest pool mark or flap guard end, else ``MAX_WAIT_SECONDS``.
+
+    The flag says whether that is a known reset (a flap guard's end is only a re-check).
+    """
+    state = await asyncio.to_thread(store.pool.read)
+    now = time.time()
+    resets = [mark.until for mark in (state.marks.values() if state is not None else ()) if mark.until > now]
+    guards = [at + FLAP_GUARD_SECONDS for at in left.values() if at + FLAP_GUARD_SECONDS > now]
+    deadline = min((*resets, *guards), default=now + MAX_WAIT_SECONDS)
+    return deadline, deadline in resets
+
+
+async def wait_for_pool(home: Path, deadline: float, stamp: object) -> None:
+    """Wait until the pool's wake stamp leaves ``stamp`` or ``deadline``; one stat per poll on the loop."""
+    while (left := deadline - time.time()) > 0 and pool_wake_stamp(home) == stamp:
+        await asyncio.sleep(min(WAIT_POLL_SECONDS, left))
+
+
+def deciding(
+    store: AccountStore, cause: Cause, walk: tuple[str, ...], held: AccountId | None, provider: str,
+    from_model: str, failed: frozenset[AccountId], exclude_held: bool, left: Mapping[AccountId, float],
+    preferred: AccountId | None = None,
+) -> Step:
+    """Deciding, off the event loop: pool files only, never the network.
+
+    ``preferred`` (a root's user choice) is tried first on its own models of the walk while
+    the plan allows it; it never stops the walk to the other accounts.
+    """
+    try:
+        current = held or store.default(provider)
+    except (AccountError, OSError, ValueError):
+        current = None
+    if current is None:
+        return Exhausted(walk)
+    for query in plan(cause, walk, held, left, time.time(), exclude_held=exclude_held):
+        excluded = query.exclude | failed
+        if preferred is not None and preferred not in excluded:
+            models = tuple(model for model in query.models if _failover_provider(model) == preferred.provider)
+            try:
+                others = frozenset(item.account for item in store.list_display() if item.account != preferred)
+            except (AccountError, OSError, ValueError):
+                models, others = (), frozenset()
+            if models and (choice := _choose(store, models, preferred, excluded | others)) is not None:
+                return decide(from_model, choice, walk)
+        if (choice := _choose(store, query.models, current, excluded)) is not None:
+            return decide(from_model, choice, walk)
+    return Exhausted(walk)
+
+
+def _choose(
+    store: AccountStore, models: tuple[str, ...], current: AccountId, exclude: frozenset[AccountId],
+) -> Choice | None:
+    try:
+        return store.pool.choose(models, current, exclude)
+    except (AccountError, OSError, ValueError):
+        return None
 
 
 def _api_key_target(model: str) -> bool:

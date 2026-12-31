@@ -48,10 +48,15 @@ MAX_ERROR_MESSAGE = 400
 
 
 class ObservedCompletion:
-    """Publish steering, then observe failures from the provider iterator only."""
+    """Publish steering, then observe failures from the provider iterator only.
 
-    def __init__(self) -> None:
+    A root session's subscription hold runs its failover here, after the hold notice
+    and before the hold waits: a switch ends the hold at its first generation check.
+    """
+
+    def __init__(self, loop: Any = None) -> None:
         self.failure: Exception | None = None
+        self._root_failover = getattr(loop, "root_failover", None)
 
     async def events(
         self,
@@ -62,6 +67,12 @@ class ObservedCompletion:
         try:
             async for event in completion:
                 yield event
+                if (
+                    self._root_failover is not None and event.type is StreamEventType.RETRY
+                    and event.data.get("kind") == "provider_rate_limit_hold"
+                    and (switched := await self._root_failover.on_hold(event.data)) is not None
+                ):
+                    yield switched
         except Exception as exc:
             self.failure = exc
             raise
@@ -190,7 +201,7 @@ async def subscription_limit_failure(
             return provider_error, None
         # the adapter classified a limit the session cannot record (a forced resume on another
         # provider): still a subscription limit, so a notification retry does not loop on it
-        limit_data = limit.recovery_event(frozen=True, alternatives=())
+        limit_data = limit.limit_event()
     error = replace(
         provider_error,
         code="subscription_limit",
@@ -261,8 +272,8 @@ def hold_probes(loop: Any) -> dict[str, Callable[[], object] | None]:
     """The ``CompletionControl`` probes a rate-limit hold stats on each poll.
 
     ``account_generation`` reads the session's backend and account identity: a
-    change ends the hold. ``pool_wake`` (children only; root failover is separate)
-    stats the account pool's wake stamp: a change hands the hold back to Deciding.
+    change ends the hold. ``pool_wake`` (a child, or a root with failover) stats
+    the account pool's wake stamp: a change hands the hold back to Deciding.
     """
 
     from ...accounts.pool import pool_wake_stamp
@@ -274,7 +285,9 @@ def hold_probes(loop: Any) -> dict[str, Callable[[], object] | None]:
             loop.backend,
             None if context is None else (context.active_provider, context.switch_sequence),
         ),
-        "pool_wake": None if home is None or loop.agent_instance_id is None else lambda: pool_wake_stamp(home),
+        "pool_wake": None if home is None or (
+            loop.agent_instance_id is None and getattr(loop, "root_failover", None) is None
+        ) else lambda: pool_wake_stamp(home),
     }
 
 

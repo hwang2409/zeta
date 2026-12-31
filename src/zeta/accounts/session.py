@@ -33,7 +33,6 @@ from .static import StaticCredentials
 from .status import (
     AccountStatus,
     account_status,
-    recovery_alternatives,
     spawn_hold_refusal,
 )
 from .store import AccountCredentials, AccountError, AccountId, AccountStore
@@ -108,6 +107,8 @@ class SessionAccountContext:
     _unavailable_accounts: tuple[str, ...] = ()
     # in memory only: when each account the provider rejected for its subscription limit may serve again
     _limit_holds: dict[AccountId, datetime] = field(default_factory=dict)
+    # in memory only: the account a user chose per provider; root failover tries it first
+    _preferred: dict[str, AccountId] = field(default_factory=dict)
     _unknown_state: _UnknownAccountState | None = field(
         default=None, init=False, repr=False
     )
@@ -470,7 +471,9 @@ class SessionAccountContext:
         provider: str,
         build_backend: Callable[[AccountId], Any],
         authorize_commit: Callable[[], bool] | None = None,
+        preference: bool = True,
     ) -> None:
+        """Switch the active account; a user's choice (``preference``) is what root failover tries first."""
         expected_key = self._active_pin_key
 
         def prepare(metadata: SessionMetadata) -> SessionMetadata:
@@ -510,6 +513,12 @@ class SessionAccountContext:
             build_backend=backend_for_metadata,
             authorize_commit=authorize_commit,
         )
+        if preference:
+            self._preferred[account.provider] = account
+
+    def preferred(self, provider: str) -> AccountId | None:
+        """The account a user last chose for ``provider`` in this session; a preference, never a pin."""
+        return self._preferred.get(provider)
 
     async def switch_model(
         self,
@@ -1038,6 +1047,4 @@ class SessionAccountContext:
             self.store.extra_usage_rejections.reject(self.store, account)
             self.store.pool.marks.extra_usage(account)
         record_usage_snapshot(self.store, account, state.snapshot, now)
-        # an endpoint names at most one account: never suggest moving a key to another endpoint
-        alternatives = () if provider == "openai" else recovery_alternatives(account, self.store.list_display(), now)
-        return limit.recovery_event(frozen=self._frozen, alternatives=alternatives)
+        return limit.limit_event()

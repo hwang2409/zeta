@@ -150,20 +150,6 @@ def failover_target_blocked(
     )
 
 
-def recovery_alternatives(
-    current: AccountId, displays: Sequence[AccountDisplay], now: datetime
-) -> tuple[AccountId, ...]:
-    """The one account an ``account_limit`` suggests; none when zero or several qualify."""
-    eligible = tuple(
-        item.account
-        for item in displays
-        if item.account.provider == current.provider
-        and item.account != current
-        and _has_headroom(item, displays, now)
-    )
-    return eligible if len(eligible) == 1 else ()
-
-
 def account_status_text(status: Mapping[str, object]) -> str:
     account = status["account"]
     provider = str(account).partition(":")[0]

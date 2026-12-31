@@ -511,11 +511,13 @@ def _create_app_with_root(
         openai_metadata = None
         previous_model = metadata.model
         previous_metadata = loop.openai_metadata
+        # /model stays on the TUI's provider, which a root failover to another provider moves
+        session_provider = app.provider
 
         def prepare(current: SessionMetadata) -> SessionMetadata:
             nonlocal openai_metadata
             budget, _, openai_metadata = prepare_session_budget(
-                home, config.openai_endpoints, provider, model_name,
+                home, config.openai_endpoints, session_provider, model_name,
                 stored_budget=current.compaction_budget, stored_pin=current.budget_pinned,
             )
             return manager._apply_session_settings(
@@ -523,7 +525,7 @@ def _create_app_with_root(
                 model=model_name,
                 approval_mode=current.approval_mode or approval_policy.default.value,
                 budget=budget,
-                provider=provider,
+                provider=session_provider,
                 model_fallback=current.model_fallback,
             )
 
@@ -549,7 +551,7 @@ def _create_app_with_root(
         authoritative = await context.switch_model(
             loop, prepare=prepare, build_backend=prepare_backend
         )
-        if authoritative.provider != provider or authoritative.model != model_name:
+        if authoritative.provider != session_provider or authoritative.model != model_name:
             raise OSError("session model was not persisted")
         pending_override = None
         return authoritative

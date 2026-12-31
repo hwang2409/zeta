@@ -441,19 +441,18 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     })}, {}),
     "account_limit": ({"data": _object({
         "account": STRING, "resets_at": STRING, "window_minutes": INTEGER, "reset_local": STRING,
-        "action": _enum("none", "switch", "accounts"), "alternative": _nullable(STRING),
     }, {"reset_known": BOOLEAN, "detail": STRING})}, {}),
     "account_state_unknown": (_DATA, {}),
     "model_successor": ({"data": _object({
         "configured_model": STRING, "successor_model": STRING, "provider": STRING,
         "source": _enum("profile", "settings", "default"), "account": STRING,
     })}, {}),
+    # a child names itself with ``agent_instance_id``; a root session's own switch has none
     "account_failover": ({"data": _object({
-        "agent_instance_id": STRING,
         "cause": _enum("usage_limit", "account_limit", "login_required", "model_unavailable"),
         "class": _nullable(STRING), "from_account": _nullable(STRING), "to_account": STRING,
         "from_model": STRING, "to_model": STRING,
-    }, closed=True)}, {}),
+    }, {"agent_instance_id": STRING}, closed=True)}, {}),
     # every builder sends tool_calls; the agent loop also sends turn and sometimes completion
     "turn_end": ({"data": _object({"tool_calls": INTEGER}, {"turn": INTEGER, "completion": True})}, {}),
     # a session_history row only; never sent live
