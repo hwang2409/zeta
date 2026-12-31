@@ -28,7 +28,7 @@ def _attention_card(client) -> bool:
     return "attention_card_v1" in client.features and client.role != "observer"
 
 
-def project_state_handler(collection):
+def _project_state_handler(collection):
     async def read(client, request_id, params, controller):
         try:
             return await client.connections.state_reader.project_state(
@@ -45,12 +45,12 @@ def project_state_handler(collection):
     return read
 
 
-state_projects = project_state_handler("projects")
-state_memory = project_state_handler("memory")
-state_memory_detail = project_state_handler("memory_detail")
-state_inbox = project_state_handler("inbox")
-state_inbox_detail = project_state_handler("inbox_detail")
-state_attention = project_state_handler("attention")
+state_projects = _project_state_handler("projects")
+state_memory = _project_state_handler("memory")
+state_memory_detail = _project_state_handler("memory_detail")
+state_inbox = _project_state_handler("inbox")
+state_inbox_detail = _project_state_handler("inbox_detail")
+state_attention = _project_state_handler("attention")
 
 
 async def _session_read(client, request_id, params, method, *, collection=None, detail=False):

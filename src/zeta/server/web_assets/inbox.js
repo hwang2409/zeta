@@ -1,17 +1,10 @@
 import {$, phoneMedia} from "./transcript.js";
 
-export const inboxFeatures = ["state_read_v1", "state_attention_detail_v1", "project_writes_v1", "inbox_reply_to_v1"];
+export const inboxFeatures = ["state_read_v1", "attention_card_v1", "project_writes_v1", "inbox_reply_to_v1"];
 const text = (tag, value) => Object.assign(document.createElement(tag), {textContent: value});
 const hexId = (value) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
 const has = (link, method, feature) => link?.requests.includes(method) && (!feature || link.features.includes(feature));
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
-const utf8Encoder = new TextEncoder();
-const isCut = (value) => typeof value === "string" && utf8Encoder.encode(value).length >= 65533;
-const cutNote = (label) => {
-  const note = text("p", `${label} cut at 64 KiB. Open it in the zeta TUI to read the rest.`);
-  note.className = "help question-truncated";
-  return note;
-};
 const appendStamp = (meta, hasParts, stamp) => {
   if (!stamp) return;
   if (hasParts) {
@@ -169,74 +162,55 @@ export function inboxView() {
     $("inbox-write-help").textContent = "";
   }
 
-  async function loadQuestion(entry) {
+  function renderQuestion(entry) {
     const link = connection;
     const row = entry.row;
-    const project = entry.project;
     question.hidden = false;
-    if (!link?.features.includes("state_attention_detail_v1")) {
+    if (!link?.features.includes("attention_card_v1")) {
       question.replaceChildren(text("p", "This server cannot show the question; open it in the zeta TUI."));
       return;
     }
-    if (!link.requests.includes("state_attention_detail")) {
+    if (link.role === "observer" || isReadOnly()) {
       question.replaceChildren(text("p", "Question details require controller access."));
       return;
     }
-    question.replaceChildren(text("p", "Loading question…"));
-    try {
-      const response = await link.rpc.call("state_attention_detail", {project_id: project, attention_id: row.attention_id});
-      if (connection !== link || draft !== entry || project !== projects.value) return;
-      if (response?.attention?.attention_id !== row.attention_id || response.attention.project_id !== project) throw new Error();
-      const nodes = [];
-      let noted = false;
-      if (typeof response.why === "string" && response.why.length) {
-        const whyLabel = text("p", "Question");
-        whyLabel.className = "entry-label";
-        const whyBody = text("pre", response.why);
-        whyBody.className = "question-why";
-        nodes.push(whyLabel, whyBody);
-        if (response.truncated === true && isCut(response.why)) {
-          nodes.push(cutNote("Question"));
-          noted = true;
+    const nodes = [];
+    if (Array.isArray(row.options) && row.options.length) {
+      const optLabel = text("p", "Options");
+      optLabel.className = "entry-label";
+      const list = document.createElement("ol");
+      list.className = "question-options";
+      const defaultIndex = Number.isInteger(row.default) && row.default >= 0 && row.default < row.options.length ?
+        row.default : null;
+      for (let i = 0; i < row.options.length; i++) {
+        const li = document.createElement("li");
+        li.append(document.createTextNode(String(row.options[i])));
+        if (i === defaultIndex) {
+          li.dataset.default = "true";
+          const badge = text("span", "Default");
+          badge.className = "tag question-default";
+          li.append(" ", badge);
         }
+        list.append(li);
       }
-      if (Array.isArray(response.options) && response.options.length) {
-        const optLabel = text("p", "Options");
-        optLabel.className = "entry-label";
-        const list = document.createElement("ol");
-        list.className = "question-options";
-        for (const option of response.options) {
-          const textValue = String(option);
-          const li = text("li", textValue);
-          if (response.truncated === true && isCut(textValue)) {
-            li.append(cutNote("Option"));
-            noted = true;
-          }
-          list.append(li);
-        }
-        nodes.push(optLabel, list);
-      }
-      if (typeof response.recommendation === "string" && response.recommendation.length) {
-        const recLabel = text("p", "Recommendation");
-        recLabel.className = "entry-label";
-        const recBody = text("p", response.recommendation);
-        recBody.className = "question-recommendation";
-        nodes.push(recLabel, recBody);
-        if (response.truncated === true && isCut(response.recommendation)) {
-          nodes.push(cutNote("Recommendation"));
-          noted = true;
-        }
-      }
-      if (response.truncated === true && !noted) {
-        nodes.push(cutNote("Question"));
-      }
-      if (!nodes.length) nodes.push(text("p", "No question details stored."));
-      question.replaceChildren(...nodes);
-    } catch {
-      if (connection === link && draft === entry) {
-        question.replaceChildren(text("p", "Question details unavailable. Refresh the inbox and try again."));
-      }
+      nodes.push(optLabel, list);
     }
+    if (typeof row.recommendation === "string" && row.recommendation.length) {
+      const recLabel = text("p", "Recommendation");
+      recLabel.className = "entry-label";
+      const recBody = text("p", row.recommendation);
+      recBody.className = "question-recommendation";
+      nodes.push(recLabel, recBody);
+    }
+    if (typeof row.why === "string" && row.why.length) {
+      const whyLabel = text("p", "Why");
+      whyLabel.className = "entry-label";
+      const whyBody = text("pre", row.why);
+      whyBody.className = "question-why";
+      nodes.push(whyLabel, whyBody);
+    }
+    if (!nodes.length) nodes.push(text("p", "No question details stored."));
+    question.replaceChildren(...nodes);
   }
 
   function compose(row, trigger, entry) {
@@ -268,7 +242,7 @@ export function inboxView() {
       correlation.textContent = row.requires_action === true ?
         "Reply and close records your decision and closes this item (needs an idle session with no running background work). Send correlated message sends a project message and closes this item when delivered, even while busy." :
         "Reply and close records your reply and closes this FYI (needs an idle session with no running background work). Send correlated message closes this FYI when delivered and works while busy. Dismiss closes it without a reply.";
-      void loadQuestion(nextDraft);
+      renderQuestion(nextDraft);
     } else {
       question.hidden = true;
       question.replaceChildren();
