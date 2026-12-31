@@ -200,7 +200,7 @@ def test_a_crash_mid_write_keeps_the_old_pool_file(tmp_path: Path, monkeypatch: 
 
 
 def test_below_the_pool_epoch_nothing_is_written(tmp_path: Path) -> None:
-    home, store = _home(tmp_path, epoch=30, used=(90.0, 10.0))
+    home, store = _home(tmp_path, epoch=32, used=(90.0, 10.0))
     choice = store.pool.choose((MODEL,), FIRST)
     assert choice is not None and choice.account == SECOND, "below the epoch usage still ranks"
     assert not store.pool.commit([_mark(FIRST)])
