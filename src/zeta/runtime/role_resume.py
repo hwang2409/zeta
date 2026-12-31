@@ -65,19 +65,19 @@ class RoleResume:
             raise RoleError("role project registry unavailable")
         with ExitStack() as lifetime:
             claim = lifetime.enter_context(claim_role(registry, self.project_id, self.role_id))
-            switch_from = None
             if self.switch is None:
                 record = claim.read()
                 if record is None or record.current_root != self.root_id:
                     raise RoleConflict("role successor changed")
+                leases = claim.bind(
+                    lifetime, record, self.permit, surface=manager._owner_surface, watch_effects=self.watch_effects,
+                )
             else:
                 switch = self.switch
-                record = claim.switch_record(switch.expected, switch.switch_id, self.root_id, switch.refs)
-                switch_from = (switch.expected,)
-            leases = claim.bind(
-                lifetime, record, self.permit, surface=manager._owner_surface, switch_from=switch_from,
-                watch_effects=self.watch_effects,
-            )
+                record, leases = claim.bind_successor(
+                    lifetime, (switch.expected, switch.switch_id, switch.refs), self.root_id, self.permit,
+                    surface=manager._owner_surface, watch_effects=self.watch_effects,
+                )
             refs = frozenset(ref for ref in record.handoff.refs if ref.kind == "child")
             sources = []
             live = True
