@@ -28,6 +28,9 @@ def discovery(path: Path, server: subprocess.Popen) -> dict:
     raise TimeoutError("serve did not publish discovery")
 
 
+_DIFF_BIG_PAD = "pad_line_0123456789\n" * 410
+
+
 @contextmanager
 def offline_model():
     release = Event()
@@ -76,7 +79,7 @@ def offline_model():
                 "Start child fixture", "First child fixture", "Nested child fixture",
                 "SPAWN2 nested refresh", "ALPHA_GRANDCHILD_WORK", "GAMMA_GRANDCHILD_WAIT",
                 "BETA_KEEP_RUNNING", "SPAWNFAIL terminal error", "CHILD_FAILHARD please",
-                "CHILD_FINISH_OK please",
+                "CHILD_FINISH_OK please", "CHILD_DIFF_FIXTURE",
             ) if any(marker in text.splitlines() for text in newest_inputs)), None)
             child_followup = any("Synthetic follow-up" in text for text in newest_inputs)
             live_followup = any("FOLLOWUP live prompt check" in text for text in newest_inputs)
@@ -151,6 +154,90 @@ def offline_model():
                     return
                 if child_prompt == "CHILD_FINISH_OK please":
                     self.frame({"content": "Finishing child done"}, True)
+                    return
+                if "CHILD_DIFF_FIXTURE" in utext:
+                    child_tools = sum(1 for item in msgs if item.get("role") == "tool")
+                    if child_tools == 0:
+                        self.frame({"tool_calls": [{"function": {"name": "edit", "arguments": {
+                            "path": "diff_demo.py",
+                            "old_string": "fresh_b = 2\n",
+                            "new_string": "fresh_b = 22\nfresh_b2 = 23\n",
+                        }}}]}, True)
+                    else:
+                        self.frame({"content": "Child diff done"}, True)
+                    return
+                if "DIFF_LIVE_FIXTURE" in utext:
+                    last_diff_idx = max(
+                        i for i, item in enumerate(msgs)
+                        if item.get("role") == "user" and "DIFF_LIVE_FIXTURE" in (item.get("content") or "")
+                    )
+                    after_diff = msgs[last_diff_idx + 1 :]
+                    if any("big_diff.txt" in (item.get("content") or "") for item in after_diff if item.get("role") == "tool"):
+                        self.frame({"content": "Diff live fixture complete"}, True)
+                        return
+                    diff_tools = sum(1 for item in after_diff if item.get("role") == "tool")
+                    diff_calls = [
+                        {"function": {"name": "write", "arguments": {
+                            "path": "diff_demo.py",
+                            "content": (
+                                "line 1\nline 2\nline 3\nline 4\nline 5\n"
+                                "alpha_old = 1\nbeta_old = 2\n<b>literal</b>\nline 9\nline 10\n"
+                            ),
+                        }}},
+                        {"function": {"name": "edit", "arguments": {
+                            "path": "diff_demo.py",
+                            "old_string": "alpha_old = 1\nbeta_old = 2\n",
+                            "new_string": "alpha_new = 10\nbeta_new = 20\n<script>alert(1)</script>\n",
+                        }}},
+                        {"function": {"name": "edit", "arguments": {
+                            "path": "diff_demo.py",
+                            "edits": [
+                                {"old_string": "line 1\n", "new_string": "line 1 updated\n"},
+                                {"old_string": "line 10\n", "new_string": "line 10 updated\nline 11 added\n"},
+                            ],
+                        }}},
+                        {"function": {"name": "write", "arguments": {
+                            "path": "diff_demo.py",
+                            "content": "fresh_a = 1\nfresh_b = 2\nfresh_c = 3\nfresh_d = 4\n",
+                        }}},
+                        {"function": {"name": "edit", "arguments": {
+                            "path": "big_diff.txt",
+                            "old_string": "header_old\n" + _DIFF_BIG_PAD,
+                            "new_string": "header_new\n" + _DIFF_BIG_PAD,
+                        }}},
+                    ]
+                    if diff_tools < len(diff_calls):
+                        self.frame({"tool_calls": [diff_calls[diff_tools]]}, True)
+                    else:
+                        self.frame({"content": "Diff live fixture complete"}, True)
+                    return
+                if "SPAWN_CHILD_DIFF" in utext:
+                    last_spawn_idx = max(
+                        i for i, item in enumerate(msgs)
+                        if item.get("role") == "user" and "SPAWN_CHILD_DIFF" in (item.get("content") or "")
+                    )
+                    spawn_tools = sum(1 for item in msgs[last_spawn_idx + 1 :] if item.get("role") == "tool")
+                    if spawn_tools == 0:
+                        self.frame({"tool_calls": [{"function": {"name": "agent", "arguments": {
+                            "prompt": "CHILD_DIFF_FIXTURE", "description": "Child diff worker", "background": False,
+                        }}}]}, True)
+                    else:
+                        self.frame({"content": "Child diff parent done"}, True)
+                    return
+                if "NO_FIDELITY_EDIT" in utext:
+                    last_nf_idx = max(
+                        i for i, item in enumerate(msgs)
+                        if item.get("role") == "user" and "NO_FIDELITY_EDIT" in (item.get("content") or "")
+                    )
+                    nf_tools = sum(1 for item in msgs[last_nf_idx + 1 :] if item.get("role") == "tool")
+                    if nf_tools == 0:
+                        self.frame({"tool_calls": [{"function": {"name": "edit", "arguments": {
+                            "path": "diff_demo.py",
+                            "old_string": "fresh_c = 3\n",
+                            "new_string": "fresh_c = 33\n",
+                        }}}]}, True)
+                    else:
+                        self.frame({"content": "No fidelity edit done"}, True)
                     return
                 if ran_gamma:
                     self.frame({"content": "Alpha worker done"}, True)
@@ -2187,6 +2274,364 @@ def check_followups(browser, base, tokens, home, release, artifacts):
     print("followup smoke: 390px phone layout/panels and B1-B6 transcript invariants passed")
 
 
+def check_diffs(browser, base, tokens, home, release, artifacts):
+    from playwright.sync_api import expect
+
+    from zeta.tui.cards.tool import bounded_unified_diff, edit_argument_diff
+
+    release.set()
+    (home / "big_diff.txt").write_text("header_old\n" + _DIFF_BIG_PAD, encoding="utf-8")
+
+    def assert_five_diff_cards(page, phase):
+        cards = page.locator("#entries details.tool")
+        expect(cards).to_have_count(5, timeout=15000)
+        for idx in range(5):
+            card = cards.nth(idx)
+            expect(card).to_have_attribute("data-diff", "true", timeout=15000)
+            assert not card.evaluate("el => el.open"), f"{phase}: diff card {idx} must be collapsed by default"
+
+        # 0: new-file write
+        c0 = cards.nth(0)
+        expect(c0.locator("summary strong")).to_have_text("write")
+        expect(c0.locator("summary .diff-path")).to_have_text("diff_demo.py")
+        expect(c0.locator("summary .diff-counts")).to_have_text("+10/-0")
+        expect(c0.locator("summary .tool-state")).to_have_text("Done")
+        c0.locator("summary").click()
+        c0_lines = c0.locator(".diff-code").all_text_contents()
+        assert c0_lines[:3] == ["--- /dev/null", "+++ diff_demo.py", "@@ -0,0 +1,10 @@"], f"{phase} c0: {c0_lines!r}"
+        assert "+<b>literal</b>" in c0_lines, f"{phase} c0: {c0_lines!r}"
+        expect(c0.locator(".diff-note")).to_contain_text("new file")
+        c0.locator("summary").click()
+
+        # 1: single edit with real start_line = 6
+        c1 = cards.nth(1)
+        expect(c1.locator("summary strong")).to_have_text("edit")
+        expect(c1.locator("summary .diff-path")).to_have_text("diff_demo.py:6-8")
+        expect(c1.locator("summary .diff-counts")).to_have_text("+3/-2")
+        expect(c1.locator("summary .tool-state")).to_have_text("Done")
+        c1.locator("summary").click()
+        c1_lines = c1.locator(".diff-code").all_text_contents()
+        assert c1_lines[0] == "@@ -6,2 +6,3 @@", f"{phase} c1 hunk header: {c1_lines!r}"
+        assert "-alpha_old = 1" in c1_lines and "+alpha_new = 10" in c1_lines, f"{phase} c1: {c1_lines!r}"
+        assert "+<script>alert(1)</script>" in c1_lines, f"{phase} c1: {c1_lines!r}"
+        c1_nums = c1.locator(".diff-ln").all_text_contents()
+        assert "6" in c1_nums and "8" in c1_nums, f"{phase} c1 line numbers: {c1_nums!r}"
+        c1.locator("summary").click()
+
+        # 2: multi-edit
+        c2 = cards.nth(2)
+        expect(c2.locator("summary strong")).to_have_text("edit")
+        expect(c2.locator("summary .diff-path")).to_have_text("diff_demo.py")
+        expect(c2.locator("summary .diff-counts")).to_have_text("+3/-2")
+        c2.locator("summary").click()
+        c2_lines = c2.locator(".diff-code").all_text_contents()
+        assert "@@ replacement 1 @@" in c2_lines and "@@ replacement 2 @@" in c2_lines, f"{phase} c2: {c2_lines!r}"
+        assert "+line 1 updated" in c2_lines and "+line 11 added" in c2_lines, f"{phase} c2: {c2_lines!r}"
+        expect(c2.locator(".diff-note")).to_contain_text("2 replacements")
+        c2.locator("summary").click()
+
+        # 3: overwrite write (was_overwritten = True)
+        c3 = cards.nth(3)
+        expect(c3.locator("summary strong")).to_have_text("write")
+        expect(c3.locator("summary .diff-path")).to_have_text("diff_demo.py")
+        expect(c3.locator("summary .diff-counts")).to_have_text("+4/-0")
+        c3.locator("summary").click()
+        c3_lines = c3.locator(".diff-code").all_text_contents()
+        assert c3_lines[0] == "+++ diff_demo.py", f"{phase} c3: {c3_lines!r}"
+        assert "--- /dev/null" not in c3_lines, f"{phase} c3: {c3_lines!r}"
+        expect(c3.locator(".diff-note")).to_have_text("overwritten · pre-image unavailable")
+        c3.locator("summary").click()
+
+        # 4: edit over 8000 bytes (arguments_truncated = True)
+        c4 = cards.nth(4)
+        expect(c4.locator("summary strong")).to_have_text("edit")
+        expect(c4.locator("summary .diff-path")).to_have_text("big_diff.txt:1")
+        expect(c4.locator("summary .diff-truncated")).to_have_text("truncated")
+        c4.locator("summary").click()
+        c4_lines = c4.locator(".diff-code").all_text_contents()
+        assert "-header_old" in c4_lines and "+header_new" in c4_lines, f"{phase} c4: {c4_lines!r}"
+        c4.locator("summary").click()
+
+        # Text goes in via textContent only: no injected <script> or <b> nodes inside #entries.
+        injected = page.evaluate("() => document.querySelectorAll('#entries script, #entries b').length")
+        assert injected == 0, f"{phase}: unexpected injected HTML elements inside #entries: {injected}"
+
+    # 1. Live diff cards, hello feature negotiation, screenshots (1440 light & 390 dark), reload, child pane, TUI parity.
+    with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        hello_requests = []
+
+        def inspect_hello(client):
+            upstream = client.connect_to_server()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "hello":
+                    hello_requests.append(list(frame.get("params", {}).get("features", [])))
+                upstream.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(client.send)
+
+        page.route_web_socket("**/web/socket", inspect_hello)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        assert hello_requests, "expected hello request"
+        assert all("session_history_fidelity" in feats for feats in hello_requests), hello_requests
+        assert all("content_read" not in feats for feats in hello_requests), hello_requests
+
+        # TUI parity check: compare /web/diff.js output with Python zeta.tui.cards.tool.edit_argument_diff & bounded_unified_diff.
+        tui_parity_cases = [
+            {"old_string": "a\nb\nc\n", "new_string": "a\nB\nc\n"},
+            {"old_string": "keep1\nkeep2\n", "new_string": "keep1\nadded\nkeep2\n"},
+            {"old_string": "first\ndrop_me\nlast\n", "new_string": "first\nlast\n"},
+            {
+                "old_string": "\n".join(f"ctx {i}" for i in range(10)) + "\nold_mid\n" + "\n".join(f"tail {i}" for i in range(10)) + "\n",
+                "new_string": "\n".join(f"ctx {i}" for i in range(10)) + "\nnew_mid\n" + "\n".join(f"tail {i}" for i in range(10)) + "\n",
+            },
+            {
+                "old_string": "\n".join(f"old_{i}" for i in range(25)) + "\n",
+                "new_string": "\n".join(f"new_{i}" for i in range(25)) + "\n",
+            },
+            {
+                "old_string": ("x" * 250) + "OLD\n",
+                "new_string": ("x" * 250) + "NEW\n",
+            },
+            {
+                "edits": [
+                    {"old_string": "one\n", "new_string": "ONE\n"},
+                    {"old_string": "two\nthree\n", "new_string": "TWO\n<img onerror=1>\nthree\n"},
+                ],
+            },
+            {
+                "files": [
+                    {"path": "src/a.py", "edits": [{"old_string": "x = 1\n", "new_string": "x = 2\n"}]},
+                    {"path": "src/b\x1b[31m.py", "edits": [{"old_string": "y = 1\n", "new_string": "y = 2\nz = 3\n"}]},
+                ],
+            },
+        ]
+        js_parity = page.evaluate(
+            """async (cases) => {
+              const mod = await import("/web/diff.js");
+              return cases.map((arg) => ({
+                edit: mod.editArgumentDiff(arg),
+                bounded: typeof arg.old_string === "string" && typeof arg.new_string === "string"
+                  ? mod.boundedUnifiedDiff(arg.old_string, arg.new_string)
+                  : null,
+              }));
+            }""",
+            tui_parity_cases,
+        )
+        for index, (arg, js_out) in enumerate(zip(tui_parity_cases, js_parity, strict=True)):
+            py_edit = edit_argument_diff(arg)
+            assert py_edit is not None
+            assert js_out["edit"] == [py_edit[0], py_edit[1], py_edit[2]], (
+                f"TUI parity mismatch on edit_argument_diff case {index}:\nJS={js_out['edit']!r}\nPY={py_edit!r}"
+            )
+            if "old_string" in arg and "new_string" in arg:
+                py_bounded = bounded_unified_diff(arg["old_string"], arg["new_string"])
+                assert js_out["bounded"] == [py_bounded[0], py_bounded[1]], (
+                    f"TUI parity mismatch on bounded_unified_diff case {index}:\nJS={js_out['bounded']!r}\nPY={py_bounded!r}"
+                )
+
+        # Full-edit +N/-M counts (not clipped by the 15-line preview window) and summary focus retention.
+        big_old = "\n".join(f"old_line_{i}" for i in range(100)) + "\n"
+        big_new = "\n".join(f"new_line_{i}" for i in range(120)) + "\n"
+        count_check = page.evaluate(
+            """async ({bigOld, bigNew}) => {
+              const mod = await import("/web/diff.js");
+              const single = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "big.py", old_string: bigOld, new_string: bigNew},
+                structured: {start_line: 10},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const multi = mod.buildToolDiff({
+                name: "edit",
+                args: {
+                  path: "big.py",
+                  edits: [
+                    {old_string: bigOld, new_string: bigNew},
+                    {old_string: "tail_old\\n", new_string: "tail_new_1\\ntail_new_2\\n"},
+                  ],
+                },
+                structured: {},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const sparse = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "s.py", old_string: "a\\nb\\nc\\n", new_string: "x\\nb\\ny\\n"},
+                structured: {},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const details = document.createElement("details");
+              document.body.append(details);
+              mod.renderToolCard(details, {name: "edit", state: "Done", diff: single, text: ""});
+              const singlePath = details.querySelector("summary .diff-path")?.textContent ?? "";
+              const singleCounts = details.querySelector("summary .diff-counts")?.textContent ?? "";
+              const summary = details.firstChild;
+              const summaryFirst = summary.firstChild;
+              mod.renderToolCard(details, {name: "edit", state: "Done", diff: single, text: "updated output"});
+              const keptSummaryChild = summary.firstChild === summaryFirst;
+              mod.renderToolCard(details, {name: "edit", state: "Done", diff: multi, text: ""});
+              const multiCounts = details.querySelector("summary .diff-counts")?.textContent ?? "";
+              details.remove();
+              return {
+                singleLineRange: single?.lineRange ?? "",
+                singleAdded: single?.added ?? -1,
+                singleRemoved: single?.removed ?? -1,
+                singlePath,
+                singleCounts,
+                multiAdded: multi?.added ?? -1,
+                multiRemoved: multi?.removed ?? -1,
+                multiCounts,
+                keptSummaryChild,
+                sparseCounts: [sparse?.added ?? -1, sparse?.removed ?? -1],
+              };
+            }""",
+            {"bigOld": big_old, "bigNew": big_new},
+        )
+        assert (
+            count_check["singleLineRange"] == ":10-129"
+            and count_check["singleAdded"] == 120
+            and count_check["singleRemoved"] == 100
+            and count_check["singlePath"] == "big.py:10-129"
+            and count_check["singleCounts"] == "+120/-100"
+        ), f"full-edit single diff counts mismatch: {count_check!r}"
+        assert (
+            count_check["multiAdded"] == 122
+            and count_check["multiRemoved"] == 101
+            and count_check["multiCounts"] == "+122/-101"
+        ), f"full-edit multi diff counts mismatch: {count_check!r}"
+        # unchanged lines between two changed lines are not counted
+        assert count_check["sparseCounts"] == [2, 2], f"sparse edit counts mismatch: {count_check!r}"
+        assert count_check["keptSummaryChild"], (
+            f"renderToolCard rebuilt unchanged summary: {count_check!r}"
+        )
+
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        root_id = page.locator("#session-meta").inner_text().split(" · ")[0]
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("DIFF_LIVE_FIXTURE")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.get_by_text("Diff live fixture complete", exact=True)).to_be_visible(timeout=20000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+
+        assert_five_diff_cards(page, "live")
+
+        # Screenshots of expanded diff cards at 1440 light and 390 dark.
+        page.locator("#entries details.tool").nth(1).locator("summary").click()
+        page.locator("#entries details.tool").nth(4).locator("summary").click()
+        page.screenshot(path=artifacts / "11-diff-1440-light.png")
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.emulate_media(color_scheme="dark")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "diff card overflowed 390px viewport"
+        page.screenshot(path=artifacts / "12-diff-390-dark.png")
+
+        # Reload and verify history replay path renders the same hunks and truncated label.
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.emulate_media(color_scheme="light")
+        page.reload()
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.locator(f'.session-select[data-session="{root_id}"]').click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.get_by_text("Diff live fixture complete", exact=True)).to_be_visible(timeout=15000)
+        assert_five_diff_cards(page, "reload")
+
+        # Child pane inline diff check.
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("SPAWN_CHILD_DIFF")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.get_by_text("Child diff parent done", exact=True)).to_be_visible(timeout=20000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        page.locator("#open-children").click()
+        expect(page.locator("#children")).to_be_visible(timeout=15000)
+        page.locator("#child-tree").get_by_role("button", name=re.compile("Child diff worker")).click()
+        child_card = page.locator("#child-entries details.tool").first
+        expect(child_card).to_have_attribute("data-diff", "true", timeout=15000)
+        assert not child_card.evaluate("el => el.open"), "child diff card must be collapsed by default"
+        expect(child_card.locator("summary strong")).to_have_text("edit")
+        expect(child_card.locator("summary .diff-path")).to_have_text("diff_demo.py:2-3")
+        expect(child_card.locator("summary .diff-counts")).to_have_text("+2/-1")
+        child_card.locator("summary").click()
+        child_lines = child_card.locator(".diff-code").all_text_contents()
+        assert child_lines[0] == "@@ -2 +2,2 @@", f"child diff hunk: {child_lines!r}"
+        assert "-fresh_b = 2" in child_lines and "+fresh_b = 22" in child_lines and "+fresh_b2 = 23" in child_lines
+        page.locator("#child-back-root").click()
+        expect(page.locator("#children")).to_be_hidden(timeout=15000)
+
+    # 2. Server without session_history_fidelity: both history AND live tool cards stay the exact old plain card.
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+
+        def strip_fidelity(client):
+            upstream = client.connect_to_server()
+            hello_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "hello":
+                    hello_ids.add(frame["id"])
+                    feats = frame.get("params", {}).get("features")
+                    if isinstance(feats, list):
+                        frame["params"]["features"] = [f for f in feats if f != "session_history_fidelity"]
+                    upstream.send(json.dumps(frame))
+                    return
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                if frame.get("id") in hello_ids and "result" in frame:
+                    hello_ids.discard(frame["id"])
+                    caps = frame["result"].get("capabilities")
+                    if isinstance(caps, dict) and isinstance(caps.get("features"), list):
+                        caps["features"] = [f for f in caps["features"] if f != "session_history_fidelity"]
+                    client.send(json.dumps(frame))
+                    return
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        page.route_web_socket("**/web/socket", strip_fidelity)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.locator(f'.session-select[data-session="{root_id}"]').click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.get_by_text("Diff live fixture complete", exact=True)).to_be_visible(timeout=15000)
+        expect(page.locator("#entries details.tool.tool-diff")).to_have_count(0)
+        expect(page.locator("#entries .diff-lines")).to_have_count(0)
+        first_old = page.locator("#entries details.tool").first
+        expect(first_old.locator("summary strong")).to_have_text("write")
+        expect(first_old.locator("summary span")).to_have_text("Done")
+        first_old.locator("summary").click()
+        expect(first_old.locator(".entry-label").first).to_have_text("Arguments")
+
+        # Also verify a live edit without negotiated fidelity stays the old plain card.
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("NO_FIDELITY_EDIT")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.get_by_text("No fidelity edit done", exact=True)).to_be_visible(timeout=15000)
+        expect(page.locator("#entries details.tool.tool-diff")).to_have_count(0)
+        expect(page.locator("#entries .diff-lines")).to_have_count(0)
+        last_old = page.locator("#entries details.tool").last
+        expect(last_old.locator("summary strong")).to_have_text("edit")
+        expect(last_old.locator("summary span")).to_have_text("Done")
+
+    print("diff smoke: live, reload, child, no-fidelity fallback, and TUI parity passed")
+
+
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
@@ -2312,6 +2757,7 @@ def check_browser(
         check_followups(browser, base, tokens, home, release, artifacts)
         child_stored = runpy.run_path(str(Path(__file__).with_name("smoke_web_child_stored.py")))
         child_stored["check_child_stored"](browser, base, tokens, home, artifacts)
+        check_diffs(browser, base, tokens, home, release, artifacts)
         steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
         steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
 
@@ -2328,7 +2774,7 @@ def main(artifacts: Path) -> None:
         zeta_home = home / "zeta"
         zeta_home.mkdir(mode=0o700, parents=True, exist_ok=True)
         settings = zeta_home / "settings.toml"
-        settings.write_text('enforce_approvals = true\n\n[approval]\nallow = ["bash(echo line1)", "bash(sleep 30)", "agent"]\n')
+        settings.write_text('enforce_approvals = true\n\n[approval]\nallow = ["bash(echo line1)", "bash(sleep 30)", "agent", "edit", "write"]\n')
         settings.chmod(0o600)
         server_path = Path(sys.executable).with_name("zeta")
         env = {
@@ -2339,7 +2785,7 @@ def main(artifacts: Path) -> None:
         env["OLLAMA_HOST"] = endpoint
         os.environ.update(env)
         with (home / "serve.log").open("w") as log, subprocess.Popen(
-            [str(server_path), "serve", "--web", "--provider", "ollama", "--model", "fixture:1", "--cwd", str(home), "--tools", "bash,agent"],
+            [str(server_path), "serve", "--web", "--provider", "ollama", "--model", "fixture:1", "--cwd", str(home), "--tools", "bash,agent,edit,write"],
             cwd=home, env=env, stdout=log, stderr=log,
         ) as server:
             try:

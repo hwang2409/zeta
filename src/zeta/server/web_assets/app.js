@@ -204,8 +204,8 @@ function hello(role, sessionId, extra = []) {
 }
 
 function capabilities(target, result) {
-  target.features = result?.capabilities?.features ?? [];
-  target.requests = result?.capabilities?.requests ?? [];
+  target.features = Array.isArray(result?.capabilities?.features) ? result.capabilities.features : [];
+  target.requests = Array.isArray(result?.capabilities?.requests) ? result.capabilities.requests : [];
   target.instance = result?.instance_id;
 }
 
