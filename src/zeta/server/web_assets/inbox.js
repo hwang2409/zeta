@@ -51,6 +51,9 @@ const timeNode = (ns, {full = false} = {}) => {
 
 export function inboxView() {
   const panel = $("project-inbox");
+  const layout = document.querySelector(".layout");
+  const openBtn = $("open-inbox");
+  const closeBtn = $("close-inbox");
   const projects = $("inbox-project");
   const filter = $("inbox-filter");
   const rows = $("inbox-rows");
@@ -545,6 +548,51 @@ export function inboxView() {
     (trigger?.isConnected ? trigger : $("inbox-compose-toggle")).focus();
   }
 
+  function closePanel(focusTrigger = false) {
+    const wasPanel = layout?.dataset.panel === "inbox";
+    if (wasPanel) delete layout.dataset.panel;
+    openBtn?.setAttribute("aria-expanded", "false");
+    if (wasPanel && panel.open) {
+      panel.open = false;
+      owner?.syncBackground?.(false);
+    }
+    if (focusTrigger && openBtn && openBtn.offsetParent !== null) {
+      openBtn.focus();
+    }
+  }
+
+  function openPanel() {
+    if (!layout || panel.hidden) return;
+    layout.dataset.panel = "inbox";
+    openBtn?.setAttribute("aria-expanded", "true");
+    if (!panel.open) panel.open = true;
+    if (projects.options.length === 1) void loadProjects();
+    owner?.syncBackground?.(true);
+    (closeBtn ?? $("inbox-panel-title") ?? projects)?.focus();
+  }
+
+  if (openBtn) {
+    openBtn.onclick = () => {
+      if (layout?.dataset.panel === "inbox") closePanel(true);
+      else openPanel();
+    };
+  }
+  if (closeBtn) closeBtn.onclick = () => closePanel(true);
+  panel.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || layout?.dataset.panel !== "inbox") return;
+    if (!form.hidden) return;
+    event.preventDefault();
+    closePanel(true);
+  });
+  if (window.matchMedia) {
+    window.matchMedia("(max-width: 44rem)").addEventListener("change", (ev) => {
+      if (!ev.matches && layout?.dataset.panel === "inbox") {
+        delete layout.dataset.panel;
+        openBtn?.setAttribute("aria-expanded", "false");
+      }
+    });
+  }
+
   panel.ontoggle = () => {
     if (panel.open && projects.options.length === 1) void loadProjects();
     owner?.syncBackground?.(panel.open);
@@ -568,7 +616,10 @@ export function inboxView() {
   return {
     attach(state) {
       connection = state;
-      panel.hidden = !has(state, "state_projects", "state_read_v1");
+      const hidden = !has(state, "state_projects", "state_read_v1");
+      panel.hidden = hidden;
+      if (openBtn) openBtn.hidden = hidden;
+      if (hidden) closePanel(false);
       projects.replaceChildren(new Option("Choose project", ""));
       projectNames.clear();
       sessionNames.clear();
@@ -593,5 +644,6 @@ export function inboxView() {
       }
       controls();
     },
+    closePanel(focusTrigger = false) { closePanel(focusTrigger); },
   };
 }

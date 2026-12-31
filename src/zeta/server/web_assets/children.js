@@ -145,6 +145,12 @@ export function childrenView() {
   }
   function open() {
     if (!root) return;
+    const layout = document.querySelector(".layout");
+    if (layout?.dataset.panel) {
+      delete layout.dataset.panel;
+      $("open-approvals")?.setAttribute("aria-expanded", "false");
+      $("open-inbox")?.setAttribute("aria-expanded", "false");
+    }
     savedRootScroll = $("transcript-scroll").scrollTop;
     $("transcript").classList.add("child-view-open");
     panel.dataset.narrow = "tree";

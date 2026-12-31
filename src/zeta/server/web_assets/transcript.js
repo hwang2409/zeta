@@ -52,6 +52,7 @@ export function transcriptView() {
   let visible;
   let scheduled = false;
   let model;
+  let shownSession = null;
   let follow = true;
   let pendingAnchor = null;
   const bottom = () => { scroll.scrollTop = scroll.scrollHeight; };
@@ -83,7 +84,13 @@ export function transcriptView() {
     }
     $("transcript-empty").hidden = nodes.size !== 0;
     if (pendingAnchor && nodes.size) {
-      const target = nodes.get(pendingAnchor.key)?.li;
+      let target = typeof pendingAnchor.key === "string" ? nodes.get(pendingAnchor.key)?.li : null;
+      if (!target && typeof pendingAnchor.key === "string" && pendingAnchor.key.startsWith("delivery:")) {
+        const deliveryId = pendingAnchor.key.slice(9).split(":")[0];
+        for (const {row, li} of nodes.values()) {
+          if (row.kind === "user" && row.deliveryId === deliveryId) { target = li; break; }
+        }
+      }
       if (target) {
         const scrollRect = scroll.getBoundingClientRect();
         const rect = target.getBoundingClientRect();
@@ -99,13 +106,24 @@ export function transcriptView() {
   return {
     show(session) {
       layout.classList.toggle("in-session", Boolean(session));
-      if (!session) return;
-      layout.dataset.pane = "transcript";
+      if (!session) { shownSession = null; return; }
+      if (shownSession !== session) {
+        shownSession = session;
+        delete layout.dataset.panel;
+        layout.dataset.pane = "transcript";
+        delete $("transcript").dataset.headOpen;
+        $("head-toggle")?.setAttribute("aria-expanded", "false");
+        $("open-approvals")?.setAttribute("aria-expanded", "false");
+        $("open-inbox")?.setAttribute("aria-expanded", "false");
+      }
       $("session-head").hidden = false;
       $("session-title").textContent = session.name || "Untitled session";
       $("session-meta").textContent = [session.session_id, [session.provider, session.model].filter(Boolean).join(" / ")].filter(Boolean).join(" · ");
     },
     catalog() {
+      delete layout.dataset.panel;
+      $("open-approvals")?.setAttribute("aria-expanded", "false");
+      $("open-inbox")?.setAttribute("aria-expanded", "false");
       layout.dataset.pane = "catalog";
       (document.querySelector('.session-select[aria-current="true"]') ?? $("catalog")).focus();
     },
@@ -115,6 +133,7 @@ export function transcriptView() {
       const scrollRect = scroll.getBoundingClientRect();
       let chosen = null;
       for (const [key, {li}] of nodes) {
+        if (typeof key !== "string" || !key) continue;
         const rect = li.getBoundingClientRect();
         if (rect.bottom > scrollRect.top) {
           chosen = {key, offset: scrollRect.top - rect.top};
@@ -122,8 +141,11 @@ export function transcriptView() {
         }
       }
       if (!chosen) {
-        const last = [...nodes.entries()].at(-1);
-        if (last) chosen = {key: last[0], offset: scrollRect.top - last[1].li.getBoundingClientRect().top};
+        for (const [key, {li}] of [...nodes.entries()].reverse()) {
+          if (typeof key !== "string" || !key) continue;
+          chosen = {key, offset: scrollRect.top - li.getBoundingClientRect().top};
+          break;
+        }
       }
       return {follow: false, anchor: chosen};
     },

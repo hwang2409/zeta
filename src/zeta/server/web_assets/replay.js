@@ -29,11 +29,20 @@ const isDenied = (result) => {
   return text.startsWith("tool execution denied");
 };
 
-export function projection() {
+const maxToolNames = 512;
+function rememberToolName(toolNames, id, name) {
+  if (!toolNames || !id || typeof name !== "string" || !name || name === "Tool") return;
+  toolNames.delete(id);
+  toolNames.set(id, name);
+  while (toolNames.size > maxToolNames) toolNames.delete(toolNames.keys().next().value);
+}
+
+export function projection(toolNames = null) {
   const entries = new Map();
   const settledWithoutResult = new Set();
   const pendingApprovals = new Map();
   let lastKey = 0;
+  let lastGroup = 0;
   let partial;
   let trimmed = false;
   function clearPendingApprovalForTool(toolId) {
@@ -47,11 +56,43 @@ export function projection() {
     }
     return false;
   }
+  function markSettledWithoutResult(id) {
+    if (!id) return;
+    settledWithoutResult.delete(id);
+    settledWithoutResult.add(id);
+    while (settledWithoutResult.size > entryLimit) {
+      settledWithoutResult.delete(settledWithoutResult.keys().next().value);
+    }
+  }
+  function evictEntry(key) {
+    const row = entries.get(key);
+    entries.delete(key);
+    if (row?.kind === "tool") {
+      const evictedId = row.toolId ?? String(key).slice(5);
+      settledWithoutResult.delete(evictedId);
+      clearPendingApprovalForTool(evictedId);
+    }
+    return row;
+  }
+  function hasOtherGroup(groupKey) {
+    for (const row of entries.values()) {
+      if (row.groupKey !== groupKey) return true;
+    }
+    return false;
+  }
   function put(key, row) {
     entries.set(key, row);
     if (entries.size > entryLimit) {
-      entries.delete(entries.keys().next().value);
+      const evicted = evictEntry(entries.keys().next().value);
       trimmed = true;
+      const evictedGroup = evicted?.groupKey;
+      if (evictedGroup !== undefined && hasOtherGroup(evictedGroup)) {
+        while (entries.size > 1) {
+          const headKey = entries.keys().next().value;
+          if (entries.get(headKey)?.groupKey !== evictedGroup) break;
+          evictEntry(headKey);
+        }
+      }
     }
   }
   function text(kind, value, key = ++lastKey, extra) {
@@ -68,23 +109,35 @@ export function projection() {
       forcedState ? (forcedState === "Waiting for approval" && previous && ["Done", "Error", "Stopped", "Denied"].includes(previous.state) ?
         previous.state : forcedState) :
       previous?.state ?? "Running";
+    const explicitName = (typeof call?.name === "string" && call.name) ||
+      (typeof result?.tool_name === "string" && result.tool_name) ||
+      (typeof result?.name === "string" && result.name) ||
+      (typeof meta?.toolName === "string" && meta.toolName) ||
+      "";
+    if (explicitName) rememberToolName(toolNames, id, explicitName);
+    const name = explicitName ||
+      (previous?.name && previous.name !== "Tool" ? previous.name : "") ||
+      toolNames?.get(id) ||
+      "Tool";
     const cursor = previous?.cursor !== undefined ? previous.cursor : meta?.cursor;
     const rowId = previous?.rowId !== undefined ? previous.rowId : meta?.rowId;
+    const groupKey = previous?.groupKey !== undefined ? previous.groupKey : meta?.groupKey;
     put(key, {
-      kind: "tool", toolId: id, name: call?.name ?? previous?.name ?? "Tool",
+      kind: "tool", toolId: id, name,
       args: call?.arguments === undefined ? previous?.args : clipped(formatArguments(call.arguments)),
       state,
       text: result ? plain(result.content) : clipped(((previous?.text ?? "") + (output ?? "")).slice(-textLimit)),
       ...(cursor !== undefined ? {cursor} : {}),
       ...(rowId !== undefined ? {rowId} : {}),
+      ...(groupKey !== undefined ? {groupKey} : {}),
     });
   }
-  function markDropped(deliveryId, droppedText) {
-    const expected = droppedText ? clipped(droppedText) : "";
+  function markDropped(deliveryId) {
+    if (typeof deliveryId !== "string" || !deliveryId) return;
     for (const [key, row] of [...entries.entries()].reverse()) {
       if (row.kind !== "user" || row.dropped) continue;
-      if ((deliveryId && row.deliveryId === deliveryId) || (!deliveryId && expected && row.text === expected)) {
-        put(key, {...row, dropped: true});
+      if (row.deliveryId === deliveryId) {
+        entries.set(key, {...row, dropped: true});
         return;
       }
     }
@@ -92,26 +145,36 @@ export function projection() {
   function message(row, replaceKey, meta) {
     if (!row || row.agent_instance_id) return false;
     let replaced = false;
-    const baseMeta = meta ? {
-      ...(meta.cursor !== undefined ? {cursor: meta.cursor} : {}),
-      ...(meta.rowId !== undefined ? {rowId: meta.rowId} : {}),
-    } : undefined;
+    const rowId = meta?.rowId ?? (typeof row.id === "string" && row.id ? row.id : undefined);
+    const groupKey = meta?.groupKey ?? meta?.cursor ?? (rowId ? `row:${rowId}` : `msg:${++lastGroup}`);
+    const baseMeta = {
+      ...(meta?.cursor !== undefined ? {cursor: meta.cursor} : {}),
+      ...(rowId !== undefined ? {rowId} : {}),
+      groupKey,
+    };
     if (row.tool_result) tool(null, row.tool_result, null, null, baseMeta);
     if (row.role === "assistant" || row.role === "user") {
       const delivery = row.role === "user" && typeof row.delivery_id === "string" ? {deliveryId: row.delivery_id} : undefined;
-      const extra = baseMeta || delivery ? {...baseMeta, ...delivery} : undefined;
-      for (const block of Array.isArray(row.content) ? row.content : []) {
+      const extra = delivery ? {...baseMeta, ...delivery} : baseMeta;
+      const blocks = Array.isArray(row.content) ? row.content : [];
+      for (let idx = 0; idx < blocks.length; idx++) {
+        const block = blocks[idx];
+        const stableKey = rowId ? `row:${rowId}:${idx}` :
+          (delivery ? `delivery:${delivery.deliveryId}:${idx}` : undefined);
         if (block.type === "text") {
-          const key = !replaced && replaceKey !== undefined && row.role === "assistant" && block.text ? replaceKey : undefined;
-          if (key !== undefined) replaced = true;
+          const useReplace = !replaced && replaceKey !== undefined && row.role === "assistant" && block.text;
+          const key = useReplace ? replaceKey : stableKey;
+          if (useReplace) replaced = true;
           text(row.role, block.text, key, extra);
         } else if (block.type === "tool_use") tool(block.tool_call, null, null, null, baseMeta);
-        else if (block.type === "image") text(row.role, "[Image attachment]", undefined, extra);
+        else if (block.type === "image") text(row.role, "[Image attachment]", stableKey, extra);
       }
     } else if (row.event === "delivery_status" && row.status === "dropped") {
       const droppedText = contentText(row.content);
-      markDropped(row.delivery_id, droppedText);
-      text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`, undefined, baseMeta);
+      markDropped(row.delivery_id);
+      const droppedKey = rowId ? `row:${rowId}:dropped` :
+        (typeof row.delivery_id === "string" && row.delivery_id ? `delivery:${row.delivery_id}:dropped` : undefined);
+      text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`, droppedKey, baseMeta);
     }
     return replaced;
   }
@@ -135,8 +198,8 @@ export function projection() {
       if (row.kind !== "tool") continue;
       const toolId = row.toolId ?? String(key).slice(5);
       if (row.state === "Running" || (row.state === "Waiting for approval" && !hasPendingApproval(toolId))) {
-        put(key, {...row, state: "Stopped"});
-        settledWithoutResult.add(toolId);
+        entries.set(key, {...row, state: "Stopped"});
+        markSettledWithoutResult(toolId);
         changed = true;
       }
     }
@@ -147,13 +210,35 @@ export function projection() {
     const toolsChanged = settleTools();
     return partialChanged || toolsChanged;
   }
-  function reconcileTools(messages) {
-    if (!settledWithoutResult.size || !Array.isArray(messages)) return false;
+  function reconcileTools(messages, {clearIds = null} = {}) {
+    for (const id of [...settledWithoutResult]) {
+      if (!entries.has(`tool:${id}`)) settledWithoutResult.delete(id);
+    }
+    if (!settledWithoutResult.size || !Array.isArray(messages)) {
+      if (clearIds) for (const id of clearIds) settledWithoutResult.delete(id);
+      return false;
+    }
     let changed = false;
     for (const row of messages) {
       const result = row?.tool_result;
-      if (result && settledWithoutResult.has(result.tool_call_id)) {
+      if (result && settledWithoutResult.has(result.tool_call_id) && entries.has(`tool:${result.tool_call_id}`)) {
         tool(null, result);
+        changed = true;
+      }
+    }
+    if (clearIds) {
+      for (const id of clearIds) settledWithoutResult.delete(id);
+    }
+    return changed;
+  }
+  function resolveToolNames(names = toolNames) {
+    if (!names?.size) return false;
+    let changed = false;
+    for (const [key, row] of entries) {
+      if (row.kind !== "tool" || (row.name && row.name !== "Tool")) continue;
+      const resolved = names.get(row.toolId ?? String(key).slice(5));
+      if (resolved) {
+        entries.set(key, {...row, name: resolved});
         changed = true;
       }
     }
@@ -162,9 +247,11 @@ export function projection() {
   function event(frame) {
     if (frame.agent_instance_id || frame.data?.agent_instance_id || frame.delegated) return;
     switch (frame.event) {
-      case "user_message":
-        text("user", frame.text, undefined, typeof frame.delivery_id === "string" ? {deliveryId: frame.delivery_id} : undefined);
+      case "user_message": {
+        const deliveryId = typeof frame.delivery_id === "string" && frame.delivery_id ? frame.delivery_id : undefined;
+        text("user", frame.text, deliveryId ? `delivery:${deliveryId}` : undefined, deliveryId ? {deliveryId} : undefined);
         break;
+      }
       case "assistant_delta": {
         if (frame.kind !== "assistant" || typeof frame.delta !== "string") break;
         partial ??= ++lastKey;
@@ -198,7 +285,7 @@ export function projection() {
           else if (decision === "deny") tool(frame.tool_call ?? {id}, null, null, "Denied");
           else if (reason === "turn_canceled" || reason === "abort" || reason === "canceled" || decision === "abort") {
             tool(frame.tool_call ?? {id}, null, null, "Stopped");
-            settledWithoutResult.add(id);
+            markSettledWithoutResult(id);
           }
         }
         break;
@@ -214,7 +301,8 @@ export function projection() {
     }
   }
   return {
-    entries, message, event, settleTurn, settleTools, reconcileTools,
+    entries, message, event, settleTurn, settleTools, reconcileTools, resolveToolNames,
+    unreconciledToolIds() { return [...settledWithoutResult]; },
     get hasUnreconciledTools() { return settledWithoutResult.size > 0; },
     get trimmed() { return trimmed; },
     get firstEntry() { return entries.values().next().value ?? null; },

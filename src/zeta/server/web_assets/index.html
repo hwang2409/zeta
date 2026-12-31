@@ -2,7 +2,7 @@
 <html lang="en" translate="no">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>Sessions · zeta</title>
   <link rel="stylesheet" href="/web/style.css">
@@ -53,6 +53,10 @@
       <p role="status" id="project-status" class="help"></p>
       <details id="project-inbox" hidden>
         <summary>Project attention and inbox</summary>
+        <div class="panel-head" id="inbox-panel-head">
+          <button type="button" id="close-inbox">← Transcript</button>
+          <h2 id="inbox-panel-title" tabindex="-1">Project inbox</h2>
+        </div>
         <div class="inbox-controls">
           <label for="inbox-project">Inbox project</label>
           <select id="inbox-project"><option value="">Choose project</option></select>
@@ -109,21 +113,32 @@
     </section>
     <section class="transcript" id="transcript" aria-label="Selected session">
       <div class="transcript-head" id="session-head" hidden>
-        <button type="button" class="back" id="back-sessions">Sessions</button>
-        <div class="session-heading">
-          <h2 id="session-title" tabindex="-1">Transcript</h2>
-          <span class="tag" id="access"></span>
+        <div class="session-bar">
+          <button type="button" class="back" id="back-sessions">← Sessions</button>
+          <div class="session-heading">
+            <h2 id="session-title" tabindex="-1">Transcript</h2>
+            <span class="tag" id="access"></span>
+          </div>
+          <button type="button" class="head-toggle" id="head-toggle" aria-expanded="false" aria-controls="session-head-details">More</button>
         </div>
-        <p id="session-meta" class="meta"></p>
+        <div class="session-head-details" id="session-head-details">
+          <p id="session-meta" class="meta"></p>
+        </div>
         <div class="actions session-actions">
           <button type="button" id="acquire" hidden></button>
           <button type="button" id="reload-history" hidden>Reload transcript</button>
+          <button type="button" class="panel-trigger" id="open-approvals" aria-expanded="false" aria-controls="approval-panel">Approvals</button>
+          <button type="button" class="panel-trigger" id="open-inbox" aria-expanded="false" aria-controls="project-inbox" hidden>Inbox</button>
           <button type="button" id="open-children">Child agents</button>
         </div>
       </div>
       <section id="approval-panel" aria-labelledby="approval-title" tabindex="-1" hidden>
-        <h3 id="approval-title">Pending approvals</h3>
+        <div class="approval-head" id="approval-panel-head">
+          <button type="button" class="panel-close" id="close-approvals">← Transcript</button>
+          <h3 id="approval-title">Pending approvals</h3>
+        </div>
         <p id="approval-help" class="help"></p>
+        <p id="approval-empty" class="help" hidden>No pending approvals.</p>
         <ul id="approval-cards" aria-label="Pending requests"></ul>
       </section>
       <div class="transcript-scroll" id="transcript-scroll" role="region" aria-label="Transcript history" tabindex="0">
