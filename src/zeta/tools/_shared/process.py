@@ -18,7 +18,7 @@ from typing import IO, TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
-    from .sandbox import ChildWriteScope
+    from .write_scope import ChildWriteScope
 
 from ...core.delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,

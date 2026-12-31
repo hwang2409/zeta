@@ -90,12 +90,13 @@ def test_attention_kind_epoch_is_independent_of_writer_epoch(
         opened.store.close()
 
 
-def test_information_item_dismisses_without_reply(tmp_path: Path) -> None:
+def test_historical_information_item_dismisses_without_reply(tmp_path: Path) -> None:
     opened = _session(tmp_path)
     store = AttentionStore(opened.store.session_dir, writer_epoch=5)
     record = _record(store, kind="answer", session_id=opened.store.session_id)
     from zeta.attention_replies import AttentionReplies
 
+    store.replace(replace(record, status="open", resolved_at=None))
     replies = AttentionReplies(tmp_path, opened.store.session_id)
     first = replies.dismiss(record.id)
     second = replies.dismiss(record.id)

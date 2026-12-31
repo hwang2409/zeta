@@ -142,12 +142,8 @@ def _owner_records(
     )
 
 
-def _is_open_for_owner(record: AttentionRecord, owner: SessionMetadata) -> bool:
-    return (
-        record.status == "open"
-        and record.project_id == owner.project_id
-        and record.session_id == owner.session_id
-    )
+def _belongs_to_owner(record: AttentionRecord, owner: SessionMetadata) -> bool:
+    return record.project_id == owner.project_id and record.session_id == owner.session_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,7 +267,9 @@ def session_attention_counts(sessions: Path, owner: SessionMetadata, epoch: int)
         stored += 1
         if owner.parent_session_id is None:
             state = store.record_state(attention_id)
-            if isinstance(state, Loaded) and _is_open_for_owner(state.value, owner) and state.value.requires_action:
+            if (isinstance(state, Loaded) and _belongs_to_owner(state.value, owner)
+                and state.value.status == "open" and state.value.requires_action
+            ):
                 action_required += 1
     return stored, action_required
 
@@ -282,18 +280,25 @@ def open_attention_items(
     *,
     unassigned_session: str | None = None,
     epoch: int | None = None,
+    include_auto_ack: bool = False,
     owners: tuple[OwnerRecords, ...] | None = None,
 ) -> Iterator[ProjectAttentionItem]:
-    """Read validated open records, including dead top-level predecessors.
+    """Read validated open records, optionally including auto-acked FYIs.
 
     Without a project, serve reads all queues; an unassigned interactive session
     instead reads only its own records. `owners` filters one shared
     `read_attention_owners` walk instead of reading the store again.
     """
+    def shown(record: AttentionRecord | Broken, metadata: SessionMetadata) -> bool:
+        return isinstance(record, Broken) or (
+            _belongs_to_owner(record, metadata)
+            and (record.status == "open" or (include_auto_ack and record.auto_acknowledged))
+        )
+
     if owners is not None:
         for owner in _owner_records(project_id, unassigned_session, owners):
             for record in owner.records:
-                if isinstance(record, Broken) or _is_open_for_owner(record, owner.metadata):
+                if shown(record, owner.metadata):
                     yield ProjectAttentionItem(owner.metadata.session_id, record)
         return
     for metadata, session_dir in attention_owners(home, project_id, unassigned_session=unassigned_session):
@@ -304,7 +309,7 @@ def open_attention_items(
         except (OSError, ValueError):
             continue
         for record in records:
-            if isinstance(record, Broken) or _is_open_for_owner(record, metadata):
+            if shown(record, metadata):
                 yield ProjectAttentionItem(metadata.session_id, record)
 
 
@@ -396,7 +401,7 @@ def open_decisions(
     *,
     owners: tuple[OwnerRecords, ...] | None = None,
 ) -> tuple[DecisionItem, ...]:
-    """Show the viewed project's queue, then open decisions of other projects.
+    """Show the viewed project's queue and auto-acked FYIs, then other projects' open decisions.
 
     `owners` is one `read_attention_owners` walk shared with `closed_by_reply`.
     """
@@ -410,7 +415,8 @@ def open_decisions(
     items = (
         _decision_item(item.session_id, item.record, names)
         for item in open_attention_items(
-            home, project_id, unassigned_session=session_id if project_id is None else None, owners=owners
+            home, project_id, unassigned_session=session_id if project_id is None else None,
+            include_auto_ack=True, owners=owners,
         )
     )
     # A decision only the user can make stalls its project with no signal elsewhere.
@@ -488,8 +494,9 @@ def _queue_facts(session_dir: Path, epoch: int) -> _QueueFacts:
 
 
 def open_attention_counts(home: Path, session_id: str) -> tuple[int, int, int, int]:
-    """Count what `open_decisions` lists, in one walk, with no item list or sort.
+    """Count the open items `open_decisions` lists, in one walk, with no item list or sort.
 
+    Auto-acknowledged FYIs are listed but not counted, as in the decisions badge.
     Returns the viewed queue's open action, FYI, and broken counts, and the open
     items that need action in other projects' queues. Each queue's record facts
     are reused until one of its record files changes, so repeated polls do not
@@ -718,9 +725,14 @@ def format_open_decisions(
 ) -> str:
     if fyi is not None:
         items = tuple(item for item in items if item.is_fyi == fyi)
+    else:
+        items = tuple(
+            item for item in items
+            if isinstance(item.record, Broken) or not item.record.auto_acknowledged
+        )
     if not items and not forms:
-        return "no open FYI items" if fyi else "no open attention items"
-    lines = ["open FYI items:" if fyi else "open attention items:"]
+        return "no FYI items" if fyi else "no open attention items"
+    lines = ["FYI items:" if fyi else "open attention items:"]
     for form in forms:
         expiry = datetime.fromtimestamp(form["expires_at"], UTC).isoformat(timespec="seconds")
         lines.append(f"  {form['id']} [server form] {form['server']} · {form['tool']} (expires {expiry})")
