@@ -1,76 +1,61 @@
 from __future__ import annotations
 
-import codecs
-
 import pytest
 
-from zeta.tools._shared import process_output
-
-
-def _incremental_reference(data: bytes, limit: int) -> bytes:
-    if limit == 0:
-        return b""
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    character_start = 0
-    characters = 0
-    for index, value in enumerate(data):
-        emitted = decoder.decode(bytes((value,)), final=False)
-        if not emitted:
-            continue
-        if characters + len(emitted) > limit:
-            return data[:character_start]
-        characters += len(emitted)
-        character_start = index + 1
-    emitted = decoder.decode(b"", final=True)
-    if characters + len(emitted) > limit:
-        return data[:character_start]
-    return data
+from zeta.protocol import TOOL_OUTPUT_MAX_BYTES
+from zeta.tools._shared.process_output import fit_output_page
 
 
 @pytest.mark.parametrize(
-    ("data", "limit"),
+    ("data", "raw_limit", "cursor", "output"),
     [
-        (b"ascii", 3),
-        (b"ascii", len(b"ascii")),
-        (b"ascii", len(b"ascii") + 1),
-        ("éclair".encode(), 2),
-        (b"a\xc3\xa9", 2),
-        (b"\xff", 1),
-        (b"", 4),
-        (b"ascii\xc3\xa9", 6),
-        (b"\xe2A", 1),
-        (b"ab\xffcd\xc3\xa9", 4),
-        ("\u00e9".encode() * 4 + b"\xe2\x82", 4),
-        ("\u00e9".encode() * 4 + b"\xe2\x82", 5),
-    ],
-    ids=[
-        "ascii",
-        "equal-limit",
-        "over-limit",
-        "multibyte-at-boundary",
-        "mixed-ascii-then-multibyte",
-        "invalid-utf8-fallback",
-        "empty",
-        "mixed-ascii-then-multibyte-limit",
-        "invalid-lead-emits-with-next-byte",
-        "invalid-byte-mid-page",
-        "truncated-tail-over-limit",
-        "truncated-tail-within-limit",
+        pytest.param(b"ascii", 3, 3, "asc", id="ascii"),
+        pytest.param(b"ascii", 5, 5, "ascii", id="equal-limit"),
+        pytest.param(b"ascii", 6, 5, "ascii", id="over-limit"),
+        pytest.param("éclair".encode(), 3, 3, "éc", id="multibyte-at-boundary"),
+        pytest.param(b"a\xc3\xa9", 3, 3, "aé", id="mixed-ascii-then-multibyte"),
+        pytest.param(b"\xff", 1, 1, "�", id="invalid-utf8-fallback"),
+        pytest.param(b"", 4, 0, "", id="empty"),
+        pytest.param(b"ascii\xc3\xa9", 6, 5, "ascii", id="mixed-ascii-then-multibyte-limit"),
+        pytest.param(b"\xe2A", 1, 1, "�", id="invalid-lead-emits-with-next-byte"),
+        pytest.param(b"ab\xffcd\xc3\xa9", 4, 4, "ab�c", id="invalid-byte-mid-page"),
+        pytest.param("é".encode() * 4 + b"\xe2\x82", 9, 8, "é" * 4, id="truncated-tail-over-limit"),
+        pytest.param("é".encode() * 4 + b"\xe2\x82", 10, 10, "é" * 4 + "�", id="truncated-tail-within-limit"),
     ],
 )
-def test_utf8_char_chunk_matches_incremental_decoder(data: bytes, limit: int) -> None:
-    assert process_output.utf8_char_chunk(data, limit) == _incremental_reference(
-        data, limit
-    )
-
-
-def test_utf8_char_chunk_does_not_create_decoder_for_ascii(
-    monkeypatch: pytest.MonkeyPatch,
+def test_output_page_preserves_utf8_and_raw_cursor(
+    data: bytes, raw_limit: int, cursor: int, output: str,
 ) -> None:
-    def decoder_must_not_be_entered(_encoding: str):
-        raise AssertionError("incremental decoder entered for pure ASCII")
-
-    monkeypatch.setattr(
-        process_output.codecs, "getincrementaldecoder", decoder_must_not_be_entered
+    page = fit_output_page(
+        data, task_id="example", start=0, total=len(data), running=False,
+        exit_code=0, note=None, raw_limit=raw_limit, text_budget=None,
     )
-    assert process_output.utf8_char_chunk(b"pure ascii output", 9) == b"pure asci"
+    assert page.result["output"] == output
+    assert page.result["cursor"] == cursor
+    remaining = len(data) - cursor
+    assert page.result["remaining_bytes"] == remaining
+    assert page.result["has_more"] is bool(remaining)
+    if remaining:
+        assert f"next_cursor: {cursor}\n" in page.content
+        tail = fit_output_page(
+            data[cursor:], task_id="example", start=cursor, total=len(data),
+            running=False, exit_code=0, note=None, raw_limit=remaining, text_budget=None,
+        )
+        assert output + tail.result["output"] == data.decode(errors="replace")
+        assert tail.result["cursor"] == len(data)
+        assert tail.result["has_more"] is False
+    else:
+        assert "next_cursor:" not in page.content
+
+
+def test_output_page_fits_ascii_and_continuation_under_wire_cap() -> None:
+    data = b"a" * (TOOL_OUTPUT_MAX_BYTES + 1)
+    page = fit_output_page(
+        data, task_id="example", start=0, total=len(data), running=False,
+        exit_code=0, note=None, raw_limit=len(data), text_budget=None,
+    )
+    cursor = page.result["cursor"]
+    assert 0 < cursor < len(data)
+    assert page.result["output"] == data[:cursor].decode("ascii")
+    assert f"next_cursor: {cursor}\n" in page.content
+    assert len(page.content.encode()) <= TOOL_OUTPUT_MAX_BYTES

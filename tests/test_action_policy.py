@@ -283,15 +283,31 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
         "edit": (
             (
                 "edits=array edits[]=object edits[].new_string=string "
-                "edits[].old_string=string new_string=string old_string=string "
+                "edits[].old_string=string files=array files[]=object "
+                "files[].edits=array files[].edits[]=object "
+                "files[].edits[].new_string=string files[].edits[].old_string=string "
+                "files[].path=string new_string=string old_string=string "
                 "path=string"
             ),
-            "edits[].new_string edits[].old_string path",
+            (
+                "edits[].new_string edits[].old_string files[].edits "
+                "files[].edits[].new_string files[].edits[].old_string files[].path"
+            ),
             {
                 "edits.maxItems": 50,
                 "edits.minItems": 1,
                 "edits[].additionalProperties": False,
                 "edits[].old_string.minLength": 1,
+                "files.maxItems": 16,
+                "files.minItems": 1,
+                "files[].additionalProperties": False,
+                "files[].edits.maxItems": 50,
+                "files[].edits.minItems": 1,
+                "files[].edits[].additionalProperties": False,
+                "files[].edits[].old_string.minLength": 1,
+                "files[].path.maxLength": 4096,
+                "files[].path.minLength": 1,
+                "path.maxLength": 4096,
                 "path.minLength": 1,
             },
         ),
@@ -311,10 +327,11 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
             {"list.enum": ["action", "fyi"], "offset.minimum": 0},
         ),
         "generate_image": (
-            "prompt=string quality=string size=string",
+            "image=string prompt=string quality=string size=string",
             "prompt",
             {
                 "additionalProperties": False,
+                "image.minLength": 1,
                 "prompt.minLength": 1,
                 "quality.enum": ["auto", "low", "medium", "high"],
                 "size.enum": ["auto", "1024x1024", "1536x1024", "1024x1536"],
@@ -331,9 +348,29 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
             {"action.enum": ["inspect", "sessions"], "offset.minimum": 0},
         ),
         "read": (
-            "limit=integer offset=integer path=string",
-            "path",
-            {"limit.minimum": 1, "offset.minimum": 0, "path.minLength": 1},
+            (
+                "files=array files[]=object files[].path=string "
+                "files[].ranges=array files[].ranges[]=array "
+                "files[].ranges[][]=integer limit=integer numbered=boolean "
+                "offset=integer path=string"
+            ),
+            "files[].path",
+            {
+                "files.maxItems": 16,
+                "files.minItems": 1,
+                "files[].additionalProperties": False,
+                "files[].path.maxLength": 4096,
+                "files[].path.minLength": 1,
+                "files[].ranges.maxItems": 32,
+                "files[].ranges.minItems": 1,
+                "files[].ranges[].maxItems": 2,
+                "files[].ranges[].minItems": 2,
+                "files[].ranges[][].minimum": 1,
+                "limit.minimum": 1,
+                "offset.minimum": 0,
+                "path.maxLength": 4096,
+                "path.minLength": 1,
+            },
         ),
         "recall_history": (
             (
@@ -356,9 +393,31 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
             "attention_id decision",
         ),
         "run_background": (
-            "command=string cwd=unconstrained",
+            "command=string cwd=unconstrained max_output=integer timeout=number",
             "command",
-            {"command.minLength": 1},
+            {
+                "command.minLength": 1,
+                "max_output.maximum": 1048576,
+                "max_output.minimum": 4,
+                "timeout.exclusiveMinimum": 0,
+                "timeout.maximum": 3600,
+            },
+        ),
+        "search": (
+            "context=integer max=integer paths=array paths[]=string pattern=string",
+            "pattern",
+            {
+                "context.maximum": 10,
+                "context.minimum": 0,
+                "max.maximum": 1000,
+                "max.minimum": 1,
+                "paths.maxItems": 16,
+                "paths.minItems": 1,
+                "paths[].maxLength": 4096,
+                "paths[].minLength": 1,
+                "pattern.maxLength": 4096,
+                "pattern.minLength": 1,
+            },
         ),
         "session_push": ("host=string", "host", {"host.minLength": 1}),
         "skill": ("name=string", "name", {"name.minLength": 1}),

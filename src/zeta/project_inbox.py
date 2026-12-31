@@ -30,13 +30,19 @@ from .core.session_files import (
     write_session_file_if_absent,
 )
 from .project_errors import ProjectNotFoundError, ProjectRegistryBusyError
-from .project_inbox_provenance import decorate, delegation_enabled, is_trusted
+from .project_inbox_provenance import (
+    decorate,
+    delegation_enabled,
+    is_trusted,
+    read_delegations,
+)
 from .project_inbox_sent import SentLedgerOutcome, SentMessageTracker
 from .project_inbox_sent.delivery import SentDelivery
 from .project_inbox_sent.generation import InboxGeneration
 from .project_inbox_sent.scanner import ProjectInboxScanner  # noqa: F401
 from .project_registry import Project, ProjectRegistry, ProjectRegistryError
-from .relay.message import MESSAGE_FIELDS, address_project, is_timestamp
+from .protocol.terminal_error import read_provider_cause
+from .relay.message import REPLY_CAUSE_FIELD, address_project
 from .session_liveness import session_is_live
 from .state_snapshot import timestamp_ns
 from .storage_format import (
@@ -46,7 +52,6 @@ from .storage_format import (
     feature_enabled,
     mapping_mutations,
     open_writer,
-    reject_unknown_keys,
     require_closed_variant,
 )
 
@@ -99,6 +104,19 @@ class InboxInvalidError(InboxError):
 
 class InboxDeliveryPendingError(InboxError):
     """The message is saved as a durable intent and is re-published later; do not resend."""
+
+
+class InboxReplyCloseError(InboxError):
+    """The reply was delivered; only auto-close failed. Do not resend."""
+
+    def __init__(self, message_id: str, *, pending: bool) -> None:
+        self.message_id = message_id
+        self.pending = pending
+        super().__init__(
+            "inbox close pending; it will be retried automatically. Do not resend."
+            if pending else
+            "inbox close failed; check the original before closing it manually. Do not resend."
+        )
 
 
 class _InboxNotFound(FileNotFoundError):
@@ -189,6 +207,10 @@ def _validate_inbox_fields(value: dict[str, Any]) -> None:
             raise InboxError("invalid relay sender address")
     elif "relay_message_id" in value:
         raise InboxError("relay message id requires relay origin")
+    if REPLY_CAUSE_FIELD in value and (
+        origin != RELAY_ORIGIN or read_provider_cause(value[REPLY_CAUSE_FIELD]) is None
+    ):
+        raise InboxError("invalid relay reply cause")
     _text(value.get("to_project"), "target project")
     kind = value.get("kind")
     if not isinstance(kind, str) or kind not in KINDS:
@@ -350,7 +372,7 @@ class ProjectInbox:
                 del parts[1:3]
             if body is None or from_session is None or len(parts) != 4:
                 raise InboxError(
-                    "usage: /inbox send [--in-reply-to <attention-id>] <recipient-project> <kind> <title> -- <body>"
+                    "usage: /inbox send [--in-reply-to <reply-target-id>] <recipient-project> <kind> <title> -- <body>"
                 )
             to_session = None
             if in_reply_to is not None:
@@ -360,16 +382,19 @@ class ProjectInbox:
                 to_session = live_item_owner(
                     self.sessions_root.parent, self._resolve_project(parts[1]).project_id, in_reply_to
                 )
-            message_id = self.send_user(
-                from_project=project,
-                from_session=from_session,
-                to_project=parts[1],
-                kind=parts[2],
-                title=parts[3],
-                body=body,
-                in_reply_to=in_reply_to,
-                to_session=to_session,
-            )
+            try:
+                message_id = self.send_user(
+                    from_project=project,
+                    from_session=from_session,
+                    to_project=parts[1],
+                    kind=parts[2],
+                    title=parts[3],
+                    body=body,
+                    in_reply_to=in_reply_to,
+                    to_session=to_session,
+                )
+            except InboxReplyCloseError as exc:
+                return f"inbox message sent: {exc.message_id}\n{exc}"
             return f"inbox message sent: {message_id}"
         if parts[0] not in {"delegate", "revoke", "delegations"}:
             raise InboxError("usage: /inbox [send|delegate|revoke|delegations]")
@@ -398,35 +423,7 @@ class ProjectInbox:
         ]
 
     def _delegations(self, project_id: str) -> set[tuple[str, str]]:
-        path = self.registry.root / project_id / "inbox" / "delegations.json"
-        try:
-            with path.open(encoding="utf-8") as stream:
-                value = json.load(stream)
-        except FileNotFoundError:
-            return set()
-        except ValueError as exc:
-            raise InboxError("invalid inbox delegations") from exc
-        if not isinstance(value, dict) or set(value) != {"schema_version", "delegations"}:
-            raise InboxError("invalid inbox delegations")
-        if value["schema_version"] != 1 or not isinstance(value["delegations"], list):
-            raise InboxError("invalid inbox delegations")
-        result: set[tuple[str, str]] = set()
-        for item in value["delegations"]:
-            if not isinstance(item, dict):
-                raise InboxError("invalid inbox delegations")
-            try:
-                reject_unknown_keys(item, "inbox_delegation")
-            except ValueError as exc:
-                raise InboxError("invalid inbox delegations") from exc
-            source, kind = item.get("from_project"), item.get("kind")
-            if not isinstance(source, str) or not isinstance(kind, str):
-                raise InboxError("invalid inbox delegations")
-            try:
-                require_closed_variant("inbox.kind", kind)
-            except ValueError as exc:
-                raise InboxError("invalid inbox delegations") from exc
-            result.add((source, kind))
-        return result
+        return read_delegations(self.registry.root / project_id / "inbox" / "delegations.json")
 
     def decorate(self, project_id: str, record: dict[str, Any]) -> dict[str, Any]:
         return decorate(self.registry, project_id, record, self._delegations(project_id), self.sessions_root)
@@ -602,32 +599,13 @@ class ProjectInbox:
             self.registry._storage_lease,
             referenced_ids=(recipient_session,),
         ), self._directories(recipient_project, create=True) as dirs:
-            if not isinstance(record, dict) or record.keys() != MESSAGE_FIELDS:
-                raise InboxError("invalid relay message fields")
-            target = address_project(record["to"])
-            if target is None or target != recipient_project or record["to_session_id"] != recipient_session:
-                raise InboxError("relay message target does not match the joined project and session")
-            if not all(is_timestamp(record[field]) for field in ("created_at", "expires_at")):
-                raise InboxError("invalid relay message timestamp")
-            message_id = _id(record["id"])
-            local = validate_inbox_record({
-                "schema_version": SCHEMA_VERSION,
-                "id": message_id,
-                "origin": RELAY_ORIGIN,
-                "relay_message_id": message_id,
-                "from": {"project": record["from"], "session": record["from_session_id"]},
-                "to_project": recipient_project,
-                "to_session": recipient_session,
-                **{field: record[field] for field in ("kind", "title", "body", "in_reply_to", "created_at")},
-            }, f"{message_id}.json")
-            try:
-                local["title"].encode("utf-8")
-                body_bytes = local["body"].encode("utf-8")
-            except UnicodeEncodeError:
-                raise InboxError("relay message text must be valid UTF-8") from None
-            if len(local["title"]) > 200 or len(body_bytes) > BODY_SPILL_BYTES:
-                raise InboxError("relay title or body exceeds its size limit")
-            return self._publish_outgoing(dirs, message_id, local["body"], local)
+            from .relay.inbox_record import local_relay_record
+
+            local = local_relay_record(
+                record, recipient_project=recipient_project, recipient_session=recipient_session,
+                store_cause=feature_enabled(self.observed_epoch, StorageFeature.REPLY_CAUSE),
+            )
+            return self._publish_outgoing(dirs, local["id"], local["body"], local)
 
     def _publish_outgoing(
         self,
@@ -637,21 +615,30 @@ class ProjectInbox:
         record: dict[str, Any],
     ) -> Literal["imported", "duplicate"]:
         """Publish one message; the caller already holds the target inbox authority."""
-        new_fd, claimed_fd, done_fd, bodies_fd = dirs[:4]
+        new_fd, claimed_fd, done_fd, bodies_fd, _wake_fd, inbox_fd = dirs
         name = f"{message_id}.json"
-        for directory_fd in (new_fd, claimed_fd, done_fd):
+        states = (new_fd, claimed_fd, done_fd)
+        for directory_fd in states:
             try:
                 existing = self._read_record(directory_fd, name, bodies_fd)
             except FileNotFoundError:
                 continue
             self._check_duplicate(existing, record)
+            # The file was synced before it became visible. The rename may
+            # still be uncommitted, and the row could have moved since its
+            # first publish. Sync the destination before any possible sources.
+            sources = tuple(fd for fd in states if fd != directory_fd)
+            for fd in (bodies_fd, directory_fd, *sources, inbox_fd):
+                os.fsync(fd)
             return "duplicate"
         body_bytes = body.encode("utf-8")
         if len(body_bytes) > BODY_SPILL_BYTES:
             body_name = f"{message_id}.txt"
             self._publish_once(bodies_fd, body_name, body_bytes)
             record["body"] = {"file": f"bodies/{body_name}"}
-        self.generation.advance(dirs[5])
+        self.generation.advance(inbox_fd)
+        if not self.generation.enabled:
+            os.fsync(inbox_fd)  # Persist the new/bodies entries without a generation write.
         self._publish_record(new_fd, name, record)
         return "imported"
 
@@ -855,6 +842,7 @@ class ProjectInbox:
 
     def state_rows(
         self, project_id: str, *, status: str | None = None, message_id: str | None = None,
+        reply_cause: bool = False,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         """Read metadata or one explicit body without claim recovery or locks."""
         from .state_snapshot import BODY_BYTES, clip
@@ -891,6 +879,8 @@ class ProjectInbox:
                         }
                         if record["origin"] == RELAY_ORIGIN:
                             row.update(origin=RELAY_ORIGIN, relay_message_id=record["relay_message_id"])
+                        if reply_cause and REPLY_CAUSE_FIELD in record:
+                            row[REPLY_CAUSE_FIELD] = record[REPLY_CAUSE_FIELD]
                         if message_id is not None:
                             if isinstance(body, dict):
                                 body, truncated = _spilled_body(dirs[3], message_id, cap=BODY_BYTES)
@@ -1395,6 +1385,8 @@ class ProjectInbox:
             return
         if read_session_file(directory_fd, name) != data:
             raise InboxError("existing inbox file has different content")
+        # The link can be visible after its directory sync failed.
+        os.fsync(directory_fd)
 
     def _read_record(
         self,

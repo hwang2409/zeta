@@ -17,10 +17,16 @@ from zeta.agent.pending_delivery import (
 from zeta.protocol.types import MessageOrigin
 
 
+class _PendingPromptQueue:
+    def explicit_finish_report_snapshot(self) -> None:
+        return None
+
+
 class _Store:
     def __init__(self) -> None:
         self.calls: list[tuple[object, int]] = []
         self.installed = False
+        self.pending_prompt_queue = _PendingPromptQueue()
 
     def _warm_step_delivery_writer(self) -> None:
         return None
