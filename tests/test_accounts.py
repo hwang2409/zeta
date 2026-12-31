@@ -1789,6 +1789,7 @@ async def test_tui_login_shows_the_same_identity_warning(
     async def open_url(url: str) -> None:
         opened_urls.append(url)
 
+    # test-contract: seam the browser belongs to the user; the login under test is real
     monkeypatch.setattr(app, "_open_login_browser", open_url)
     try:
         result = await app._slash_commands.dispatch_async(app, "/accounts login anthropic Work")

@@ -17729,6 +17729,7 @@ async def test_tui_accounts_named_login_uses_supplied_label(
         pass
 
     monkeypatch.setattr(remote_login, "run_login", login)
+    # test-contract: seam the browser belongs to the user; the login under test is real
     monkeypatch.setattr(app, "_open_login_browser", opened_browser)
     try:
         assert (
@@ -17769,6 +17770,7 @@ async def test_tui_login_provider_failure_has_safe_cause_and_recovery(
     async def opened_browser(_url: str) -> None:
         pass
 
+    # test-contract: seam the browser belongs to the user; the login under test is real
     monkeypatch.setattr(app, "_open_login_browser", opened_browser)
     try:
         result = await app._slash_commands.dispatch_async(
@@ -20024,6 +20026,7 @@ async def test_openai_tui_login_mask_cancel_and_oauth_receipts(tmp_path, monkeyp
         return key
 
     # test-contract: seam intercept browser launch without running a real browser
+    # test-contract: seam the browser belongs to the user; the login under test is real
     monkeypatch.setattr(app, "_open_login_browser", intercept_browser)
     monkeypatch.setattr(provider_login_module.openrouter_login, "exchange_key", exchange)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):

@@ -178,3 +178,108 @@ async def test_login_callback_canaries_are_absent_from_wire_logs_spans_and_home(
         for secret in secrets:
             assert secret not in text, name
             assert hashlib.sha256(secret.encode()).hexdigest() not in text, name
+
+
+USER_CODE = "CANARYUC-4F1D"
+DEVICE_ID = "CANARY_device_auth_4f1d"
+DEVICE_GRANT = "CANARY_device_grant_4f1d"
+
+
+@pytest.mark.asyncio
+async def test_remote_login_canaries_are_absent_from_wire_logs_spans_and_home(
+    tmp_path, traced, monkeypatch, caplog, capfd, login_home,
+):
+    import httpx
+
+    from tests.support.credentials import named_account_credentials
+    from tests.test_accounts_exhaustion import _codex_token
+    from zeta.core import login_flow
+
+    caplog.set_level(logging.DEBUG)
+    redirects = login_home
+    real_client = httpx.AsyncClient
+
+    def device(request):
+        path = request.url.path
+        if path.endswith("/usercode"):
+            return httpx.Response(200, json={"device_auth_id": DEVICE_ID, "user_code": USER_CODE, "interval": "1"})
+        if path.endswith("/deviceauth/token"):
+            return httpx.Response(200, json={
+                "authorization_code": DEVICE_GRANT, "code_challenge": "c", "code_verifier": VERIFIER,
+            })
+        return httpx.Response(200, json={"access_token": _codex_token("new"), "refresh_token": "r", "expires_in": 3600})
+
+    monkeypatch.setattr(login_flow.httpx, "AsyncClient", lambda *_a, **_k: real_client(transport=httpx.MockTransport(device)))
+    for provider in ("anthropic", "codex"):
+        await asyncio.to_thread(
+            named_account_credentials(tmp_path, provider, "work").save,
+            OAuthTokens(_codex_token("old"), "refresh", 4_000_000_000),
+        )
+    telemetry, memory = traced
+    server = _server(tmp_path, "unix", telemetry, monkeypatch)
+    wire = Wire(server, "unix")
+    await wire.open()
+    accepted_urls: list[str] = []
+
+    async def call(method, **params):
+        return json.loads(await wire.rpc(method, method, params))
+
+    async def settled(login_id):
+        attempt = server.login_broker.attempt(login_id)
+        await await_or_fail(asyncio.gather(attempt.task, return_exceptions=True), what="login attempt")
+        return (await call("login_status", login_id=login_id))["result"]
+
+    try:
+        hello = await call("hello", protocol_version="1.2", features=[
+            "otel", "account_list_idle_v1", "login_callback_submit_v1", "account_login_remote_v1",
+        ])
+        assert "account_login_remote_v1" in hello["result"]["capabilities"]["features"]
+        started = (await call("login_start", account="anthropic:work", remote=True))["result"]
+        rejected = f"{redirects[-1]}?{urlencode({'code': REJECTED, 'state': STATE, 'extra': REJECTED})}"
+        reply = await call("login_complete", login_id=started["login_id"], callback_url=rejected)
+        assert reply["error"]["data"] == {"code": "invalid_params", "reason": "callback_url_invalid"}
+        good = f"{redirects[-1]}?{urlencode({'code': CODE, 'state': STATE})}"
+        assert (await call("login_complete", login_id=started["login_id"], callback_url=good))["result"]
+        accepted_urls.append(good)
+        assert await settled(started["login_id"]) == {"state": "succeeded"}
+        failing = (await call("login_start", account="anthropic:work", remote=True))["result"]
+        bad = f"{redirects[-1]}?{urlencode({'code': FAILING_CODE, 'state': STATE})}"
+        assert (await call("login_complete", login_id=failing["login_id"], callback_url=bad))["result"]
+        accepted_urls.append(bad)
+        assert (await settled(failing["login_id"]))["error"]["code"] == "login_failed"
+        codex = (await call("login_start", account="codex:work", remote=True))["result"]
+        assert codex["user_code"] == USER_CODE
+        login_ids = [started["login_id"], failing["login_id"], codex["login_id"]]
+        assert await settled(codex["login_id"]) == {"state": "succeeded"}
+    finally:
+        await close_serve(server, wire.writer)
+    await _flush_log_worker()
+    assert _serve_spans(memory, "login_complete")
+
+    frames = [json.loads(raw) for raw in wire.received]
+    for frame in frames:
+        result = frame.get("result")
+        if isinstance(result, dict) and "authorize_url" in result:
+            # the authorize URL carries the state and the start reply carries the user code: only there
+            result["authorize_url"] = ""
+            result.pop("user_code", None)
+    out, err = capfd.readouterr()
+    files = b"".join(
+        path.read_bytes() for path in sorted(tmp_path.rglob("*")) if path.is_file() and not path.is_symlink()
+    ).decode("utf-8", "replace")
+    surfaces = {
+        "wire": json.dumps(frames), "logs": caplog.text,
+        "spans": "".join(span.to_json() for span in memory.get_finished_spans()),
+        "stdout": out, "stderr": err, "home": files,
+    }
+    secrets = [
+        STATE, VERIFIER, CODE, FAILING_CODE, EXCHANGE_TEXT, REJECTED, USER_CODE, DEVICE_ID, DEVICE_GRANT,
+        *accepted_urls,
+    ]
+    for name, text in surfaces.items():
+        for secret in secrets:
+            assert secret not in text, (name, secret)
+            assert hashlib.sha256(secret.encode()).hexdigest() not in text, name
+        if name != "wire":
+            # a login id is a handle for the client that asked; it is never logged or stored
+            assert not [item for item in login_ids if item in text], name

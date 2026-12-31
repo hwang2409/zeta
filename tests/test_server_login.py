@@ -195,7 +195,7 @@ async def test_rpc_login_persists_synthetic_exchange_and_reports_presence(tmp_pa
         assert (await rpc(reader, writer, "login_start", provider=other))["result"]["state"] == "pending"
         assert (await rpc(reader, writer, "login_cancel", provider=other))["result"]["state"] == "cancelled"
         assert await callback(captured["redirect"], {"code": "synthetic-code", "state": captured["state"]}) == 200
-        await asyncio.wait_for(next(iter(server.connections.clients()), None).logins.attempts[provider].task, 10)
+        await await_or_fail(next(iter(server.connections.clients()), None).logins.attempts[provider].task, what="login task")
         assert (await rpc(reader, writer, "login_status", provider=provider))["result"] == {"state": "succeeded"}
         saved = await asyncio.to_thread(
             credential_store, provider, home=server.home,
@@ -297,7 +297,7 @@ async def test_login_refused_by_unloaded_registry_reports_the_cause(tmp_path, mo
         if orphan_appears == "during_browser":
             assert result["state"] == "pending"
             assert await callback(captured["redirect"], {"code": "synthetic", "state": captured["state"]}) == 200
-            await asyncio.wait_for(next(iter(server.connections.clients()), None).logins.attempts["claude"].task, 10)
+            await await_or_fail(next(iter(server.connections.clients()), None).logins.attempts["claude"].task, what="login task")
             result = (await rpc(reader, writer, "login_status", provider="claude"))["result"]
         assert result == expected
         if orphan_appears == "before_start":
@@ -352,7 +352,7 @@ async def test_login_failures_release_listener_and_allow_retry(tmp_path, monkeyp
             await server.close()
             assert not manager.attempts
         else:
-            result = await asyncio.wait_for(manager.attempts["claude"].task, 3)
+            result = await await_or_fail(manager.attempts["claude"].task, what="login task")
             expected = "login_timeout" if "timeout" in outcome else "login_callback_error" if outcome == "denied" else "login_failed"
             assert result["error"]["code"] == expected
             assert "SECRET" not in str(result)
@@ -421,7 +421,7 @@ async def test_serve_login_publication_does_not_block_event_loop(
     assert lock_ready.wait(timeout=5)
     broker = isolated_logins(tmp_path / "zeta").broker
     try:
-        task = (await asyncio.wait_for(broker.start("anthropic"), 3)).task
+        task = (await await_or_fail(broker.start("anthropic"), what="login start")).task
         assert await callback(
             captured["redirect"], {"code": "synthetic", "state": captured["state"]}
         ) == 200
@@ -482,7 +482,7 @@ async def test_serve_login_decision_expiry_reports_failure_and_releases_locks(
             captured["redirect"],
             {"code": "synthetic", "state": captured["state"]},
         )
-        result = await asyncio.wait_for(next(iter(server.connections.clients()), None).logins.attempts["claude"].task, 10)
+        result = await await_or_fail(next(iter(server.connections.clients()), None).logins.attempts["claude"].task, what="login task")
 
         assert result == {
             "state": "failed",
@@ -568,7 +568,7 @@ async def test_cancelled_serve_login_never_publishes_and_releases_locks(
     assert lock_ready.wait(timeout=5)
     broker = isolated_logins(home).broker
     try:
-        first = (await asyncio.wait_for(broker.start("anthropic"), 3)).task
+        first = (await await_or_fail(broker.start("anthropic"), what="login start")).task
         assert await callback(
             captured[0]["redirect"],
             {"code": "first", "state": captured[0]["state"]},
@@ -581,7 +581,7 @@ async def test_cancelled_serve_login_never_publishes_and_releases_locks(
             await asyncio.wait_for(first, 10)
         assert await asyncio.to_thread(save_finished.wait, 5)
 
-        second = (await asyncio.wait_for(broker.start("anthropic"), 3)).task
+        second = (await await_or_fail(broker.start("anthropic"), what="login start")).task
         assert await callback(
             captured[1]["redirect"],
             {"code": "second", "state": captured[1]["state"]},
@@ -804,7 +804,7 @@ async def test_serve_login_clears_the_accounts_old_auth_error(tmp_path, monkeypa
         result = (await rpc(reader, writer, "login_start", provider=provider, account=f"{suffix}:work"))["result"]
         assert result["state"] == "pending"
         assert await callback(captured["redirect"], {"code": "code", "state": captured["state"]}) == 200
-        await asyncio.wait_for(next(iter(server.connections.clients())).logins.attempts[provider].task, 10)
+        await await_or_fail(next(iter(server.connections.clients())).logins.attempts[provider].task, what="login task")
         assert (await rpc(reader, writer, "login_status", provider=provider))["result"] == {"state": "succeeded"}
         assert await usage_error() is None, "a committed login must clear the old auth error"
         assert AccountId(suffix, "work") in await asyncio.to_thread(named.store.list)
