@@ -24,6 +24,7 @@ from zeta.mcp.config import home_config_path
 from zeta.server import ZetaServer, protocol, read_home_state
 from zeta.server.handlers.registry import HANDLERS
 from zeta.storage_format import WRITER_EPOCH
+from zeta.upgrade import watch
 
 SECRETS = tuple(f"fake-S6D-{key}-never-return" for key in (
     "settings", "env", "header", "arg", "access", "refresh", "email", "unknown-usage", "url",
@@ -61,6 +62,8 @@ def _seed_secrets(home):
 
 def _server(home, monkeypatch, cwd=None):
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
+    # keep the upgrade presence poll from rewriting run/upgrade/hosts during state snapshots
+    monkeypatch.setattr(watch, "POLL_SECONDS", 10.0**9)
     return ZetaServer(home=home, cwd=cwd, socket_path=short_socket_path(home), ws_port=0,
                       ws_discovery=home.parent / "ws.json", provider="codex")
 

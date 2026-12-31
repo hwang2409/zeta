@@ -27,6 +27,14 @@ from zeta.server import ZetaServer, slash_commands
 from zeta.server.handlers.projects import ProjectRequests
 from zeta.server.protocol import FrameCodec
 from zeta.server.slash_commands import run_command
+from zeta.upgrade import watch
+
+
+@pytest.fixture(autouse=True)
+def _upgrade_presence_quiet(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the upgrade presence poll from rewriting run/upgrade/hosts during filesystem snapshots:
+    # the startup announce still runs, the next poll never comes within a test.
+    monkeypatch.setattr(watch, "POLL_SECONDS", 10.0**9)
 
 
 def _server(tmp_path: Path) -> ZetaServer:

@@ -336,6 +336,24 @@ def test_a_request_for_another_home_is_not_taken(world, tmp_path, monkeypatch):
     assert watch._requests(home, set()) is None
 
 
+def test_a_group_writable_run_dir_is_accepted_and_kept(tmp_path):
+    # A umask 002 home: other zeta parts made run/ 0o775. Upgrades must still work, and run/ keeps its mode.
+    home = tmp_path.resolve() / "home"
+    home.mkdir(mode=0o700)
+    (home / "run").mkdir()
+    os.chmod(home / "run", 0o775)
+    with life._receipt.home_dir(home) as (fd, _), life._receipt.records(fd, create=True) as records, \
+            life._receipt.directory(records, watch.HOSTS, create=True):
+        pass
+    assert (home / "run").stat().st_mode & 0o777 == 0o775
+    assert (home / "run" / "upgrade").stat().st_mode & 0o777 == 0o700
+    assert (home / "run" / "upgrade" / watch.HOSTS).stat().st_mode & 0o777 == 0o700
+    os.chmod(home / "run", 0o777)
+    with pytest.raises(ValueError, match="unsafe upgrade directory"), life._receipt.home_dir(home) as (fd, _), \
+            life._receipt.records(fd):
+        pass
+
+
 @pytest.mark.asyncio
 async def test_serve_maps_plan_status_and_a_confirmed_apply_over_the_real_handshake(tmp_path, monkeypatch):
     from websockets.asyncio.client import connect
