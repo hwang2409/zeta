@@ -869,6 +869,13 @@ def check_children(
         child_sends = []
         observer_hellos = []
         page_errors = []
+        listed_spawn2 = {}
+        outer_history_syncs = []
+        alpha_history_ctrl = {"run_id": None, "mode": "normal"}
+
+        def run_sort_key(run_id):
+            tail = run_id.rsplit(":", 1)[-1] if isinstance(run_id, str) else ""
+            return (int(tail) if tail.isdecimal() and not tail.startswith("0") else float("inf"), str(run_id))
 
         def tab_to(page, locator, *, backward=False, limit=12):
             key = "Shift+Tab" if backward else "Tab"
@@ -886,21 +893,80 @@ def check_children(
 
                 def route(client):
                     upstream = client.connect_to_server()
+                    pending_list_ids = set()
+                    pending_history_ids = {}
 
                     def request(raw):
                         frame = json.loads(raw)
                         method = frame.get("method")
                         params = frame.get("params") or {}
+                        req_id = frame.get("id")
                         if method == "session_history_and_subscribe":
                             root_joins.append(params.get("session_id"))
                         elif method == "child_run_send":
                             child_sends.append(params)
                         elif method == "hello" and params.get("role") == "observer":
                             observer_hellos.append(params)
+                        elif method == "child_run_list" and req_id is not None:
+                            pending_list_ids.add(req_id)
+                        elif method == "child_run_history" and req_id is not None:
+                            run_id = params.get("run_id")
+                            if (
+                                alpha_history_ctrl["run_id"] is not None
+                                and run_id == alpha_history_ctrl["run_id"]
+                                and alpha_history_ctrl["mode"] == "fail_once"
+                            ):
+                                alpha_history_ctrl["mode"] = "normal"
+                                client.send(json.dumps({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {"code": -32014, "message": "synthetic transient"},
+                                }))
+                                return
+                            pending_history_ids[req_id] = run_id
                         upstream.send(raw)
 
+                    def response(raw):
+                        frame = json.loads(raw)
+                        req_id = frame.get("id")
+                        if req_id in pending_list_ids:
+                            pending_list_ids.discard(req_id)
+                            runs = (frame.get("result") or {}).get("runs")
+                            if isinstance(runs, list):
+                                by_desc = {row.get("description"): row for row in runs}
+                                if "Alpha worker" in by_desc and "Beta worker" in by_desc:
+                                    listed_spawn2.clear()
+                                    for row in runs:
+                                        listed_spawn2[row["run_id"]] = dict(row)
+                                    # Invert started_at vs run_number and return in started_at order
+                                    # so any started_at-first sort fails deterministically.
+                                    ordered = sorted(runs, key=lambda r: run_sort_key(r["run_id"]))
+                                    rewritten = []
+                                    for idx, row in enumerate(ordered):
+                                        copy = dict(row)
+                                        copy["started_at"] = f"2026-01-01T00:00:{20 - idx:02d}Z"
+                                        rewritten.append(copy)
+                                    rewritten.reverse()
+                                    frame["result"]["runs"] = rewritten
+                                    client.send(json.dumps(frame))
+                                    return
+                        if req_id in pending_history_ids:
+                            run_id = pending_history_ids.pop(req_id)
+                            if "result" in frame:
+                                outer_history_syncs.append(run_id)
+                                if (
+                                    alpha_history_ctrl["run_id"] is not None
+                                    and run_id == alpha_history_ctrl["run_id"]
+                                    and alpha_history_ctrl["mode"] == "empty_once"
+                                ):
+                                    alpha_history_ctrl["mode"] = "normal"
+                                    frame["result"]["messages"] = []
+                                    client.send(json.dumps(frame))
+                                    return
+                        client.send(raw)
+
                     client.on_message(request)
-                    upstream.on_message(client.send)
+                    upstream.on_message(response)
 
                 page.route_web_socket("**/web/socket", route)
             page.goto(base)
@@ -955,6 +1021,13 @@ def check_children(
             raise AssertionError(owner.locator("#child-entries").text_content()) from error
         # m3: detail state line must not leak raw JSON tool arguments.
         expect(owner.locator("#child-state")).not_to_contain_text('{"')
+        # Open the outer child's agent tool details and verify syncHistory preserves open state.
+        outer_run_id = outer.get_attribute("data-run")
+        outer_tool = owner.locator("#child-entries details.tool").first
+        expect(outer_tool).to_be_visible(timeout=15000)
+        outer_tool.locator("summary").click()
+        expect(outer_tool).to_have_attribute("open", "")
+        syncs_before = outer_history_syncs.count(outer_run_id)
         # Code review 4(b): release nested child's own bash tool while outer child is live,
         # wait for nested child to finish before outer resumes, and verify no nested bash card leaked.
         owner.evaluate("""() => {
@@ -979,6 +1052,14 @@ def check_children(
         expect(owner.locator("#child-entries details.tool summary strong", has_text="bash")).to_have_count(0)
         outer_resume_release.set()
         expect(owner.locator("#child-entries")).to_contain_text("First child transcript fixture", timeout=15000)
+        expect(outer_tool.locator("summary span")).to_have_text("Done", timeout=15000)
+        deadline = time.monotonic() + 10
+        while outer_history_syncs.count(outer_run_id) <= syncs_before and time.monotonic() < deadline:
+            owner.wait_for_timeout(50)
+        assert outer_history_syncs.count(outer_run_id) > syncs_before, "expected child_run_history sync after resume"
+        owner.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        assert outer_tool.evaluate("el => el.open"), "open tool <details> must survive syncHistory"
+        owner.locator("#child-title").focus()
         assert owner.locator("#child-tree .child-row button bdi").count() >= 2
         toggle = owner.get_by_role("button", name="Nested runs under First child fixture")
         assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))"), owner.locator("#child-tree").inner_text()
@@ -991,6 +1072,8 @@ def check_children(
         nested.press("Enter")
         expect(owner.locator("#child-title")).to_be_focused()
         expect(owner.locator("#child-entries")).to_contain_text("Nested child transcript fixture")
+        expect(owner.locator("#child-state")).to_contain_text("1 tool")
+        expect(owner.locator("#child-state")).not_to_contain_text("1 tools")
         expect(owner.locator("#child-entries")).not_to_contain_text("Start child fixture")
         expect(owner.get_by_role("button", name="Send follow-up")).to_be_hidden()
         owner.screenshot(path=artifacts / "08-child-tree-light.png")
@@ -1072,8 +1155,22 @@ def check_children(
 
         owner.set_viewport_size({"width": 390, "height": 820})
         owner.emulate_media(color_scheme="dark")
+        # UX n2: reopening Child agents at 390 px starts on the tree with the last selected child marked.
+        expect(owner.locator("#child-detail")).to_be_hidden()
+        expect(outer).to_be_visible()
+        expect(outer).to_have_attribute("aria-current", "true")
+        outer.click()
+        expect(owner.locator("#child-detail")).to_be_visible()
         assert owner.evaluate("document.documentElement.scrollWidth === innerWidth")
         owner.screenshot(path=artifacts / "09-child-detail-narrow-dark.png")
+        # Leaving from detail and reopening at 390 px returns to the tree with the selection marked.
+        owner.get_by_role("button", name="Parent transcript").click()
+        open_children.click()
+        expect(owner.locator("#child-detail")).to_be_hidden()
+        expect(outer).to_be_visible(timeout=15000)
+        expect(outer).to_have_attribute("aria-current", "true")
+        outer.click()
+        expect(owner.locator("#child-detail")).to_be_visible()
         owner.get_by_role("button", name="Child tree", exact=True).press("Enter")
         expect(outer).to_be_focused()
         expect(owner.locator("#child-detail")).to_be_hidden()
@@ -1096,9 +1193,23 @@ def check_children(
         expect(beta).to_be_visible(timeout=15000)
         # m4: parent running a nested agent shows a "has children" hint before it is opened.
         expect(owner.locator("#child-tree .child-row", has=alpha)).to_contain_text("has children", timeout=15000)
-        # m6: direct siblings are sorted by started_at then run number (Alpha :1 before Beta :2).
-        top_names = owner.locator("#child-tree > li > .child-row button:not([aria-expanded])").all_text_contents()
-        assert top_names == ["Alpha worker", "Beta worker"], f"m6: expected spawn order, got {top_names!r}"
+        # UX N3: "has children" tag must not make Alpha's row button narrower than its sibling Beta.
+        alpha_box = alpha.bounding_box()
+        beta_box = beta.bounding_box()
+        assert alpha_box and beta_box and abs(alpha_box["width"] - beta_box["width"]) <= 1.0, (
+            f"N3: has-children tag narrowed row button: alpha={alpha_box!r}, beta={beta_box!r}"
+        )
+        # Siblings are ordered deterministically by run number then run_id (ignoring started_at).
+        rendered = owner.locator("#child-tree > li > .child-row button:not([aria-expanded])").evaluate_all(
+            "els => els.map(el => [el.dataset.run, el.textContent])"
+        )
+        expected_ids = sorted(listed_spawn2, key=run_sort_key)
+        expected = [[rid, listed_spawn2[rid]["description"]] for rid in expected_ids]
+        assert len(expected) == 2 and rendered == expected, (
+            f"sibling order must follow run number (ignoring started_at): rendered={rendered!r}, expected={expected!r}"
+        )
+        alpha_run_id = alpha.get_attribute("data-run")
+        alpha_history_ctrl["run_id"] = alpha_run_id
         alpha.click()
         gamma = owner.get_by_role("button", name="Gamma grandchild", exact=True)
         expect(gamma).to_be_visible(timeout=15000)
@@ -1106,10 +1217,22 @@ def check_children(
         expect(gamma_status).to_have_text("running", timeout=15000)
         beta.click()
         expect(owner.locator("#child-title")).to_have_text("Beta worker", timeout=15000)
+        # Stale nested mark clears only when discover sees the child in the parent's page.
+        alpha_history_ctrl["mode"] = "fail_once"
+        owner.get_by_role("button", name="Refresh child agents").click()
+        expect(gamma_status).to_have_text("last known · running", timeout=15000)
+        expect(owner.locator("#child-refresh")).to_be_enabled(timeout=15000)
+        alpha_history_ctrl["mode"] = "empty_once"
+        owner.get_by_role("button", name="Refresh child agents").click()
+        expect(owner.locator("#child-refresh")).to_be_enabled(timeout=15000)
+        expect(gamma_status).to_have_text("last known · running")
         gamma_release.set()
+        owner.get_by_role("button", name="Refresh child agents").click()
         expect(gamma_status).to_have_text("completed", timeout=15000)
         gamma.click()
         expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
+        expect(owner.locator("#child-state")).to_contain_text("1 turn", timeout=15000)
+        expect(owner.locator("#child-state")).not_to_contain_text("1 turns")
         expect(owner.locator("#child-state")).to_contain_text("Finished", timeout=15000)
         expect(owner.locator("#child-state")).not_to_contain_text("thinking")
         expect(owner.locator("#child-result")).to_contain_text("Gamma grandchild done", timeout=15000)
@@ -1149,15 +1272,23 @@ def check_children(
         expect(failing).to_be_visible(timeout=15000)
         failing_tag = owner.locator("#child-tree .child-row", has=failing).locator(".tag").first
         expect(failing_tag).to_have_text("failed", timeout=15000)
+        expect(failing_tag).to_have_class("tag child-failed")
         failing.click()
         expect(owner.locator("#child-detail header")).to_contain_text("backend_error", timeout=15000)
         expect(owner.locator("#child-error")).to_be_visible()
+        # UX N4: failed status tag uses the danger token tone.
+        fail_color = failing_tag.evaluate("el => getComputedStyle(el).color")
+        err_color = owner.locator("#child-error").evaluate("el => getComputedStyle(el).color")
+        assert fail_color == err_color, f"N4: failed tag color {fail_color!r} != error danger color {err_color!r}"
         expect(owner.locator("#child-state")).not_to_contain_text("thinking")
         expect(owner.locator("#child-replay-status")).to_have_text("Child finished · transcript complete", timeout=15000)
         finishing = owner.get_by_role("button", name="Finishing child", exact=True)
         expect(finishing).to_be_visible(timeout=15000)
+        finishing_tag = owner.locator("#child-tree .child-row", has=finishing).locator(".tag").first
+        assert finishing_tag.evaluate("el => getComputedStyle(el).color") != fail_color
         finishing.click()
         expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
+        expect(owner.locator("#child-state")).to_contain_text("1 turn", timeout=15000)
         expect(owner.locator("#child-state")).to_contain_text("Finished", timeout=15000)
         expect(owner.locator("#child-state")).not_to_contain_text("thinking")
         expect(owner.locator("#child-entries")).to_contain_text("Finishing child done", timeout=15000)

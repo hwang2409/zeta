@@ -226,68 +226,81 @@ function element(tag, className, value = "") {
   return el;
 }
 
+function sameRow(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === "tool") {
+    return a.name === b.name && a.state === b.state && a.args === b.args && a.text === b.text;
+  }
+  return a.text === b.text && Boolean(a.midStream) === Boolean(b.midStream);
+}
+
 export function childTranscript() {
   const scroll = $("child-scroll"), list = $("child-entries");
   const nodes = new Map();
-  let model, visible, queued = false, follow = true;
+  let model, queued = false, follow = true, resetPending = false;
   function bottom() { scroll.scrollTop = scroll.scrollHeight; }
   scroll.addEventListener("scroll", () => {
     if (scroll.offsetHeight) follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32;
   });
   function flush() {
     queued = false;
-    if (visible !== model) {
+    if (resetPending || !model) {
       if (list.contains(document.activeElement)) scroll.focus();
       list.replaceChildren();
       nodes.clear();
-      visible = model;
     }
+    resetPending = false;
     for (const [key, previous] of nodes) {
-      if (model?.entries.has(key)) continue;
+      const nextRow = model?.entries.get(key);
+      if (nextRow && nextRow.kind === previous.row.kind) continue;
       if (previous.li.contains(document.activeElement)) scroll.focus();
       previous.li.remove();
       nodes.delete(key);
     }
+    let cursor = list.firstChild;
     for (const [key, row] of model?.entries ?? []) {
       const prior = nodes.get(key);
-      if (prior?.row === row) continue;
       const li = prior?.li ?? element("li", "entry");
-      li.dataset.kind = row.kind;
-      const open = li.firstChild?.open;
-      if (row.kind === "tool") {
-        const details = li.firstChild ?? element("details", "tool");
-        if (!prior) {
-          const summary = element("summary", "");
-          summary.append(element("strong", ""), element("span", ""));
-          const body = element("div", "tool-body");
-          body.append(
-            element("p", "entry-label", "Arguments"), element("pre", "tool-output"),
-            element("p", "entry-label", "Output"), element("pre", "tool-output"),
-          );
-          details.append(summary, body);
-          li.append(details);
+      if (!prior || !sameRow(prior.row, row)) {
+        li.dataset.kind = row.kind;
+        const open = li.firstChild?.open;
+        if (row.kind === "tool") {
+          const details = li.firstChild ?? element("details", "tool");
+          if (!prior) {
+            const summary = element("summary", "");
+            summary.append(element("strong", ""), element("span", ""));
+            const body = element("div", "tool-body");
+            body.append(
+              element("p", "entry-label", "Arguments"), element("pre", "tool-output"),
+              element("p", "entry-label", "Output"), element("pre", "tool-output"),
+            );
+            details.append(summary, body);
+            li.append(details);
+          }
+          details.open = Boolean(open);
+          const [summary, body] = details.children;
+          summary.firstChild.textContent = row.name;
+          summary.lastChild.textContent = row.state;
+          body.children[1].textContent = row.args || "Not available";
+          body.children[3].textContent = row.text || "No output";
+        } else {
+          if (!prior) li.append(element("p", "entry-label", ""), element("p", "entry-text"));
+          li.firstChild.textContent = row.kind === "assistant" ?
+            (row.midStream ? "Child assistant · joined mid-message" : "Child assistant") :
+            row.kind === "user" ? "Child prompt" : "Child event";
+          li.lastChild.textContent = row.text;
         }
-        details.open = Boolean(open);
-        const [summary, body] = details.children;
-        summary.firstChild.textContent = row.name;
-        summary.lastChild.textContent = row.state;
-        body.children[1].textContent = row.args || "Not available";
-        body.children[3].textContent = row.text || "No output";
-      } else {
-        if (!prior) li.append(element("p", "entry-label", ""), element("p", "entry-text"));
-        li.firstChild.textContent = row.kind === "assistant" ?
-          (row.midStream ? "Child assistant · joined mid-message" : "Child assistant") :
-          row.kind === "user" ? "Child prompt" : "Child event";
-        li.lastChild.textContent = row.text;
       }
-      if (!prior) list.append(li);
+      if (li !== cursor) list.insertBefore(li, cursor);
+      else cursor = cursor.nextSibling;
       nodes.set(key, {li, row});
     }
     $("child-empty").hidden = nodes.size !== 0;
     if (follow) bottom();
   }
   return (next, empty, reset = false) => {
-    if (reset) { follow = true; }
+    if (reset) { follow = true; resetPending = true; }
     model = next;
     $("child-empty").textContent = empty;
     if (!queued) { queued = true; requestAnimationFrame(flush); }

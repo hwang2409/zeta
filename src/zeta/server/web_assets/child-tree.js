@@ -9,15 +9,7 @@ function runNumber(runId) {
   return Number.isSafeInteger(parsed) && String(parsed) === tail ? parsed : Number.POSITIVE_INFINITY;
 }
 
-function startedTime(value) {
-  if (typeof value !== "string" || !value) return Number.POSITIVE_INFINITY;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
-}
-
 export function compareSiblings(a, b) {
-  const ta = startedTime(a.started_at), tb = startedTime(b.started_at);
-  if (ta !== tb) return ta - tb;
   const na = runNumber(a.run_id), nb = runNumber(b.run_id);
   if (na !== nb) return na - nb;
   return String(a.run_id ?? "").localeCompare(String(b.run_id ?? ""));
@@ -39,7 +31,7 @@ export function childTree(select) {
     const rows = listed && new Map([...discovered, ...listed]);
     const values = [...(rows?.values() ?? [])].sort(compareSiblings);
     const key = JSON.stringify([id, [...collapsed].sort(), values.map((r) => [
-      r.run_id, r.parent_run_id, childName(r), r.status, r.started_at ?? null,
+      r.run_id, r.parent_run_id, childName(r), r.status,
       Boolean(stale?.has(r.run_id)), Boolean(hints?.has(r.run_id)),
     ])]);
     if (key === signature) return;
@@ -69,7 +61,7 @@ export function childTree(select) {
       selectRun.setAttribute("aria-current", String(row.run_id === id));
       selectRun.onclick = () => select(row.run_id);
       const status = document.createElement("span");
-      status.className = "tag";
+      status.className = row.status === "failed" ? "tag child-failed" : "tag";
       status.textContent = isStale ? `last known · ${row.status ?? "Unknown"}` : (row.status ?? "Unknown");
       status.id = `child-row-status-${visited.size}`;
       selectRun.setAttribute("aria-describedby", status.id);
@@ -99,10 +91,13 @@ export function childTree(select) {
       }
       line.append(selectRun, status);
       if (!children.length && hints?.has(row.run_id)) {
+        const noteRow = document.createElement("div");
+        noteRow.className = "child-row-note";
         const hint = document.createElement("span");
         hint.className = "tag child-hint";
         hint.textContent = "has children";
-        line.append(hint);
+        noteRow.append(hint);
+        line.append(noteRow);
       }
       buttons.set(row.run_id, {selectRun, toggle});
       parent.append(li);

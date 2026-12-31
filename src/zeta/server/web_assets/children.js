@@ -4,6 +4,7 @@ import {childTree, childName} from "./child-tree.js";
 
 const has = (link, method, feature) => link?.requests.includes(method) && link.features.includes(feature);
 const note = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
+const countLabel = (n, singular) => `${n} ${n === 1 ? singular : `${singular}s`}`;
 const preDeliveryRefusal = new Set([-32601, -32602, -32003, -32004, -32005, -32008, -32012, -32014]);
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const maxNestedRefresh = 8;
@@ -146,6 +147,7 @@ export function childrenView() {
     if (!root) return;
     savedRootScroll = $("transcript-scroll").scrollTop;
     $("transcript").classList.add("child-view-open");
+    panel.dataset.narrow = "tree";
     panel.hidden = false;
     note("children-root", [`Parent: ${root.name || "Untitled session"}`, root.id].filter(Boolean).join(" · "));
     $("children-title").focus();
@@ -153,12 +155,14 @@ export function childrenView() {
   }
   const known = (id) => scope?.rows?.get(id) ?? nested.get(id);
   function discover(s, rows, older = false) {
+    const seen = new Set();
     for (const frame of rows) {
       const row = frame?.child;
       if (!["child_started", "child_progress", "child_ended"].includes(frame?.event) ||
         frame.session_id !== root.id || row?.session_id !== root.id || row.parent_run_id !== s.id ||
         row.run_id !== frame.run_id || typeof row.run_id !== "string" || !row.run_id.startsWith(`${s.id}:`) ||
         row.run_id.slice(s.id.length + 1).includes(":")) continue;
+      seen.add(row.run_id);
       const existing = nested.get(row.run_id);
       if ((older && existing) || (nested.size >= 1000 && !existing)) continue;
       if (frame.event === "child_started" && existing) continue;
@@ -168,6 +172,7 @@ export function childrenView() {
       if (isTerminal(fact.status) || frame.event !== "child_started") staleNested.delete(row.run_id);
       if (showsNestedHint(fact)) childHints.add(row.run_id);
     }
+    return seen;
   }
   function scheduleFastRefresh() {
     if (!scope || fastRefreshTimer || !paneOpen()) return;
@@ -239,8 +244,8 @@ export function childrenView() {
     note("child-state", row ? [
       stale ? `last known · ${row.status}` : row.status,
       step,
-      Number.isInteger(row.turns_used) && `${row.turns_used} turns`,
-      Number.isInteger(row.tool_count) && `${row.tool_count} tools`,
+      Number.isInteger(row.turns_used) && countLabel(row.turns_used, "turn"),
+      Number.isInteger(row.tool_count) && countLabel(row.tool_count, "tool"),
       terminal && row.finished_at && formatFinished(row.finished_at),
     ].filter(Boolean).join(" · ") : "Child status unavailable");
     const errMsg = typeof row?.terminal_error?.message === "string" ? row.terminal_error.message.trim() : "";
@@ -311,8 +316,10 @@ export function childrenView() {
       try {
         const page = await reader.link.rpc.call("child_run_history", {session_id: root.id, run_id: parentId});
         if (scope !== reader) return;
-        discover({id: parentId}, page.messages);
-        for (const id of childIds) staleNested.delete(id);
+        const seen = discover({id: parentId}, page.messages);
+        for (const id of childIds) {
+          if (seen.has(id)) staleNested.delete(id);
+        }
       } catch {
         for (const id of childIds) {
           const row = nested.get(id);
