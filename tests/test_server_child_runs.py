@@ -453,6 +453,23 @@ async def test_child_run_list_and_safe_point_send_over_real_transport(
         assert "handle" not in before
         assert (before["execution_kind"], before["harness"]) == ("native", None)
         assert before.get("account_status") == account_status, "child_run_list must expose the held account"
+        assert before["child_count"] == 0
+
+        # test-contract: seam a nested run of the live child; one branch lists from its lifecycle files
+        nested_slot = root.session_dir / "agents" / "1" / "agents" / "1"
+        nested_slot.mkdir(parents=True)
+        (nested_slot / "agent_lifecycle.json").write_text(json.dumps({
+            **lifecycle, "handle": f"{run_id}:1", "depth": 2, "description": "nested child",
+        }))
+        relisted = await observer.request("observer-relist", "child_run_list", {"session_id": session_id})
+        assert [row["child_count"] for row in relisted["result"]["runs"]] == [1], relisted
+        for reader in (client, observer):
+            branch = await reader.request("branch", "child_run_list", {"session_id": session_id, "parent_run_id": run_id})
+            assert [(row["run_id"], row["parent_run_id"], row["description"], row["accepts_send"], row["child_count"])
+                    for row in branch["result"]["runs"]] == [(f"{run_id}:1", run_id, "nested child", False, 0)], branch
+        for parent, code in ((f"{session_id}:9", -32012), (f"{run_id}:1:x", -32602), ("other:1", -32602)):
+            refused = await client.request("branch-refused", "child_run_list", {"session_id": session_id, "parent_run_id": parent})
+            assert refused["error"]["code"] == code, (parent, refused)
 
         assert sent["result"] == {"accepted": True, "run_id": run_id}
         backend.release_children.set()

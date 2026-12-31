@@ -424,6 +424,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--ws", dest="ws_port", type=int, help="also listen for WebSocket clients"
     )
     serve_parser.add_argument(
+        "--web", action="store_true", help="host the web app on the loopback WebSocket listener"
+    )
+    serve_parser.add_argument(
+        "--web-origin", metavar="URL", help="private HTTPS reverse-proxy origin (requires --web)"
+    )
+    serve_parser.add_argument(
         "--ws-discovery", help="write WebSocket discovery data to PATH instead of the default"
     )
     serve_parser.add_argument(
@@ -1390,6 +1396,8 @@ def _main(
                 socket_path=args.socket_path,
                 port=args.port,
                 ws_port=args.ws_port,
+                web=args.web,
+                web_origin=args.web_origin,
                 ws_discovery=args.ws_discovery,
                 ws_origins=tuple(args.ws_origins),
                 provider=args.serve_provider or args.provider,
