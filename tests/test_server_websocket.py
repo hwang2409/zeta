@@ -573,7 +573,7 @@ async def test_websocket_token_file_lifecycle_and_loopback_bind(tmp_path: Path) 
             "pid": os.getpid(),
             "instance_id": server.instance_id,
             "origins": ["http://127.0.0.1:5173"],
-            "ws_auth": ["subprotocol", "query"],
+            "ws_auth": ["subprotocol", "query", "device", "pair"],  # a fresh home is at WEB_DEVICES' epoch
         }
         assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
         assert server._websocket.server is not None

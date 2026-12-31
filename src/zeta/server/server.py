@@ -49,7 +49,7 @@ from .attention_forms import (
 from .connections import Admission, ConnectionRegistry
 from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
-from .handlers.devices import WebDevices, pairing_hello, unauthorized
+from .handlers.devices import WebDevices, pairing_hello
 from .handlers.hello import HelloNegotiation, hello_reply, negotiate_hello
 from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
@@ -1402,8 +1402,6 @@ class _Client:
             raise ProtocolError(
                 ErrorDescriptor.PROTOCOL_MISMATCH, "hello must be the first request"
             )
-        if self.max_role == "pairing" and method != "device_pair_complete":
-            raise unauthorized()
         return False, None
 
     _dispatch = _dispatch_request

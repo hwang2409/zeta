@@ -328,10 +328,12 @@ class WebSocketServer:
         self.server: Server | None = None
         self._lock_fd: int | None = None
         self.devices = devices
-        self._device_connections: weakref.WeakKeyDictionary[ServerConnection, str] = weakref.WeakKeyDictionary()
+        # live device sockets: device id and the order their authentication finished
+        self._device_connections: weakref.WeakKeyDictionary[ServerConnection, tuple[str, int]] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._device_admissions = 0
         self._device_stamp: object = object()
-        self._device_ids: frozenset[str] = frozenset()
-        self._revoked_devices: set[str] = set()
         self._device_closes: set[asyncio.Task[None]] = set()
         self._device_watch: asyncio.Task[None] | None = None
         self._pairing_failures: collections.deque[float] = collections.deque()
@@ -438,7 +440,8 @@ class WebSocketServer:
                 return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
             connection.max_role = "controller"
             connection.device_id = device_id
-            self._device_connections[connection] = device_id
+            self._device_admissions += 1
+            self._device_connections[connection] = (device_id, self._device_admissions)
             return None
         code = await asyncio.to_thread(devices.pending_code, credential)
         if code is None:
@@ -462,21 +465,25 @@ class WebSocketServer:
         if devices is None:
             return
         stamp = await asyncio.to_thread(devices.stamp)
-        refused = False
-        if stamp != self._device_stamp:
-            self._device_stamp = stamp
-            ids = await asyncio.to_thread(devices.device_ids)
-            if ids is None:
-                refused = True  # device auth is off: close every device socket once
-            else:
-                self._revoked_devices |= self._device_ids - ids
-                self._device_ids = ids
-        for connection, device_id in list(self._device_connections.items()):
-            if connection.state is State.OPEN and (refused or device_id in self._revoked_devices):
+        if stamp == self._device_stamp:
+            return
+        self._device_stamp = stamp
+        # a socket admitted after this read began was checked against a file at least this new
+        admitted = self._device_admissions
+        ids = await asyncio.to_thread(devices.device_ids)  # None: device auth is off, close them all
+        for connection, (device_id, order) in list(self._device_connections.items()):
+            if ids is not None and device_id in ids:
+                continue
+            if connection.state in (State.CLOSING, State.CLOSED):
                 del self._device_connections[connection]
-                task = asyncio.create_task(connection.close(DEVICE_REVOKED_CLOSE, "device_revoked"))
-                self._device_closes.add(task)
-                task.add_done_callback(self._device_closes.discard)
+                continue
+            if order > admitted or connection.state is not State.OPEN:
+                self._device_stamp = object()  # check it again on the next poll
+                continue
+            del self._device_connections[connection]
+            task = asyncio.create_task(connection.close(DEVICE_REVOKED_CLOSE, "device_revoked"))
+            self._device_closes.add(task)
+            task.add_done_callback(self._device_closes.discard)
 
     async def _watch_devices(self) -> None:
         while True:

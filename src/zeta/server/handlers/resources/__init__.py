@@ -3,8 +3,8 @@
 from types import SimpleNamespace
 
 from ... import attention_forms
-from .. import devices
 from ...resource_protocol import Access, ResourceMethod
+from .. import devices
 from . import (
     account_list,
     agent_catalog,

@@ -31,6 +31,7 @@ from ...storage_format import StorageFeature, feature_enabled, open_writer
 from ..resource_protocol import Access, ResourceMethod, require_params
 
 FEATURE = "web_devices_v1"
+PAIR_COMPLETE = "device_pair_complete"  # the one method a pairing connection may call after hello
 DEVICES_FILE, DEVICES_LOCK = "web-devices.json", "web-devices.lock"
 MAX_DEVICES, MAX_CODES, MAX_LABEL_BYTES, MAX_FILE_BYTES = 32, 4, 64, 64 * 1024
 CODE_TTL = SEEN_INTERVAL = timedelta(minutes=10)
@@ -366,14 +367,20 @@ async def _run(client, call):
 
 def pairing_hello(client, params) -> dict[str, object]:
     """A pairing connection claims no role slot; after hello it may call only ``device_pair_complete``."""
+    from ..protocol import ErrorDescriptor, FrameCodec
     from .hello import hello_reply, negotiate_hello
 
     hello = negotiate_hello(client, {**params, "role": "pairing"})
+    # no role slot is claimed, so no event reaches this connection; replies still need an output bound
+    output = client.connections.output_state(client)
+    if output is not None:
+        overflow = ErrorDescriptor.OBSERVER_OUTPUT_OVERFLOW
+        output.overflow_frame = FrameCodec().error_response(None, overflow, overflow.meaning)
     client.protocol_version, client._client_version = hello.protocol_version, hello.client_version
     client.features = frozenset(hello.features)
     client.role = "pairing"
     result = hello_reply(client, hello, "pairing")
-    result["capabilities"]["requests"] = ["device_pair_complete"] if FEATURE in client.features else []
+    result["capabilities"]["requests"] = [PAIR_COMPLETE] if FEATURE in client.features else []
     client.handshaken = True
     return result
 
@@ -428,7 +435,7 @@ async def device_revoke(client, request_id, params, controller):
 
 
 METHODS = (
-    ResourceMethod("device_pair_complete", Access.CONTROLLER_READ, device_pair_complete, "1.1"),
+    ResourceMethod(PAIR_COMPLETE, Access.CONTROLLER_READ, device_pair_complete, "1.1"),
     ResourceMethod("device_pair_start", Access.CONTROLLER_WRITE, device_pair_start, "1.1"),
     ResourceMethod("device_list", Access.CONTROLLER_READ, device_list, "1.1"),
     ResourceMethod("device_revoke", Access.CONTROLLER_WRITE, device_revoke, "1.1"),

@@ -78,10 +78,10 @@ from .. import theme as _theme
 from ..models import known_models, match_models, validate_model_name
 from ..render import render_event
 from .accounts_picker import AccountsPicker
+from .devices_panel import DevicesPanelMixin
 from .model_picker import ModelPicker
 from .permissions import publish_permissions
 from .telemetry_panel import version_notes
-from .devices_panel import DevicesPanelMixin
 
 
 def _validate_model_name(provider: str, model: str) -> None:
