@@ -158,8 +158,14 @@ def credential_filename(provider: str) -> str:
     return "api-key.json" if provider == "openai" else "oauth.json"
 
 
+MODEL_LISTING_FILE = "models.json"
+MODEL_LISTING_LOCK = "models.lock"
+# The closed file set of account-locks/<provider>/<name>/, for logout and the orphan sweep.
+ACCOUNT_LOCK_FILES = frozenset({"lifecycle.lock", "usage.lock", MODEL_LISTING_LOCK})
+
+
 def credential_files(provider: str) -> set[str]:
-    return {credential_filename(provider), "usage.json", "publish-pending.json"}
+    return {credential_filename(provider), "usage.json", "publish-pending.json", MODEL_LISTING_FILE}
 
 
 def _publication_record(account: AccountId, credential: bytes) -> dict[str, str]:
@@ -223,7 +229,7 @@ class _AccountRegistry:
                         except FileNotFoundError:
                             continue
                         allowed = (credential_files(provider) if root == "accounts"
-                                   else {"lifecycle.lock", "usage.lock"})
+                                   else set(ACCOUNT_LOCK_FILES))
                         orphans.extend(
                             (root, provider, name, allowed)
                             for name, is_directory in names

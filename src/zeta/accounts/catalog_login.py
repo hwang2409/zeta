@@ -46,12 +46,17 @@ class _CatalogLoginIds:
 
         Hold the registry lock. The new ID is published first, so a crash before the
         credential write leaves the old credential with an unused ID: listings are lost,
-        never wrongly reused.
+        never wrongly reused. The old login's ``models.json`` is removed too.
         """
+        from .model_listings import unlink_cached_listing
+
         value = value or self._read_registry(home_fd)
-        if str(account) in value["accounts"] and self._catalog_login_ids_enabled():
+        registered = str(account) in value["accounts"]
+        if registered and self._catalog_login_ids_enabled():
             value["catalog_login_ids"][str(account)] = secrets.token_hex(16)
             self._write_registry(home_fd, value)
+        if registered:
+            unlink_cached_listing(home_fd, account)
         forget_account_listings(self._catalog_home(home_fd), str(account))
 
     def catalog_route(
@@ -102,8 +107,10 @@ class CatalogRouteSnapshot:
     """Mixed into a credential owner: its login's listing route, captured off the event loop.
 
     Request-time admission reads only ``catalog_route``, so it does no I/O. None (not
-    captured, or an unknown login) admits. A login this owner saves captures again; a
-    login replaced elsewhere forgets its listings, so a stale snapshot admits.
+    captured, or an unknown login) admits. A login this owner saves captures again. A
+    login replaced in this process forgets its listings at once; one replaced in another
+    process is dropped by the listing sync, and until then a stale snapshot may still
+    match the old login's listing.
     """
 
     store: Any
@@ -112,9 +119,16 @@ class CatalogRouteSnapshot:
     _route_endpoint: EndpointSource | None = None
 
     def capture_catalog_route(self, endpoint: EndpointSource | None = None) -> None:
-        """Off the event loop, when the backend is built: read the account's current route."""
+        """Off the event loop, when the backend is built: read the account's current route.
+
+        Also loads that route's cached listing from disk into this process.
+        """
+        from .model_listings import hydrate_listing
+
         self._route_endpoint = endpoint
         self.catalog_route = self.store.catalog_route(self.account, endpoint=endpoint)
+        if self.catalog_route is not None:
+            hydrate_listing(self.store, self.catalog_route)
 
     def _recapture_catalog_route(self) -> None:
         if self.catalog_route is not None:
