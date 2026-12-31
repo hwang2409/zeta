@@ -15,6 +15,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from runpy import run_path
 
 from test_pr_owner import Interrupted, Owner
 from test_slot import enter_group
@@ -425,6 +426,10 @@ def run_tests(owner, options):
         env.pop(name, None)
     if owner.run(["uv", "sync", "--locked", "--quiet"], env=env)[0]:
         raise Refused("uv sync --locked failed (is uv.lock out of date with pyproject.toml?)")
+    if sys.platform == "darwin":
+        # Load the stdlib-only helper without writing bytecode into src/ before the test plan.
+        core = Path(__file__).resolve().parents[1] / "src/zeta/worktrees/__init__.py"
+        run_path(str(core), run_name="zeta_worktrees_core")["exclude_from_spotlight"](root / ".venv")
 
     # Allocate into a local before checking for a pending signal. No handler can
     # unwind between allocation and publication to this finally block.
