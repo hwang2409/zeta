@@ -196,9 +196,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # SESSION_TREE_BUDGET_MUTATION; epoch 24 (port + 7) owns EVICTION_VIEW_ZLIB;
     # epoch 25 (port + 8) owns OPENAI_ACCOUNTS; epoch 26 (port + 9) owns
     # SESSION_TREE_BUDGET_RESIDENT_CEILINGS; epoch 27 (port + 10) owns MODEL_CATALOG_TERMINAL_ERROR;
-    # epoch 28 (port + 11) owns REPLY_CAUSE; development epoch 29 (port + 12) owns CATALOG_LOGIN_ID
-    # and development epoch 30 (port + 13) owns MODEL_LISTING until their port renumbers both.
-    assert storage_format.writer_epoch() == port + 13
+    # epoch 28 (port + 11) owns REPLY_CAUSE; epoch 29 (port + 12) owns CATALOG_LOGIN_ID and MODEL_LISTING.
+    assert storage_format.writer_epoch() == port + 12
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -231,7 +230,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.MODEL_CATALOG_TERMINAL_ERROR: port + 10,
         feature.REPLY_CAUSE: port + 11,
         feature.CATALOG_LOGIN_ID: port + 12,
-        feature.MODEL_LISTING: port + 13,
+        feature.MODEL_LISTING: port + 12,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
