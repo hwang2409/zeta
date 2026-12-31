@@ -644,6 +644,7 @@ class ProjectInbox:
         self._publish_record(new_fd, name, record)
         return "imported"
 
+    @staticmethod
     def _check_duplicate(existing: dict[str, Any], expected: dict[str, Any]) -> None:
         fields = (
             "schema_version", "id", "from", "to_project", "to_session", "kind",
