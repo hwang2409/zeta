@@ -41,6 +41,7 @@ from ...core.store import (
     ToolResult,
     UserTurnMessageAfter,
 )
+from ...core.store._delivery_fold import is_ordinary_child_update
 from ...protocol.types import MessageOrigin, StreamEvent
 from ..event_contract import LIVE_NOTIFICATION_KINDS, NOTIFICATION_WIRE_EVENTS
 from ..protocol import EventDescriptor
@@ -62,13 +63,12 @@ class RowFacts:
 
 
 def notification_row_facts(event: StreamEvent, root_store: ConversationStore | None) -> RowFacts:
-    """Keep the carried seq unless a display-only idle belongs to nested history."""
+    """Keep the carried seq unless an ordinary idle notice belongs to nested history."""
     data = event.data
     seq = event.row_seq
     if (
         seq is not None
-        and data.get("kind") == "child_idle"
-        and data.get("display_only") is True
+        and is_ordinary_child_update(data)
         and (root_store is None or data.get("notification_id") not in root_store.delivery_fold.notification_ids)
     ):
         seq = None
@@ -170,7 +170,7 @@ def _approval_end(fields: Mapping[str, Any], facts: RowFacts, owner: str | None)
 
 def _notification(fields: Mapping[str, Any], facts: RowFacts, owner: str | None) -> str:
     data = _data(fields)
-    if data.get("kind") == "child_idle" and data.get("display_only") is True and facts.seq is None:
+    if is_ordinary_child_update(data) and facts.seq is None:
         return "display"
     return "durable" if "notification_id" in data else "display"
 
@@ -197,6 +197,8 @@ NOT_PUBLISHED = frozenset(
         EventDescriptor.SERVED_TURN_END,
         EventDescriptor.REPLAY_STREAM_ENDED,
         EventDescriptor.SERVER_CLOSING,
+        # an unsequenced sideband beside the stream (ReplayOutput.publish_notice)
+        EventDescriptor.OPERATOR_NOTIFICATION,
     }
 )
 _LIVE_KINDS = (
@@ -207,11 +209,13 @@ _LIVE_KINDS = (
     EventDescriptor.ASSISTANT_DELTA,
     EventDescriptor.RETRY,
     EventDescriptor.ASSISTANT_RESET,
+    EventDescriptor.ATTENTION_FORMS_CHANGED,
     EventDescriptor.TOOL_START,
     EventDescriptor.TOOL_OUTPUT,
     EventDescriptor.CHILD_MESSAGE_DELIVERED,
     EventDescriptor.ACCOUNT_LIMIT,
     EventDescriptor.ACCOUNT_STATE_UNKNOWN,
+    EventDescriptor.MODEL_SUCCESSOR,
     EventDescriptor.TURN_END,
     EventDescriptor.AGENT_END,
     EventDescriptor.ERROR,

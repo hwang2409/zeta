@@ -27,7 +27,7 @@ from tests.support.branch_reads import (
 from tests.support.completion import completion_control
 from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.notification_fixtures import seed_completion
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts import AccountCredentialLockTimeoutError
 from zeta.agent.finish_gate import finish_gate_message
 from zeta.codex import CodexCredentialDriver
@@ -705,9 +705,7 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
             block["text"]
             for message in payload["messages"]
             for block in message["content"]
-            if block.get("text", "").startswith(
-                HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
-            )
+            if block.get("text", "").startswith(expected_prefix)
         )
         assert payload["messages"][-1]["role"] == "user"
         assert all(
@@ -721,9 +719,7 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
             part["text"]
             for item in payload["input"]
             for part in item.get("content", [])
-            if part.get("text", "").startswith(
-                HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
-            )
+            if part.get("text", "").startswith(expected_prefix)
         )
         assert payload["input"][-1]["role"] == "user"
         assert HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER not in payload["instructions"]
@@ -1060,6 +1056,52 @@ async def test_agent_loop_rejects_invalid_block_metadata_before_persistence(
     assert "unsupported fields" in result.content
     reopened = ConversationStore(tmp_path, session_id=store.session_id)
     assert branch_messages(reopened)[2].tool_result is not None
+
+
+@pytest.mark.asyncio
+async def test_catalog_search_completes_when_each_event_is_read_in_a_new_task(
+    tmp_path: Path,
+) -> None:
+    call = ToolCall("discover", "mcp_discover", {"query": ""})
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[call]),
+        ScriptedTurn([TextContent("done")]),
+    ])
+    store = ConversationStore(tmp_path)
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    schemas = [schema for schema in registry.schemas if schema["name"] == call.name]
+    assert "read" in {schema["name"] for schema in registry.schemas}
+    loop = AgentLoop(
+        backend, store, registry=registry, tool_schemas=schemas,
+        skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True,
+    )
+    stream = loop.run_turn("search tools", origin=MessageOrigin.USER)
+    events = []
+    stream_error = None
+    try:
+        while True:
+            # wait_for can await inline; schedule each read as a distinct task.
+            event = await asyncio.wait_for(
+                asyncio.ensure_future(anext(stream, None)), hang_guard(10)
+            )
+            if event is None:
+                break
+            events.append(event)
+    except ValueError as exc:
+        stream_error = exc
+    finally:
+        await stream.aclose()
+        await loop.close()
+        store.close()
+
+    result = next(
+        event.tool_result for event in events
+        if event.type is StreamEventType.TOOL_EXECUTION_END
+    )
+    assert result is not None and not result.is_error
+    assert [line.partition(":")[0] for line in result.content.splitlines()] == [call.name]
+    assert events[-1].type == StreamEventType.AGENT_END, stream_error
+    assert [event.data["turn"] for event in events if event.type is StreamEventType.TURN_END] == [1, 2]
 
 
 @pytest.mark.asyncio

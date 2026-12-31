@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from enum import Enum, auto
+from typing import Any
 
 from ..core.checkpoints import ConversationEntry
 from ..core.child_lifecycle import resolve_recorded_child_model
@@ -52,6 +53,15 @@ def delivery_policy_history_row(entry: ConversationEntry) -> dict[str, object] |
 def budget_window_history_row(entry: ConversationEntry) -> dict[str, object]:
     return {"id": entry.id, "role": "system", "event": EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED,
             "data": dict(entry.data)}
+
+
+async def publish_owned_event(event: StreamEvent, session_id: str | None, root: str | None, control: Any) -> bool:
+    """Publish the frames this module owns: the operator notice sideband and budget frames."""
+    if event.type is StreamEventType.OPERATOR_NOTIFICATION:
+        # never on the event stream: no seq, no replay row, no queue charge
+        control.server.publish_operator_notice({"kind": event.data["kind"]}, control.event_source(session_id))
+        return True
+    return await publish_budget_event(event, session_id, root, control._notify)
 
 
 async def publish_budget_event(
@@ -111,10 +121,13 @@ async def publish_budget_event(
         else "session tree usage budget exhausted"
     )
     if snapshot.root_session_id == root:
+        details = {"data": {field: snapshot.to_wire()}}
+        if event.error.code == "session_tree_budget_exhausted":
+            details["error"] = {"code": event.error.code, "message": event.error.message}
         await notify(
             EventDescriptor.ERROR, session_id,
             error={"code": event.error.code, "message": message},
-            feature_fields={feature: {"data": {field: snapshot.to_wire()}}},
+            feature_fields={feature: details},
         )
     return True
 
@@ -526,6 +539,7 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventDescriptor.CHILD_MESSAGE_DELIVERED,
     StreamEventType.ACCOUNT_LIMIT: EventDescriptor.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventDescriptor.ACCOUNT_STATE_UNKNOWN,
+    StreamEventType.MODEL_SUCCESSOR: EventDescriptor.MODEL_SUCCESSOR,
     StreamEventType.TURN_END: EventDescriptor.TURN_END,
     StreamEventType.AGENT_END: EventDescriptor.AGENT_END,
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED,
@@ -534,6 +548,7 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.SESSION_TREE_BUDGET_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CHANGED,
     StreamEventType.SESSION_TREE_BUDGET_CONFIG_CHANGED: EventDescriptor.SESSION_TREE_BUDGET_CONFIG_CHANGED,
     StreamEventType.ERROR: EventDescriptor.ERROR,
+    StreamEventType.OPERATOR_NOTIFICATION: EventDescriptor.OPERATOR_NOTIFICATION,
 }
 
 WIRE_EVENT_NAMES = frozenset(event.value for event in EventDescriptor)

@@ -24,8 +24,16 @@ from tests.support.replay_transport import (
     negotiate,
     replay_server,
 )
-from zeta.protocol.types import StreamEventType, TextContent, ToolCall
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    StreamEventType,
+    TextContent,
+    ToolCall,
+)
 from zeta.server import ZetaServer
+from zeta.server.handlers import history as history_handler
+from zeta.server.handlers import history_projection
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -172,6 +180,70 @@ async def test_join_while_send_echo_is_held_sees_message_once(
         assert (texts + live).count("marker-text") == 1, f"history={texts} live={live}"
         # a frame the join's history already holds spends no seq
         assert _first_seq(frames) == 1, frames
+    finally:
+        await window.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize("changed", [False, True], ids=["same-generation", "append"])
+async def test_warm_join_replays_message_appended_after_cached_read(
+    tmp_path: Path, transport: Transport, monkeypatch, changed: bool,
+) -> None:
+    # test-contract: seam make real stores eligible without a 32 mib test transcript
+    monkeypatch.setattr(history_handler, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    # test-contract: seam make real stores eligible without a 32 mib test transcript
+    monkeypatch.setattr(history_projection, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    window = Window(
+        replay_server(tmp_path, transport, _backend(FakeBackend([ScriptedTurn([TextContent("ok")])]))),
+        transport,
+    )
+    try:
+        controller = await window.start()
+        observer = await window.observer()
+        store = window.server.controllers.attached().runtime.opened.store
+        store.append_task_notification(task_id="seed", command="true", exit_code=0)
+        params = {"session_id": window.session_id}
+        method = "session_history_and_subscribe"
+        first = (await observer.request(window.request_id(), method, params))["result"]
+        if changed:
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent("already durable")]))
+            with monkeypatch.context() as patch:
+                # test-contract: seam force a full-projection oracle for this join
+                patch.setattr(history_handler, "_legacy_join_key", lambda *_: None)
+                oracle = (await observer.request(window.request_id(), method, params))["result"]
+        connections = window.server.connections
+        read = connections.read_replay_history
+
+        def unexpected_projection(*args, **kwargs):
+            pytest.fail("warm join rebuilt its history projection")
+
+        async def read_then_append(*args, **kwargs):
+            with monkeypatch.context() as patch:
+                patch.setattr(history_handler, "history_projection", unexpected_projection)
+                page = await read(*args, **kwargs)
+            sent = await controller.request(3, "send", {"text": "appended", "delivery_id": "d-warm"})
+            assert "result" in sent, sent
+            await _event(controller, "agent_end")
+            return page
+
+        # test-contract: seam append and publish while the cached frontier is pending
+        monkeypatch.setattr(connections, "read_replay_history", read_then_append)
+        joined = (await observer.request(window.request_id(), method, params))["result"]
+        stream_id = joined["replay"]["stream_id"]
+        assert stream_id != first["replay"]["stream_id"]
+        if changed:
+            assert joined["messages"][:-1] == first["messages"]
+            assert joined["messages"][-1]["content"] == [{"type": "text", "text": "already durable"}]
+            for field in ("messages", "next_before", "history_validator", "status"):
+                assert joined[field] == oracle[field]
+        else:
+            assert joined["messages"] == first["messages"]
+        echoes = [
+            frame for frame in await window.live(observer)
+            if frame["event"] == "user_message" and frame.get("text") == "appended"
+        ]
+        assert [frame["stream_id"] for frame in echoes] == [stream_id]
     finally:
         await window.close()
 

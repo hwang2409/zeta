@@ -30,13 +30,13 @@ from zeta.protocol.types import (
 )
 from zeta.protocol.usage import normalize_usage
 from zeta.providers.completion import (
-    AttemptSignal,
     CompletionControl,
     CompletionRetryBudget,
     ResetPolicy,
-    TransportActivity,
     complete,
+    is_completion_sentinel,
 )
+from zeta.providers.stream_attempt import IteratorProviderAttempt, report_attempt_usage
 from zeta.storage_format import advance
 from zeta.telemetry import Telemetry
 
@@ -63,23 +63,23 @@ def _end(usage=_USAGE):
     )
 
 
-class _Attempt:
+class _Attempt(IteratorProviderAttempt):
     def __init__(self, events, *, waiting=None):
-        self.events = deque(events)
-        self.waiting = waiting
+        super().__init__(self._decode(events, waiting))
         self.closed = False
 
-    async def __anext__(self):
-        if self.events:
-            return AttemptSignal(TransportActivity.MODEL_PROGRESS, self.events.popleft())
-        if self.waiting is not None:
-            self.waiting.set()
+    async def _decode(self, events, waiting):
+        for event in events:
+            report_attempt_usage(event.data.get("usage") or {}, terminal=is_completion_sentinel(event))
+            yield event
+        if waiting is not None:
+            waiting.set()
             await await_or_fail(asyncio.Event().wait(), what="cancel or close blocked attempt")
-        raise StopAsyncIteration
 
     async def aclose(self):
         assert not self.closed
         self.closed = True
+        await super().aclose()
 
 
 class _Backend:
@@ -597,3 +597,102 @@ stream_usage = false
             await client.close()
     finally:
         await server.close()
+
+
+@pytest.mark.parametrize("mode", ["cumulative", "utc-day", "resident-finite"])
+async def test_exhausted_finite_budget_foreground_refusal_renders_actionable_tui_live_and_replay(
+    tmp_path, monkeypatch, mode,
+):
+    from io import StringIO
+
+    from rich.console import Console
+    from rich.text import Text
+
+    from tests.support.submissions import await_submission_pipeline
+    from zeta.core.session_tree_budget import (
+        RESIDENT_ASSIGNMENT_LIMIT,
+        RESIDENT_LIMITS,
+        RESIDENT_TOKEN_LIMIT,
+        RESIDENT_WINDOW_POLICY,
+    )
+    from zeta.core.store import ConversationStore
+    from zeta.runtime.loop.agent import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.storage_format import writer_epoch
+    from zeta.tui.app import TUIApp
+
+    home = tmp_path / "home"
+    advance(home, expected_epoch=0, target_epoch=writer_epoch())
+    clock = _FixedClock()
+    monkeypatch.setattr(ledger._SystemUtcClock, "utc_now", lambda _: clock.utc_now())
+    sid = "1" * 32
+
+    with ConversationStore(home / "sessions", session_id=sid) as store:
+        setup = SessionTreeBudget(home, sid, "a" * 32, clock=clock)
+        if mode == "cumulative":
+            await setup.create(BudgetLimits(5, 10, 5))
+        elif mode == "utc-day":
+            await setup.create(BudgetLimits(5, 10, 5), window_policy=BudgetWindowPolicy((70, 90)))
+        else:
+            await setup.create(
+                RESIDENT_LIMITS, window_policy=RESIDENT_WINDOW_POLICY, assignment_limit=RESIDENT_ASSIGNMENT_LIMIT,
+            )
+
+        backend = _Backend()
+        loop = AgentLoop(
+            backend, store, skill_catalog=SkillCatalog.empty(), budget_home=home,
+        )
+        app = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), force_terminal=True))
+        session = app._make_session()
+        app._active_session = session
+        app._install_full_screen_layout(session)
+        try:
+            await loop.activate()
+            turn = await setup.admit_turn(BudgetSource(sid, "foreground"))
+            attempt = await turn.admit_attempt()
+            tokens = RESIDENT_TOKEN_LIMIT if mode == "resident-finite" else 10
+            await attempt.settle({"input_tokens": tokens, "output_tokens": 0})
+            await turn.retire()
+
+            app._submit_input("blocked foreground turn")
+            await await_submission_pipeline(app)
+            if app._active_task is not None:
+                await await_or_fail(app._active_task, what="refused foreground turn")
+
+            assert backend.dispatched == 0 and not backend.opened
+            transcript_text = Text.from_ansi("\n".join(app._transcript.lines(120))).plain
+            assert "budget exhausted · session_tree_budget_exhausted" in transcript_text
+            assert "provider failure" not in transcript_text
+            assert "retry: ctrl+y" not in transcript_text
+            assert not app.retry_available()
+            assert "/status" in transcript_text
+            if mode == "cumulative":
+                assert "tokens 10/10" in transcript_text
+            else:
+                expected = f"tokens {tokens:,}/{tokens:,}"
+                assert expected in transcript_text
+                assert "2026-12-19T00:00:00Z" in transcript_text
+        finally:
+            await app.close()
+
+    # Reopen and replay the transcript: same budget-specific refusal renders once and is not retryable.
+    with ConversationStore(home / "sessions", session_id=sid) as reopened_store:
+        replay_output = StringIO()
+        replay_loop = AgentLoop(
+            _Backend(), reopened_store, skill_catalog=SkillCatalog.empty(), budget_home=home,
+        )
+        replay_app = TUIApp(
+            replay_loop, provider="codex", model="offline",
+            console=Console(file=replay_output, force_terminal=False),
+        )
+        try:
+            await replay_app._rebuild_transcript_async()
+
+            replayed = Text.from_ansi(replay_output.getvalue()).plain
+            assert replayed.count("budget exhausted · session_tree_budget_exhausted") == 1
+            assert "provider failure" not in replayed
+            assert "retry: ctrl+y" not in replayed
+            assert not replay_app.retry_available()
+            assert "/status" in replayed
+        finally:
+            await replay_app.close()

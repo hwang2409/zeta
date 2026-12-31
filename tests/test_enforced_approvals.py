@@ -45,7 +45,7 @@ _EXEMPT_CALLS = [
     ("recall_history", {"query": "probe"}),
     ("relay", {"action": "addresses"}),
     ("relay", {"action": "status"}),
-    ("request_attention", {"title": "probe", "why": "probe"}),
+    ("request_attention", {"ask": "probe", "why": "probe"}),
     ("resolve_attention", {"attention_id": "probe", "decision": "probe"}),
     ("task_kill", {"task_id": "probe"}),
     ("task_output", {"task_id": "probe"}),

@@ -268,6 +268,7 @@ DEFS: dict[str, dict[str, object]] = {
         {
             "agent_instance_id": STRING,
             "label": STRING,
+            "warning": STRING,
             "harness": STRING,
             "approval_action": STRING,
             "approval_display": True,
@@ -373,13 +374,14 @@ NOTICES: dict[str, dict[str, object]] = {
     }),
     "task_exit_notification": _notice(
         "task_exited", {"task_id": _TEXT, "headline": _TEXT, "exit_code": _nullable(INTEGER)},
-        {"output_tail": STRING},
+        {"output_tail": STRING, "background_phase": STRING, "note": STRING},
     ),
     "project_inbox_notification": _notice("project_inbox", {
         "status": {"const": "new"}, "project_id": _TEXT, "message_ids": {"type": "array", "items": _TEXT, "minItems": 1},
         "text": _TEXT,
     }),
     # a live health change; never stored, so it has no origin
+    "attention_forms_changed": {"data": _object({"count": INTEGER})},
     "project_inbox_health": {"data": _object(
         {"kind": {"const": "project_inbox_health"}, "state": _enum("healthy", "degraded"), "session_id": STRING},
         {"reason": STRING},
@@ -440,6 +442,10 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         "action": _enum("none", "switch", "accounts"), "alternative": _nullable(STRING),
     }, {"reset_known": BOOLEAN, "detail": STRING})}, {}),
     "account_state_unknown": (_DATA, {}),
+    "model_successor": ({"data": _object({
+        "configured_model": STRING, "successor_model": STRING, "provider": STRING,
+        "source": _enum("profile", "settings", "default"), "account": STRING,
+    })}, {}),
     # every builder sends tool_calls; the agent loop also sends turn and sometimes completion
     "turn_end": ({"data": _object({"tool_calls": INTEGER}, {"turn": INTEGER, "completion": True})}, {}),
     # a session_history row only; never sent live
@@ -450,6 +456,8 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         {"id": STRING, "role": STRING},
     ),
     "agent_end": (_DATA, {}),
+    # live only, never in session_history; one per root turn end or new approval wait
+    "operator_notification": ({"data": _object({"kind": _enum("completion", "approval", "error")}, closed=True)}, {}),
     # the frame-size fallback drops data
     "error": ({"error": _object({"code": STRING, "message": STRING})}, {
         "data": _object(optional={"session_tree_budget": _ref("SessionTreeBudget"),
@@ -638,6 +646,13 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "SESSION_OUT_OF_SCOPE": ({"reason": STRING, "session_id": STRING, "scope_project_id": _nullable(STRING)}, {}),
     "MCP_TOOL_REFRESH_FAILED": ({"session_id": STRING, "reason": STRING}, {"server": STRING}),
     "CORRUPT_STATE": ({"resource": STRING}, {}),
+    "MODEL_UNAVAILABLE": ({
+        "reason": {"const": "model_not_in_accessible_catalog"}, "model": STRING, "account": STRING,
+        "available_models": {"type": "array", "maxItems": 12, "items": STRING},
+        "available_count": _NONNEGATIVE,
+        "available_on": {"type": "array", "maxItems": 12, "items": STRING},
+        "checked_at": STRING,
+    }, {}),
     "TRACE_NOT_FOUND": ({"id": STRING}, {}),
     "TELEMETRY_OPERATION_NOT_FOUND": ({"operation_id": STRING}, {}),
     "TELEMETRY_EVIDENCE_NOT_FOUND": ({"operation_id": STRING, "relation": STRING, "series_id": STRING}, {}),

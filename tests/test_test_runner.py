@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -8,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from select import select
@@ -85,8 +87,9 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
-    for script in (RUNNER, RUNNER.with_name("test_pr.py"), RUNNER.with_name("test_pr_owner.py")):
-        shutil.copy2(script, repo / "scripts" / script.name)
+    monkeypatch.setenv("ZETA_TEST_SLOT_DIR", str(tmp_path / "slots"))
+    for name in ("test-pr.sh", "test_pr.py", "test_pr_owner.py", "test_pr_xdist.py", "test_slot.py"):
+        shutil.copy2(RUNNER.with_name(name), repo / "scripts" / name)
     (repo / "src" / "zeta" / "__init__.py").touch()
     (repo / "tests" / "test_deleted.py").touch()
     for role in ("AUTHOR", "COMMITTER"):
@@ -103,13 +106,18 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return worktree
 
 
+def pytest_call(*targets: str) -> str:
+    plugin = " -p scripts.test_pr_xdist" if os.environ.get("GITHUB_ACTIONS") != "true" else ""
+    return f"-m pytest{plugin} -q {' '.join(targets)}".rstrip()
+
+
 def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
     """Stub `uv sync` on PATH and the repo's .venv python; pytest_body runs for `-m pytest`."""
     uv = tmp_path / "uv"
     uv.write_text("#!/bin/sh\n")
     uv.chmod(0o755)
     python = repo / ".venv" / "bin" / "python"
-    python.parent.mkdir(parents=True)
+    python.parent.mkdir(parents=True, exist_ok=True)
     python.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = -c ]; then printf \'%s\\n\' "$PWD/src/zeta/__init__.py"; exit 0; fi\n'
@@ -117,6 +125,105 @@ def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
     )
     python.chmod(0o755)
     return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+
+def run_with_default_record(tmp_path: Path, worktree: Path, home: Path, override: Path | None = None):
+    env = fake_venv(tmp_path, worktree, "printf '1 passed\\n'\n")
+    env.pop("ZETA_TEST_RECORD_DIR", None)
+    if override is not None:
+        env["ZETA_TEST_RECORD_DIR"] = str(override)
+    env["HOME"] = str(home)
+    return subprocess.run(
+        ["sh", "scripts/test-pr.sh", "tests/test_deleted.py"],
+        cwd=worktree, env=env, text=True, capture_output=True, timeout=hang_guard(30), check=False,
+    )
+
+
+@pytest.mark.platform
+def test_runner_prunes_only_expired_default_artifacts(tmp_path: Path, runner_repo: Path) -> None:
+    home = tmp_path.resolve() / "home"
+    records = home / ".zeta/scratch/test-runs"
+    records.mkdir(parents=True)
+    cutoff = time.time() - 14 * 24 * 60 * 60
+    dead = 2_000_000_000
+
+    def artifact(name: str, mtime: float = cutoff - 60) -> Path:
+        path = records / name
+        path.write_text("keep or prune")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    seed = run_with_default_record(tmp_path, runner_repo, home)
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    (record,) = records.glob("repo-*.txt")
+    plan = record.with_suffix(".plan.json")
+    expired = [record, plan]
+    for path in expired:
+        os.utime(path, (cutoff - 60, cutoff - 60))
+    raw_record, raw_plan = record.read_bytes(), plan.read_bytes()
+    removed_bytes = sum(path.stat().st_size for path in expired)
+
+    def candidate(label: str, pid: int, log: bytes | None, plan_bytes: bytes | None, *, recent: bool = False):
+        stem = f"{label}-abcd-20000101T000000Z-{pid}"
+        result = []
+        for suffix, raw in ((".txt", log), (".plan.json", plan_bytes)):
+            if raw is not None:
+                path = records / (stem + suffix)
+                path.write_bytes(raw)
+                mtime = cutoff + 60 if recent and suffix == ".txt" else cutoff - 60
+                os.utime(path, (mtime, mtime))
+                result.append(path)
+        return result
+
+    notes = artifact("notes.txt")
+    kept = [notes, artifact("note.plan.json"), artifact(f"../sibling-abcd-20000101T000000Z-{dead}.txt")]
+    kept += candidate("active", os.getpid(), raw_record, raw_plan)
+    kept += candidate("recent", dead, raw_record, raw_plan, recent=True)
+    kept += candidate("log-orphan", dead, raw_record, None)
+    kept += candidate("plan-orphan", dead, None, raw_plan)
+    kept += candidate("incomplete", dead, raw_record.rsplit(b"\n", 2)[0] + b"\n", raw_plan)
+    kept += candidate("mismatched", dead, raw_record, raw_plan + b"\n")
+    kept += candidate("unrecognized", dead, b"unrelated log", b"unrelated plan")
+    nested = records / f"directory-abcd-20000101T000000Z-{dead}.txt"
+    nested.mkdir()
+    kept.append(artifact(f"{nested.name}/nested-abcd-20000101T000000Z-{dead}.txt"))
+    link = records / f"link-abcd-20000101T000000Z-{dead}.txt"
+    link.symlink_to(notes)
+    retained = {path: path.read_bytes() for path in kept}
+    result = run_with_default_record(tmp_path, runner_repo, home)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert all(not p.exists() for p in expired)
+    assert all(path.is_file() and path.read_bytes() == data for path, data in retained.items())
+    assert link.is_symlink()
+    print(f"retention fixture: {removed_bytes} bytes removed, {sum(map(len, retained.values()))} bytes retained")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=runner_repo, text=True).strip()
+    (new_record,) = records.glob("repo-*.txt")
+    assert f"head sha: {head}\n" in new_record.read_text()
+    assert json.loads(new_record.with_suffix(".plan.json").read_text())["head"] == head
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("destination", ["symlink-parent", "symlink-root", "custom"])
+def test_runner_does_not_prune_other_directories(tmp_path: Path, runner_repo: Path, destination: str) -> None:
+    home = tmp_path.resolve() / "home"
+    default_records = home / ".zeta/scratch/test-runs"
+    outside = tmp_path / "outside/test-runs"
+    seed = run_with_default_record(tmp_path, runner_repo, home)
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    outside.parent.mkdir()
+    default_records.rename(outside)
+    pair = {path: path.read_bytes() for path in outside.iterdir()}
+    assert len(pair) == 2
+    for path in pair:
+        os.utime(path, (1, 1))
+    if destination == "symlink-parent":
+        default_records.parent.rmdir()
+        default_records.parent.symlink_to(outside.parent, target_is_directory=True)
+    elif destination == "symlink-root":
+        default_records.symlink_to(outside, target_is_directory=True)
+    result = run_with_default_record(tmp_path, runner_repo, home, outside if destination == "custom" else None)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert all(path.is_file() and path.read_bytes() == data for path, data in pair.items())
 
 
 def test_runner_refuses_main_checkout(tmp_path: Path, runner_repo: Path) -> None:
@@ -153,7 +260,7 @@ def test_runner_records_explicit_test(tmp_path: Path, runner_repo: Path) -> None
     assert "head sha:" in contents
     assert "dirty-tree digest:" in contents
     assert "zeta.__file__: " in contents
-    assert "/.venv/bin/python -m pytest -q" in contents
+    assert f"/.venv/bin/python {pytest_call()}" in contents
     assert "pytest exit 0" in contents
     assert "1 passed" in contents
 
@@ -207,12 +314,12 @@ def test_runner_invokes_discovered_tests(
     calls = log.read_text().splitlines()
     contents = record.read_text()
     if target_count == 1:
-        assert calls == [f"-m pytest -q {targets[0]}"], "one changed file must run once"
+        assert calls == [pytest_call(targets[0])], "one changed file must run once"
         assert f"run: file {targets[0]} (all changed tests)\n" in contents
     else:
         assert calls == [
-            *(f"-m pytest -q {target}" for target in targets),
-            f"-m pytest -q {' '.join(targets)}",
+            *(pytest_call(target) for target in targets),
+            pytest_call(*targets),
         ]
         labels = [line for line in contents.splitlines() if line.startswith("run: ")]
         assert labels == [*(f"run: file {target}" for target in targets), "run: all changed tests"]
@@ -267,7 +374,7 @@ def test_runner_streams_and_records_failed_output(
     assert f"test-pr: failed: file {target} (all changed tests) (pytest exit {status})".encode() in stderr
     pytest_output = early + b"x" * 1048576 + b"\n1 failed\n\n\n"
     python = runner_repo / ".venv" / "bin" / "python"
-    command = f"\ncommand: isolated {python} -m pytest -q {target}\n".encode()
+    command = f"\ncommand: isolated {python} {pytest_call(target)}\n".encode()
     streamed = (prefix + stdout).removeprefix(command)
     if status == 7:
         assert streamed == pytest_output
@@ -379,6 +486,7 @@ def test_runner_rejects_missing_explicit_path(tmp_path: Path, runner_repo: Path)
 
 def test_runner_explicit_paths_override_discovery(tmp_path: Path, runner_repo: Path) -> None:
     commit_file(runner_repo, "tests/test_changed.py")
+    (runner_repo / "tests" / "test_extra.py").touch()
     record = tmp_path / "record.txt"
     log = tmp_path / "pytest.log"
     env = fake_venv(
@@ -386,11 +494,24 @@ def test_runner_explicit_paths_override_discovery(tmp_path: Path, runner_repo: P
         runner_repo,
         f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\nprintf '1 passed\\n'\n",
     )
-    result = run_runner(runner_repo, env, record, "tests/test_deleted.py::test_a")
+    result = run_runner(
+        runner_repo,
+        env,
+        record,
+        "tests/test_deleted.py::test_a",
+        "tests/test_extra.py",
+    )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert log.read_text().splitlines() == ["-m pytest -q tests/test_deleted.py::test_a"]
+    assert log.read_text().splitlines() == [
+        pytest_call("tests/test_deleted.py::test_a", "tests/test_extra.py")
+    ]
+    contents = record.read_text()
+    assert [line for line in contents.splitlines() if line.startswith("run: ")] == [
+        "run: explicit tests"
+    ]
     assert json.loads((tmp_path / "record.plan.json").read_text())["targets"] == [
-        {"path": "tests/test_deleted.py::test_a", "reason": "explicit path"}
+        {"path": "tests/test_deleted.py::test_a", "reason": "explicit path"},
+        {"path": "tests/test_extra.py", "reason": "explicit path"},
     ]
 
 
@@ -421,6 +542,150 @@ def test_runner_untracked_non_test_file_is_not_a_change(
     tracked = run_runner(runner_repo, env, tmp_path / "tracked.txt", "--plan")
     assert tracked.returncode == 3, tracked.stdout + tracked.stderr
     assert json.loads(tracked.stdout)["status"] == "no_behavioral_target"
+
+
+def test_runner_plan_skips_uv_sync_and_venv_import(tmp_path: Path, runner_repo: Path) -> None:
+    commit_file(runner_repo, "tests/test_changed.py")
+    (runner_repo / "tests" / "test_untracked.py").write_text("def test_u():\n    assert True\n")
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\necho 'unexpected uv call' >&2\nexit 1\n")
+    uv.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    record = tmp_path / "plan-novenv.txt"
+    assert not (runner_repo / ".venv").exists()
+
+    result = run_runner(runner_repo, env, record, "--plan")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "unexpected uv call" not in result.stderr
+    assert not (runner_repo / ".venv").exists()
+    plan = json.loads(result.stdout)
+    assert plan["status"] == "selected"
+    assert plan["dirty"] is True
+    assert plan["targets"] == [
+        {"path": "tests/test_changed.py", "reason": "changed since origin/main merge base"},
+        {"path": "tests/test_untracked.py", "reason": "untracked test file"},
+    ]
+    assert json.loads((tmp_path / "plan-novenv.plan.json").read_text()) == plan
+    assert "result: plan only (selected); no tests run\n" in record.read_text()
+
+
+def test_runner_plan_refuses_main_checkout(tmp_path: Path, runner_repo: Path) -> None:
+    main = tmp_path / "main"
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\necho 'unexpected uv call' >&2\nexit 1\n")
+    uv.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    record = tmp_path / "main-plan.txt"
+
+    result = run_runner(main, env, record, "--plan")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "is the main checkout" in result.stderr
+    assert "unexpected uv call" not in result.stderr
+    assert not record.exists()
+    assert not (tmp_path / "main-plan.plan.json").exists()
+
+
+def test_runner_plan_handles_renamed_and_deleted_tests(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    (runner_repo / "tests" / "test_deleted.py").write_text("def test_one():\n    assert 1 == 1\n")
+    subprocess.run(["git", "commit", "-qam", "populate test_deleted"], cwd=runner_repo, check=True)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=runner_repo, check=True
+    )
+    subprocess.run(
+        ["git", "mv", "tests/test_deleted.py", "tests/test_renamed.py"],
+        cwd=runner_repo,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-qam", "rename test"], cwd=runner_repo, check=True)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    result = run_runner(runner_repo, env, tmp_path / "renamed.txt", "--plan")
+    assert result.returncode == 0, result.stdout + result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["status"] == "selected"
+    assert plan["targets"] == [
+        {"path": "tests/test_renamed.py", "reason": "changed since origin/main merge base"}
+    ]
+
+
+def test_runner_plan_reports_git_subcommand_on_failure(
+    tmp_path: Path, runner_repo: Path
+) -> None:
+    real_git = shutil.which("git")
+    assert real_git is not None
+    fake_git = tmp_path / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '    if [ "$arg" = "ls-files" ]; then exit 17; fi\n'
+        "done\n"
+        f"exec {shlex.quote(real_git)} \"$@\"\n"
+    )
+    fake_git.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+    result = run_runner(runner_repo, env, tmp_path / "fail.txt", "--plan")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "git ls-files failed (exit 17)" in result.stderr
+    assert "--no-optional-locks" not in result.stderr
+
+
+def test_runner_plan_missing_git_exits_2(tmp_path: Path, runner_repo: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("sh", "dirname", "python3"):
+        tool_path = shutil.which(tool)
+        assert tool_path is not None
+        (bin_dir / tool).symlink_to(tool_path)
+    env = {**os.environ, "PATH": str(bin_dir)}
+
+    result = run_runner(runner_repo, env, tmp_path / "nogit.txt", "--plan")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "git rev-parse failed (exit 127)" in result.stderr
+
+
+def test_direct_runner_run_git_many_reaps_children_on_launch_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import test_pr
+
+    real_popen = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def fake_popen(*_args: object, **_kwargs: object) -> subprocess.Popen[bytes]:
+        if not spawned:
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdout=subprocess.PIPE,
+            )
+            spawned.append(proc)
+            return proc
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(test_pr.subprocess, "Popen", fake_popen)
+    try:
+        with pytest.raises(test_pr.Refused, match=r"git ls-files failed \(exit 126\)"):
+            test_pr.DirectRunner().run_git_many(
+                [
+                    (["--no-optional-locks", "diff", "HEAD"], True),
+                    (["--no-optional-locks", "ls-files"], True),
+                ]
+            )
+        assert len(spawned) == 1
+        assert spawned[0].poll() is not None
+        assert spawned[0].stdout is not None
+        assert spawned[0].stdout.closed
+    finally:
+        for proc in spawned:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=hang_guard())
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
 
 
 @pytest.mark.platform

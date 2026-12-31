@@ -109,8 +109,13 @@ class ChildResultPayloadMixin:
             status=result_status,
             turns_used=turns,
         )
+        # The child's live write-sandbox state, on its start and terminal results (TUI card, serve tool_end).
+        owner = getattr(self, "_background_owner", None)
+        child_loop = owner.loop_for_run(child_instance_id) if owner is not None and child_instance_id else None
+        scope = getattr(getattr(child_loop, "tool_registry", None), "write_scope", None)
         result = agent_result(
             content,
+            sandbox=scope.wire() if scope is not None else None,
             tool_call_id=tool_call_id,
             error=result_status == "failed",
             turns_used=turns,
