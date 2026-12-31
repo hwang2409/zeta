@@ -40,7 +40,7 @@ from ..storage_format import (
 )
 from ..transcript_search.index import TranscriptIndexError, remove_indexed_sessions
 from . import CoordinatorToken
-from .shapes import (
+from .record_format import (
     validate_retention_arm,
     validate_retention_manifest,
     validate_retention_reservation,

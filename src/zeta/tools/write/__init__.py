@@ -140,16 +140,18 @@ def register(registry: ToolRegistry) -> None:
         binding="shared",
         approval_subject="path",
         description=(
-            "Write UTF-8 text to a file. Relative paths use the bash session cwd, "
-            "which follows cd; "
-            "~ and absolute paths outside the cwd are allowed."
+            "Atomically create or overwrite a UTF-8 text file. Relative paths resolve from "
+            "the session cwd; ~ and absolute paths outside the cwd are allowed."
         ),
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "minLength": 1},
-                "content": {"type": "string"},
-                "create_parents": {"type": "boolean"},
+                "path": {"type": "string", "minLength": 1, "description": "Target file path."},
+                "content": {"type": "string", "description": "Full UTF-8 text to write."},
+                "create_parents": {
+                    "type": "boolean",
+                    "description": "Create missing parent directories for a new file (default false).",
+                },
             },
             "required": ["path", "content"],
             "additionalProperties": False,

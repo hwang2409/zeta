@@ -33,12 +33,15 @@ import httpx
 from .completion import (
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
-    AuthIteratorProviderAttempt,
     CompletionControl,
     CompletionRun,
-    ProviderAttempt,
     complete as own_completion,
     is_completion_sentinel,
+)
+from .stream_attempt import (
+    AuthIteratorProviderAttempt,
+    ProviderAttempt,
+    report_attempt_usage,
     report_provider_record,
 )
 from .codex_arguments import _parse_complete_object
@@ -997,7 +1000,12 @@ def _decode_terminal_response(
 ) -> StreamEvent:
     response = payload.get("response")
     if event_type == "response.failed":
-        detail = response.get("error") if isinstance(response, Mapping) else None
+        detail = None
+        if isinstance(response, Mapping):
+            detail = response.get("error")
+            response_usage = response.get("usage")
+            if isinstance(response_usage, Mapping):
+                report_attempt_usage(normalize_usage(response_usage))
         if not isinstance(detail, Mapping):
             detail = {}
         raise _codex_stream_failure(
@@ -1098,6 +1106,8 @@ def _decode_terminal_response(
             continue
         content.extend(_complete_item(item))
         output_items.append(dict(item.completed_item))
+    normalized_usage = normalize_usage(usage)
+    report_attempt_usage(normalized_usage, terminal=True)
     return StreamEvent(
         StreamEventType.MESSAGE_END,
         message=Message(
@@ -1106,7 +1116,7 @@ def _decode_terminal_response(
             metadata={CODEX_OUTPUT_ITEMS_METADATA: output_items},
         ),
         data={
-            "usage": normalize_usage(usage),
+            "usage": normalized_usage,
             **response_data,
             "stop_reason": stop_reason,
             **(

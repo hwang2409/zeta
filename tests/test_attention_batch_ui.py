@@ -100,10 +100,10 @@ class _FixedOutput(DummyOutput):
 
 
 async def _make_app(
-    home: Path, opened, source_session_id: str, *, open_panel: bool = True
+    home: Path, opened, source_session_id: str, *, open_panel: bool = True, backend: FakeBackend | None = None
 ) -> TUIApp:
     app = TUIApp(
-        AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty()),
+        AgentLoop(backend or FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
         model="fake",
         console=Console(file=StringIO(), force_terminal=True),
@@ -111,7 +111,7 @@ async def _make_app(
     session = app._make_session()
     app._active_session = session
     app._install_full_screen_layout(session)
-    app._decisions_panel.set_items(open_decisions(home, source_session_id))
+    app._decisions_panel.set_items(await asyncio.to_thread(open_decisions, home, source_session_id))
     await app.loop._activate_project_inbox()
     if app.loop._project_inbox_publication_event is None:
         app.loop._project_inbox_owner_loop = asyncio.get_running_loop()

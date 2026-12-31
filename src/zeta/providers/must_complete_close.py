@@ -20,6 +20,9 @@ class MonotonicDeadlineClock:
     def now(self) -> float:
         return time.monotonic()
 
+    def call_at(self, deadline: float, callback: Callable[[], None]) -> Callable[[], None]:
+        return asyncio.get_running_loop().call_at(deadline, callback).cancel
+
     async def wait_until(self, deadline: float) -> None:
         loop = asyncio.get_running_loop()
         ready = loop.create_future()

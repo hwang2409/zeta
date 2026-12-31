@@ -8404,6 +8404,43 @@
         "type": "object"
       }
     },
+    "attention_forms_changed": {
+      "access": "controller_read",
+      "destination": "session",
+      "features": [
+        "attention_form_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "properties": {
+              "count": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "count"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "attention_forms_changed"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "background_task_updated": {
       "access": "controller_read",
       "destination": "session",
@@ -10877,6 +10914,17 @@
               },
               {
                 "properties": {
+                  "count": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "count"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
                   "kind": {
                     "const": "project_inbox_health"
                   },
@@ -11531,6 +11579,10 @@
       "implies": [],
       "requires": []
     },
+    "attention_form_v1": {
+      "implies": [],
+      "requires": []
+    },
     "child_recovery": {
       "implies": [],
       "requires": [
@@ -11603,6 +11655,12 @@
       "implies": [],
       "requires": [
         "session_replay_seq"
+      ]
+    },
+    "inbox_reply_cause_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
       ]
     },
     "inbox_reply_to_v1": {
@@ -11754,6 +11812,10 @@
       "requires": []
     },
     "resume_attach": {
+      "implies": [],
+      "requires": []
+    },
+    "resume_candidates_v1": {
       "implies": [],
       "requires": []
     },
@@ -13102,6 +13164,165 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "attention_form": {
+      "access": "session_mutation",
+      "control_lane": true,
+      "feature": "attention_form_v1",
+      "params": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "detail"
+              },
+              "session_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "operation",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "const": "accept"
+              },
+              "content": {
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "submit"
+              },
+              "session_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "content",
+              "id",
+              "operation",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "decline",
+                  "cancel"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "submit"
+              },
+              "session_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "id",
+              "operation",
+              "session_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "result": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "claimed"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "form": {
+                "properties": {
+                  "code_parent_id": {
+                    "type": "string"
+                  },
+                  "expires_at": {
+                    "type": "number"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "server_form"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "requested_schema": {
+                    "type": "object"
+                  },
+                  "server": {
+                    "type": "string"
+                  },
+                  "tool": {
+                    "type": "string"
+                  },
+                  "tool_call_id": {
+                    "type": "string"
+                  },
+                  "warning": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "expires_at",
+                  "id",
+                  "kind",
+                  "message",
+                  "requested_schema",
+                  "server",
+                  "tool",
+                  "tool_call_id",
+                  "warning"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "form"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "since": "1.1"
     },
     "background_task_cancel": {
       "access": "session_mutation",
@@ -16592,6 +16813,60 @@
         },
         "required": [
           "session"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "resume_candidates": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "resume_candidates_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "sessions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "latest_child": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "session_id": {
+                  "type": "string"
+                },
+                "unfinished_children": {
+                  "type": "integer"
+                },
+                "updated_at": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "latest_child",
+                "name",
+                "session_id",
+                "unfinished_children",
+                "updated_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "complete",
+          "sessions"
         ],
         "type": "object"
       },

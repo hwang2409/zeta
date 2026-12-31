@@ -77,3 +77,18 @@ def nearest_existing_directory(path: str | os.PathLike[str]) -> str:
             raise ValueError(f"no existing directory contains removed shell cwd {path}")
         candidate = parent
     return str(candidate)
+
+
+def open_directory_fd(path: Path) -> tuple[int, tuple[int, int]]:
+    """Open a directory descriptor for a session cwd, rejecting symlinks."""
+    cwd_fd = -1
+    try:
+        cwd_fd = os.open(path, _DIRECTORY_FLAGS)
+        cwd_stat = os.fstat(cwd_fd)
+    except OSError as exc:
+        if cwd_fd >= 0:
+            os.close(cwd_fd)
+        raise ValueError(
+            f"tool cwd is not a directory or is a symlink: {path}"
+        ) from exc
+    return cwd_fd, (cwd_stat.st_dev, cwd_stat.st_ino)

@@ -224,6 +224,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`state_memory` and `state_memory_detail` report the real kind of entries in projects with a '
         'non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds'
     ),
+    FeatureDescriptor.INBOX_REPLY_CAUSE_V1: (
+        '`state_inbox` and `state_inbox_detail` relay rows add `reply_cause` `{code, resets_at?}` when the '
+        "sending machine reported one: zeta resident nodes set it from typed failure data; information, "
+        "not authority"
+    ),
     FeatureDescriptor.PROJECT_MEMORY_ENTRY_OPS_V1: (
         '`project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602`'
     ),
@@ -246,6 +251,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'nothing; when present the field is part of the `operation_id` request identity'
     ),
     FeatureDescriptor.MCP_MANAGEMENT_V1: 'enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family',
+    FeatureDescriptor.ATTENTION_FORM_V1: "enables live MCP server forms in `attention_form` and `attention_forms_changed`",
     FeatureDescriptor.MCP_AUTH_COMPLETE_V1: (
         'enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start '
         'reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature)'
@@ -268,6 +274,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`session_interaction_join`'
     ),
     FeatureDescriptor.PROCESS_STATUS_V1: 'enables the independent live `process_status` snapshot',
+    FeatureDescriptor.RESUME_CANDIDATES_V1: (
+        'enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions '
+        'the TUI first screen offers to resume'
+    ),
     FeatureDescriptor.LOGIN_CALLBACK_SUBMIT_V1: (
         'enables the [login callback submission](#login-callback-submission-login_callback_submit_v1-feature) '
         'resource family'

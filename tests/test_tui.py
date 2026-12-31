@@ -4511,6 +4511,102 @@ async def test_tui_overflow_final_render_is_authoritative(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_streamed_tool_output_paints_per_frame_with_trailing_chunk(
+    tmp_path: Path,
+) -> None:
+    call = ToolCall("frame-1", "stream", {})
+    chunks = 40
+    last = f"chunk-{chunks - 1}"
+    trailing_painted = asyncio.Event()
+    frame_elapsed = asyncio.Event()
+    paints: list[tuple[StreamEventType | None, str]] = []
+    updates: list[StreamEvent] = []
+
+    async def stream(
+        arguments: dict[str, object],
+        abort_signal: object,
+        publisher: ToolStreamPublisher,
+    ) -> str:
+        del arguments, abort_signal
+        for index in range(chunks):
+            publisher.publish(f"chunk-{index}\n", "stdout")
+            await asyncio.sleep(0)
+        # Hold the call open for one tool frame after the last chunk, so only
+        # the frame timer can paint it before TOOL_EXECUTION_END does.
+        await await_or_fail(frame_elapsed.wait(), what="tool frame after burst")
+        return "done"
+
+    app = TUIApp(
+        AgentLoop(
+            FakeBackend([ScriptedTurn(tool_calls=[call])]),
+            ConversationStore(tmp_path),
+            tools={"stream": stream},
+            max_turns=1,
+            skill_catalog=SkillCatalog.empty(),
+        ),
+        provider="codex",
+        model="offline",
+        console=Console(file=StringIO(), force_terminal=False),
+    )
+    app._print = lambda _renderable: None
+    last_event: list[StreamEvent] = []
+    handle_tool_event = app._handle_tool_event
+
+    def record_event(event: StreamEvent) -> bool:
+        last_event[:] = [event]
+        if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
+            updates.append(event)
+        handled = handle_tool_event(event)
+        if len(updates) == chunks and not frame_elapsed.is_set():
+            # Release the call just after the open tool frame's own timer.
+            frame = app._tool_invalidation_handle
+            if frame is None:
+                frame_elapsed.set()
+            else:
+                asyncio.get_running_loop().call_at(
+                    frame.when() + 0.05, frame_elapsed.set
+                )
+        return handled
+
+    def record_paint() -> None:
+        kind = last_event[0].type if last_event else None
+        region = app._presenter.tool_region
+        text = (
+            renderable_plain(app._presenter._tool_region_renderable())
+            if region is not None
+            else ""
+        )
+        paints.append((kind, text))
+        if (
+            kind is StreamEventType.TOOL_EXECUTION_UPDATE
+            and len(updates) == chunks
+            and last in text
+        ):
+            trailing_painted.set()
+
+    async def no_spinner_pulse() -> None:
+        return None
+
+    # The spinner repaints every SPINNER_INTERVAL; without it, only the tool
+    # frame timer can paint between the burst and TOOL_EXECUTION_END.
+    app._pulse_spinner = no_spinner_pulse
+    app._handle_tool_event = record_event
+    app._invalidate_prompt = record_paint
+    async with owned_app(app):
+        await app._consume_turn("prompt")
+
+    update_paints = [
+        text for kind, text in paints if kind is StreamEventType.TOOL_EXECUTION_UPDATE
+    ]
+    assert len(updates) == chunks
+    assert trailing_painted.is_set(), "frame timer never painted the last chunk"
+    assert len(update_paints) <= 3, (
+        f"{len(update_paints)} paints for {chunks} tool updates in one frame"
+    )
+    assert last in update_paints[-1]
+
+
+@pytest.mark.asyncio
 async def test_tui_cancel_replaces_streamed_region_with_canceled_render(
     tmp_path: Path,
 ) -> None:

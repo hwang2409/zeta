@@ -14,7 +14,12 @@ from ..oauth import raise_if_out_of_files
 from .catalog_login import CatalogRouteSnapshot
 from .files import fsync_directory
 from .publication import atomic_publish, publish_mapping
-from .registry import AccountError, AccountId, credential_filename
+from .registry import (
+    AccountError,
+    AccountId,
+    AccountUnavailableError,
+    credential_filename,
+)
 
 if TYPE_CHECKING:
     from .store import AccountStore
@@ -107,7 +112,7 @@ class StaticCredentials(CatalogRouteSnapshot):
         return None
 
     def login_required_error(self) -> AccountError:
-        return AccountError(
+        return AccountUnavailableError(
             f"account {self.account} is unavailable; sign in again or run "
             f"'zeta login openai --account {self.account.name} --paste --replace'"
         )

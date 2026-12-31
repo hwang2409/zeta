@@ -54,6 +54,7 @@ from ...telemetry.health import live_view
 from ...tools._shared.tool_process_record import OrphanedToolProcessError
 from .. import control as control_module
 from .. import model_selection, resident_budget_wire
+from ..attention_forms import bind_attention_forms, stage_attention_forms
 from ..host_commands import SessionHostCommands
 from ..parking import keeps_resident
 from ..protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
@@ -181,7 +182,7 @@ async def _session_swap(
     outgoing = controller.control
     multi = server.controllers.controller_mode == "multi"
     if not multi and (not park or not keeps_resident(outgoing)):
-        with outgoing.reserve_session_swap():
+        with outgoing.reserve_session_swap(), stage_attention_forms(self, outgoing):
             server.connections.replay_session_replaced()
             yield None, _Outgoing()
         return
@@ -191,7 +192,7 @@ async def _session_swap(
         (server.new_pair(controller, connection=self) if multi else server.new_pair()) as reservation,
     ):
         incoming = reservation.record
-        with incoming.control.reserve_session_swap():
+        with incoming.control.reserve_session_swap(), stage_attention_forms(self, incoming.control):
             try:
                 await incoming.control.controller_claimed()
                 yield incoming, leaving
@@ -530,8 +531,13 @@ async def _new_session(
             await controller.control.publish_session_grant_reset()
             snapshot = {"session": session_snapshot(self, controller), **await _budget_projection(self, controller)}
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
+                with self.server.controllers.commit_session(
+                    acquisition, self.resident_release_policy
+                ) as committed:
+                    bind_attention_forms(self, committed, commit=True)
                 await leaving.leave(self)
+            else:
+                bind_attention_forms(self, controller, commit=True)
             return snapshot
     except BaseException:
         if acquisition is not None:
@@ -725,7 +731,7 @@ async def _resume_resident(
         with _outgoing(self, session_id, resident) as leaving:
             acquisition = self.server.controllers.reserve_existing(self, session_id)
             target_use = self.server.controllers.use_acquisition(acquisition)
-            with target_use.control.hold_wake_start():
+            with target_use.control.hold_wake_start(), contextlib.ExitStack() as setup:
                 if acquisition.previous is not acquisition.target:
                     claimed = await target_use.control.controller_claimed(
                         reconnect="approval_reconnect" in self.features,
@@ -737,12 +743,15 @@ async def _resume_resident(
                             ErrorDescriptor.CONNECTION_CAPACITY, "another client is already connected"
                         )
                 attached = await _attach_live_turn(
-                    self, bindings, commands, controller=target_use,
+                    self, bindings, commands, controller=target_use, setup=setup,
                     limits=limits, policy=policy, assignment_limit=assignment_limit,
                 )
                 if acquisition.previous is not acquisition.target:
                     await target_use.control.publish_session_grant_reset()
-                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
+                with self.server.controllers.commit_session(
+                    acquisition, self.resident_release_policy
+                ) as committed:
+                    bind_attention_forms(self, committed, commit=True)
             await leaving.leave(self)
             return attached
     except BaseException:
@@ -847,8 +856,13 @@ async def _resume_reopen(
             await controller.control.publish_session_grant_reset()
             snapshot = {"session": session_snapshot(self, controller), **await _budget_projection(self, controller)}
             if acquisition is not None:
-                self.server.controllers.commit_session(acquisition, self.resident_release_policy).release()
+                with self.server.controllers.commit_session(
+                    acquisition, self.resident_release_policy
+                ) as committed:
+                    bind_attention_forms(self, committed, commit=True)
                 await leaving.leave(self)
+            else:
+                bind_attention_forms(self, controller, commit=True)
             return snapshot
     except BaseException:
         if acquisition is not None:
@@ -889,18 +903,24 @@ async def _resume_live_or_parked(
         and not control.unhealthy()
     ):
         target.check_record(controller)
-        return await _attach_live_turn(
-            self, bindings, candidate, controller=controller,
-            limits=limits, policy=policy, assignment_limit=assignment_limit,
-        ), park
+        with contextlib.ExitStack() as setup:
+            attached = await _attach_live_turn(
+                self, bindings, candidate, controller=controller, setup=setup,
+                limits=limits, policy=policy, assignment_limit=assignment_limit,
+            )
+            bind_attention_forms(self, controller, commit=True)
+            return attached, park
     parked = parking.get(session_id)
     if park and parked is not None:
         target.check_record(parked)
         if not parked.control.unhealthy():
-            return await _attach_live_turn(
-                self, bindings, candidate, parked=parked, controller=controller,
-                limits=limits, policy=policy, assignment_limit=assignment_limit,
-            ), park
+            with contextlib.ExitStack() as setup:
+                attached = await _attach_live_turn(
+                    self, bindings, candidate, parked=parked, controller=controller, setup=setup,
+                    limits=limits, policy=policy, assignment_limit=assignment_limit,
+                )
+                bind_attention_forms(self, parked, commit=True)
+                return attached, park
         # as for the open session: close it (its turn ends disconnect), reopen from disk
         parking.close(parked.control)
         await self.server.controllers.wait_closed(session_id)
@@ -952,6 +972,7 @@ async def _attach_live_turn(
     policy: BudgetWindowPolicy | None = None,
     assignment_limit: int | None = None,
     controller: SessionUse | SessionController,
+    setup: contextlib.ExitStack,
 ) -> dict[str, object]:
     """Attach to the active session's busy turn, or to a ``parked`` pair, without
     a reopen: the turn, its approvals and children stay; only this connection's
@@ -995,6 +1016,7 @@ async def _attach_live_turn(
         control._host_binding_required = "session_host_commands" in self.features
         try:
             if reattach is not None:
+                setup.enter_context(stage_attention_forms(self, control, existing=True))
                 await control.reattach_mcp_bindings(*reattach)
             if rebound is not None:
                 # with the new headers bound: a failed rebind keeps the old server set
