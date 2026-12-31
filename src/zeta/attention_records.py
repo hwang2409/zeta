@@ -227,6 +227,10 @@ class AttentionRecord:
             or any(
                 not isinstance(option, str) or not option for option in record.options
             )
+            or not (
+                record.recommendation is None
+                or isinstance(record.recommendation, str)
+            )
         ):
             raise ValueError("invalid attention record")
         return record

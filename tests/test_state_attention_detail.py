@@ -1,6 +1,7 @@
 """`state_attention_detail` through authenticated serve: text, scope, broken slots, and caps."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 from websockets.asyncio.client import connect
@@ -45,8 +46,12 @@ def seed_detail(home):
     )
     broken = "e" * 32
     (home / "sessions" / own_id / "attention" / f"{broken}.json").write_text("{not json")
+    bad_recommendation = "d" * 32
+    bad_payload = {**decision.to_dict(), "id": bad_recommendation, "recommendation": 123}
+    (home / "sessions" / own_id / "attention" / f"{bad_recommendation}.json").write_text(json.dumps(bad_payload))
     return project_id, {"decision": decision.id, "long": long.id, "foreign": foreign.id,
-                        "foreign_project": ids["entries"], "broken": broken}
+                        "foreign_project": ids["entries"], "broken": broken,
+                        "bad_recommendation": bad_recommendation}
 
 
 @asynccontextmanager
@@ -101,6 +106,10 @@ async def test_state_attention_detail(tmp_path, monkeypatch):
             assert (await controller.request("read", METHOD, {"project_id": project_id}))["error"] == INVALID
 
             assert (await detail(controller, ids["broken"]))["error"] == {
+                "code": -32000, "message": "stored state is invalid",
+                "data": {"code": "corrupt_state", "resource": "attention"},
+            }
+            assert (await detail(controller, ids["bad_recommendation"]))["error"] == {
                 "code": -32000, "message": "stored state is invalid",
                 "data": {"code": "corrupt_state", "resource": "attention"},
             }
