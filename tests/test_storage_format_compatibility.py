@@ -301,7 +301,7 @@ def _send(inbox: ProjectInbox, ids: dict[str, object], message_id: str) -> None:
 
 
 def _inbox_ids(inbox: ProjectInbox, project_id: str) -> set[str]:
-    return {message["id"] for message in inbox.read(project_id)["new"]}
+    return {message["id"] for message in inbox.snapshot(project_id)["new"]}
 
 
 def test_p06_4_archived_old_writer_excludes_new_writer_below_epoch(

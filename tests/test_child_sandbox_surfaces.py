@@ -219,3 +219,39 @@ async def test_scope_builds_off_the_event_loop_on_spawn_and_resume(
         release.set()
     assert len(builds) == 2
     assert loop_thread not in builds
+
+
+@pytest.mark.asyncio
+async def test_failed_child_construction_releases_tmux_dir_after_scope_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1 review r1 minor #9: failing between scope build and clone_for_session releases zt-<uid>/<h10>."""
+    from zeta.agent.child_run_owner import ChildControlError
+    from zeta.tools._shared.write_scope import ChildWriteScope
+
+    tmux_dir = tmp_path / "zt-test" / "0123456789"
+    tmux_dir.mkdir(parents=True)
+    scope = ChildWriteScope("on", None, tmux_dir=str(tmux_dir))
+
+    # test-contract: seam fail between scope build and clone_for_session
+    monkeypatch.setattr(child_context, "_build_write_scope", lambda cwd, key: scope)
+    backend = FakeBackend([])
+    backend.model = "gpt-5.6-sol"
+    backend.provider = "codex"
+    skills = SkillCatalog.empty()
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        registry = ToolRegistry(cwd=tmp_path, skill_catalog=skills)
+        loop = AgentLoop(backend, store, registry=registry, skill_catalog=skills)
+        try:
+            def boom(*args, **kwargs):
+                raise RuntimeError("clone failed")
+
+            monkeypatch.setattr(registry, "clone_for_session", boom)
+            with pytest.raises(ChildControlError):
+                await await_or_fail(
+                    runner.spawn_child(loop, agent_type="general", task="work", cwd=None),
+                    what="spawn failure cleanup",
+                )
+            assert not tmux_dir.exists()
+        finally:
+            await await_or_fail(loop.close(), what="close root loop")

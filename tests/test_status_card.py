@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import sys
 import time
+from dataclasses import replace
 from io import StringIO
 
 import pytest
@@ -301,6 +302,9 @@ async def test_decisions_popup_renders_kinds_and_dismisses_information(
             ("decided", "Database selected"),
         )
     ]
+    # Keep both FYIs historical: this test exercises manual dismissal and scroll retention.
+    for note in (information, decided):
+        await asyncio.to_thread(attention.replace, replace(note, status="open", resolved_at=None))
     app = TUIApp(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
         provider="codex",
