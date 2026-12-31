@@ -315,7 +315,9 @@ class FullScreenPromptSession(PromptSession[str]):
         self.app.output.disable_mouse_support()
         self.app.output.write_raw(MODIFY_OTHER_KEYS_OFF)
         # A draw that died mid-write must not leave a scroll region behind.
-        self.app.output.write_raw(scroll_diff.RESET_SCROLL_REGION)
+        # This runs on the main screen (prompt-toolkit has already left the
+        # alternate screen), and DECSTBM homes the cursor, so save and restore it.
+        self.app.output.write_raw(f"\x1b7{scroll_diff.RESET_SCROLL_REGION}\x1b8")
         self.app.output.quit_alternate_screen()
         self.app.output.show_cursor()
         self.app.output.flush()
