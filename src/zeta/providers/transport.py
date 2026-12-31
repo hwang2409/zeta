@@ -383,27 +383,36 @@ def request_error[ErrorT: RuntimeError](
 async def _close_response(
     close: Awaitable[object],
     response: object,
+    aborted: bool,
     report_failure: Callable[[BaseException], None],
 ) -> object:
-    """Close a response; when an abort cuts the close, drop its connection.
+    """Close a response; an aborted or cut close also drops its connection.
 
-    An abort (or a close bound) cancels the response close at its current
-    await. httpx then stops before it closes the connection, so the socket
-    stays open, and the provider keeps generating, until the client closes.
-    A cut close therefore closes the response's network stream itself: the
-    socket closes without a graceful wait, and nobody waits for it.
+    An abort cancels the stream again while httpx closes it, and the cut
+    httpx close still marks the response closed: its socket stays open, and
+    the provider keeps generating, until the client closes. An aborted
+    response therefore never keeps its connection.
     """
     try:
+        if aborted:
+            _drop_connection(response, report_failure)
         return await close
     except asyncio.CancelledError:
-        extensions = getattr(response, "extensions", None)
-        stream = extensions.get("network_stream") if isinstance(extensions, Mapping) else None
-        if stream is not None:
-            _retain_background_closes(
-                (asyncio.ensure_future(stream.aclose()),),
-                lambda _index, error: report_failure(error),
-            )
+        _drop_connection(response, report_failure)
         raise
+
+
+def _drop_connection(
+    response: object, report_failure: Callable[[BaseException], None]
+) -> None:
+    """Close the response's socket without a graceful wait; nobody waits for it."""
+    extensions = getattr(response, "extensions", None)
+    stream = extensions.get("network_stream") if isinstance(extensions, Mapping) else None
+    if stream is not None:
+        _retain_background_closes(
+            (asyncio.ensure_future(stream.aclose()),),
+            lambda _index, error: report_failure(error),
+        )
 
 
 async def cleanup_transport[ErrorT: RuntimeError](
@@ -430,6 +439,7 @@ async def cleanup_transport[ErrorT: RuntimeError](
                     primary_exception.__traceback__ if primary_exception else None,
                 ),
                 response,
+                primary_exception is not None and is_control_exception(primary_exception),
                 lambda error: schedule_failure(0, error),
             )
         )

@@ -1728,13 +1728,19 @@ async def test_cancelled_root_turn_closes_its_real_stream_at_once(
     store = ConversationStore(tmp_path)
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
 
+    shown = asyncio.Event()
+
     async def consume() -> None:
-        async for _event in loop.run_turn("stream", origin=MessageOrigin.USER):
-            pass
+        async for event in loop.run_turn("stream", origin=MessageOrigin.USER):
+            if event.type is StreamEventType.MESSAGE_UPDATE:
+                shown.set()
 
     turn = asyncio.create_task(consume())
     try:
         await await_or_fail(streaming.wait(), what="first streamed frame")
+        await await_or_fail(shown.wait(), what="first shown text")
+        for _ in range(20):  # let the provider read on: it waits in the socket read
+            await asyncio.sleep(0)
         if ending == "cancel":
             turn.cancel()  # the TUI's Ctrl-C cancels the task that runs the turn
             with pytest.raises(asyncio.CancelledError):
@@ -1753,6 +1759,9 @@ async def test_cancelled_root_turn_closes_its_real_stream_at_once(
         assert done, f"connection still open {hang_guard(10)} s after the turn ended ({ending})"
     finally:
         turn.cancel()
+        await await_or_fail(asyncio.gather(turn, return_exceptions=True), what="turn")
+        await await_or_fail(loop.close(), what="loop.close()")
+        store.close()
         await backend.aclose()
         server.close()
         for task in tuple(handlers):
