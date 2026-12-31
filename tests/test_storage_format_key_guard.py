@@ -39,8 +39,6 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.core.delivery_tool_policy.__init__", "from_wire", "rpc params"),
     ("zeta.core.session_files", "copy_session_tree", "in-memory value"),
     ("zeta.core.transcript_recovery.__init__", "reconcile_pending", "in-memory value"),
-    # FleetSendRequest.from_wire decodes fleet_send params; the stored envelope's from_wire uses the registry.
-    ("zeta.fleet.provenance", "from_wire", "rpc params"),
     # The one decoder of the fleet.list address that fleet.send and fleet.brief params carry.
     ("zeta.fleet.provenance", "address_from_wire", "rpc params"),
     ("zeta.mcp.forms.__init__", "dispatch", "rpc params"),
