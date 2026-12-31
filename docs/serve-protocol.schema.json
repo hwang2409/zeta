@@ -23,6 +23,9 @@
         },
         "tool_call": {
           "$ref": "#/$defs/ToolCall"
+        },
+        "warning": {
+          "type": "string"
         }
       },
       "required": [
