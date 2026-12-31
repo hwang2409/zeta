@@ -58,6 +58,8 @@ _DURABILITY_CALLBACKS = {
 # evade the inventory. These are durability primitives, gated state moves, or
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
+    # Sanitized replacement only, under exclusive home maintenance and session leases.
+    ("core/store/session_scrub.py", "_rewrite", "os.replace"),
     ("session_incarnation/__init__.py", "_create", "os.replace"),
     ("storage_format.py", "_publish_manifest", "os.replace"),
     ("project_registry.py", "_rename_without_replacement", "os.rename"),
@@ -127,6 +129,9 @@ _RAW_PUBLICATION = {
 }
 
 _RAW_DELETION = {
+    ("core/store/session_scrub.py", "_rewrite", "unlink"),  # own sanitized staging file
+    ("core/store/session_scrub.py", "_drop_caches", "unlink"),  # rebuildable indexes, offline
+
     ("session_incarnation/__init__.py", "_create", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
@@ -142,6 +147,8 @@ _RAW_DELETION = {
     ("accounts/publication.py", "discard_unparseable_credential", "unlink"),
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
+    # A finished child's dead tmux sockets in its private /private/tmp/zt-<uid>/<h10> dir; not stored data.
+    ("tools/_shared/sandbox.py", "release", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),

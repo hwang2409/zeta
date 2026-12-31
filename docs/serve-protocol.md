@@ -872,6 +872,9 @@ has finished (`completed`, `failed`, `canceled`, or `turn_limit`), its
 `recent_terminal: [{"handle":"...","state":"...","finished_at":"...","description":"..."}]`:
 the newest ten by `finished_at`, newest first, with `description` cut to 120
 bytes. Lost and unreadable children are not in it; they stay in `children`.
+The agent tool's start and terminal results, and each running child row of
+`agent_status`, add the same `sandbox: {"state", "reason"}` record for that
+child; it is live state and is not stored on the child row.
 A finished child below a finished child with no unfinished descendant is
 counted in `finished_omitted` but not listed, because the list call does not
 read that finished parent's transcript, which links it. Query a handle from it for the child's result.
@@ -2131,7 +2134,7 @@ default), and `why` (the context: at most 600 characters for a call that
 uses `ask`; a call with the older `title` name may still store up to 32,000). A
 client shows `title`, `options`, `default`, and `recommendation` before `why`.
 Observer rows and rows without the feature are unchanged. Only a home at
-storage epoch 27 or newer stores a `default`.
+storage epoch 29 or newer stores a `default`.
 
 An Attention row has two optional fields. `resolved_by`
 `{message_id, from_project, from_session}` names the inbox message that closed
@@ -3366,7 +3369,10 @@ An approval request may also
 carry `label`, an optional display-only string that names the call's target for
 the operator (for example `"beta (p_...)"` for an inbox send to a project); it is
 derived from the call, never stored, and is absent when there is no label or when
-the lookup that would produce it fails. `approval_end`
+the lookup that would produce it fails. A live request for an MCP tool may also
+carry `warning`, a display-only string built from the server's tool annotations
+(for example a `destructiveHint`, or an unverified `readOnlyHint`); it never
+changes authorization and is absent from `session_history`. `approval_end`
 carries the same `request_id` as its matching `approval_request`, the tool call,
 and `data`. When a durable outcome is stored, `data.decision` is `allow`, `deny`,
 or `abort`, and an abort also sets `data.reason`. `data` can carry other
@@ -3527,6 +3533,14 @@ for the new session or resumed session. Its `data` has `notification_id`,
 or replayed. It uses the existing `sub_agent_receipt` event envelope, so this is
 additive and older clients can ignore the unknown `kind` and continue normally.
 
+A command hook can return feedback that zeta does not use: output with the
+expected keys but a wrong shape, output over the stdout limit, or a second stop
+block after the turn's one stop retry. For each, the server sends one live
+`hook_notice` notification for that session. Its `data` has `notification_id`,
+`kind` (`hook_notice`), and `text`. It is not persisted, replayed, or sent to the
+model, and it uses the same `sub_agent_receipt` envelope, so older clients can
+ignore it. Accepted feedback is a persisted `harness_notice` instead.
+
 `child_hold` is sent once per hold when a
 background child waits more than 15 minutes on a provider rate limit or a
 subscription limit; its data has `reason` (`rate_limit` or
@@ -3559,8 +3573,10 @@ not in a provider hold, and neither it nor any live descendant made progress
 `status` (`stalled`), `last_progress_at` (ISO 8601, the newest progress in the
 child's subtree), `stalled_seconds` (integer), and `current_step` (string or
 null). The child stays running; progress re-arms the notice.
-`task_exit_notification.data.note` contains the task kill cause when
-the server stopped the task. `child_message_delivered` is emitted for the parent
+`task_exit_notification.data.note` contains the stop cause when the server
+stopped the task. `data.background_phase: "task_timeout"` identifies a deadline
+expiry even if the process handles TERM and exits with code `0`. The same fields
+remain in the legacy `sub_agent_receipt` envelope. `child_message_delivered` is emitted for the parent
 session after a running child starts answering a staged `agent_send`; its data
 contains the child label and the bounded one-line message preview.
 
@@ -4877,6 +4893,44 @@ session_compact -------------------------^ (no wait, no repeat gate)   if it rea
   `running`, or `at T, to T/2`, with `; floor above target (N)` after a run
   that wrote nothing; N is the smallest whole request that run could reach.
 
+### operator notifications (`operator_notification_v1` feature)
+
+A client that negotiates `operator_notification_v1` gets one
+`operator_notification` event when a root session needs the operator:
+
+| `data.kind` | when |
+|---|---|
+| `completion` | a root turn ended normally |
+| `error` | a root turn ended with an error or raised a failure (never also `completion`) |
+| `approval` | a new approval request in the root's tree starts waiting |
+
+- `data` is exactly `{"kind"}`; it carries no tool, provider, or user text.
+  A client shows its own fixed text for each kind (the TUI rings the terminal
+  with OSC 9 and BEL).
+- It is a best-effort **sideband**, not part of the event stream. The frame is
+  `{"method": "event", "params": {"event": "operator_notification",
+  "session_id", "data": {"kind"}}}` and never has `stream_id` or `seq`, even on
+  a peer with a joined replay stream. It takes no replay seq, so the stream's
+  seq order and acknowledgements are unchanged. A replay client must not treat
+  its missing `seq` as a gap. Every other event on a joined stream still
+  carries `stream_id` and `seq`.
+- Only the session's owner and peers already joined to that root (not still
+  joining) get it. Each peer holds at most one unsent notice; a newer one
+  replaces it. It is written only when the peer has no queued event, so it
+  never delays or displaces a required frame. It is dropped, not queued, when
+  the peer's output is backed up, overflowing, released, or closed.
+- It is live only. It has no history row: `session_history`, a join, and a
+  replay never send it. An approval recovered after a restart and a turn the
+  operator interrupted send none, and neither does a wake deferred before
+  its model step ran. Child sessions send none; their approvals notify
+  through the root.
+- It can arrive before or after the turn's `agent_end`, so it is not turn
+  state.
+- A TUI's observer endpoint sends it too, to observers that negotiate the
+  feature. The stock `/remote` view does not negotiate it.
+- The same moment runs the `notification` hook (`hooks.toml`,
+  `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
+
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
@@ -5090,6 +5144,7 @@ Event routing is:
 | `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none | none |
 | `session_tree_budget_config_changed` | `session_tree_budget_set_v1` | `read` | session | no | `session_tree_budget_window` needs `session_tree_budget_windows_v1` | none |
 | `error` | none | `read` | session | no | none | none |
+| `operator_notification` | `operator_notification_v1` | `read` | session | no | none | none |
 | `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none | none |
 | `memory_updated` | `memory_updated` | `read` | session | no | none | none |
 | `turn_aborted` | none | `read` | session | no | none | none |
@@ -5123,7 +5178,8 @@ produced (for example `served_turn_end` history rows); their sections say so.
 Event field notes the schema cannot state:
 
 - `approval_request`: `agent_instance_id` exists only for a delegated request,
-  `label` is display-only, and `harness` names an external child.
+  `label` and `warning` are display-only (`warning` is live-only), and `harness`
+  names an external child.
 - `served_turn_end` exists only as a `session_history` row (with `id` and
   `role`); it is never sent live.
 - `replay_stream_ended` never carries `seq`.
@@ -5554,6 +5610,9 @@ error code and message. Provider status and origin remain internal.
   it is `false` only when both bash flags are explicitly false and the wire cuts
   nothing; otherwise it is `null`. Bash structured content includes `exit_code`,
   `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated`, and `cwd_after`.
+  A child agent's bash result adds `sandbox: {"state", "reason"}`: its OS write
+  sandbox, `state` one of `on`, `inherited`, `unavailable`, or `off`, and
+  `reason` a short string or `null`. Root sessions never send it.
   Edit structured content includes `path`, `bytes_before`, `bytes_after`, and
   `sha256_after`; a single `old_string` edit also includes `start_line`, the
   1-based file line where `new_string` starts. These fields describe retained output; spill paths and spill bytes are never
@@ -6109,6 +6168,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 | `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 <!-- /generated:features -->
@@ -6184,9 +6244,11 @@ Live `session_tree_budget_changed` events are routed to the root (`session_id`).
 Each metric emits one warning at 80% and one exhaustion at 100%, in metric order
 and warning before exhaustion for a simultaneous crossing. Use `status` as the
 baseline on reconnect: these events are not replayed. A refused call emits the
-ordinary terminal `error` with code `session_tree_budget_exhausted` and message
-`session tree usage budget exhausted`; negotiated clients also receive the
-snapshot in `data.session_tree_budget`. A budgeted call whose endpoint returns
+ordinary terminal `error` with code `session_tree_budget_exhausted`.
+Clients with the corresponding budget capability receive a snapshot in
+`data.session_tree_budget` and, for a user send, a message with the exhausted
+counters and what to do next. Other clients still receive the message
+`session tree usage budget exhausted`. A budgeted call whose endpoint returns
 no token usage ends with the terminal `error` code
 `session_tree_budget_usage_missing` and message
 `endpoint returned no token usage; session budgets need it`. No budget event or error snapshot carries
@@ -6241,7 +6303,8 @@ snapshot has `root_session_id`, `state`, `kind`, `window_id`, `starts_at`,
 The accounting maps have the same keys as cumulative budgets. The end is
 exclusive and timestamps are UTC. A refused call still emits
 `session_tree_budget_exhausted`; window-aware clients also receive
-`data.session_tree_budget_window`. A client without window support can attach
+`data.session_tree_budget_window` and, for a user send, the UTC reset time in
+`error.message`. A client without window support can attach
 and remains subject to enforcement; it gets no window events or snapshots,
 not even a cumulative substitute. Cumulative roots always use the v1 projection.
 

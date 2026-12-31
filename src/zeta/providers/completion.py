@@ -988,9 +988,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         initial = self._rate_limit_state
         assert isinstance(initial, tuple)
         remaining = delay
-        while remaining > 0:
-            step = min(remaining, RATE_LIMIT_CREDENTIAL_POLL_SECONDS)
-            await self._wait_step(step)
+        while True:
+            # check before each wait: a switch made at the hold event ends it at once
             credential, account = self._hold_generation()
             if account != initial[1]:
                 # this adapter belongs to the old account; the caller redispatches
@@ -1003,6 +1002,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 self._refreshed = False
                 self._fact(Decision.RESUME)
                 return
+            if remaining <= 0:
+                break
+            step = min(remaining, RATE_LIMIT_CREDENTIAL_POLL_SECONDS)
+            await self._wait_step(step)
             remaining -= step
         self._fact(Decision.HOLD_OUTWAITED)
 

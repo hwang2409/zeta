@@ -6721,6 +6721,7 @@ async def test_explore_child_has_read_only_tools_and_rejects_exec(
         "agent_status",
         "fetch",
         "read",
+        "search",
         "skill",
         "websearch",
     }
@@ -6826,6 +6827,7 @@ async def test_plan_child_includes_todo_and_only_read_only_tools(
         "agent_status",
         "fetch",
         "read",
+        "search",
         "skill",
         "todo",
         "websearch",
