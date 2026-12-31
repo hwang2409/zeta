@@ -8187,6 +8187,87 @@
     }
   },
   "events": {
+    "account_failover": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "account_failover_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "agent_instance_id": {
+                "type": "string"
+              },
+              "cause": {
+                "enum": [
+                  "usage_limit",
+                  "account_limit",
+                  "login_required",
+                  "model_unavailable"
+                ]
+              },
+              "class": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "from_account": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "from_model": {
+                "type": "string"
+              },
+              "to_account": {
+                "type": "string"
+              },
+              "to_model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agent_instance_id",
+              "cause",
+              "class",
+              "from_account",
+              "from_model",
+              "to_account",
+              "to_model"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "account_failover"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "account_limit": {
       "access": "read",
       "destination": "session",
@@ -8681,7 +8762,9 @@
               "reason": {
                 "enum": [
                   "rate_limit",
-                  "subscription_limit"
+                  "subscription_limit",
+                  "login_required",
+                  "model_unavailable"
                 ]
               },
               "retry_after": {
@@ -10940,7 +11023,9 @@
                   "reason": {
                     "enum": [
                       "rate_limit",
-                      "subscription_limit"
+                      "subscription_limit",
+                      "login_required",
+                      "model_unavailable"
                     ]
                   },
                   "retry_after": {

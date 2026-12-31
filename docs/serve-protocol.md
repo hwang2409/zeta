@@ -5367,6 +5367,7 @@ Event routing is:
 | `account_limit` | none | `read` | session | no | none | none |
 | `account_state_unknown` | none | `read` | session | no | none | none |
 | `model_successor` | `model_successor_v1` | `read` | session | no | none | none |
+| `account_failover` | `account_failover_v1` | `read` | session | no | none | none |
 | `turn_end` | none | `read` | session | no | none | none |
 | `served_turn_end` | none | `read` | session | no | none | none |
 | `agent_end` | none | `read` | session | no | none | none |
@@ -6412,7 +6413,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 | `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
-| `account_failover_v1` | none | none | reserved for the account autopilot switch event; no effect yet |
+| `account_failover_v1` | none | none | adds the live `account_failover` event: a child continued on another account or model of its class; see [account failover](#account-failover-account_failover_v1-feature) |
 | `account_login_remote_v1` | none | none | reserved for host-owned remote login; no effect yet |
 | `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
 <!-- /generated:features -->

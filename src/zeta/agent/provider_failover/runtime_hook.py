@@ -56,6 +56,7 @@ async def provider_recovery(
     cause = failover_cause(error, source) if failover is not None else None
     if cause is not None:
         assert hold_wake is not None and failover is not None
+        stamp = failover.wake_stamp()
         outcome = await failover.attempt(cause, None)
         if outcome is not None and outcome.continues:
             await hold_wake.switched(outcome)
@@ -64,7 +65,7 @@ async def provider_recovery(
             outcome is not None and outcome.record["reason"] == "exhausted"
             and owner.provider_recovery_enabled and await _waits(failover)
         ):
-            return Recovery(partial(_wait_for_account, hold_wake, failover, cause, outcome), "account")
+            return Recovery(partial(_wait_for_account, hold_wake, failover, cause, outcome, stamp), "account")
     if _recovers(owner, budget):
         assert budget is not None
         return Recovery(partial(_suspend, owner, budget), "provider")
@@ -95,7 +96,8 @@ async def _suspend(owner: Any, budget: CompletionRetryBudget, *, reset: bool) ->
 
 
 async def _wait_for_account(
-    hold_wake: HoldWake, failover: ChildFailover, cause: Cause, outcome: SwitchOutcome, *, reset: bool,
+    hold_wake: HoldWake, failover: ChildFailover, cause: Cause, outcome: SwitchOutcome, stamp: object, *,
+    reset: bool,
 ) -> AsyncIterator[StreamEvent]:
     """Waiting: wake the parent once, then decide again on each pool wake or reset until a target runs."""
     async for event in _reset_only(reset=reset):
@@ -105,7 +107,8 @@ async def _wait_for_account(
         outcome, provider=failover.provider or "account", limit=_WAIT_LIMITS[cause], until=deadline, reset_known=known,
     )
     while True:
-        await failover.wait_for_pool(deadline)
+        await failover.wait_for_pool(deadline, stamp)
+        stamp = failover.wake_stamp()
         # the refused account may serve again once the pool says so (a login, a mark clear, a reset)
         retried = await failover.attempt(cause, None, exclude_held=False)
         if retried is not None and retried.continues:

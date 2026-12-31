@@ -296,7 +296,7 @@ class AccountPool:
             return self._rank(options, displays, PoolState(), exclude, credentials)
 
     def _rank(self, options, displays, state: PoolState, exclude, credentials) -> Choice | None:
-        from .status import pick_child_account
+        from .status import failover_target_blocked, pick_child_account
 
         now = datetime.now(UTC)
         blocked = {str(account) for account in exclude} | set(state.extra_usage) | set(state.marks)
@@ -320,7 +320,10 @@ class AccountPool:
                 account for name in (refused.available_on if refused else ())
                 if str(account := AccountId(*name.split(":", 1))) not in blocked
             ]
-            if refused is None and str(anchor) not in blocked and anchor in refusals:
+            if (
+                refused is None and str(anchor) not in blocked and anchor in refusals
+                and not failover_target_blocked(displays, anchor, now)
+            ):
                 # no account has fresh usage: the anchor (the caller's or the default) still serves
                 listed.append(anchor)
             chosen = pick_child_account(

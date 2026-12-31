@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 from ...accounts.pins import account_provider
 from ...accounts.pool import pool_wake_stamp
 from ...accounts.registry import AccountId
-from ...accounts.session import SessionAccountContext
+from ...accounts.session import SessionAccountContext, api_key_mode
 from ...accounts.store import AccountError
 from ...core.child_lifecycle import SWITCH_REASONS
 from ...core.store._async_writes import (
@@ -123,12 +123,16 @@ class ChildFailover:
         resets = [mark.until for mark in (state.marks.values() if state is not None else ()) if mark.until > now]
         return min(resets, default=now + MAX_WAIT_SECONDS), bool(resets)
 
-    async def wait_for_pool(self, deadline: float) -> None:
-        """Wait until the pool wakes or ``deadline``; one stat per poll on the loop."""
+    def wake_stamp(self) -> object:
+        """The pool's wake stamp, taken before a Deciding pass so no wake after it is missed."""
+        context = self._parent.account_context
+        return None if context is None else pool_wake_stamp(context.store.home)
+
+    async def wait_for_pool(self, deadline: float, stamp: object) -> None:
+        """Wait until the pool's wake stamp leaves ``stamp`` or ``deadline``; one stat per poll on the loop."""
         context = self._parent.account_context
         assert context is not None
         home = context.store.home
-        stamp = pool_wake_stamp(home)
         while (left := deadline - time.time()) > 0 and pool_wake_stamp(home) == stamp:
             await asyncio.sleep(min(WAIT_POLL_SECONDS, left))
 
@@ -204,6 +208,8 @@ class ChildFailover:
             getattr(self._parent.tool_registry, "model_classes", None),
             on_successor=getattr(self._parent, "show_model_notice", None),
         )
+        # an API-key provider is billed per token: failover never moves a child onto it
+        models = tuple(model for model in models if model == from_model or not _api_key_target(model))
         return class_name, class_walk(models, from_model)
 
     def _decide(
@@ -333,6 +339,11 @@ class ChildFailover:
         if owner is not None and owner.provider_recovery_enabled:
             owner.bind_provider_recovery(backend)
         return retired
+
+
+def _api_key_target(model: str) -> bool:
+    provider = _failover_provider(model)
+    return provider is None or api_key_mode(provider)
 
 
 def _failover_provider(model: str) -> str | None:

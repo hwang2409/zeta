@@ -246,18 +246,56 @@ def test_write_behind_marks_coalesce_and_skip_unchanged(tmp_path: Path) -> None:
     assert pool_wake_stamp(home) is None
 
 
-@pytest.mark.parametrize("relogged", [False, True])
-def test_a_login_mark_is_stale_once_oauth_json_is_newer(tmp_path: Path, relogged: bool) -> None:
+@pytest.mark.parametrize("case", ["relogged", "still_out", "newer_logout"])
+def test_a_login_mark_is_stale_once_oauth_json_is_newer(tmp_path: Path, case: str) -> None:
     _, store = _home(tmp_path, used=(90.0, 10.0))
     credential = store.credential_path(SECOND)
     mtime = credential.stat().st_mtime
-    since = mtime - 60 if relogged else mtime + 60
-    assert store.pool.commit([PoolFact(str(SECOND), "login", float(since))])
+    since = mtime - 60 if case == "relogged" else mtime + 60
+    if case == "newer_logout":
+        # an older logout first; the newer one must replace it, or the mark looks stale
+        assert store.pool.commit([PoolFact(str(SECOND), "login", float(mtime - 60))])
+    assert store.pool.commit([PoolFact(str(SECOND), "login", float(since))]), "each newer logout is recorded"
     choice = store.pool.choose((MODEL,), FIRST)
     assert choice is not None
-    assert choice.account == (SECOND if relogged else FIRST), (
+    assert choice.account == (SECOND if case == "relogged" else FIRST), (
         "a login newer than the mark makes it stale; otherwise the account is skipped"
     )
+    (row,) = [row for row in store.pool.status(store.list_display()).accounts if row.account == SECOND]
+    assert (row.login_since is None) is (case == "relogged"), "the panel row matches choose"
+
+
+def test_an_unexpected_drain_failure_does_not_stop_later_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, store = _home(tmp_path)
+    original = store.pool.commit
+    calls: list[int] = []
+
+    def commit(facts):
+        calls.append(len(facts))
+        if len(calls) == 1:
+            raise RuntimeError("unexpected")
+        return original(facts)
+
+    # test-contract: seam the first write-behind commit dies with an exception the drain does not expect
+    monkeypatch.setattr(store.pool, "commit", commit)
+    with pytest.MonkeyPatch.context() as quiet:
+        quiet.setattr(threading, "excepthook", lambda args: None)
+        store.pool.marks.mark(FIRST, "rate_limit", datetime.now(UTC) + timedelta(minutes=5))
+        assert await_or_fail_sync(lambda: store.pool.marks._worker is None), "the dead worker is released"
+    store.pool.marks.mark(SECOND, "rate_limit", datetime.now(UTC) + timedelta(minutes=5))
+    assert store.pool.marks.wait_idle(hang_guard())
+    assert "codex:second" in _stored(home).marks, "a later mark still reaches the pool"
+
+
+def await_or_fail_sync(check) -> bool:
+    deadline = time.monotonic() + hang_guard()
+    while not check():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 @pytest.mark.asyncio

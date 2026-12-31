@@ -244,7 +244,8 @@ class HoldWake:
         switch = await self._failover.attempt("usage_limit", held)
         if switch is not None and switch.continues:
             await self.switched(switch)
-            self._switched_from = _held_on(hold)
+            # a stale repeat of the hold it left wakes nobody; a hold on the target is new
+            self._woken, self._switched_from = True, _held_on(hold)
         return switch
 
     @property
