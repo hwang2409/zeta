@@ -7,6 +7,7 @@ Every login runs the real ``run_login`` against a fake provider token endpoint
 from __future__ import annotations
 
 import asyncio
+import json
 import multiprocessing
 import os
 import threading
@@ -33,10 +34,11 @@ from tests.test_server_login import rpc
 from zeta.accounts import AccountLockBusyError, AccountStore
 from zeta.accounts.login import login_named_account
 from zeta.accounts.pool import PoolFact, pool_wake_stamp
+from zeta.accounts.pool_alert import class_exhausted
 from zeta.accounts.registry import AccountId
 from zeta.accounts.remote_login import LoginBroker
 from zeta.core import login_flow
-from zeta.core.session import account_home
+from zeta.core.session import SessionManager, account_home
 from zeta.oauth import OAuthTokens
 from zeta.providers import anthropic
 from zeta.providers import login as provider_login
@@ -202,6 +204,35 @@ async def test_cli_login_clears_the_login_mark(
     flags = await asyncio.to_thread(_login_flags, home)
     assert "anthropic:work" not in flags and "codex:work" in flags
     assert await asyncio.to_thread(pool_wake_stamp, home) is not None
+
+
+async def test_cli_login_resolves_the_class_exhausted_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: list[str],
+) -> None:
+    home = await asyncio.to_thread(_home, tmp_path, monkeypatch)
+    _auto_callback(monkeypatch)
+    opened = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="gpt-6.2-sol", cwd=tmp_path)
+    await asyncio.to_thread(opened.store.close)
+    store = AccountStore(home)
+    # both providers of the frontier class need a login: one item
+    await asyncio.to_thread(
+        class_exhausted, store, opened.store.session_dir, "frontier", ["claude-opus-5-5", "gpt-6.2-sol"],
+    )
+    (path,) = (home / "sessions").glob("*/attention/*.json")
+    item = json.loads(path.read_bytes())
+    assert item["status"] == "open" and item["kind"] == "deferred", item
+    for provider in ("anthropic", "codex"):
+        assert f"`zeta login {provider} --account work --replace`" in item["why"], item["why"]
+        assert f"`/accounts login {provider} work`" in item["why"]
+    await asyncio.to_thread(login_named_account, home, "anthropic", "work", replace_existing=True)
+    raw = path.read_bytes()
+    item = json.loads(raw)
+    assert (item["status"], item["decision"]) == ("resolved", "accounts available again: anthropic:work")
+    state = await await_or_fail(asyncio.to_thread(store.pool.read), what="read the pool")
+    assert state is not None and state.alert is None
+    # no token, code, callback, or user code ever reached the item
+    for secret in (NEW_ACCESS, "new-refresh", "cli-code", "callback", USER_CODE):
+        assert secret.encode() not in raw, secret
 
 
 async def test_second_submission_and_concurrent_completes_take_one_callback(
