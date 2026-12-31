@@ -30,10 +30,15 @@ def discovery(path: Path, server: subprocess.Popen) -> dict:
 @contextmanager
 def offline_model():
     release = Event()
+    child_release = Event()
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
+
+        def frame(self, message, done):
+            self.wfile.write(json.dumps({"message": message, "done": done, "done_reason": "stop"}).encode() + b"\n")
+            self.wfile.flush()
 
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
@@ -56,10 +61,51 @@ def offline_model():
                 if m.get("role") == "user" and not (m.get("content") or "").startswith("[harness-injected")
             ]
             utext = (users[-1].get("content") or "") if users else ""
+            newest_inputs = []
+            for item in reversed(msgs):
+                if item.get("role") in {"assistant", "tool"}:
+                    break
+                if item.get("role") == "user":
+                    newest_inputs.append(item.get("content") or "")
+            child_prompt = next((marker for marker in (
+                "Start child fixture", "First child fixture", "Nested child fixture",
+            ) if any(marker in text.splitlines() for text in newest_inputs)), None)
+            child_followup = any("Synthetic follow-up" in text for text in newest_inputs)
+            ran_nested = any(
+                call["function"]["arguments"].get("description") == "Nested child fixture"
+                for message in msgs for call in message.get("tool_calls", [])
+            )
+            ran_child_bash = any(
+                call["function"]["name"] == "bash"
+                and "child-ok" in str(call["function"]["arguments"].get("command", ""))
+                for message in msgs for call in message.get("tool_calls", [])
+            )
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
             try:
+                if child_prompt in {"Start child fixture", "First child fixture"}:
+                    task = "First child fixture" if child_prompt == "Start child fixture" else "Nested child fixture"
+                    self.frame({"tool_calls": [{"function": {"name": "agent", "arguments": {
+                        "prompt": task, "description": task, "background": child_prompt == "Start child fixture",
+                    }}}]}, True)
+                    return
+                if child_prompt == "Nested child fixture":
+                    self.frame({"content": "Nested child transcript fixture"}, True)
+                    return
+                if child_followup:
+                    self.frame({"tool_calls": [{"function": {"name": "bash", "arguments": {
+                        "command": "printf '%s' 'child-ok'",
+                    }}}]}, True)
+                    return
+                if ran_child_bash:
+                    self.frame({"content": "Child follow-up done"}, True)
+                    return
+                if ran_nested:
+                    self.frame({"content": "First child transcript fixture"}, False)
+                    child_release.wait(40)
+                    self.frame({"content": " done"}, True)
+                    return
                 latest = next((row for row in reversed(msgs) if row.get("role") == "tool" or
                                "Fixture approval" in (row.get("content") or "")), {})
                 if latest.get("role") == "user":
@@ -93,9 +139,10 @@ def offline_model():
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", release
+            yield f"http://127.0.0.1:{server.server_port}", release, child_release
         finally:
             release.set()
+            child_release.set()
             server.shutdown()
             thread.join(timeout=5)
 
@@ -726,6 +773,193 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
 
 
+def check_children(browser, base, tokens, release, child_release, artifacts):
+    from playwright.sync_api import expect
+
+    release.set()
+    with browser.new_context(viewport={"width": 1160, "height": 760}, color_scheme="light") as context:
+        root_joins = []
+        child_sends = []
+        observer_hellos = []
+        page_errors = []
+
+        def tab_to(page, locator, *, backward=False, limit=12):
+            key = "Shift+Tab" if backward else "Tab"
+            for _ in range(limit):
+                page.keyboard.press(key)
+                if locator.evaluate("el => el === document.activeElement"):
+                    return
+            active = page.evaluate("() => document.activeElement?.outerHTML?.slice(0, 120) ?? ''")
+            raise AssertionError(f"could not reach target with {key}; active={active!r}")
+
+        def connect(role="controller", observe_owner=False):
+            page = context.new_page()
+            if observe_owner:
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                def route(client):
+                    upstream = client.connect_to_server()
+
+                    def request(raw):
+                        frame = json.loads(raw)
+                        method = frame.get("method")
+                        params = frame.get("params") or {}
+                        if method == "session_history_and_subscribe":
+                            root_joins.append(params.get("session_id"))
+                        elif method == "child_run_send":
+                            child_sends.append(params)
+                        elif method == "hello" and params.get("role") == "observer":
+                            observer_hellos.append(params)
+                        upstream.send(raw)
+
+                    client.on_message(request)
+                    upstream.on_message(client.send)
+
+                page.route_web_socket("**/web/socket", route)
+            page.goto(base)
+            page.get_by_label("Connect as").select_option(role)
+            field = page.get_by_label("Serve token")
+            field.fill(tokens[f"{role}_token"])
+            field.press("Enter")
+            expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+            return page
+
+        owner = connect(observe_owner=True)
+        # Unsupported scope fails closed on a stored parent.
+        owner.get_by_role("button", name="Catalog fixture 20").click()
+        expect(owner.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        owner.get_by_role("button", name="Child agents").click()
+        expect(owner.locator("#child-list-status")).to_contain_text(
+            "Stored and other-process parents are unsupported", timeout=15000
+        )
+        owner.get_by_role("button", name="Parent transcript").click()
+
+        owner.get_by_role("button", name="New session").click()
+        expect(owner.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        root = owner.locator("#session-meta").inner_text().split(" · ")[0]
+        root_draft = owner.get_by_role("textbox", name="Message")
+        root_draft.fill("Start child fixture")
+        owner.get_by_role("button", name="Send", exact=True).click()
+        expect(owner.get_by_text("Fixture reply: complete", exact=True)).to_have_count(1, timeout=15000)
+        expect(owner.locator("#session-status")).to_have_text("Ready", timeout=15000)
+
+        # Keep an unsent root draft and snapshot root transcript + join count before entering child view.
+        root_draft.fill("Unsent root draft")
+        entries_before = owner.locator("#entries .entry-text").all_text_contents()
+        joins_before = len(root_joins)
+
+        # Keyboard alone opens Child agents, selects the outer child, toggles, and opens the nested child.
+        open_children = owner.get_by_role("button", name="Child agents")
+        open_children.focus()
+        open_children.press("Enter")
+        expect(owner.locator("#children-title")).to_be_focused()
+        outer = owner.get_by_role("button", name="First child fixture", exact=True)
+        try:
+            expect(outer).to_be_visible(timeout=15000)
+        except AssertionError as error:
+            raise AssertionError(owner.locator("#entries").text_content()) from error
+        tab_to(owner, outer)
+        outer.press("Enter")
+        expect(owner.locator("#child-title")).to_be_focused()
+        nested = owner.get_by_role("button", name="Nested child fixture", exact=True)
+        try:
+            expect(nested).to_be_visible(timeout=15000)
+        except AssertionError as error:
+            raise AssertionError(owner.locator("#child-entries").text_content()) from error
+        toggle = owner.get_by_role("button", name="Nested runs under First child fixture")
+        assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))"), owner.locator("#child-tree").inner_text()
+        tab_to(owner, toggle, backward=True)
+        toggle.press("Space")
+        expect(nested).to_be_hidden()
+        toggle.press("Enter")
+        expect(nested).to_be_visible()
+        tab_to(owner, nested)
+        nested.press("Enter")
+        expect(owner.locator("#child-title")).to_be_focused()
+        expect(owner.locator("#child-entries")).to_contain_text("Nested child transcript fixture")
+        expect(owner.locator("#child-entries")).not_to_contain_text("Start child fixture")
+        expect(owner.get_by_role("button", name="Send follow-up")).to_be_hidden()
+        owner.screenshot(path=artifacts / "08-child-tree-light.png")
+
+        # Send one owner follow-up to the outer child; verify single send and focus return to #child-draft.
+        outer.click()
+        draft = owner.get_by_role("textbox", name="Follow-up to this child")
+        expect(owner.locator("#child-send-scope")).to_have_text("Queues at the child’s next safe point.")
+        draft.fill("Synthetic follow-up")
+        owner.get_by_role("button", name="Send follow-up").click()
+        expect(owner.locator("#child-send-status")).to_have_text("Follow-up queued for this child.")
+        expect(draft).to_have_value("")
+        expect(draft).to_be_focused()
+        assert len(child_sends) == 1 and child_sends[0]["text"] == "Synthetic follow-up", child_sends
+
+        # Returning to parent transcript keeps root transcript and composer intact with no extra root rejoin.
+        owner.get_by_role("button", name="Parent transcript").click()
+        expect(open_children).to_be_focused()
+        expect(owner.locator("#access")).to_have_text("Live · owner")
+        expect(root_draft).to_have_value("Unsent root draft")
+        assert owner.locator("#entries .entry-text").all_text_contents() == entries_before
+        assert len(root_joins) == joins_before, f"unexpected root rejoin: {root_joins!r}"
+        assert observer_hellos and all(h.get("session_id") is None for h in observer_hellos), observer_hellos
+
+        participant = connect()
+        participant.locator(f'.session-select[data-session="{root}"]').click()
+        participant.get_by_role("button", name="Join live work").click()
+        expect(participant.locator("#access")).to_have_text("Live · participant", timeout=15000)
+        participant.get_by_role("button", name="Child agents").click()
+        participant.get_by_role("button", name="First child fixture", exact=True).click()
+        expect(participant.locator("#child-send-scope")).to_contain_text("Participant · read-only")
+        expect(participant.get_by_role("button", name="Send follow-up")).to_be_hidden()
+        participant.get_by_role("button", name="Parent transcript").click()
+        expect(participant.locator("#access")).to_have_text("Live · participant")
+        expect(participant.get_by_role("button", name="Child agents")).to_be_focused()
+        message = participant.get_by_role("textbox", name="Message")
+        message.fill("Participant retained root writes")
+        participant.get_by_role("button", name="Send", exact=True).click()
+        expect(participant.locator("#entries")).to_contain_text("Participant retained root writes", timeout=15000)
+        participant.close()
+
+        observer = connect("observer")
+        observer.locator(f'.session-select[data-session="{root}"]').click()
+        observer.get_by_role("button", name="Child agents").click()
+        observer.get_by_role("button", name="First child fixture", exact=True).click()
+        observer.get_by_role("button", name="Nested child fixture", exact=True).click()
+        expect(observer.locator("#child-send-scope")).to_contain_text("Observer · read-only")
+        expect(observer.locator("#child-entries")).to_contain_text("Nested child transcript fixture")
+        observer.close()
+
+        # Re-open child view, release the outer child so its follow-up hits a bash tool approval:
+        # child tool card says "Waiting for approval", and root #approval-panel stays the single place to decide.
+        open_children.click()
+        expect(outer).to_be_visible(timeout=15000)
+        child_release.set()
+        expect(owner.locator("#child-entries details.tool summary span").last).to_have_text(
+            "Waiting for approval", timeout=15000
+        )
+        expect(owner.locator("#children").get_by_role("button", name="Approve once")).to_have_count(0)
+        expect(owner.locator("#children").get_by_role("button", name="Deny")).to_have_count(0)
+        owner.get_by_role("button", name="Parent transcript").click()
+        cards = owner.locator("#approval-cards > li")
+        expect(cards).to_have_count(1, timeout=15000)
+        expect(cards.locator(".meta")).to_contain_text("Delegated · ")
+        cards.get_by_role("button", name="Approve once").click()
+        expect(owner.locator("#approval-status")).to_have_text("Approval recorded.", timeout=15000)
+        expect(cards).to_have_count(0, timeout=15000)
+        open_children.click()
+        expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
+        expect(owner.locator("#child-entries")).to_contain_text("Child follow-up done", timeout=15000)
+        assert len(child_sends) == 1, f"child follow-up must be sent once, got {child_sends!r}"
+
+        owner.set_viewport_size({"width": 390, "height": 820})
+        owner.emulate_media(color_scheme="dark")
+        assert owner.evaluate("document.documentElement.scrollWidth === innerWidth")
+        owner.screenshot(path=artifacts / "09-child-detail-narrow-dark.png")
+        owner.get_by_role("button", name="Child tree", exact=True).press("Enter")
+        expect(outer).to_be_focused()
+        expect(owner.locator("#child-detail")).to_be_hidden()
+        assert not page_errors, f"unexpected pageerror in children view: {page_errors!r}"
+    print("children smoke: nested tree, keyboard navigation, root isolation, single follow-up, delegated approval and narrow dark passed")
+
+
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
@@ -768,7 +1002,7 @@ def seed(zeta_home: Path, user_home: Path) -> None:
         pool.submit(_seed_sessions, zeta_home, user_home).result()
 
 
-def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release: Event) -> None:
+def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release: Event, child_release: Event) -> None:
     from playwright.sync_api import expect, sync_playwright
 
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
@@ -840,6 +1074,7 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         check_approval_reclaim_and_rejoin(browser, base, tokens)
         attention = runpy.run_path(str(Path(__file__).with_name("smoke_web_attention.py")))
         attention["check_attention"](browser, base, tokens, home, artifacts)
+        check_children(browser, base, tokens, release, child_release, artifacts)
 
 
 def main(artifacts: Path) -> None:
@@ -847,12 +1082,12 @@ def main(artifacts: Path) -> None:
 
     assert Path(sys.prefix) in Path(zeta.__file__).resolve().parents, "zeta must come from the installed wheel"
     artifacts.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (endpoint, release):
+    with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (endpoint, release, child_release):
         home = Path(raw_home)
         zeta_home = home / "zeta"
         zeta_home.mkdir(mode=0o700, parents=True, exist_ok=True)
         settings = zeta_home / "settings.toml"
-        settings.write_text('enforce_approvals = true\n\n[approval]\nallow = ["bash(echo line1)", "bash(sleep 30)"]\n')
+        settings.write_text('enforce_approvals = true\n\n[approval]\nallow = ["bash(echo line1)", "bash(sleep 30)", "agent"]\n')
         settings.chmod(0o600)
         server_path = Path(sys.executable).with_name("zeta")
         env = {
@@ -863,12 +1098,12 @@ def main(artifacts: Path) -> None:
         env["OLLAMA_HOST"] = endpoint
         os.environ.update(env)
         with (home / "serve.log").open("w") as log, subprocess.Popen(
-            [str(server_path), "serve", "--web", "--provider", "ollama", "--model", "fixture:1", "--cwd", str(home), "--tools", "bash"],
+            [str(server_path), "serve", "--web", "--provider", "ollama", "--model", "fixture:1", "--cwd", str(home), "--tools", "bash,agent"],
             cwd=home, env=env, stdout=log, stderr=log,
         ) as server:
             try:
                 tokens = discovery(home / "zeta/run/serve.ws.json", server)
-                check_browser(f"http://127.0.0.1:{tokens['port']}/", tokens, home, artifacts, release)
+                check_browser(f"http://127.0.0.1:{tokens['port']}/", tokens, home, artifacts, release, child_release)
                 log_text = (home / "serve.log").read_text()
                 if any(tokens[key] in log_text for key in ("controller_token", "observer_token")):
                     raise AssertionError("serve printed a credential")
