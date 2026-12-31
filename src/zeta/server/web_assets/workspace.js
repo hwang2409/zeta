@@ -852,7 +852,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (method === "new_session" && s.session_id && !inCatalog) {
         navChanged?.({session: s.session_id, panel: null});
       }
-      catalogChanged(true);
+      catalogChanged(true, method);
     }
     await join(s, target, kind, true, {restore});
   }
@@ -1345,6 +1345,21 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       const s = initialize(row, tryReclaim ? "Reconnecting to your session…" : "Loading transcript…", {reclaiming: tryReclaim});
       if (!fromHistory && row.session_id) navChanged?.({session: row.session_id, panel: null});
       void lock(s, () => read(s, {tryReclaim}));
+    },
+    resume(row) {
+      if (!catalog || busy || !row?.session_id) return;
+      if (row.resident === true || row.in_use === true || row.in_scope === false ||
+          !controller() || !has(catalog, "resume") || !canReplay(catalog) || !reclaimable(catalog)) {
+        this.select(row);
+        return;
+      }
+      if (row.session_id === selected?.session_id && selected.authority && selected.live) {
+        this.select({...row, resident: true});
+        return;
+      }
+      const s = initialize(row, "Acquiring the selected session…");
+      navChanged?.({session: row.session_id, panel: null});
+      acquire(s, "owner", "resume", {focusComposer: true});
     },
   };
 }

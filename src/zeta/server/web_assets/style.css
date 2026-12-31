@@ -112,6 +112,15 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 #project-status:not(:empty) { margin-top: .35rem; }
 .list-status { color: var(--muted); margin-top: .85rem; padding: .35rem 0; border-top: 1px solid var(--line); font: .75rem/1.5 var(--mono); }
 .scope-legend { margin-bottom: .4rem; }
+.resume-panel { margin-top: .75rem; border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface); padding: .5rem .7rem; }
+.resume-panel h2 { font-size: .875rem; margin: 0 0 .35rem; color: var(--muted); }
+.resume-rows { margin: 0; padding: 0; list-style: none; }
+.resume-row { padding-block: .4rem; overflow-wrap: anywhere; }
+.resume-row + .resume-row { border-top: 1px solid var(--line); }
+.resume-name { flex: 1 1 auto; min-width: 0; font-size: .875rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.resume-action { flex-shrink: 0; }
+.resume-latest { max-width: 48ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.resume-more { margin-top: .4rem; }
 .rows { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface); }
 .rows[aria-busy="true"], .rows[data-stale="true"] { opacity: .55; }
 .session { padding: .42rem .7rem; overflow-wrap: anywhere; }

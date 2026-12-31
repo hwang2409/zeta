@@ -2,10 +2,11 @@ import {openSocket} from "./rpc.js";
 import {cwdBasename, sessionTitle} from "./transcript.js";
 import {workspace, workFeatures} from "./workspace.js";
 import {inboxView, inboxFeatures} from "./inbox.js";
+import {resumeView, resumeFeatures} from "./resume.js";
 import {childrenView} from "./children.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures];
+const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 const sessionIdPattern = /^[a-f0-9]{32}$/;
@@ -64,11 +65,22 @@ const inbox = inboxView((panel) => {
 const children = childrenView((panel, child, options) => {
   pushNav({session: work.viewingSession ? work.id : null, panel, child}, options);
 });
-const work = workspace((reload) => {
+const resume = resumeView(async (candidate) => {
+  if (!current?.connected || work.busy) return;
+  const state = current;
+  const fresh = await findSessionRow(state, candidate.session_id);
+  if (state !== current || !state.connected || work.busy) return;
+  children.close(false, {fromHistory: true});
+  work.resume(fresh ? {...candidate, ...fresh} : candidate);
+});
+const work = workspace((reload, method) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
   }
-  if (reload && current) void loadSessions(current, [0]);
+  if (reload && current) {
+    void loadSessions(current, [0]);
+    if (method === "resume") resume.refresh();
+  }
 }, (reclaiming) => {
   if (!current?.connected) return;
   setConnection(reclaiming ? "Session reconnecting…" : "Connected", reclaiming ? "pending" : "online");
@@ -258,6 +270,7 @@ function offline(message = "", focus = false, keepRows = false) {
   current = undefined;
   previous?.rpc.close();
   inbox.attach(null);
+  resume.attach(null);
   work.offline();
   setConnection("Offline", "offline");
   $("role").textContent = "Not connected";
@@ -424,6 +437,7 @@ function startConnection() {
       if (current !== state || state.rpc !== rpc || !state.connected) return;
       state.connected = false;
       inbox.attach(null);
+      resume.attach(null);
       setConnection("Reconnecting…", "pending");
       $("refresh").disabled = true;
       if ($("rows").childElementCount) {
@@ -484,6 +498,7 @@ async function negotiate(state, role, restoring = false) {
     $("refresh").disabled = false;
     $("catalog-filters").hidden = false;
     await loadSessions(state, [0]);
+    if (state === current) resume.attach(state);
     if (!restoring && state === current) {
       let openedDeepLink = false;
       if (pendingRoute) {
@@ -532,7 +547,7 @@ $("masthead-disconnect").addEventListener("click", () => offline("", true));
 $("session-filter").addEventListener("input", () => {
   if (current && !current.loading) renderLoadedRows(current);
 });
-$("refresh").addEventListener("click", () => { if (current) loadSessions(current, [0]); });
+$("refresh").addEventListener("click", () => { if (current) { loadSessions(current, [0]); resume.refresh(); } });
 $("project").addEventListener("change", () => {
   if (!current) return;
   loadSessions(current, [0]);
