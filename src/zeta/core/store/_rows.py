@@ -649,6 +649,9 @@ class ResidentRows:
     def branch_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._branch_refs)
 
+    def branch_tip_id(self) -> str | None:
+        return self._branch_refs[-1].id if self._branch_refs else None
+
     def branch_length(self) -> int:
         return len(self._branch_refs)
 
