@@ -103,6 +103,7 @@ from .cards.tool import (
     TOOL_CARD_REGISTRY,
     code_label,
     is_image_read,
+    lane_label,
     mcp_discover_label,
     read_content,
     read_header,
@@ -929,27 +930,13 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         line = f"skill {_strip_terminal_controls(skill)}"
     elif name == "mcp_discover" and (label := mcp_discover_label(call, result.structured_content)) is not None:
         line = f"mcp_discover · {label}"
-    elif (
-        (name == "generate_image" and (label := _generated_image_label(result.structured_content)))
-        or (name == "lane" and (label := _lane_label(call.arguments, result.structured_content)))
-        or (name == "inbox" and (label := _inbox_summary(call, result.structured_content)))
-    ):
+    elif (name == "generate_image" and (label := _generated_image_label(result.structured_content))) or (
+        name == "lane" and (label := lane_label(call.arguments, result.structured_content))
+    ) or (name == "inbox" and (label := _inbox_summary(call, result.structured_content))):
         line = label
     else:
         return _tool_receipt(event, scan)
     return Text(f"⏺ {line}", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
-
-
-def _lane_label(arguments: dict, structured: object) -> str | None:
-    if not isinstance(structured, dict):
-        return None
-    if isinstance(lanes := structured.get("lanes"), list):
-        return f"lane list · {len(lanes)} lanes"
-    lane = structured.get("lane")
-    if not isinstance(lane, dict):
-        return None
-    name = _strip_terminal_controls(str(lane.get("name", "")))
-    return f"lane {arguments.get('action', '')} · {name} · {lane.get('status')}"
 
 
 def fold_tool_result(

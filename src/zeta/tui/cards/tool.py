@@ -669,6 +669,18 @@ def code_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     return tool_panel(call, Group(source, output) if output is not None else source, header=header)
 
 
+def lane_label(arguments: dict, structured: object) -> str | None:
+    if not isinstance(structured, dict):
+        return None
+    if isinstance(lanes := structured.get("lanes"), list):
+        return f"lane list · {len(lanes)} lanes"
+    lane = structured.get("lane")
+    if not isinstance(lane, dict):
+        return None
+    name = strip_terminal_controls(str(lane.get("name", "")))
+    return f"lane {arguments.get('action', '')} · {name} · {lane.get('status')}"
+
+
 def todo_label(structured: Any) -> str | None:
     counts = structured.get("counts") if isinstance(structured, dict) else None
     if not isinstance(counts, dict):
