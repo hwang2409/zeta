@@ -71,7 +71,7 @@ from .protocol import (
     storage_gated_off,
     storage_upgrade_signal,
 )
-from .runtime import BackendFactory, RoleResume, ServerRuntime, unix_listener_only
+from .runtime import BackendFactory, RoleResume, ServerRuntime
 from .session_controllers import (
     HelloAdmission,
     ResidentReleasePolicy,
@@ -93,6 +93,11 @@ def _report_close_failure(error: BaseException) -> None:
 def _redacted(error: Exception, traceback: TracebackType | None) -> ExcInfo:
     """Request logs keep the stack and type, not messages, chains, or payloads."""
     return (Exception, Exception(type(error).__name__), traceback)
+
+
+def unix_listener_only(port: int | None, ws_port: int | None, prebound: socket.socket | None) -> bool:
+    """Whether serve listens only on a local Unix socket (no TCP or WebSocket port)."""
+    return port is None and ws_port is None and (prebound is None or prebound.family == socket.AF_UNIX)
 
 
 # A GC finalizer only queues a lease release; an idle serve must still run it,
