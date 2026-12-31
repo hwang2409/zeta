@@ -13,6 +13,7 @@ import pytest
 from rich.console import Console
 
 import zeta.providers.stream_diagnostics as stream_diagnostics_module
+from tests.support.owned import hang_guard
 from zeta.codex import CodexHTTPError, CodexStreamError
 from zeta.protocol.types import (
     ErrorInfo,
@@ -185,7 +186,7 @@ async def test_cleanup_diagnostic_failure_preserves_primary_and_is_secret_safe(
             return await asyncio.wait_for(
                 cleanup_transport(
                     stream_context=None,
-                    entered=False,
+                    response=None,
                     client=_FailingCloseClient(),
                     owns_client=True,
                     primary_exception=primary,
@@ -193,7 +194,7 @@ async def test_cleanup_diagnostic_failure_preserves_primary_and_is_secret_safe(
                     diagnostics_path=tmp_path / "provider.jsonl",
                     provider="test-provider",
                 ),
-                10,
+                hang_guard(10),
             )
 
     session = SimpleNamespace(app=PromptApplication())
@@ -245,7 +246,7 @@ async def test_cleanup_diagnostic_generator_exit_propagates(
             await asyncio.wait_for(
                 cleanup_transport(
                     stream_context=None,
-                    entered=False,
+                    response=None,
                     client=_FailingCloseClient(),
                     owns_client=True,
                     primary_exception=primary,
@@ -253,7 +254,7 @@ async def test_cleanup_diagnostic_generator_exit_propagates(
                     diagnostics_path=tmp_path / "provider.jsonl",
                     provider="test-provider",
                 ),
-                10,
+                hang_guard(10),
             )
     finally:
         loop.set_exception_handler(previous_handler)
@@ -282,7 +283,7 @@ async def test_cleanup_diagnostic_generator_exit_preserves_primary_cancellation(
         await asyncio.wait_for(
             cleanup_transport(
                 stream_context=None,
-                entered=False,
+                response=None,
                 client=_FailingCloseClient(),
                 owns_client=True,
                 primary_exception=primary,
@@ -290,7 +291,7 @@ async def test_cleanup_diagnostic_generator_exit_preserves_primary_cancellation(
                 diagnostics_path=tmp_path / "provider.jsonl",
                 provider="test-provider",
             ),
-            10,
+            hang_guard(10),
         )
 
     assert raised.value is primary
@@ -311,7 +312,7 @@ async def test_unwritable_cleanup_diagnostic_emits_sanitized_fallback(
         result = await asyncio.wait_for(
             cleanup_transport(
                 stream_context=None,
-                entered=False,
+                response=None,
                 client=_FailingCloseClient(),
                 owns_client=True,
                 primary_exception=primary,
@@ -319,7 +320,7 @@ async def test_unwritable_cleanup_diagnostic_emits_sanitized_fallback(
                 diagnostics_path=blocked_parent / "provider.jsonl",
                 provider="test-provider",
             ),
-            10,
+            hang_guard(10),
         )
     finally:
         loop.set_exception_handler(previous_handler)
@@ -383,7 +384,7 @@ async def test_detached_cleanup_diagnostics_are_bounded_when_writes_stall(
             owner = asyncio.create_task(
                 cleanup_transport(
                     stream_context=None,
-                    entered=False,
+                    response=None,
                     client=client,
                     owns_client=True,
                     primary_exception=None,
@@ -434,7 +435,7 @@ async def test_cleanup_diagnostic_is_secret_safe_and_written_off_loop(
     outcome = await asyncio.wait_for(
         cleanup_transport(
             stream_context=None,
-            entered=False,
+            response=None,
             client=_FailingCloseClient(),
             owns_client=True,
             primary_exception=primary,
@@ -442,7 +443,7 @@ async def test_cleanup_diagnostic_is_secret_safe_and_written_off_loop(
             diagnostics_path=diagnostics_path,
             provider="test-provider",
         ),
-        10,
+        hang_guard(10),
     )
 
     assert outcome is primary
