@@ -41,7 +41,8 @@ from .project_inbox_sent.delivery import SentDelivery
 from .project_inbox_sent.generation import InboxGeneration
 from .project_inbox_sent.scanner import ProjectInboxScanner  # noqa: F401
 from .project_registry import Project, ProjectRegistry, ProjectRegistryError
-from .relay.message import MESSAGE_FIELDS, address_project, is_timestamp
+from .protocol.terminal_error import read_provider_cause
+from .relay.message import REPLY_CAUSE_FIELD, address_project
 from .session_liveness import session_is_live
 from .state_snapshot import timestamp_ns
 from .storage_format import (
@@ -203,6 +204,10 @@ def _validate_inbox_fields(value: dict[str, Any]) -> None:
             raise InboxError("invalid relay sender address")
     elif "relay_message_id" in value:
         raise InboxError("relay message id requires relay origin")
+    if REPLY_CAUSE_FIELD in value and (
+        origin != RELAY_ORIGIN or read_provider_cause(value[REPLY_CAUSE_FIELD]) is None
+    ):
+        raise InboxError("invalid relay reply cause")
     _text(value.get("to_project"), "target project")
     kind = value.get("kind")
     if not isinstance(kind, str) or kind not in KINDS:
@@ -573,32 +578,13 @@ class ProjectInbox:
             self.registry._storage_lease,
             referenced_ids=(recipient_session,),
         ), self._directories(recipient_project, create=True) as dirs:
-            if not isinstance(record, dict) or record.keys() != MESSAGE_FIELDS:
-                raise InboxError("invalid relay message fields")
-            target = address_project(record["to"])
-            if target is None or target != recipient_project or record["to_session_id"] != recipient_session:
-                raise InboxError("relay message target does not match the joined project and session")
-            if not all(is_timestamp(record[field]) for field in ("created_at", "expires_at")):
-                raise InboxError("invalid relay message timestamp")
-            message_id = _id(record["id"])
-            local = validate_inbox_record({
-                "schema_version": SCHEMA_VERSION,
-                "id": message_id,
-                "origin": RELAY_ORIGIN,
-                "relay_message_id": message_id,
-                "from": {"project": record["from"], "session": record["from_session_id"]},
-                "to_project": recipient_project,
-                "to_session": recipient_session,
-                **{field: record[field] for field in ("kind", "title", "body", "in_reply_to", "created_at")},
-            }, f"{message_id}.json")
-            try:
-                local["title"].encode("utf-8")
-                body_bytes = local["body"].encode("utf-8")
-            except UnicodeEncodeError:
-                raise InboxError("relay message text must be valid UTF-8") from None
-            if len(local["title"]) > 200 or len(body_bytes) > BODY_SPILL_BYTES:
-                raise InboxError("relay title or body exceeds its size limit")
-            return self._publish_outgoing(dirs, message_id, local["body"], local)
+            from .relay.inbox_record import local_relay_record
+
+            local = local_relay_record(
+                record, recipient_project=recipient_project, recipient_session=recipient_session,
+                store_cause=feature_enabled(self.observed_epoch, StorageFeature.REPLY_CAUSE),
+            )
+            return self._publish_outgoing(dirs, local["id"], local["body"], local)
 
     def _publish_outgoing(
         self,
@@ -763,6 +749,7 @@ class ProjectInbox:
 
     def state_rows(
         self, project_id: str, *, status: str | None = None, message_id: str | None = None,
+        reply_cause: bool = False,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
         """Read metadata or one explicit body without claim recovery or locks."""
         from .state_snapshot import BODY_BYTES, clip
@@ -799,6 +786,8 @@ class ProjectInbox:
                         }
                         if record["origin"] == RELAY_ORIGIN:
                             row.update(origin=RELAY_ORIGIN, relay_message_id=record["relay_message_id"])
+                        if reply_cause and REPLY_CAUSE_FIELD in record:
+                            row[REPLY_CAUSE_FIELD] = record[REPLY_CAUSE_FIELD]
                         if message_id is not None:
                             if isinstance(body, dict):
                                 body, truncated = _spilled_body(dirs[3], message_id, cap=BODY_BYTES)

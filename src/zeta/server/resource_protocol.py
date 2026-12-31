@@ -34,6 +34,7 @@ class ResourceMethod:
     handler: Callable[..., Awaitable[Any]]
     since: str | None = None
     extends_legacy: bool = False
+    control_lane: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,9 +45,9 @@ class ResourceDescriptor:
     access: Access
     handler: Callable[..., Awaitable[Any]]
     extends_legacy: bool
-    # resource methods use the default version and feature errors and never run on the control lane
+    control_lane: bool = False
+    # resource methods use the default version and feature errors
     unavailable: ClassVar[None] = None
-    control_lane: ClassVar[bool] = False
 
 
 def _close_handler_errors(handler: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
@@ -73,7 +74,7 @@ def collect_families() -> tuple[ResourceDescriptor, ...]:
                 raise RuntimeError("serve resource methods must declare resource access")
             descriptors.append(ResourceDescriptor(
                 method.wire, method.since, family.FEATURE, method.access, _close_handler_errors(method.handler),
-                method.extends_legacy,
+                method.extends_legacy, method.control_lane,
             ))
     return tuple(descriptors)
 

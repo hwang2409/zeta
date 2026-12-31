@@ -11,6 +11,7 @@ from ...mcp import MCPManagementError, MCPToolRefreshError
 from ...relay.address import canonical_relay_assignment_senders
 from ...storage_format import StorageFeature, StorageFormatError, storage_upgrade
 from .. import abort_scope, accounts, model_selection, slash_commands
+from ..attention_forms import bind_attention_forms, visible_attention_forms
 from ..protocol import (
     APPROVAL_SCOPES,
     RESOURCE_METHODS,
@@ -99,6 +100,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.SEND: _O,
     _M.STEER: _O,
     _M.APPROVE: _F,
+    ("attention_form_v1", "attention_form"): _O,
     _M.DENY: _F,
     _M.ABORT: _F,
     _M.STATUS: _V,
@@ -607,6 +609,10 @@ async def slash_run(client, request_id, params, controller):
     if busy and not slash_commands.can_run_while_busy(registry, text):
         raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "a turn is already running")
     before = settings.settings(runtime, include_relay_assignment_senders=True)
+    def attention_form_rows():
+        forms = visible_attention_forms(client, runtime) if controller.is_current_binding(client) else None
+        return forms.list() if forms is not None else ()
+
     result = await slash_commands.run_command(
         runtime,
         text,
@@ -615,6 +621,7 @@ async def slash_run(client, request_id, params, controller):
         slash_lock=control.slash_lock,
         busy=busy,
         registry=registry,
+        attention_form_rows=attention_form_rows,
     )
     applied = settings.settings(runtime, include_relay_assignment_senders=True)
     if applied != before:  # /model and /relay-authority publish like set_settings
@@ -928,6 +935,7 @@ async def dispatch(
     use = controllers.interaction_use(client) if descriptor in INTERACTION_METHODS else None
 
     async def invoke(controller: SessionUse) -> object:
+        bind_attention_forms(client, controller)
         if policy is Resolve.OWNED_FIRST:
             # legacy order: a mutation's health error precedes its version/feature error
             controller.control._reject_if_unhealthy()

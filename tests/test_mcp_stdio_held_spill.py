@@ -6,7 +6,6 @@ import asyncio
 import json
 import sys
 import threading
-import types
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
@@ -95,10 +94,10 @@ def _install_gate(job: str, gate: _Gate, client: StdioMCPClient, monkeypatch) ->
         release = store.release_transient
         monkeypatch.setattr(store, "release_transient", lambda n: (gate.hold(), release(n))[1])
     elif job == "parse":
-        shim = types.SimpleNamespace(
-            loads=json.loads, load=lambda handle: (gate.hold(), json.load(handle))[1]
+        read = envelope_module._FrameSeal.read
+        monkeypatch.setattr(
+            envelope_module._FrameSeal, "read", lambda self, handle: (gate.hold(), read(self, handle))[1]
         )
-        monkeypatch.setattr(envelope_module, "json", shim)
     else:
         temporary_file = store.temporary_file
 

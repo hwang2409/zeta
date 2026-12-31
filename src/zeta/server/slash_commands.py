@@ -40,6 +40,7 @@ from ..core.slash import (
     create_slash_registry,
 )
 from ..core.transcript_recovery.runtime import transcript_repair_available
+from ..fleet_brief import read_fleet_brief, render_brief
 from ..mcp.prompt_commands import SlashPromptError
 from ..memory.user_authorization import MemoryMutationAuthorization
 from ..model_input import ModelInputEnvelope
@@ -125,10 +126,12 @@ class ServerSlashSession:
         approval_control: _ApprovalProjection | None = None,
         slash_lock: SlashLock | None = None,
         *, include_relay_assignment_senders: bool = False,
+        attention_form_rows: Callable[[], tuple[dict, ...]] = tuple,
     ) -> None:
         self._runtime = runtime
         self._approval_control = approval_control
         self._include_relay_assignment_senders = include_relay_assignment_senders
+        self._attention_form_rows = attention_form_rows
         self.slash_lock = SlashLock() if slash_lock is None else slash_lock
 
     # --- runnable server-side ---
@@ -222,7 +225,8 @@ class ServerSlashSession:
             registry_state,
         )
         fyi = {"action": False, "fyi": True}.get(command)
-        return format_open_decisions(items, fyi=fyi)
+        forms = self._attention_form_rows() if command != "fyi" else ()
+        return format_open_decisions(items, fyi=fyi, forms=forms)
 
     def _active_loop_and_session(self):
         loop = self._runtime.loop
@@ -573,6 +577,17 @@ class ServerSlashSession:
     async def slash_resident_health(self, args: str) -> str:
         return await asyncio.to_thread(run_resident_health_slash, self._runtime.home, args)
 
+    async def slash_brief(self, args: str) -> str:
+        if args.strip():
+            return "usage: /brief"
+        loop, opened = self._active_loop_and_session()
+        session_id = opened.metadata.session_id
+        brief = await asyncio.to_thread(
+            read_fleet_brief, loop.store, running_handles=loop._background_owner.active_instance_ids,
+            home=self._runtime.home, root_session_id=session_id,
+        )
+        return render_brief(f"session {session_id[:8]}", brief)
+
     async def slash_inbox(self, args: str) -> str:
         runtime = self._runtime
         if runtime.loop is None or runtime.opened is None:
@@ -698,6 +713,7 @@ async def run_command(
     slash_lock: SlashLock | None = None,
     busy: bool = False,
     registry: SlashCommandRegistry | None = None,
+    attention_form_rows: Callable[[], tuple[dict, ...]] = tuple,
 ) -> dict[str, object]:
     """Dispatch one slash invocation through the shared registry."""
 
@@ -739,7 +755,7 @@ async def run_command(
     if name in {entry[0] for entry in registry.mcp_prompt_entries}:
         return {"kind": SlashResultKindDescriptor.CLIENT_ONLY, "name": name}
     session = ServerSlashSession(
-        runtime, approval_control, slash_lock=slash_lock,
+        runtime, approval_control, slash_lock=slash_lock, attention_form_rows=attention_form_rows,
         include_relay_assignment_senders="relay_assignment_senders_v1" in registry.serve_features,
     )
     result = await registry.dispatch_async(session, text)
