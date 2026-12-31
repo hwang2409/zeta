@@ -2250,7 +2250,9 @@ async def test_session_host_commands_live_approval_before_resume_keeps_original_
                 for block in message.content
             )
             for message in backend.calls[1][0]
+            # the working-directory notice is harness data, not the prompt snapshot
             if message.role.value == "system"
+            and message.metadata.get("zeta_event") != "session_cwd"
         )
 
         resumed = await _request(
