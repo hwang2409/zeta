@@ -203,6 +203,24 @@ async def test_agent_error_keeps_a_bounded_printable_reason(agent):
     assert reason.isprintable(), "the kept reason is one line without control characters"
 
 
+async def test_failed_prompt_never_keeps_a_cut_secret_fragment(agent):
+    fake = agent("partial-cut-failure")
+    with pytest.raises(ACPError) as failure:
+        await fake.run()
+    assert (failure.value.kind, failure.value.reason) == ("acp_limit", "inbound frame")
+    assert failure.value.partial_report == "Checked the workspace."
+    assert "cutfragcanary" not in failure.value.partial_report, "a cut chunk's last line reached the receipt"
+
+
+async def test_agent_error_reason_redacts_oauth_callbacks(agent):
+    fake = agent("agent-error-callback")
+    with pytest.raises(ACPError) as failure:
+        await fake.run()
+    assert failure.value.kind == "acp_agent_error"
+    assert "oauthcodecanary9876" not in failure.value.reason, failure.value.reason
+    assert "[OAuth callback redacted]" in failure.value.reason
+
+
 def _usage(gemini=(0.5, 0.5), other=(1, 1), reset=True):
     def bucket(name, fraction, hours):
         stamp = {"reset_time": f"2030-01-01T{hours:02d}:00:00Z"} if reset else {}
