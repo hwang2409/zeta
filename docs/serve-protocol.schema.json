@@ -11785,7 +11785,10 @@
     },
     "account_login_remote_v1": {
       "implies": [],
-      "requires": []
+      "requires": [
+        "account_list_idle_v1",
+        "login_callback_submit_v1"
+      ]
     },
     "account_pool_v1": {
       "implies": [],
@@ -15213,6 +15216,9 @@
       "feature": null,
       "params": {
         "properties": {
+          "login_id": {
+            "type": "string"
+          },
           "provider": {
             "type": "string"
           }
@@ -15258,20 +15264,40 @@
       "control_lane": false,
       "feature": "login_callback_submit_v1",
       "params": {
-        "properties": {
-          "callback_url": {
-            "maxLength": 4096,
-            "type": "string"
+        "oneOf": [
+          {
+            "properties": {
+              "callback_url": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "callback_url",
+              "provider"
+            ],
+            "type": "object"
           },
-          "provider": {
-            "type": "string"
+          {
+            "properties": {
+              "callback_url": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "login_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "callback_url",
+              "login_id"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "callback_url",
-          "provider"
-        ],
-        "type": "object"
+        ]
       },
       "result": {
         "properties": {
@@ -15335,41 +15361,70 @@
           },
           "provider": {
             "type": "string"
+          },
+          "remote": {
+            "const": true
           }
         },
         "type": "object"
       },
       "result": {
-        "properties": {
-          "authorization_url": {
-            "type": "string"
-          },
-          "error": {
+        "anyOf": [
+          {
             "properties": {
-              "code": {
+              "authorization_url": {
                 "type": "string"
               },
-              "message": {
+              "error": {
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ],
+                "type": "object"
+              },
+              "state": {
+                "type": "string"
+              },
+              "warning": {
                 "type": "string"
               }
             },
             "required": [
-              "code",
-              "message"
+              "state"
             ],
             "type": "object"
           },
-          "state": {
-            "type": "string"
-          },
-          "warning": {
-            "type": "string"
+          {
+            "properties": {
+              "authorize_url": {
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "integer"
+              },
+              "login_id": {
+                "type": "string"
+              },
+              "user_code": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "authorize_url",
+              "expires_at",
+              "login_id"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "state"
-        ],
-        "type": "object"
+        ]
       },
       "since": "1.1"
     },
@@ -15379,6 +15434,9 @@
       "feature": null,
       "params": {
         "properties": {
+          "login_id": {
+            "type": "string"
+          },
           "provider": {
             "type": "string"
           }

@@ -18,10 +18,10 @@ from tests.telemetry.test_serve_propagation import (
 )
 from tests.test_server import _request
 from tests.test_server_observers import _observer
+from zeta.accounts import remote_login
 from zeta.oauth import OAuthTokens
 from zeta.providers import anthropic
 from zeta.providers import login as providers
-from zeta.server import login as server_login
 from zeta.server.approval_settlement.owner import queue_traceback
 
 STATE = "CANARYstate4f1d"
@@ -42,12 +42,12 @@ def login_home(tmp_path, monkeypatch):
     monkeypatch.delenv("CODEX_HOME", raising=False)
     # test-contract: seam keep the real macOS keychain out of the login under test
     monkeypatch.setattr(anthropic, "_keychain_claude_tokens", lambda: None)
-    real_build = server_login.build_login_provider
+    real_build = remote_login.build_login_provider
     monkeypatch.setattr(
-        server_login, "build_login_provider",
+        remote_login, "build_login_provider",
         lambda provider, home, account="default": replace(real_build(provider, home, account), callback_port=0),
     )
-    monkeypatch.setattr(server_login, "pkce_values", lambda: (VERIFIER, "challenge", STATE))
+    monkeypatch.setattr(remote_login, "pkce_values", lambda: (VERIFIER, "challenge", STATE))
     redirects = []
 
     def build(state, challenge, redirect):
@@ -116,7 +116,7 @@ async def test_login_callback_canaries_are_absent_from_wire_logs_spans_and_home(
         return reply
 
     async def settled():
-        task = logins().tasks["claude"]
+        task = logins().attempts["claude"].task
         await await_or_fail(asyncio.gather(task, return_exceptions=True), what="login task")
         return (await call("login_status", provider="claude"))["result"]
 

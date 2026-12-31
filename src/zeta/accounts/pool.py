@@ -139,6 +139,29 @@ def pool_wake_stamp(home: Path) -> tuple[int, int] | None:
     return info.st_ino, info.st_mtime_ns
 
 
+def clear_login_mark(credential_path: Path) -> bool:
+    """After a login published ``credential_path``: drop that account's login flag and bump the wake.
+
+    Every login path publishes through ``core.login_flow.run_login``, which calls this
+    off the event loop. The account comes from the account-scoped credential path
+    ``<home>/accounts/<provider>/<name>/oauth.json``; any other path is no pool account.
+    Never raises: the login is saved either way, and ``choose`` already treats a login
+    flag older than ``oauth.json`` as stale.
+    """
+    accounts = credential_path.parent.parent.parent
+    provider, name = credential_path.parent.parent.name, credential_path.parent.name
+    if credential_path.name != "oauth.json" or accounts.name != "accounts" or provider not in _POOL_PROVIDERS:
+        return False
+    from .store import AccountStore
+
+    try:
+        account = AccountId(provider, name)
+        return AccountStore(accounts.parent).pool.commit([PoolFact(str(account), "login", None)])
+    except (AccountError, OSError, StorageFormatError, ValueError) as exc:
+        logger.warning("account pool login clear failed: %s", type(exc).__name__)
+        return False
+
+
 def prune(state: PoolState, now: float) -> PoolState:
     """Drop picks past their TTL and marks past their end; an expiry never wakes anyone."""
     picks = {

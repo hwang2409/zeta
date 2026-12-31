@@ -6,6 +6,7 @@ neither package so request authentication has one owner without crossing seams.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -13,6 +14,7 @@ import math
 import os
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -101,6 +103,7 @@ CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
 # version above every release lists them all and never goes stale. Probe 2026-12-30:
 # 0.174.0, 1.0.0, 99.0.0, and 999.0.0 list the same slugs on every account; 0.100.0 lists 1.
 CODEX_CATALOG_CLIENT_VERSION = "999.0.0"
+CODEX_ISSUER = "https://auth.openai.com"
 CODEX_AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -147,19 +150,19 @@ async def exchange_authorization_code(
 
     if not code or not state or not code_verifier or not redirect_uri:
         raise CodexAuthError("Codex OAuth code exchange parameters are incomplete")
+    return await _token_request(client, token_url, {
+        "grant_type": "authorization_code",
+        "client_id": CODEX_CLIENT_ID,
+        "code": code,
+        "state": state,
+        "redirect_uri": redirect_uri,
+        "code_verifier": code_verifier,
+    })
+
+
+async def _token_request(client: httpx.AsyncClient, token_url: str, data: dict[str, str]) -> OAuthTokens:
     try:
-        response = await client.post(
-            token_url,
-            data={
-                "grant_type": "authorization_code",
-                "client_id": CODEX_CLIENT_ID,
-                "code": code,
-                "state": state,
-                "redirect_uri": redirect_uri,
-                "code_verifier": code_verifier,
-            },
-            headers={"accept": "application/json"},
-        )
+        response = await client.post(token_url, data=data, headers={"accept": "application/json"})
     except httpx.HTTPError as exc:
         raise CodexAuthError("Codex OAuth code exchange failed") from exc
     if response.status_code >= 400:
@@ -188,6 +191,83 @@ async def exchange_authorization_code(
         email,
         workspace,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceCode:
+    """One device authorization; the user code and id are never shown in a repr."""
+
+    verification_url: str
+    user_code: str = field(repr=False)
+    device_auth_id: str = field(repr=False)
+    interval: float
+
+
+async def request_device_code(
+    client: httpx.AsyncClient, *, issuer: str = CODEX_ISSUER,
+) -> DeviceCode:
+    """Ask for a device user code (the flow ``codex login --device-auth`` uses)."""
+
+    try:
+        response = await client.post(
+            f"{issuer}/api/accounts/deviceauth/usercode", json={"client_id": CODEX_CLIENT_ID},
+            headers={"accept": "application/json"},
+        )
+    except httpx.HTTPError as exc:
+        raise CodexAuthError("Codex device code request failed") from exc
+    if response.status_code >= 400:
+        raise CodexHTTPError(f"Codex device code request failed with HTTP {response.status_code}")
+    try:
+        value = response.json()
+    except (TypeError, ValueError) as exc:
+        raise CodexAuthError("Codex device code response is invalid") from exc
+    if not isinstance(value, Mapping):
+        raise CodexAuthError("Codex device code response is invalid")
+    user_code = _first_string(value, "user_code", "usercode")
+    device_auth_id = _first_string(value, "device_auth_id")
+    try:
+        interval = min(max(float(str(value.get("interval", 5)).strip()), 1.0), 30.0)
+    except ValueError:
+        interval = 5.0
+    if not user_code or not device_auth_id or not user_code.isascii() or len(user_code) > 64:
+        raise CodexAuthError("Codex device code response is invalid")
+    return DeviceCode(f"{issuer}/codex/device", user_code, device_auth_id, interval)
+
+
+async def complete_device_code(
+    client: httpx.AsyncClient, device: DeviceCode, *, issuer: str = CODEX_ISSUER,
+) -> OAuthTokens:
+    """Poll until the user approves the code, then exchange the issued code; the caller bounds the time."""
+
+    while True:
+        try:
+            response = await client.post(
+                f"{issuer}/api/accounts/deviceauth/token",
+                json={"device_auth_id": device.device_auth_id, "user_code": device.user_code},
+                headers={"accept": "application/json"},
+            )
+        except httpx.HTTPError as exc:
+            raise CodexAuthError("Codex device code poll failed") from exc
+        if response.status_code in {403, 404}:
+            await asyncio.sleep(device.interval)
+            continue
+        if response.status_code >= 400:
+            raise CodexHTTPError(f"Codex device code poll failed with HTTP {response.status_code}")
+        try:
+            value = response.json()
+        except (TypeError, ValueError) as exc:
+            raise CodexAuthError("Codex device code grant is invalid") from exc
+        code = _first_string(value, "authorization_code") if isinstance(value, Mapping) else None
+        verifier = _first_string(value, "code_verifier") if isinstance(value, Mapping) else None
+        if not code or not verifier:
+            raise CodexAuthError("Codex device code grant is invalid")
+        return await _token_request(client, f"{issuer}/oauth/token", {
+            "grant_type": "authorization_code",
+            "client_id": CODEX_CLIENT_ID,
+            "code": code,
+            "redirect_uri": f"{issuer}/deviceauth/callback",
+            "code_verifier": verifier,
+        })
 
 
 def _first_string(value: Mapping[str, Any], *keys: str) -> str | None:
