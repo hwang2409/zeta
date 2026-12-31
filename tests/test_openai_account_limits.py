@@ -245,10 +245,10 @@ async def test_402_renders_the_limit_in_the_tui(tmp_path: Path, monkeypatch: pyt
     assert KEYS["work"] not in visible and BODY not in visible
 
 
-def _preset(model: str, fallback: str | None) -> AgentPreset:
+def _preset(model_class: str) -> AgentPreset:
     return AgentPreset(
         name="worker", tool_names=None, preamble="", selection_guidance="worker",
-        model=model, fallback_model=fallback, source="home", accepts_follow_ups=True,
+        model_class=model_class, source="home", accepts_follow_ups=True,
     )
 
 
@@ -266,7 +266,8 @@ async def test_held_openai_child_never_moves_or_switches_provider(
     # test-contract: seam S1-S5 need a live tree; the rule under test is whether they start
     monkeypatch.setattr(ChildFailover, "_commit", commit)
     parent = SimpleNamespace(tool_registry=SimpleNamespace(
-        agent_catalog=SimpleNamespace(find=lambda name: _preset(MODEL, "claude-opus-5-5")),
+        agent_catalog=SimpleNamespace(find=lambda name: _preset("frontier")),
+        model_classes={"frontier": (MODEL, "claude-opus-5-5")},
     ))
     child = SimpleNamespace(backend=SimpleNamespace(model=MODEL, provider="openai"), account_context=None)
     store = SimpleNamespace(agent_lifecycle=lambda: {"model": MODEL})

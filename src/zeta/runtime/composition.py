@@ -381,6 +381,7 @@ def compose_runtime(
             ),
         )
         registry.project_registry_state = manager.project_registry_state
+        registry.model_classes = config.model_classes
         if project_registry is None:
             registry.unregister("project")
             registry.unregister("inbox")

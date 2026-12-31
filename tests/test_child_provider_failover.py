@@ -33,8 +33,8 @@ from zeta.accounts.store import AccountId, AccountStore
 from zeta.accounts.usage import UsageSnapshot, UsageWindow, record_usage_snapshot
 from zeta.agent import provider_failover, runner
 from zeta.agent.conversation_channel import HoldWake
-from zeta.agent.presets import GENERAL_PRESET, AgentPreset
-from zeta.agent.provider_failover import ChildFailover, SwitchOutcome, failover_model
+from zeta.agent.presets import AgentPreset
+from zeta.agent.provider_failover import ChildFailover, SwitchOutcome, _named_provider
 from zeta.agent.recovery_lease import activate_agent_children
 from zeta.agent.resume_descriptor import preset_snapshot
 from zeta.core.child_runs import read_child_lifecycle
@@ -43,6 +43,12 @@ from zeta.core.store import ConversationStore
 from zeta.core.store._async_writes import (
     _RecordProviderSwitchCommand,
     _SwitchChildModelCommand,
+)
+from zeta.models.catalog import DEFAULT_MODELS
+from zeta.models.classes import (
+    DEFAULT_MODEL_CLASS,
+    next_model_for_other_provider,
+    resolve_model_class,
 )
 from zeta.oauth import OAuthTokens
 from zeta.protocol.types import (
@@ -70,14 +76,21 @@ PROFILE_MODELS = {
     "reviewer": "gpt-5.6-sol", "investigator": "gpt-5.6-sol", "ux-tester": "gpt-5.6-luna",
 }
 OPUS = "claude-opus-5-5"
+MODEL_CLASSES = {
+    "frontier": ("gpt-6.2-sol", OPUS),
+    "codex_only": ("gpt-6.2-sol",),
+    **{f"class_{role}": (model, OPUS) for role, model in PROFILE_MODELS.items()},
+}
 CODEX_FIRST = AccountId("codex", "first")
 CLAUDE_FIRST = AccountId("anthropic", "first")
 
 
-def _profile(name: str, fallback: str | None = OPUS) -> AgentPreset:
+def _profile(
+    name: str, model_class: str | None = "frontier", *, model: str | None = None,
+) -> AgentPreset:
     return AgentPreset(
         name=name, tool_names=None, preamble="", selection_guidance=name,
-        model=PROFILE_MODELS[name], fallback_model=fallback, source="home", accepts_follow_ups=True,
+        model=model, model_class=model_class, source="home", accepts_follow_ups=True,
     )
 
 
@@ -89,32 +102,46 @@ WORKER = _profile("worker")
     [(role, "codex", OPUS) for role in PROFILE_MODELS]
     + [(role, "anthropic", model) for role, model in PROFILE_MODELS.items()],
 )
-def test_failover_target_is_the_profile_model_on_the_other_provider(role, held, target) -> None:
-    assert failover_model(_profile(role), held) == target
+def test_failover_target_is_the_next_class_model_on_another_provider(role, held, target) -> None:
+    models = resolve_model_class(f"class_{role}", MODEL_CLASSES)
+    current = PROFILE_MODELS[role] if held == "codex" else OPUS
+    assert next_model_for_other_provider(
+        models, current_model=current, held_provider=held, provider_of=_named_provider,
+    ) == target
 
 
-def test_failover_never_invents_a_model() -> None:
-    assert failover_model(GENERAL_PRESET, "codex") is None, "built-ins have no profile model"
-    assert failover_model(GENERAL_PRESET, "anthropic") is None
-    assert failover_model(_profile("worker", None), "codex") is None, "no model on the other provider"
-    assert failover_model(_profile("worker", None), "anthropic") == "gpt-6.2-sol"
+def test_default_class_and_single_provider_class_resolution() -> None:
+    default_models = resolve_model_class(DEFAULT_MODEL_CLASS)
+    assert next_model_for_other_provider(
+        default_models, current_model=DEFAULT_MODELS["codex"], held_provider="codex", provider_of=_named_provider,
+    ) == DEFAULT_MODELS["claude"]
+    assert next_model_for_other_provider(
+        default_models, current_model=DEFAULT_MODELS["claude"], held_provider="anthropic", provider_of=_named_provider,
+    ) == DEFAULT_MODELS["codex"]
+    codex_only = resolve_model_class("codex_only", MODEL_CLASSES)
+    assert next_model_for_other_provider(
+        codex_only, current_model="gpt-6.2-sol", held_provider="codex", provider_of=_named_provider,
+    ) is None, "no model on another provider"
+    assert next_model_for_other_provider(
+        codex_only, current_model=OPUS, held_provider="anthropic", provider_of=_named_provider,
+    ) == "gpt-6.2-sol"
 
 
-def test_fallback_model_loads_from_profiles_and_external_profiles_reject_it(tmp_path: Path) -> None:
+def test_model_class_loads_from_profiles_and_external_profiles_reject_it(tmp_path: Path) -> None:
     def document(metadata: dict[str, object]) -> MarkdownDocument:
         path = tmp_path / f"{metadata['name']}.md"
         return MarkdownDocument(path=path, entry_path=path, root=tmp_path, metadata=metadata, body="body", raw=b"")
 
     notices: list[str] = []
-    worker = build_agent(document({"name": "worker", "description": "w", "model": "gpt-6.2-sol", "fallback_model": OPUS}), "home", notices)
-    same = build_agent(document({"name": "same", "description": "s", "model": "gpt-6.2-sol", "fallback_model": "gpt-5.6-sol"}), "home", notices)
-    assert (worker.fallback_model, same.fallback_model) == (OPUS, None)
-    assert len(notices) == 1 and "same provider" in str(notices[0])
-    restored = AgentCatalog.from_snapshot(AgentCatalog((worker, same)).to_snapshot())
-    assert restored.find("worker").fallback_model == OPUS
-    assert "fallback_model" not in AgentCatalog((same,)).to_snapshot()[0]
-    with pytest.raises(ValueError, match="fallback_model"):
-        build_agent(document({"name": "agy", "description": "a", "harness": "agy", "fallback_model": OPUS}), "home", [])
+    worker = build_agent(document({"name": "worker", "description": "w", "model_class": "frontier"}), "home", notices)
+    plain = build_agent(document({"name": "plain", "description": "p", "model": "gpt-6.2-sol"}), "home", notices)
+    assert (worker.model_class, plain.model_class) == ("frontier", None)
+    assert notices == []
+    restored = AgentCatalog.from_snapshot(AgentCatalog((worker, plain)).to_snapshot())
+    assert restored.find("worker").model_class == "frontier"
+    assert "model_class" not in AgentCatalog((plain,)).to_snapshot()[0]
+    with pytest.raises(ValueError, match="model_class"):
+        build_agent(document({"name": "agy", "description": "a", "harness": "agy", "model_class": "frontier"}), "home", [])
 
 
 class ChildBackend(FakeBackend):
@@ -213,6 +240,7 @@ class Tree:
         self.loop.session_metadata = self.opened.metadata
         self.loop.account_context = context
         self.loop.tool_registry.account_context = context
+        self.loop.tool_registry.model_classes = MODEL_CLASSES
         self.wakes = 0
         self.parent_idle = asyncio.Event()
         self.loop._background_owner.set_wake_callback(self._woke)
@@ -381,7 +409,7 @@ async def test_switch_during_provider_recovery_redispatch_still_replays_safely(
     worker = WORKER
     if profile_body:
         path = tmp_path / "worker.md"
-        path.write_text(f"---\nname: worker\ndescription: worker\nmodel: gpt-6.2-sol\nfallback_model: {OPUS}\n---\n{profile_body}\n")
+        path.write_text(f"---\nname: worker\ndescription: worker\nmodel_class: frontier\n---\n{profile_body}\n")
         worker = dataclasses.replace(WORKER, prompt_suffix=profile_body, path=path, agents_root=tmp_path)
     tree = await asyncio.to_thread(
         Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={}, catalog=(worker,),
@@ -529,8 +557,8 @@ async def _held_notice(tree: Tree, child: ChildBackend) -> dict[str, object]:
     ("case", "reason", "text"),
     [
         ("pinned", "pinned", "this child is pinned to its model"),
-        ("builtin", "no_fallback_model", "the general profile names no model"),
-        ("no_fallback_model", "no_fallback_model", "the worker profile names no model"),
+        ("single_model_profile", "no_target_model", "the worker profile names a single model"),
+        ("single_provider_class", "no_target_model", "model class 'codex_only' has no model on another provider"),
         ("both_providers_out", "target_account_held", "the claude account anthropic:first is also at its limit"),
         ("api_key_target", "no_target_account", "the parent has no claude account"),
         ("nested_lead_without_claude_pin", "no_target_account", "the parent has no claude account"),
@@ -544,10 +572,10 @@ async def test_held_child_that_cannot_switch_stays_held_and_says_why(
     catalog: tuple[AgentPreset, ...] = (WORKER,)
     if case == "pinned":
         call = {"pin_provider": True}
-    elif case == "builtin":
-        call, catalog = {"agent_type": "general", "model": "gpt-6.2-sol"}, (GENERAL_PRESET, WORKER)
-    elif case == "no_fallback_model":
-        catalog = (_profile("worker", None),)
+    elif case == "single_model_profile":
+        catalog = (_profile("worker", None, model="gpt-6.2-sol"),)
+    elif case == "single_provider_class":
+        catalog = (_profile("worker", "codex_only"),)
     elif case == "api_key_target":
         monkeypatch.setenv("ZETA_ALLOW_API_KEY", "1")
     lead = "without_claude_pin" if case.startswith("nested") else None

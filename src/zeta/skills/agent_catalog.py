@@ -14,12 +14,14 @@ from .discovery import (
     MarkdownDocument,
     discover_markdown,
     discover_session_items,
+    is_slash_safe_name,
     snapshot_metadata,
     warn_discovery,
 )
 
 AgentMeta = AgentPreset
 
+_REMOVED_FALLBACK_NOTICE = "fallback_model was removed; use model_class"
 _CLAUDE_TOOL_NAMES = {
     "Read": "read",
     "Grep": "search",
@@ -92,8 +94,8 @@ class AgentCatalog:
                 snapshot["harness"] = agent.harness
                 snapshot.pop("tools", None)
                 snapshot.pop("model", None)
-            elif agent.fallback_model is not None:
-                snapshot["fallback_model"] = agent.fallback_model
+            elif agent.model_class is not None:
+                snapshot["model_class"] = agent.model_class
             if agent.requires_cwd:
                 snapshot["requires_cwd"] = True
             snapshots.append(snapshot)
@@ -111,7 +113,7 @@ class AgentCatalog:
             description = item.get("description")
             tools = item.get("tools")
             model = item.get("model")
-            fallback_model = item.get("fallback_model")
+            model_class = item.get("model_class")
             harness = _external_harness(item)
             preamble = item.get("preamble", "")
             allow_delegation = item.get("allow_delegation", True)
@@ -135,7 +137,7 @@ class AgentCatalog:
                     )
                 )
                 or (model is not None and type(model) is not str)
-                or (fallback_model is not None and type(fallback_model) is not str)
+                or (model_class is not None and type(model_class) is not str)
                 or type(preamble) is not str
                 or type(allow_delegation) is not bool
                 or type(accepts_follow_ups) is not bool
@@ -155,7 +157,7 @@ class AgentCatalog:
                     prompt_suffix="",
                     selection_guidance=description,
                     model=model,
-                    fallback_model=fallback_model,
+                    model_class=model_class,
                     source=source,
                     path=Path(path) if path is not None else None,
                     agents_root=Path(agents_root) if agents_root is not None else None,
@@ -195,35 +197,9 @@ def _external_harness(metadata: dict) -> str | None:
     harness = bounded_child_harness(metadata["harness"])
     if harness is None:
         raise ValueError("harness must be agy")
-    if {"model", "fallback_model", "tools", "mcp_servers", "mcpServers"} & metadata.keys() or metadata.get("explicit_finish", False):
-        raise ValueError("external profiles cannot declare model, fallback_model, tools, MCP servers, or explicit finish")
+    if {"model", "model_class", "tools", "mcp_servers", "mcpServers"} & metadata.keys() or metadata.get("explicit_finish", False):
+        raise ValueError("external profiles cannot declare model, model_class, tools, MCP servers, or explicit finish")
     return harness
-
-
-def _fallback_model(
-    document: MarkdownDocument, model: str | None, notices: list[str] | None
-) -> str | None:
-    """The profile's model for the other provider; a held child switches to it once."""
-    fallback = document.metadata.get("fallback_model")
-    if fallback is None:
-        return None
-    if type(fallback) is not str or not fallback.strip():
-        raise ValueError(f"agent {document.path} frontmatter fallback_model must be a nonempty string")
-    try:
-        provider = provider_for_model(fallback)
-        problem = (
-            "fallback_model is on the same provider as model"
-            if model is not None and provider_for_model(model) == provider
-            else None
-        )
-    except ValueError:
-        problem = "unknown fallback_model"
-    if problem is None:
-        return fallback
-    notice = warn_discovery(document.path, f"{problem}; the agent will not switch provider", "agent")
-    if notices is not None:
-        notices.append(notice)
-    return None
 
 
 def build_agent(
@@ -233,7 +209,20 @@ def build_agent(
     name = metadata["name"]
     description = metadata["description"]
     harness = _external_harness(metadata)
+    if _REMOVED_FALLBACK_NOTICE.split()[0] in metadata:
+        notice = warn_discovery(document.path, _REMOVED_FALLBACK_NOTICE, "agent")
+        if notices is not None:
+            notices.append(notice)
     model = metadata.get("model")
+    model_class = metadata.get("model_class")
+    if model is not None and model_class is not None:
+        raise ValueError(
+            f"agent {document.path} frontmatter cannot declare both model and model_class"
+        )
+    if model_class is not None and (type(model_class) is not str or not is_slash_safe_name(model_class)):
+        raise ValueError(
+            f"agent {document.path} frontmatter model_class must be a nonempty class name"
+        )
     if model is not None and (type(model) is not str or not model.strip()):
         raise ValueError(f"agent {document.path} frontmatter model must be a nonempty string")
     if model is not None:
@@ -250,7 +239,6 @@ def build_agent(
             if notices is not None:
                 notices.append(notice)
             model = None
-    fallback_model = _fallback_model(document, model, notices)
     allow_delegation = metadata.get("allow_delegation", True)
     if type(allow_delegation) is not bool:
         raise ValueError(
@@ -295,7 +283,7 @@ def build_agent(
         prompt_suffix=document.body,
         selection_guidance=description,
         model=model if isinstance(model, str) else None,
-        fallback_model=fallback_model,
+        model_class=model_class if isinstance(model_class, str) else None,
         path=document.entry_path.absolute(),
         source=source,
         agents_root=document.root,

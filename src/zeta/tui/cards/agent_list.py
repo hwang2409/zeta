@@ -35,6 +35,18 @@ class AgentListControl(UIControl):
         self.navigator.refresh()
         return self.navigator.list_height
 
+    def _entry_model_class(self, entry: Any) -> str | None:
+        if not entry.agent_type:
+            return None
+        source = getattr(self.navigator, "agent_catalog", None)
+        catalog = source() if callable(source) else source
+        if catalog is None:
+            return None
+        for agent in catalog.agents:
+            if agent.name == entry.agent_type:
+                return agent.model_class
+        return None
+
     def create_content(self, width: int, height: int | None) -> UIContent:
         del height
         self.navigator.refresh()
@@ -51,7 +63,13 @@ class AgentListControl(UIControl):
                 entry = page_entries[index]
                 selected = list_focused and entry_index == self.navigator.selected_index
                 marker = ">" if selected else " "
-                parts = (entry.label, entry.agent_type, self.navigator.entry_state(entry))
+                model_class = self._entry_model_class(entry)
+                parts = (
+                    entry.label,
+                    entry.agent_type,
+                    f"class:{model_class}" if model_class else None,
+                    self.navigator.entry_state(entry),
+                )
                 label = " · ".join(part for part in parts if part)
                 if entry.path == self.navigator.transcript_control.loading_path:
                     # First, so a long label cannot push it off screen.
