@@ -117,7 +117,6 @@ from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
     ObservedCompletion,
-    ProviderRecoveryMixin,
     _error_info,
     account_safe_message,
     can_retry_context,
@@ -178,7 +177,6 @@ class AgentLoop(
     ProjectInboxNotificationMixin,
     RelayMixin,
     FleetDeliveryMixin,
-    ProviderRecoveryMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
     SessionStartupMixin,
