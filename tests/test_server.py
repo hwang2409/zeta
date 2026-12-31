@@ -2513,7 +2513,7 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         await asyncio.wait_for(parent_tool_end_written.wait(), 10)
         assert server.controllers.attached().runtime.loop is not None
         assert server.controllers.attached().runtime.loop._background_owner.cancel(
-            approval["agent_instance_id"]
+            approval["agent_instance_id"], "unspecified"
         )
         # test-contract: seam no public completion hook exists for child cancellation
         background_wait = asyncio.create_task(
@@ -2640,7 +2640,7 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
         # test-contract: seam no public child-completion hook exists
         child_watcher = owner._watchers[child_id]
         await await_or_fail(backend.child_held.wait(), timeout=TIMEOUT, what="child held")
-        assert owner.cancel(child_id)
+        assert owner.cancel(child_id, "unspecified")
         args, kwargs = deferred_registration.pop()
         original_register(*args, **kwargs)
         frames = deque(await _request(reader, writer, 4, "status"), maxlen=50)
@@ -2771,7 +2771,7 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
 
         # test-contract: seam inject the closed-store write rejection without closing the lease still owned by child cleanup
         monkeypatch.setattr(grandchild_store, "resolve_approval_async", reject_resolution)
-        assert owner.cancel(child_id)
+        assert owner.cancel(child_id, "unspecified")
         frames = await _request(reader, writer, 4, "status")
         async with asyncio.timeout(TIMEOUT):
             while not any(
@@ -2865,7 +2865,7 @@ async def test_delegated_approval_history_and_live_end_keep_durable_identity(
         else:
             assert server.controllers.attached().runtime.loop is not None
             assert server.controllers.attached().runtime.loop._background_owner.cancel(
-                live_request["agent_instance_id"]
+                live_request["agent_instance_id"], "unspecified"
             )
             await asyncio.wait_for(server.controllers.attached().runtime.loop._background_owner.wait(), 10)
             frames = await _request(reader, writer, 4, "status")

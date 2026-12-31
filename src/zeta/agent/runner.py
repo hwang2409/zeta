@@ -748,7 +748,7 @@ async def _run_child(
                 await run_owner.persist_suspension("normal_exit")
                 return
             if failure is None:
-                await run_owner.cancel()
+                await run_owner.cancel(run_owner.cancel_reason)
             elif not store_bound:  # a bound store recorded its failure already
                 await prepare_setup_cancel()
                 await run_owner.complete_foreground("failed", failure, 0)
@@ -1347,7 +1347,7 @@ async def _run_installed_child(
 
         watcher = loop._create_task(finish_background())
         loop._background_child_watchers[tool_call.id] = watcher
-        loop._background_child_cancellers[tool_call.id] = run_owner.request_cancel
+        loop._background_child_cancellers[tool_call.id] = partial(run_owner.request_cancel, "parent_cancelled")
         loop._background_owner.attach_run_watcher(child_instance_id, watcher)
         # The tree owner now keeps this task pair alive after this loop closes.
         loop._tracked_tasks.discard(child_task)
@@ -1417,7 +1417,10 @@ async def _run_installed_child(
                 # Foreground: the receipt is already committed, so agent_status carries the worktree result.
                 if not run_owner.suspending and await _complete_despite_cancellation(
                     asyncio.create_task(
-                        child_worktree.release_finished_worktree(loop._background_owner, child_store, child_instance_id)
+                        child_worktree.release_finished_worktree(
+                            loop._background_owner, child_store, child_instance_id,
+                            canceled=(child_store.agent_lifecycle() or {}).get("state") == "canceled",
+                        )
                     )
                 ):
                     raise asyncio.CancelledError()

@@ -14,6 +14,7 @@ import zeta.runtime.loop as agent_loop_module
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail
+from tests.support.processes import read_pid_file
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -310,3 +311,70 @@ def test_create_succeeds_without_upstream_when_config_lock_is_held(repo: Path) -
     assert (repo / ".git/worktree-receipts/w-locked.json").is_file()
     assert _git_config_get(repo, "branch.feat/locked.remote") is None
     assert _git_config_get(repo, "branch.feat/locked.merge") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("epoch", "how", "reason"), [
+    (30, "agent_cancel", None),
+    (31, "agent_cancel", "superseded"),
+    # the child's task is canceled before any owner cancel is recorded
+    (31, "task_cancel", "caller_aborted"),
+])
+async def test_canceled_child_keeps_its_clean_worktree_and_records_why(
+    tmp_path: Path, repo: Path, epoch: int, how: str, reason: str | None,
+) -> None:
+    from zeta.core.abort import AbortSignal
+    from zeta.tools.agent_control import agent_cancel
+
+    # Pin the home manifest before first open: epoch 31 records the reason and HEAD; 30 keeps the tree only.
+    (tmp_path / "storage-format.json").write_text(json.dumps({"writer_epoch": epoch}) + "\n")
+    ready = repo / ".worktrees/w1-ready"
+    arguments = {"worktree": {"name": "w1", "base": "main"}, "background": True}
+    store = ConversationStore(tmp_path / "sessions", cwd=repo)
+    loop = AgentLoop(
+        WorktreeChildBackend(arguments, f"echo $$ > {ready} && sleep 60"), store, max_turns=2,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    finished = asyncio.Event()
+    loop.set_background_event_sink(
+        lambda event: finished.set() if event.type is StreamEventType.TOOL_EXECUTION_END and event.data.get("notification_id") else None
+    )
+
+    try:
+        async for _ in loop.run_turn("start", origin=MessageOrigin.USER):
+            pass
+        await read_pid_file(ready)  # the child is inside its long command
+        lifecycle_path = next((store.session_dir / "agents").glob("*/agent_lifecycle.json"))
+        handle = json.loads(lifecycle_path.read_text())["handle"]
+        if how == "agent_cancel":
+            result = await await_or_fail(
+                agent_cancel(loop.tool_registry, {"handle": handle, "reason": "superseded"}, AbortSignal()),
+                what="cancel the child",
+            )
+            assert result["structuredContent"]["status"] == "cancellation_confirmed", result
+        else:
+            (child_task,) = [task for task in asyncio.all_tasks() if task.get_coro().__name__ == "run_child"]
+            child_task.cancel()
+        await await_or_fail(finished.wait(), what="background child completion")
+        text = store.agent_notifications(pending_only=False)[0].data["text"]
+    finally:
+        await loop.close()
+        store.close()
+
+    path = repo / ".worktrees/w1"
+    assert path.is_dir() and receipts(repo), "a canceled child's clean worktree must be kept for recovery"
+    lifecycle = json.loads(lifecycle_path.read_text())
+    head = git(path, "rev-parse", "HEAD").strip()
+    assert lifecycle["state"] == "canceled"
+    assert lifecycle["worktree"]["state"] == "kept: canceled"
+    if epoch >= 31:
+        from zeta.tui.layout import _child_state_label, _child_worktree_label
+
+        assert lifecycle["cancel_reason"] == reason
+        assert (lifecycle["worktree"]["head"], lifecycle["worktree"]["dirty"]) == (head, False)
+        # the viewed child's status bar
+        assert _child_state_label(lifecycle) == f"canceled: {reason.replace('_', ' ')}"
+        assert _child_worktree_label(lifecycle) == f"wt w1 @{head[:12]} clean (kept: canceled)"
+    else:
+        assert "cancel_reason" not in lifecycle and "head" not in lifecycle["worktree"], "an older home stores no new keys"
+    assert f"worktree {path} kept (canceled): HEAD {head[:12]}, clean" in text, text

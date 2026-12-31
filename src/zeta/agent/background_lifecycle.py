@@ -83,7 +83,7 @@ async def _publish_background_start(
             ConversationRow("message", {"message": receipt.to_dict()}),
         )))
     except (Exception, asyncio.CancelledError):
-        loop._background_owner.cancel(child_id)
+        loop._background_owner.cancel(child_id, "setup_failed")
         raise
     loop._publish_background_event(StreamEvent(
         StreamEventType.TOOL_EXECUTION_START, tool_call=call,
@@ -572,7 +572,7 @@ async def finish_background_child(
         )
         # The child's tools are closed; an unproven external tree may still write in its worktree.
         worktree_line = None if cleanup_unproven else await release_finished_worktree(
-            background_owner, child_store, child_instance_id,
+            background_owner, child_store, child_instance_id, canceled=status == "canceled",
         )
         if worktree_line is not None:
             if explicit_finish_report is not None:
@@ -682,6 +682,7 @@ async def finish_background_child(
                 canceled_tool_call_id=(
                     tool_call.id if lifecycle_state == "canceled" else None
                 ),
+                cancel_reason=run_owner.cancel_reason,
             )
             child_terminal(getattr(child_loop, 'capture_recorder', None), child_instance_id, lifecycle_state, turns_used)
             for transferred_id in transferred:
