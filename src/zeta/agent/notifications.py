@@ -12,7 +12,6 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from ..core.abort import AbortSignal as ToolAbortSignal
-from ..core.operator_notify import OperatorNotifyKind, turn_end_kind
 from ..core.store import ConversationStore
 from ..core.store._child_runs import run_row_identity
 from ..protocol.types import (
@@ -42,6 +41,33 @@ from .pending_delivery import (
     delivery_preview,
 )
 from .turn_limit import project_notification_data
+
+# Operator notifications: one closed signal when a root session needs the operator.
+# The kind is the only data; every surface (terminal, serve, hooks) shows a fixed text
+# for it, so no tool, provider, or user text reaches a terminal escape.
+
+OperatorNotifyKind = Literal["completion", "approval", "error"]
+
+OPERATOR_NOTIFY_TEXT: dict[OperatorNotifyKind, str] = {
+    "completion": "zeta: turn finished",
+    "approval": "zeta: approval needed",
+    "error": "zeta: turn failed",
+}
+
+
+def turn_end_kind(outcome: str, *, settled: bool) -> OperatorNotifyKind | None:
+    """The one signal for a root turn's AGENT_END, or None when the turn did not end its work.
+
+    ``outcome`` is the turn's failure state; ``settled`` says its latest model step
+    reached TURN_END. An error turn never also reports completion, and a
+    turn stopped before its step (a wake deferred for context capacity, a refused dispatch)
+    is not a completion: it resumes later and signals then.
+    """
+
+    if outcome != "finished":
+        return "error"
+    return "completion" if settled else None
+
 
 WakeState = Literal["idle", "scheduled", "running"]
 

@@ -17,11 +17,14 @@ import os
 import queue
 import threading
 
-from ...core.operator_notify import (
-    OPERATOR_NOTIFY_TEXT,
-    OperatorNotifyKind,
-    terminal_signal,
-)
+from ...agent.notifications import OPERATOR_NOTIFY_TEXT, OperatorNotifyKind
+
+
+def terminal_signal(kind: OperatorNotifyKind) -> str:
+    """OSC 9 desktop notification (BEL terminated) followed by a standalone BEL."""
+
+    return f"\x1b]9;{OPERATOR_NOTIFY_TEXT[kind]}\x07\x07"
+
 
 MAX_PENDING = 4
 _write = os.write  # the one terminal write; tests stand a stuck or broken terminal in for it

@@ -8,7 +8,7 @@ import time
 from prompt_toolkit.application import get_app
 from rich.text import Text
 
-from ...core.operator_notify import OPERATOR_NOTIFY_TEXT
+from ...agent.notifications import OPERATOR_NOTIFY_TEXT
 from ...protocol.types import (
     StreamEvent,
     StreamEventType,
