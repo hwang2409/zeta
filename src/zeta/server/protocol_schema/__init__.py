@@ -353,7 +353,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'pool, its live picks, marks, and alert'
     ),
     FeatureDescriptor.ACCOUNT_FAILOVER_V1: 'reserved for the account autopilot switch event; no effect yet',
-    FeatureDescriptor.ACCOUNT_LOGIN_REMOTE_V1: 'reserved for host-owned remote login; no effect yet',
+    FeatureDescriptor.ACCOUNT_LOGIN_REMOTE_V1: (
+        'enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): '
+        '`login_start {account, remote: true}` and `login_complete` by `login_id`'
+    ),
 }
 
 

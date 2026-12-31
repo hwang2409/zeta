@@ -4987,6 +4987,42 @@ at the storage epoch that has the pool. One row per subscription account
 - No row carries a login identity, token, session id, or attention id. The read runs
   off the event loop. A busy pool lock never blocks it.
 
+### remote login (`account_login_remote_v1` feature)
+
+A controller on another device (a paired phone) finishes a subscription login
+that runs on the serve host. The feature needs `account_list_idle_v1` and
+`login_callback_submit_v1`, and is offered only on a home at the account-pool
+storage epoch. Every login this serve starts, remote or not, runs in one host
+broker; `zeta login`, `/accounts login`, and first-run login publish through the
+same step, which clears the account's pool `login_since` flag.
+
+`login_start {account, remote: true}` (`account` is `anthropic:<name>` or
+`codex:<name>`, an existing account; an optional `provider` must match) returns:
+
+```json
+{"login_id":"Xc2...","authorize_url":"https://...","expires_at":1767200600,"user_code":"ABCD-1234"}
+```
+
+- `authorize_url` is the provider page to open on the other device. For Codex it
+  is the device page and `user_code` is the code to type there; zeta then needs
+  no callback. For Anthropic there is no `user_code`: after sign-in the browser
+  lands on `http://localhost:<port>/...`, which does not load on that device;
+  the client sends that address with `login_complete {login_id, callback_url}`.
+  Validation and errors are those of `login_complete {provider, callback_url}`.
+- `user_code` is only in this reply; it is never in an event, attention item,
+  log, or transcript. The callback URL travels only in the `login_complete` frame.
+- an attempt is single use and ends at `expires_at` (10 minutes); it is started
+  only by this request. Logins serialize per provider: a new start cancels this
+  host's pending attempt for that provider, and a login another process holds
+  (for example `zeta login`) returns `-32005` / `login_in_progress`.
+- the attempt outlives the connection that started it: any controller
+  connection can send `login_complete`, `login_status`, or `login_cancel` with
+  `{login_id}`. An unknown or pruned id returns `login_not_pending` (complete)
+  or `{"state":"idle"}` (status, cancel). A finished id keeps its final state
+  (`succeeded`, `failed`, or `cancelled`) for status and cancel until its TTL,
+  and `login_complete` on it returns `login_not_pending`.
+- after success the account pool shows `login_since: null` for the account.
+
 ### idle-time compaction (`session_compact_v1` feature)
 
 A root session can compact its context between turns, with no model call.
@@ -6393,7 +6429,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 | `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
 | `account_failover_v1` | none | none | reserved for the account autopilot switch event; no effect yet |
-| `account_login_remote_v1` | none | none | reserved for host-owned remote login; no effect yet |
+| `account_login_remote_v1` | `account_list_idle_v1`, `login_callback_submit_v1` | none | enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): `login_start {account, remote: true}` and `login_complete` by `login_id` |
 | `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
 <!-- /generated:features -->
 

@@ -17,11 +17,14 @@ from zeta.providers import login as provider_login
 
 
 def isolated_logins(home: Path):
+    from functools import partial
+
+    from zeta.accounts.remote_login import LoginBroker
     from zeta.server.accounts import AccountOperations
     from zeta.server.login import Logins
 
     owner = AccountOperations(tuple, lambda: False, lambda: iter(()), lambda _control: False)
-    return Logins(home, account_operations=owner)
+    return Logins(LoginBroker(home, publication_owner=partial(owner.run, "login_publication", None)))
 
 
 def reject_provider_token_exchange(
