@@ -432,7 +432,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       else if (row?.event === "turn_aborted") transcript.settleStaticTools("Stopped");
       if (endsHistoryGroup(row)) storedGroup++;
     }
-    transcript.settleStaticTools(hasNewer ? "Result on newer page" : "Done");
+    // A snapshot of a session another process still runs may show a tool that is really running.
+    if (hasNewer) transcript.settleStaticTools("Result on newer page");
+    else if (s?.row?.in_use !== true) transcript.settleStaticTools("Done");
     return {transcript, next: response.next_cursor, validator: response.history_validator};
   }
   async function readStored(s, cursor, limit = 48) {

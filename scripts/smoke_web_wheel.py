@@ -1432,6 +1432,13 @@ def check_followups(browser, base, tokens, home, release, artifacts):
       return '';
     }"""
 
+    def expect_top(page, target, message, timeout=15000):
+        # Bounded wait on the restored anchor; the failure names the entry that is at the top instead.
+        try:
+            page.wait_for_function(f"(t) => ({top_entry_js})() === t", arg=target, timeout=timeout)
+        except PlaywrightTimeoutError:
+            raise AssertionError(f"{message}: expected {target!r}, got {page.evaluate(top_entry_js)!r}") from None
+
     def connect(ctx):
         page = ctx.new_page()
         page.goto(base)
@@ -1580,14 +1587,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         page.locator("#back-sessions").click()
         page.get_by_role("button", name="Partial group fixture").click()
         expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
-        try:
-            page.wait_for_function(f"(t) => ({top_entry_js})() === t", arg=phone_target, timeout=5000)
-        except PlaywrightTimeoutError:
-            pass
-        restored_phone_top = page.evaluate(top_entry_js)
-        assert restored_phone_top == phone_target, (
-            f"M1: phone reading position not restored across session switch: expected {phone_target!r}, got {restored_phone_top!r}"
-        )
+        expect_top(page, phone_target, "M1: phone reading position not restored across session switch")
 
         # n6: Disconnect and reconnect keeps reading position for the same session.
         page.locator("#back-sessions").click()
@@ -1599,14 +1599,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.get_by_role("button", name="Partial group fixture").click()
         expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
-        try:
-            page.wait_for_function(f"(t) => ({top_entry_js})() === t", arg=phone_target, timeout=5000)
-        except PlaywrightTimeoutError:
-            pass
-        reconnected_top = page.evaluate(top_entry_js)
-        assert reconnected_top == phone_target, (
-            f"n6: expected reading position {phone_target!r} kept after Disconnect/reconnect, got {reconnected_top!r}"
-        )
+        expect_top(page, phone_target, "n6: reading position not kept after Disconnect/reconnect")
 
     # --- M3: landscape phone 844x390 with touch emulation + 844x200 keyboard ---
     with browser.new_context(
@@ -1770,15 +1763,41 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 
     # --- B3 (M4/M5): split tool resolves name on FIRST OPEN with real serve rows; older page never says Running ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
-        page = connect(ctx)
+        page = ctx.new_page()
+        stored_reads = []
+
+        def route_b3(client):
+            upstream = client.connect_to_server()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session_history_read":
+                    stored_reads.append(frame.get("params", {}))
+                upstream.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(client.send)
+
+        page.route_web_socket("**/web/socket", route_b3)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.get_by_role("button", name="Split tool fixture", exact=True).click()
         expect(page.locator("#entries details.tool")).to_have_count(1, timeout=15000)
         # M4: real serve stored rows carry no tool_name; first open still resolves "bash".
         expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash", timeout=15000)
         expect(page.locator("#entries details.tool summary span").first).to_have_text("Done")
+        # The name costs one bounded read before the page start, once per page load and never per paint.
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        assert len(stored_reads) == 2 and stored_reads[1].get("limit", 0) <= 48, (
+            f"M4: expected the page read plus one bounded name read, got {stored_reads!r}"
+        )
         # M5: stored older page shows "Result on newer page", never "Running".
         page.locator("#older").click()
         expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        assert len(stored_reads) == 3, f"M4: Older page with no orphan result must not read again: {stored_reads!r}"
         expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash")
         expect(page.locator("#entries details.tool summary span").first).to_have_text("Result on newer page")
         page.locator("#newer").click()
@@ -1874,12 +1893,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
             page.get_by_role("button", name="Resume session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         # "Live · owner" can show before the rejoin draws the entries: wait for the restore, then assert.
-        try:
-            page.wait_for_function(f"(target) => ({top_entry_js})() === target", arg=target_text, timeout=15000)
-        except PlaywrightTimeoutError:
-            pass
-        top_text = page.evaluate(top_entry_js)
-        assert top_text == target_text, f"B4: expected stable anchor {target_text!r} after shifted rejoin, got {top_text!r}"
+        expect_top(page, target_text, "B4: stable anchor not kept after shifted rejoin")
 
         # Drop saved position when a session disappears from the complete catalog.
         shift_live["on"] = False
