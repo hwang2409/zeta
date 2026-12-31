@@ -202,12 +202,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="run one ephemeral session; nothing is written to the sessions store",
     )
     parser.add_argument(
-        "--new",
-        action="store_true",
-        help=(
-            "with --role: start the role on a fresh root that inherits its children, lanes and attention. "
-            "--new is not idempotent: a replay after a lane commit returns role_conflict"
-        ),
+        "--new", action="store_true",
+        help="with --role: start the role on a fresh root that inherits its children, lanes and attention. "
+        "--new is not idempotent: a replay after a lane commit returns role_conflict",
     )
     parser.add_argument(
         "--force-provider",
