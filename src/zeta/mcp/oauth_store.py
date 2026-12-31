@@ -18,6 +18,7 @@ from typing import Literal, TypedDict
 from ..core.fsio import write_all
 from ..core.session import env_home
 from ..locking import open_created
+from ..locking.poll import LockPollBackoff
 from ..storage_format import WriterLease, mapping_mutations, open_writer
 from .client import MCPError
 from .filename import encode_mcp_filename
@@ -262,20 +263,20 @@ class MCPCredentialStore:
         self, name: str, operation: CredentialOperation, *, exclusive: bool
     ) -> int:
         fd = self._open_lock(name, operation)
-        deadline = time.monotonic() + self._lock_timeout
+        poll = LockPollBackoff(self._lock_timeout, clock=time.monotonic)
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         while True:
             try:
                 fcntl.flock(fd, mode | fcntl.LOCK_NB)
                 return fd
             except BlockingIOError as exc:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                delay = poll.next_delay()
+                if delay is None:
                     os.close(fd)
                     raise self._error(
                         name, operation, CredentialStoreErrorReason.BUSY
                     ) from exc
-                time.sleep(min(0.05, remaining))
+                time.sleep(delay)
             except OSError as exc:
                 os.close(fd)
                 raise self._error(

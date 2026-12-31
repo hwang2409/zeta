@@ -37,6 +37,71 @@ class _Digest(Protocol):
     def hexdigest(self) -> str: ...
 
 
+class _InputBudget:
+    __slots__ = ("remaining",)
+
+    def __init__(self, remaining: int) -> None:
+        self.remaining = remaining
+
+    def charge(self, amount: int) -> None:
+        self.remaining -= amount
+        if self.remaining < 0:
+            raise ValueError("batch read exceeds its 32 MiB input budget")
+
+
+def _count_line_endings(chunk: bytes, carried_cr: bool) -> int:
+    count = chunk.count(b"\n")
+    if b"\r" in chunk:
+        count += chunk.count(b"\r") - chunk.count(b"\r\n")
+    if carried_cr and chunk[0] == 10:
+        count -= 1
+    return count
+
+
+def _advance_lines(
+    chunk: bytes, pos: int, count: int, carried_cr: bool,
+) -> tuple[int, int, bool]:
+    length = len(chunk)
+    if carried_cr and pos < length and chunk[pos] == 10:
+        pos += 1
+        carried_cr = False
+    skipped = 0
+    while skipped < count and pos < length:
+        nl = chunk.find(b"\n", pos)
+        cr = chunk.find(b"\r", pos)
+        if nl == -1 and cr == -1:
+            return length, skipped, False
+        if cr != -1 and (nl == -1 or cr < nl):
+            pos = cr + 1
+            skipped += 1
+            if pos < length and chunk[pos] == 10:
+                pos += 1
+                carried_cr = False
+            else:
+                carried_cr = pos == length
+        else:
+            pos = nl + 1
+            skipped += 1
+            carried_cr = False
+    return pos, skipped, carried_cr
+
+
+def _build_pending_ranges(
+    offset: int, limit: int | None, ranges: list[list[int]] | None,
+) -> deque[tuple[int, int | None]]:
+    if ranges is None:
+        return deque([(offset, None if limit is None else offset + limit)])
+    merged: list[tuple[int, int | None]] = []
+    for start, end in sorted(ranges):
+        zero_start = start - 1
+        if merged and merged[-1][1] is not None and zero_start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((zero_start, end))
+    return deque(merged)
+
+
 def _read_handle(
     handle: BinaryIO,
     path: Path,
@@ -48,24 +113,31 @@ def _read_handle(
     *,
     ranges: list[list[int]] | None = None,
     numbered: bool = False,
-    remaining_input: int | None = None,
+    input_budget: _InputBudget | None = None,
 ) -> StructuredToolResult:
-    pending = deque(sorted(ranges or []))
-    line_count = 0
+    batch_mode = input_budget is not None
+    pending = _build_pending_ranges(offset, limit, ranges)
+    newline_byte_count = 0
     last_byte: int | None = None
     decoder = codecs.getincrementaldecoder("utf-8")()
     line_index = 0
-    selected_count = 0
     line_has_data = False
     line_started = False
     pending_carriage_return = False
+    carried_cr = False
+    decoding = False
+    fast_truncated = False
+    tail_bytes = 0
+    tail_crlf = 0
+    tail_has_data = False
+    tail_ends_eol = False
+    need_leading_sep = False
 
     def selected() -> bool:
-        if ranges is None:
-            return line_index >= offset and (limit is None or selected_count < limit)
-        while pending and pending[0][1] <= line_index:
-            pending.popleft()
-        return bool(pending and pending[0][0] <= line_index + 1)
+        if not pending:
+            return False
+        start, end = pending[0]
+        return line_index >= start and (end is None or line_index < end)
 
     def begin_line() -> None:
         output.begin_line()
@@ -73,11 +145,9 @@ def _read_handle(
             output.append(f"{line_index + 1}\t")
 
     def append_newline() -> None:
-        nonlocal line_has_data, line_index, line_started, selected_count
-        if selected():
-            if not line_started:
-                begin_line()
-            selected_count += 1
+        nonlocal line_has_data, line_index, line_started
+        if selected() and not line_started:
+            begin_line()
         line_index += 1
         line_has_data = False
         line_started = False
@@ -111,24 +181,125 @@ def _read_handle(
         chunk = handle.read(64 * 1024)
         if not chunk:
             break
-        if remaining_input is not None:
-            remaining_input -= len(chunk)
-            if remaining_input < 0:
-                raise ValueError("batch read exceeds its 32 MiB input budget")
         digest.update(chunk)
-        line_count += chunk.count(b"\n")
+        newline_byte_count += chunk.count(b"\n")
         last_byte = chunk[-1]
-        append_chunk(decoder.decode(chunk, final=False))
-    append_chunk(decoder.decode(b"", final=True))
-    if pending_carriage_return:
-        pending_carriage_return = False
-        append_newline()
-    if line_has_data and selected() and not line_started:
-        begin_line()
-    if remaining_input is not None:
-        line_count = line_index + int(line_has_data)
-    elif last_byte is not None and last_byte != ord("\n"):
-        line_count += 1
+        if not pending:
+            if batch_mode:
+                line_index += _count_line_endings(chunk, carried_cr)
+                carried_cr = chunk[-1] == 13
+            continue
+        if fast_truncated:
+            if carried_cr and chunk[0] == 10:
+                if not tail_has_data:
+                    sub = chunk[1:]
+                    carried_cr = False
+                    if sub:
+                        tail_has_data = True
+                        tail_bytes += len(sub)
+                        tail_crlf += sub.count(b"\r\n")
+                        carried_cr = sub[-1] == 13
+                        tail_ends_eol = sub[-1] in (10, 13)
+                    continue
+                tail_crlf += 1
+            tail_has_data = True
+            tail_bytes += len(chunk)
+            tail_crlf += chunk.count(b"\r\n")
+            carried_cr = chunk[-1] == 13
+            tail_ends_eol = chunk[-1] in (10, 13)
+            continue
+        if not decoding and line_index < pending[0][0]:
+            chunk_lines = _count_line_endings(chunk, carried_cr)
+            if line_index + chunk_lines < pending[0][0]:
+                line_index += chunk_lines
+                carried_cr = chunk[-1] == 13
+                continue
+        pos = 0
+        length = len(chunk)
+        while pos < length and pending:
+            start, end = pending[0]
+            if not decoding and line_index < start:
+                pos, skipped, carried_cr = _advance_lines(
+                    chunk, pos, start - line_index, carried_cr,
+                )
+                line_index += skipped
+                if line_index < start:
+                    break
+                if pos >= length:
+                    break
+            if not decoding:
+                if carried_cr and chunk[pos] == 10:
+                    pos += 1
+                    carried_cr = False
+                    if pos >= length:
+                        break
+                decoder = codecs.getincrementaldecoder("utf-8")()
+                decoding = True
+            if end is None:
+                segment = chunk[pos:]
+                pos = length
+                if input_budget is not None:
+                    input_budget.charge(len(segment))
+                append_chunk(decoder.decode(segment, final=False))
+                if not batch_mode and output.truncated:
+                    pending_utf8 = len(decoder.getstate()[0])
+                    if pending_carriage_return:
+                        pending_carriage_return = False
+                        append_newline()
+                        carried_cr = True
+                    else:
+                        carried_cr = False
+                    tail_bytes = pending_utf8
+                    tail_crlf = 0
+                    tail_has_data = pending_utf8 > 0
+                    tail_ends_eol = False
+                    need_leading_sep = not line_started
+                    fast_truncated = True
+                    decoding = False
+            else:
+                need = end - line_index - int(pending_carriage_return)
+                seg_end, skipped, seg_carried_cr = _advance_lines(
+                    chunk, pos, need, pending_carriage_return,
+                )
+                segment = chunk[pos:seg_end]
+                if input_budget is not None:
+                    input_budget.charge(len(segment))
+                append_chunk(decoder.decode(segment, final=False))
+                pos = seg_end
+                if skipped == need:
+                    append_chunk(decoder.decode(b"", final=True))
+                    if pending_carriage_return:
+                        pending_carriage_return = False
+                        append_newline()
+                    pending.popleft()
+                    decoding = False
+                    carried_cr = seg_carried_cr
+        if pos < length and not pending and batch_mode:
+            line_index += _count_line_endings(chunk[pos:], carried_cr)
+            carried_cr = chunk[-1] == 13
+    if decoding:
+        append_chunk(decoder.decode(b"", final=True))
+        if pending_carriage_return:
+            pending_carriage_return = False
+            append_newline()
+        if line_has_data and selected() and not line_started:
+            begin_line()
+    if fast_truncated and tail_has_data:
+        delta = (
+            tail_bytes
+            - tail_crlf
+            - (1 if tail_ends_eol else 0)
+            + (1 if need_leading_sep else 0)
+        )
+        output.add_truncated_bytes(delta)
+    if batch_mode:
+        line_count = line_index + (
+            1 if last_byte is not None and last_byte not in (10, 13) else 0
+        )
+    else:
+        line_count = newline_byte_count + (
+            1 if last_byte is not None and last_byte != 10 else 0
+        )
     return _success_result(
         output.render(),
         structured_content={
@@ -276,7 +447,7 @@ async def _read(
 def _read_files(registry, files, numbered, abort_signal, execution_context):
     output = _BoundedText(output_budget(registry, execution_context))
     receipts = []
-    remaining_input = 32 * 1024 * 1024
+    budget = _InputBudget(32 * 1024 * 1024)
     for file in files:
         if abort_signal.is_set():
             raise asyncio.CancelledError
@@ -288,9 +459,8 @@ def _read_files(registry, files, numbered, abort_signal, execution_context):
             result = _read_handle(
                 handle, path, 0, None, output, hashlib.sha256(), abort_signal,
                 ranges=file.get("ranges"), numbered=numbered,
-                remaining_input=remaining_input,
+                input_budget=budget,
             )
-            remaining_input -= handle.tell()
             receipts.append(result["structuredContent"])
     return _success_result(output.render(), structured_content={"files": receipts})
 

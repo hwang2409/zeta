@@ -325,6 +325,14 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
+    FeatureDescriptor.FLEET_READ_V1: (
+        'enables read-only `fleet.list`, `fleet.brief`, `/fleet [list [cursor]]`, and sessionless `role: "fleet_controller"` hello '
+        'over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature)'
+    ),
+    FeatureDescriptor.FLEET_SEND_V1: (
+        'protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless '
+        '`role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature)'
+    ),
     FeatureDescriptor.MODEL_AVAILABILITY_V1: (
         '`set_settings`, `new_session`, `child_run_spawn`, `send`, `send_images`, and `steer` refuse a model '
         'the serving account cannot use '
@@ -424,6 +432,9 @@ def _error_data(item: ErrorDescriptor) -> dict[str, object]:
             ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT,
             ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_LIMIT,
             ErrorDescriptor.SESSION_TREE_BUDGET_STORAGE_ERROR,
+            ErrorDescriptor.FLEET_TARGET_OFFLINE,
+            ErrorDescriptor.FLEET_OPERATION_CONFLICT,
+            ErrorDescriptor.FLEET_SPOOL_FULL,
         }
         or item in {ErrorDescriptor.SECRET_DETECTED, ErrorDescriptor.MODEL_UNAVAILABLE}
     ):

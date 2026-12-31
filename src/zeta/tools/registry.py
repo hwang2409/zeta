@@ -100,7 +100,8 @@ from ._shared.process import (
     background_tasks_for_session,
     bind_background_tasks_to_session,
 )
-from ._shared.sandbox import ChildWriteScope, SandboxPolicy
+from ._shared.sandbox import SandboxPolicy
+from ._shared.write_scope import ChildWriteScope
 from ._spill import SpillByteBudget, SpillStore
 from ._validation import (
     MAX_STRUCTURED_CONTENT_DEPTH,  # noqa: F401 - preserve the registry import
@@ -308,7 +309,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         self.sent_message_tracker: Any = None
         self._agent_runner: Callable[..., Awaitable[ToolHandlerResult]] | None = None
         self.delivery_flow: Callable[[], Awaitable[Any]] | None = None  # set by AgentLoop: its StepDeliveryFlow
-        self._agent_output_cache: OrderedDict[Path, tuple[tuple[int, bytes], str]] = OrderedDict()
+        self._agent_output_cache: OrderedDict[Path, tuple[tuple[int, int, int], str, int]] = OrderedDict()
         self._agent_output_cache_chars = 0
         self._execution_guard: Callable[[str], str | None] | None = None
         session_dir = session_store.session_dir if session_store is not None else None
@@ -327,8 +328,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         if mcp_limits is not None:
             self.spills.configure_transient_limit(mcp_limits.max_wire_bytes)
         self.policy = SandboxPolicy(
-            self.cwd,
-            allow_outside=not self.tool_policy.restricted,
+            self.cwd, allow_outside=not self.tool_policy.restricted, write_scope=self.write_scope
         )
         # Set by AgentLoop; copied into child session clones.  Kept optional so
         # registries used by standalone tool tests remain valid.
@@ -738,8 +738,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             byte_budget=clone._spill_byte_budget,
         )
         clone.policy = SandboxPolicy(
-            clone.cwd,
-            allow_outside=not clone.tool_policy.restricted,
+            clone.cwd, allow_outside=not clone.tool_policy.restricted, write_scope=write_scope
         )
         clone.background_tasks = background_tasks_for_session(
             store, command_niceness=clone.command_niceness, write_scope=write_scope
@@ -807,8 +806,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             byte_budget=self._spill_byte_budget,
         )
         self.policy = SandboxPolicy(
-            self.cwd,
-            allow_outside=not self.tool_policy.restricted,
+            self.cwd, allow_outside=not self.tool_policy.restricted, write_scope=self.write_scope
         )
         bind_background_tasks_to_session(self.background_tasks, store)
         self.bash_cwd = store.bash_cwd

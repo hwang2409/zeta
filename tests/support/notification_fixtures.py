@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+from zeta.fleet.provenance import (
+    FleetExternalMessage,
+    FleetIngress,
+    fleet_notification_data,
+)
+
 
 def notification_payloads() -> dict[str, dict[str, object]]:
     return {
+        "fleet_message": fleet_notification_data(
+            "fleet:" + "1" * 32, "fleet-fixture", FleetExternalMessage(FleetIngress.FLEET_CONTROLLER, "External test message"),
+        ),
         "agent_completion": {
             "origin": "notification",
             "kind": "agent_completion",

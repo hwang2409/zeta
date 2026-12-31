@@ -1123,15 +1123,11 @@ class _RunnerParent(OfflineBackend):
     def __init__(self, provider):
         self.provider = provider
         self.calls = itertools.count(1)
-        # The first child's completion wake is held in its provider call until the test opens this gate.
-        self.wake_held, self.release_wake = asyncio.Event(), asyncio.Event()
+        self.woken_by: list[object] = []  # every child notice that reached the parent model
 
     @owned_completion
     async def complete(self, messages, tool_schemas):
-        notices = messages[-1].metadata.get("notifications", ())
-        if not self.wake_held.is_set() and any(n.get("description") == "agy complete" for n in notices):
-            self.wake_held.set()
-            await await_or_fail(self.release_wake.wait(), what="the next prompt to reach the TUI")
+        self.woken_by += [n.get("description") for n in messages[-1].metadata.get("notifications", ())]
         names = {block.tool_call.id: block.tool_call.name for message in messages
                  for block in message.content if isinstance(block, ToolUseContent)}
         chat = [{"role": "tool", "tool_name": names.get(message.tool_result.tool_call_id)}
@@ -1172,10 +1168,15 @@ async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
         # test-contract: seam select the full-screen render target without starting a prompt session
         monkeypatch.setattr(app, "_full_screen_active", lambda: True)
         sink = loop._background_event_sink
+        receipts: list[object] = []  # the agy children's client frames, in the order the TUI received them
+        first_receipt = asyncio.Event()
 
         def publish(event):
             sink(event)
             app._handle_background_event(event)
+            if event.type is StreamEventType.AGENT_NOTIFICATION and event.data.get("kind") == "agent_completion":
+                receipts.append(event.data.get("description"))
+                first_receipt.set()
 
         loop.set_background_event_sink(publish)
         stop_watch = app._presenter.watch_child_activity(session_id, app._invalidate_background_prompt)
@@ -1201,10 +1202,9 @@ async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
 
         async def submit_tui(text):
             if text == "first-use-agy-canceled":
-                # The second prompt arrives while the first child's completion wake is mid-turn.
-                await await_or_fail(parent.wake_held.wait(), what="the first child's completion wake")
+                # A root child's success is board-only: its client frame, not a parent wake, precedes the next prompt.
+                await await_or_fail(first_receipt.wait(), what="the first child's receipt frame")
             await app._submissions.submit_text(text)
-            parent.release_wake.set()
 
         # test-contract: seam typed input enters the TUI's own submission pipeline instead of a PTY
         monkeypatch.setattr(ctx, "submit_tui", submit_tui)
@@ -1216,8 +1216,8 @@ async def test_agy_journey_accepts_real_product_shapes(tmp_path, monkeypatch):
             serve.close()
             loop.set_background_event_sink(sink)
             await close_owned_app(app)
-    # The TUI queues a prompt typed during a wake turn behind it; two parent turns never overlap.
-    assert parent.wake_held.is_set() and turns["max"] == 1
+    # Success and cancel reach the TUI exactly once each and never wake the root model; turns never overlap.
+    assert receipts == ["agy complete", "agy cancel"] and parent.woken_by == [] and turns["max"] == 1
     rows = [json.loads(line) for line in (evidence.path / "journal.jsonl").read_text().splitlines()]
     assert [row["assertion"] for row in rows if "assertion" in row] == list(runner._Agy)
     # The parent's own agent calls, with their explicit model, are journaled from serve history.
