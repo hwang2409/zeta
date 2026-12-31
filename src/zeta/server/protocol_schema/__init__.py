@@ -356,7 +356,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'adds the live `account_failover` event: a child continued on another account or model of its '
         'class; see [account failover](#account-failover-account_failover_v1-feature)'
     ),
-    FeatureDescriptor.ACCOUNT_LOGIN_REMOTE_V1: 'reserved for host-owned remote login; no effect yet',
+    FeatureDescriptor.ACCOUNT_LOGIN_REMOTE_V1: (
+        'enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): '
+        '`login_start {account, remote: true}` and `login_complete` by `login_id`'
+    ),
 }
 
 

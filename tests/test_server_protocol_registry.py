@@ -2048,7 +2048,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
         "account_failover_v1",
-        "account_pool_v1",
+        "account_login_remote_v1", "account_pool_v1",
         "web_devices_v1",
     } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
     upgrade_21 = storage_upgrade(21)
@@ -2059,14 +2059,14 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
         "account_failover_v1",
-        "account_pool_v1",
+        "account_login_remote_v1", "account_pool_v1",
         "web_devices_v1",
     }
     upgrade_22 = storage_upgrade(22)
     assert upgrade_22 is not None
     assert storage_upgrade_signal(upgrade_22)["unavailable_features"] == [
         "account_failover_v1",
-        "account_pool_v1",
+        "account_login_remote_v1", "account_pool_v1",
         "openai_account_import_v1",
         "resident_budget_ceiling_v1",
         "session_tree_budget_set_v1",
@@ -2088,7 +2088,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
         "account_failover_v1",
-        "account_pool_v1",
+        "account_login_remote_v1", "account_pool_v1",
         "openai_account_import_v1", "resident_budget_ceiling_v1", "web_devices_v1",
     ]
     assert STORAGE_GATED_FEATURES[FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1] is StorageFeature.OPENAI_ACCOUNTS
@@ -2105,7 +2105,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "account_failover_v1",
-        "account_pool_v1",
+        "account_login_remote_v1", "account_pool_v1",
         "openai_account_import_v1", "resident_budget_ceiling_v1", "web_devices_v1",
     ]
     upgrade_25 = storage_upgrade(25)
@@ -2117,7 +2117,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == [
-        "account_failover_v1", "account_pool_v1", "resident_budget_ceiling_v1", "web_devices_v1",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "resident_budget_ceiling_v1", "web_devices_v1",
     ]
     upgrade_26 = storage_upgrade(26)
     assert upgrade_26 is not None and upgrade_26.features == (
@@ -2125,7 +2125,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.WEB_DEVICES,
         StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
-    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["account_failover_v1", "account_pool_v1", "web_devices_v1"]
+    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["account_failover_v1", "account_login_remote_v1", "account_pool_v1", "web_devices_v1"]
     upgrade_27 = storage_upgrade(27)
     assert upgrade_27 is not None and upgrade_27.features == (
         StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
@@ -2133,31 +2133,31 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
-    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["account_failover_v1", "account_pool_v1", "web_devices_v1"]
+    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["account_failover_v1", "account_login_remote_v1", "account_pool_v1", "web_devices_v1"]
     # the attention default changes no negotiated feature: attention_card_v1 reports null below it
     upgrade_28 = storage_upgrade(28)
     assert upgrade_28 is not None and upgrade_28.features == (
         StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.WEB_DEVICES,
         StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
-    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["account_failover_v1", "account_pool_v1", "web_devices_v1"]
+    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["account_failover_v1", "account_login_remote_v1", "account_pool_v1", "web_devices_v1"]
     # catalog_login_id and model_listing change no serve method or field.
     upgrade_29 = storage_upgrade(29)
     assert upgrade_29 is not None and upgrade_29.features == (
         StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.WEB_DEVICES,
         StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
-    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == ["account_failover_v1", "account_pool_v1", "web_devices_v1"]
+    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == ["account_failover_v1", "account_login_remote_v1", "account_pool_v1", "web_devices_v1"]
     # account-autopilot dev epochs: 32 owns WEB_DEVICES, 33 owns ACCOUNT_POOL, 34 owns ACCOUNT_FAILOVER
     upgrade_30 = storage_upgrade(30)
     assert upgrade_30 is not None and upgrade_30.features == (
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
-    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == ["account_failover_v1", "account_pool_v1", "web_devices_v1"]
+    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == ["account_failover_v1", "account_login_remote_v1", "account_pool_v1", "web_devices_v1"]
     assert "web_devices_v1" not in storage_gated_off(32)
     upgrade_32 = storage_upgrade(32)
     assert upgrade_32 is not None and upgrade_32.features == (StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER)
-    assert storage_upgrade_signal(upgrade_32)["unavailable_features"] == ["account_failover_v1", "account_pool_v1"]
+    assert storage_upgrade_signal(upgrade_32)["unavailable_features"] == ["account_failover_v1", "account_login_remote_v1", "account_pool_v1"]
     assert "account_pool_v1" in storage_gated_off(32)
     assert "account_pool_v1" not in storage_gated_off(33)
     assert "account_failover_v1" not in storage_gated_off(33)

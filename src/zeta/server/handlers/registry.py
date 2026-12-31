@@ -671,12 +671,14 @@ async def login_start(client, request_id, params, controller):
 async def login_status(client, request_id, params, controller):
     return await client.logins.login_status(
         params, openai_allowed=account_list_resource.FEATURE in client.features,
+        remote=account_list_resource.REMOTE_FEATURE in client.features,
     )
 
 
 async def login_cancel(client, request_id, params, controller):
     return await client.logins.login_cancel(
         params, openai_allowed=account_list_resource.FEATURE in client.features,
+        remote=account_list_resource.REMOTE_FEATURE in client.features,
     )
 
 

@@ -69,7 +69,6 @@ import zeta.cli.main as cli_main_module
 import zeta.providers.login as provider_login_module
 import zeta.tui.app as tui_app_module
 import zeta.tui.runtime.prompt as prompt_runtime_module
-import zeta.tui.slash_handlers as slash_handlers_module
 from tests.support.account_homes import build_account_home
 from tests.support.account_processes import hold_provider_login_lock
 from tests.support.branch_reads import (
@@ -113,6 +112,7 @@ from zeta.accounts import (
     AccountStore,
     AccountUsage,
     SessionAccountContext,
+    remote_login,
 )
 from zeta.accounts.usage import UsageSnapshot, UsageState, UsageWindow
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
@@ -17726,12 +17726,19 @@ async def test_tui_accounts_named_login_uses_supplied_label(
     app._presenter.print_unit = lambda _renderable: None
     logins: list[tuple[str, str]] = []
 
-    def login(_home: Path, provider: str, label: str) -> None:
-        with pytest.raises(RuntimeError, match="no running event loop"):
-            asyncio.get_running_loop()
-        logins.append((provider, label))
+    async def login(provider, _pkce, *, on_authorization_url, **_kwargs):
+        logins.append(("codex", provider.credential_store.account.name))
+        on_authorization_url("https://authorize.invalid/")
+        await asyncio.to_thread(
+            provider.credential_store.save, OAuthTokens("access", "refresh", 9_999_999_999)
+        )
 
-    monkeypatch.setattr(slash_handlers_module, "login_named_account", login)
+    async def opened_browser(_url: str) -> None:
+        pass
+
+    monkeypatch.setattr(remote_login, "run_login", login)
+    # test-contract: seam the browser belongs to the user; the login under test is real
+    monkeypatch.setattr(app, "_open_login_browser", opened_browser)
     try:
         assert (
             await app.slash_accounts("login codex personal")
@@ -17767,6 +17774,12 @@ async def test_tui_login_provider_failure_has_safe_cause_and_recovery(
     loop.account_context = context
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._presenter.print_unit = lambda _renderable: None
+
+    async def opened_browser(_url: str) -> None:
+        pass
+
+    # test-contract: seam the browser belongs to the user; the login under test is real
+    monkeypatch.setattr(app, "_open_login_browser", opened_browser)
     try:
         result = await app._slash_commands.dispatch_async(
             app, f"/accounts login {provider} work"
@@ -20021,6 +20034,7 @@ async def test_openai_tui_login_mask_cancel_and_oauth_receipts(tmp_path, monkeyp
         return key
 
     # test-contract: seam intercept browser launch without running a real browser
+    # test-contract: seam the browser belongs to the user; the login under test is real
     monkeypatch.setattr(app, "_open_login_browser", intercept_browser)
     monkeypatch.setattr(provider_login_module.openrouter_login, "exchange_key", exchange)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):

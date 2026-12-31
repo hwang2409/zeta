@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from ...resource_protocol import Access, ResourceMethod
 
 FEATURE = "account_list_idle_v1"
+# login_start {account, remote: true} and login_complete/status/cancel by login_id
+REMOTE_FEATURE = "account_login_remote_v1"
 
 
 async def account_list(client, request_id, params, controller):
@@ -16,8 +18,14 @@ async def account_list(client, request_id, params, controller):
 
 
 async def login_start(client, request_id, params, controller):
+    from ...protocol import invalid_resource_params
     from ...resource_protocol import require_params
 
+    if "remote" in params:
+        require_params(params, "account", "remote", optional=("provider",))
+        if REMOTE_FEATURE not in client.features or params["remote"] is not True:
+            raise invalid_resource_params()
+        return await client.logins.login_start_remote(params)
     optional = ("account", "profile") if params.get("provider") == "openai" else ("account",)
     require_params(params, "provider", optional=optional)
     return await client.logins.login_start(params, named_accounts=True)

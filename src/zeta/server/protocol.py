@@ -458,7 +458,7 @@ class FeatureDescriptor(StrEnum):
     # ZETA-630 account autopilot (feature/account-autopilot)
     ACCOUNT_POOL_V1 = "account_pool_v1"
     ACCOUNT_FAILOVER_V1 = "account_failover_v1"
-    ACCOUNT_LOGIN_REMOTE_V1 = "account_login_remote_v1"
+    ACCOUNT_LOGIN_REMOTE_V1 = "account_login_remote_v1", ("account_list_idle_v1", "login_callback_submit_v1")
     WEB_DEVICES_V1 = "web_devices_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
@@ -492,6 +492,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1: StorageFeature.OPENAI_ACCOUNTS,
     FeatureDescriptor.ACCOUNT_POOL_V1: StorageFeature.ACCOUNT_POOL,
     FeatureDescriptor.ACCOUNT_FAILOVER_V1: StorageFeature.ACCOUNT_POOL,
+    FeatureDescriptor.ACCOUNT_LOGIN_REMOTE_V1: StorageFeature.ACCOUNT_POOL,
     FeatureDescriptor.WEB_DEVICES_V1: StorageFeature.WEB_DEVICES,
 })
 

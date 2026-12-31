@@ -642,7 +642,6 @@ _LOGIN = _object(
     {"state": STRING},
     {"authorization_url": STRING, "warning": STRING, "error": _object({"code": STRING, "message": STRING})},
 )
-_PROVIDER = _object(optional={"provider": STRING})
 _SETTINGS = _object(
     {"model": _nullable(STRING), "approval_mode": _enum("ask", "allow", "deny")},
     {
@@ -829,11 +828,19 @@ _SESSION = {
         _object({**_SESSION_ID, "account": STRING}),
         _object({"account": STRING, "replay": BOOLEAN, "account_state": STRING}),
     ),
-    "login_start": (_object(optional={"provider": STRING, "account": STRING, "profile": STRING}), _LOGIN),
-    "login_status": (_PROVIDER, _LOGIN),
-    "login_cancel": (_PROVIDER, _LOGIN),
+    "login_start": (
+        _object(optional={"provider": STRING, "account": STRING, "profile": STRING, "remote": {"const": True}}),
+        {"anyOf": [_LOGIN, _object(
+            {"login_id": STRING, "authorize_url": STRING, "expires_at": INTEGER}, {"user_code": STRING},
+        )]},
+    ),
+    "login_status": (_object(optional={"provider": STRING, "login_id": STRING}), _LOGIN),
+    "login_cancel": (_object(optional={"provider": STRING, "login_id": STRING}), _LOGIN),
     "login_complete": (
-        _object({"provider": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+        {"oneOf": [
+            _object({"provider": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+            _object({"login_id": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+        ]},
         _object({"state": {"const": "pending"}}),
     ),
     "login_providers": (OBJECT, _object({"providers": _array(_object({"provider": STRING, "credentials_present": BOOLEAN}))})),

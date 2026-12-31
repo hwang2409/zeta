@@ -15,6 +15,7 @@ from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
+from ..accounts.remote_login import LoginBroker
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError, env_home
@@ -276,6 +277,10 @@ class ZetaServer:
             lambda: self.controllers.controller_mode == "multi",
             self.controls,
             self.controllers.is_closing,
+        )
+        # every login this serve starts, for every connection: attempts outlive their connection only when remote
+        self.login_broker = LoginBroker(
+            self.home, publication_owner=partial(self.account_operations.run, "login_publication", None),
         )
         self._borrowed_source = (control.event_source(runtime.session_id if runtime.opened is not None else None)
                                  if foreground_event_publisher is not None else None)
@@ -579,6 +584,7 @@ class ZetaServer:
         releases = tuple(asyncio.create_task(client.release_controller()) for client in clients)
         logins = tuple(asyncio.create_task(client.logins.close()) for client in clients)
         await drain(logins)
+        await attempt(self.login_broker.close())
         if registry is not None:
             await attempt(registry.stop_reads())
         for handler in handlers:
@@ -679,7 +685,7 @@ class _Client:
             )
             server.connections.register(self)
         self.connections = server.connections
-        self.logins = login.Logins(server.home, account_operations=server.account_operations)
+        self.logins = login.Logins(server.login_broker)
         self._mcp_auth_connection = MCPAuthConnection()
         self._attention_forms = None
         self._staged_attention_forms = None

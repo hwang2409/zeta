@@ -30,12 +30,12 @@ from ...accounts import (
 from ...accounts.login import (
     import_openai_key,
     login_failure_message,
-    login_named_account,
     no_accounts_message,
     oauth_named_account,
     same_identity_warning,
 )
 from ...accounts.model_admission import wake_listing_refresh
+from ...accounts.remote_login import LoginBroker
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
@@ -422,7 +422,9 @@ class SlashHandlerMixin(DevicesPanelMixin):
             elif options:
                 return "usage: /accounts login <provider> <label>"
             else:
-                await asyncio.to_thread(login_named_account, context.home, provider, label)
+                if self._host_logins is None:
+                    self._host_logins = LoginBroker(context.home)
+                account = await self._host_logins.login_here(provider, label, self._open_login_browser)
         except Exception as exc:
             return login_failure_message(exc)
         warning = await asyncio.to_thread(same_identity_warning, context.home, account)
