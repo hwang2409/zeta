@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -19,11 +20,15 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.output import DummyOutput
 
 from tests.support.owned import await_or_fail
+from zeta.tui import key_bindings as key_bindings_module
 from zeta.tui.key_bindings import FullScreenPromptSession
 
 # Each spin is one event-loop pass with this coroutine ready, so the loop is
-# never idle. A postponed redraw waits for an idle loop or its deadline.
-BUSY_SPINS = 200
+# never idle and a postponed redraw waits for its deadline. The postpone clock
+# advances one step per reading: 20 spins pass about 5 ms of postpone time,
+# past a key's 1 ms deadline and short of the 10 ms background deadline.
+BUSY_SPINS = 20
+CLOCK_STEP = 0.00025
 
 
 @asynccontextmanager
@@ -40,9 +45,10 @@ async def _running_prompt(
         task = asyncio.ensure_future(session.prompt_async())
         try:
             await await_or_fail(rendered.wait(), what="first render")
-            # Freeze prompt-toolkit's postpone clock: a postponed redraw now
-            # runs only when the loop has nothing else ready.
-            monkeypatch.setattr(eventloop_utils, "time", SimpleNamespace(time=lambda: 0.0))
+            ticks = itertools.count()
+            monkeypatch.setattr(
+                eventloop_utils, "time", SimpleNamespace(time=lambda: next(ticks) * CLOCK_STEP)
+            )
             yield app, pipe
         finally:
             if not app.is_done:
@@ -59,7 +65,7 @@ async def test_key_redraw_renders_while_loop_is_busy(monkeypatch: pytest.MonkeyP
             if app.current_buffer.text == "a" and app.render_counter > before:
                 break
 
-        assert app.render_counter > before, "the key's redraw waited for an idle loop"
+        assert app.render_counter > before, "the key's redraw waited out the background postpone"
         assert app.current_buffer.text == "a"
         assert app.max_render_postpone_time == 0.01
 
@@ -97,5 +103,6 @@ async def test_postpone_is_restored_after_a_failing_key_handler(
             with pytest.raises(RuntimeError, match="handler failed"):
                 processor.process_keys()
 
-        assert seen == [None]
+        assert len(seen) == 1 and seen[0] < 0.01, "the key ran with the background postpone"
+        assert seen == [key_bindings_module.KEY_REDRAW_POSTPONE]
         assert app.max_render_postpone_time == 0.01

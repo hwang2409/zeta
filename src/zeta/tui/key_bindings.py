@@ -236,19 +236,26 @@ def _report_modified_keys_with_paste(output: Output) -> None:
     output.disable_bracketed_paste = disable_both
 
 
+# A key's own follow-up tasks (completer, suggestion, validation) finish within
+# a few loop passes and invalidate again. This short postpone lets them join
+# the key's draw (one draw per key), but stops the 10 ms wait behind child
+# streams or a history scan.
+KEY_REDRAW_POSTPONE: Final = 0.001
+
+
 class _InputFirstKeyProcessor(KeyProcessor):
     """Draw what the user typed without waiting behind background work.
 
     prompt-toolkit postpones a redraw for up to `max_render_postpone_time`
-    while other loop callbacks are ready (child streams, a history scan), so
-    a key's glyph can wait 10 ms. Invalidations made while keys are processed
-    render at once; background invalidations keep the postpone.
+    while other loop callbacks are ready, so a key's glyph can wait 10 ms.
+    Invalidations made while keys are processed use `KEY_REDRAW_POSTPONE`;
+    background invalidations keep the default postpone and its coalescing.
     """
 
     def process_keys(self) -> None:
         app = get_app()
         postpone = app.max_render_postpone_time
-        app.max_render_postpone_time = None
+        app.max_render_postpone_time = KEY_REDRAW_POSTPONE
         try:
             super().process_keys()
         finally:
