@@ -787,3 +787,53 @@ def skill_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         Text("prompt loaded", style=theme.DIM),
         header=Text.assemble(("skill", theme.COMMAND), (f" {label}", theme.BODY)),
     )
+
+
+def mcp_discover_label(call: ToolCall, structured: Any) -> str | None:
+    """Summarize a catalog search result from its structured payload."""
+
+    if not isinstance(structured, dict) or structured.get("action") != "search":
+        return None
+    matches = structured.get("matches")
+    if not isinstance(matches, list):
+        return None
+    query = structured.get("query")
+    if not isinstance(query, str):
+        raw_query = call.arguments.get("query", "")
+        query = raw_query if isinstance(raw_query, str) else ""
+    server = structured.get("server")
+    callable_count = sum(
+        1
+        for item in matches
+        if isinstance(item, dict) and item.get("availability") == "callable"
+    )
+    activatable_count = sum(
+        1
+        for item in matches
+        if isinstance(item, dict) and item.get("availability") == "activatable"
+    )
+    count = len(matches)
+    noun = "match" if count == 1 else "matches"
+    parts = [f'search "{strip_terminal_controls(query)}"' if query else "search"]
+    if isinstance(server, str) and server:
+        parts.append(f"server={strip_terminal_controls(server)}")
+    breakdown = [
+        f"{n} {kind}"
+        for n, kind in ((callable_count, "callable"), (activatable_count, "activatable"))
+        if n
+    ]
+    detail = f"{count} {noun}" + (f" ({', '.join(breakdown)})" if breakdown else "")
+    parts.append(detail)
+    return " · ".join(parts)
+
+
+@register_tool_card("mcp_discover")
+def mcp_discover_tool_card(event: StreamEvent, running: bool) -> RenderableType:
+    call = event.tool_call
+    if call is None or running or event.tool_result is None or event.tool_result.is_error:
+        return tool_card(event, running=running)
+    label = mcp_discover_label(call, event.tool_result.structured_content)
+    if label is None:
+        return tool_card(event)
+    header = Text.assemble(("mcp_discover", theme.COMMAND), (f" · {label}", theme.DIM))
+    return tool_panel(call, tool_body(event), header=header)

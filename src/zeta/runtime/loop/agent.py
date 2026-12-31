@@ -1441,6 +1441,7 @@ class AgentLoop(
                 batch,
                 abort_signal=turn_abort_signal,
                 host_environment=host_environment,
+                catalog_schemas=admitted_request.tool_schemas,
                 nested_factory=partial(self._nested_executor_for, authority=code_authority),
             )
             try:

@@ -103,6 +103,7 @@ from .cards.tool import (
     TOOL_CARD_REGISTRY,
     code_label,
     is_image_read,
+    mcp_discover_label,
     read_content,
     read_header,
     todo_label,
@@ -869,6 +870,8 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         line = f"todo · {label}"
     elif name == "skill" and isinstance(skill := call.arguments.get("name"), str):
         line = f"skill {_strip_terminal_controls(skill)}"
+    elif name == "mcp_discover" and (label := mcp_discover_label(call, result.structured_content)) is not None:
+        line = f"mcp_discover · {label}"
     elif name == "generate_image" and (label := _generated_image_label(result.structured_content)):
         line = label
     else:
