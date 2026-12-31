@@ -1387,7 +1387,8 @@ async def test_one_login_clear_wakes_a_logged_out_child_once_and_it_moves_throug
         await tree.ended()
         assert decisions == ["login_required", "login_required"], "the wake runs Deciding once"
         assert builds == [], "the same account and model resume on the child's own backend"
-        assert tree.wakes == 2 and len(tree.holds()) == 1, "the completion is the only other wake"
+        # a completed child is board-only at root, so the hold stays the only wake
+        assert tree.wakes == 1 and len(tree.holds()) == 1, "the completion adds no wake"
         (item,) = await asyncio.to_thread(_attention_items, tree.home)
         assert (item["status"], item["decision"]) == ("resolved", "accounts available again: codex:first")
     finally:
