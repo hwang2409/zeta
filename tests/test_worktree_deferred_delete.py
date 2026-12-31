@@ -5,12 +5,15 @@ from __future__ import annotations
 import logging
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 import zeta.worktrees as core
+from tests.support.owned import hang_guard
 from zeta.worktrees import child as child_worktree
 
 GUARD = 60
@@ -44,9 +47,12 @@ def make_repo(root: Path, files: int = 0) -> Path:
     return root
 
 
-def settle() -> bool:
-    """Wait for this process's background deletes (read late, so the base reaches the behavior assertions)."""
-    return core.wait_for_trash_deletes(GUARD)
+def settle() -> None:
+    """Wait (bounded) until every background delete started here has exited and its watch thread logged."""
+    deadline = time.monotonic() + hang_guard(GUARD)
+    for thread in [t for t in threading.enumerate() if t.name == "zeta-worktree-delete"]:
+        thread.join(max(0.0, deadline - time.monotonic()))
+        assert not thread.is_alive(), f"a background worktree delete did not finish within {hang_guard(GUARD):g} s"
 
 
 @pytest.fixture
@@ -84,7 +90,7 @@ def test_release_returns_before_the_delete_and_frees_the_name(tmp_path: Path) ->
         reused = child_worktree.create_worktree(child_worktree.WorktreeRequest("w1", empty, "w1b"), repo, "parent:1")
         assert Path(reused["path"]) == Path(record["path"]) and Path(reused["path"]).is_dir()
 
-        assert settle(), "the background delete must finish"
+        settle()
         assert trash(repo) == [] and registered_trash(repo) == []
         assert "w1" in git(repo, "branch", "--list", "w1"), "the branch always stays"
     finally:
@@ -111,11 +117,11 @@ def test_a_crash_between_move_and_delete_is_cleaned_by_the_next_removal(repo: Pa
 
     assert child_worktree.release(second, "parent:1", ())[0] == "removed"
 
-    assert settle()
+    settle()
     assert trash(repo) == [] and registered_trash(repo) == []
 
 
-def test_a_delete_killed_part_way_is_finished_but_new_work_is_kept(repo: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_a_delete_killed_part_way_is_finished_but_new_work_is_kept_quietly(repo: Path, caplog: pytest.LogCaptureFixture) -> None:
     for name in ("w1", "w2"):
         path = Path(new_worktree(repo, name)["path"])
         (path / "tracked.txt").write_text(name)
@@ -129,11 +135,31 @@ def test_a_delete_killed_part_way_is_finished_but_new_work_is_kept(repo: Path, c
 
     with caplog.at_level(logging.WARNING, logger=core.__name__):
         assert child_worktree.release(third, "parent:1", ())[0] == "removed"
-        assert settle()
+        settle()
 
     assert trash(repo) == [touched], "an untracked file is never deleted"
     assert (touched / "new.txt").read_text() == "written after the move"
-    assert any("deferred worktree delete failed" in record.message for record in caplog.records)
+    assert not [r.message for r in caplog.records if "deferred worktree delete failed" in r.message], (
+        "a leftover git keeps for good is not reported again by every later removal"
+    )
+
+
+def test_a_trash_without_git_metadata_is_never_forced(repo: Path, caplog: pytest.LogCaptureFixture) -> None:
+    new_worktree(repo, "w1")
+    second = new_worktree(repo, "w2")
+    orphan = crashed_after_move(repo, "w1")
+    (orphan / ".git").unlink()  # a delete killed after it unlinked the worktree's .git file
+    (repo / "README").unlink()  # the primary's status now shows only ` D `: it must not pass for the trash's
+    try:
+        with caplog.at_level(logging.WARNING, logger=core.__name__):
+            assert child_worktree.release(second, "parent:1", ())[0] == "removed"
+            settle()
+
+        assert trash(repo) == [orphan] and (orphan / "README").read_text() == "base\n"
+        assert any("has no git metadata of its own" in r.message for r in caplog.records), caplog.text
+        assert git(repo, "status", "--porcelain") == " D README\n", "the primary checkout is untouched"
+    finally:
+        git(repo, "checkout", "--", "README")
 
 
 @pytest.mark.parametrize("case", ["dirty", "unpushed", "locked"])

@@ -41,8 +41,6 @@ _MAX_RECEIPT_BYTES = 65_536
 _CONFIG_LOCK_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.23, 0.25)
 _LOGGER = logging.getLogger(__name__)
 TRASH_PREFIX = ".trash-"
-_DELETES: set[threading.Thread] = set()
-_DELETES_LOCK = threading.Lock()
 
 
 class Refused(Exception):
@@ -861,35 +859,19 @@ def _delete_trash_later(repo: Repo, paths: list[Path]) -> None:
         return
 
     def watch() -> None:
-        try:
-            _, err = proc.communicate()
-            if proc.returncode:
-                _LOGGER.warning("deferred worktree delete failed (exit %s): %s", proc.returncode, err.decode(errors="replace").strip())
-        finally:
-            with _DELETES_LOCK:
-                _DELETES.discard(thread)
+        _, err = proc.communicate()
+        if proc.returncode:
+            _LOGGER.warning("deferred worktree delete failed (exit %s): %s", proc.returncode, err.decode(errors="replace").strip())
 
-    thread = threading.Thread(target=watch, name="zeta-worktree-delete", daemon=True)
-    with _DELETES_LOCK:
-        _DELETES.add(thread)
-    thread.start()
+    threading.Thread(target=watch, name="zeta-worktree-delete", daemon=True).start()
 
 
-def wait_for_trash_deletes(timeout: float) -> bool:
-    """Wait up to timeout seconds for this process's deferred deletes; True when none is left running."""
-    deadline = time.monotonic() + timeout
-    while True:
-        with _DELETES_LOCK:
-            pending = next(iter(_DELETES), None)
-        if pending is None:
-            return True
-        pending.join(max(0.0, deadline - time.monotonic()))
-        if pending.is_alive():
-            return False
+def _delete_trash(root: Path, trash: Path, *, sweep: bool) -> None:
+    """Remove one trash worktree unless another process holds it; Refused when git keeps it.
 
-
-def _delete_trash(root: Path, trash: Path) -> None:
-    """Remove one trash worktree unless another process holds it; Refused when git keeps it."""
+    A sweep (a leftover of an earlier removal) keeps a trash git refuses without an error: it was
+    reported when it was new, and `worktree.py list` still shows it.
+    """
     if not (trash.parent == root / ".worktrees" and trash.name.startswith(TRASH_PREFIX)):
         raise Refused(f"{trash} is not a trash worktree of {root}")
     try:
@@ -904,11 +886,16 @@ def _delete_trash(root: Path, trash: Path) -> None:
         try:
             git(root, "worktree", "remove", str(trash))
         except Refused:
+            # a killed delete can unlink trash/.git; git would then read the repository above it
+            top = _git_optional(trash, "rev-parse", "--show-toplevel")
+            if top is None or Path(top.strip()).resolve() != trash.resolve():
+                raise Refused(f"{trash} has no git metadata of its own; kept") from None
             # a delete killed part way leaves only deleted tracked files: nothing is lost by finishing it
             changes = git(trash, "status", "--porcelain", "--untracked-files=all").splitlines()
-            if not changes or not all(line.startswith(" D ") for line in changes):
+            if changes and all(line.startswith(" D ") for line in changes):
+                git(root, "worktree", "remove", "--force", str(trash))
+            elif not sweep:
                 raise
-            git(root, "worktree", "remove", "--force", str(trash))
     finally:
         os.close(fd)
 
@@ -916,9 +903,9 @@ def _delete_trash(root: Path, trash: Path) -> None:
 def _delete_trash_main(argv: list[str]) -> int:
     root, *paths = argv
     failed = 0
-    for path in paths:
+    for index, path in enumerate(paths):
         try:
-            _delete_trash(Path(root), Path(path))
+            _delete_trash(Path(root), Path(path), sweep=index > 0)
         except (Refused, OSError) as error:
             failed = 1
             try:
@@ -952,5 +939,5 @@ def remove_finished(repo: Repo, name: str, owner: str) -> None:
 
 
 if __name__ == "__main__":
-    # the deferred delete process started by _delete_trash_later: <repo root> <trash path>...
+    # the deferred delete process started by _delete_trash_later: <repo root> <new trash> <leftover trash>...
     sys.exit(_delete_trash_main(sys.argv[1:]))

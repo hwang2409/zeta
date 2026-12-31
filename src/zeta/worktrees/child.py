@@ -8,7 +8,6 @@ the end result is recorded as `worktree.state` (`removed` or `kept: <reason>`).
 from __future__ import annotations
 
 import asyncio
-import atexit
 import functools
 import logging
 import os
@@ -40,13 +39,9 @@ from . import (
     resolve_repository_root,
     resolve_worktree_target,
     verify_existing_worktree,
-    wait_for_trash_deletes,
 )
 
 logger = logging.getLogger(__name__)
-# a released worktree's files are deleted in the background; give those deletes a bounded wait at exit
-TRASH_DELETE_EXIT_WAIT = 30.0
-atexit.register(wait_for_trash_deletes, TRASH_DELETE_EXIT_WAIT)
 
 
 @dataclass(frozen=True, slots=True)
