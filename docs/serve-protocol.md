@@ -6190,7 +6190,9 @@ error code and message. Provider status and origin remain internal.
   `reset_known` is false the provider gave no reset time, and `resets_at` and
   `reset_local` carry the next check time instead; clients must not present
   them as a reset then. `reset_known` and `detail` are additive: older clients
-  still receive both reset strings and can ignore the new fields.
+  still receive both reset strings and can ignore the new fields. It has no
+  `action` or `alternative` member: the session fails over by itself instead
+  of offering a switch.
 - `set_settings`: takes either `{session_id, model, approval_mode}` (`model`
   a bounded name that routes to a provider, which need not be in that catalog,
   and `approval_mode` of `ask`, `allow`, or `deny`), or —

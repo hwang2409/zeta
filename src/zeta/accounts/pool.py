@@ -455,7 +455,7 @@ class AccountPool:
             try:
                 state = decode_pool(raw)
             except ValueError:
-                logger.warning("account pool file is malformed; starting it empty")
+                _warn_malformed(accounts_fd)
                 state = PoolState()
         self._seen_extra = state.extra_usage
         return state
@@ -464,6 +464,26 @@ class AccountPool:
         atomic_publish(accounts_fd, POOL_FILE, encode_pool(state))
         fsync_directory(accounts_fd)
         self._seen_extra = state.extra_usage
+
+
+# the malformed pool files (device, inode, mtime) this process warned about: lock-free reads
+# (``status`` polls) leave the file as it is until the next write, so each read must not warn again
+_MALFORMED_WARNED: set[tuple[int, int, int]] = set()
+
+
+def _warn_malformed(accounts_fd: int) -> None:
+    try:
+        info = os.stat(POOL_FILE, dir_fd=accounts_fd, follow_symlinks=False)
+        key = (info.st_dev, info.st_ino, info.st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and key in _MALFORMED_WARNED:
+        return
+    if key is not None:
+        if len(_MALFORMED_WARNED) >= 64:
+            _MALFORMED_WARNED.clear()
+        _MALFORMED_WARNED.add(key)
+    logger.warning("account pool file is malformed; starting it empty")
 
 
 def _read_bounded(accounts_fd: int, name: str) -> bytes | None:

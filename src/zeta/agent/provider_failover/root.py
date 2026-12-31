@@ -76,8 +76,6 @@ class RootFailover:
         self._classes = model_classes
         # accounts this session left, with when: the flap guard
         self._left: dict[AccountId, float] = {}
-        # a committed model switch: a pending ``--resume --model`` override must not be written over it
-        self.switched_model = False
 
     @property
     def _loop(self) -> AgentLoop:
@@ -222,7 +220,6 @@ class RootFailover:
             return self._build(current.model, account, current.compaction_budget)
 
         await context.switch_model(loop, prepare=prepare, build_backend=build)
-        self.switched_model = True
 
     def _build(self, model: str, account: AccountId | None, budget: int) -> Any:
         backend, _ = self._build_backend(provider_for_model(model), model, account=account, token_budget=budget)

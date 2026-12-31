@@ -470,7 +470,10 @@ def _create_app_with_root(
         )
     recency: _SessionRecency | None = None
     pending_override = None
+    # the stored model at startup: a model the session moved to since then stands over the override
+    startup_model: str | None = None
     if resuming and ready.provider_model_override:
+        startup_model = metadata.model
         pending_override = (
             provider if provider != metadata.provider else None,
             model if model != metadata.model else None,
@@ -481,8 +484,9 @@ def _create_app_with_root(
         if pending_override is not None:
             selected_provider = pending_override[0] or metadata.provider
             selected_model = pending_override[1] or metadata.model
-            # a root failover that switched model in this turn stands over the override
-            if loop.root_failover is None or not loop.root_failover.switched_model:
+            # a root failover that switched model since startup stands over the override; the stored model
+            # is the proof, so a cancel inside the switch commit (metadata moved, error raised) counts too
+            if loop.account_context.metadata.model == startup_model:
 
                 def prepare(current: SessionMetadata) -> SessionMetadata:
                     return manager._apply_session_settings(

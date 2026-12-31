@@ -325,6 +325,29 @@ async def test_below_epoch_refuses_device_auth_and_pairing_commands(tmp_path, ca
     assert not (home / "run" / "web-devices.json").exists()
 
 
+@pytest.mark.parametrize(("code", "kept"), [(errno.EMFILE, True), (errno.ENFILE, True), (errno.ELOOP, False)])
+def test_a_transient_open_failure_keeps_device_auth_on(tmp_path, monkeypatch, code, kept):
+    store = WebDevices(tmp_path / "home")
+    device_id, _token = store.pair_complete(store.pending_code(store.pair_start()[0]), "phone")
+    real_open = os.open
+
+    def failing_open(path, *args, **kwargs):
+        if path == web_devices.DEVICES_FILE:
+            raise OSError(code, os.strerror(code))
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        # test-contract: seam the host is out of descriptors (EMFILE/ENFILE) or the file is a symlink (ELOOP)
+        patch.setattr(web_devices.os, "open", failing_open)
+        if kept:
+            # the serve poll keeps every paired socket on an OSError and reads again next second
+            with pytest.raises(OSError):
+                store.device_ids()
+        else:
+            assert store.device_ids() is None, "a refused file turns device auth off"
+    assert store.device_ids() == frozenset({device_id})
+
+
 def test_store_refuses_bad_files_expires_codes_and_bounds_devices(tmp_path, caplog, monkeypatch):
     home = tmp_path / "home"
     store = WebDevices(home)

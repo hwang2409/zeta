@@ -10,6 +10,7 @@ resets it. All file access is blocking; serve calls it off the event loop.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -137,6 +138,10 @@ def _pending(state: dict[str, Any], digest: str, now: datetime) -> dict[str, Any
         code for code in state["pairing"]
         if hmac.compare_digest(code["code_sha256"], digest) and _time(code["expires_at"]) > now
     ), None)
+
+
+# an open that fails for these is the host's state, not the file's: retry, never refuse the file
+_TRANSIENT_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EINTR, errno.EAGAIN})
 
 
 class WebDevices:
@@ -284,7 +289,9 @@ class WebDevices:
         except FileNotFoundError:
             self._refusal_logged = False
             return _empty()
-        except OSError:
+        except OSError as exc:
+            if exc.errno in _TRANSIENT_ERRNOS:
+                raise  # out of descriptors or memory: the file is fine, so paired sockets stay open
             raise self._refused() from None
         with os.fdopen(fd, "rb") as handle:
             info = os.fstat(handle.fileno())
