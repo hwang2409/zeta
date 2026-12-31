@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 import os
 from pathlib import Path
@@ -29,10 +28,12 @@ class EntryMemoryViewMixin:
         known_manifests: dict[str, dict[str, object]] | None = None,
     ) -> EntryMemorySnapshot:
         """Read a redacted view with the stored digest for compare-and-swap."""
-        snapshot = self._stored_entry_snapshot_locked(
-            directory_fd, pointer=pointer, known_manifests=known_manifests
+        return self._stored_entry_snapshot_locked(
+            directory_fd,
+            pointer=pointer,
+            known_manifests=known_manifests,
+            redacted=True,
         )
-        return dataclasses.replace(snapshot, state=redact_entry_state(snapshot.state))
 
     def _refresh_entry_memory_mirror(
         self,

@@ -128,6 +128,8 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
         upgrade_v1:upgrade_plan upgrade_v1:upgrade_status
+        fleet_read_v1:fleet.list fleet_read_v1:fleet.brief
+        fleet_send_v1:fleet.send
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -285,6 +287,30 @@ _OWNER_FAILURE_CASES = {
         "zeta.server.handlers.resources.resident_health.read_resident_health",
         {"session_id": "0" * 32},
     ),
+    "fleet.list": (
+        "zeta.server.handlers.resources.fleet.read_fleet_list_page",
+        {},
+    ),
+    "fleet.brief": (
+        "zeta.server.handlers.resources.fleet.read_fleet_brief_page",
+        {"root": {
+            "machine_id": "0" * 32, "session_id": "0" * 32,
+            "activation_id": "1" * 32, "execution_epoch": "2" * 32,
+        }},
+    ),
+    "fleet.send": (
+        "zeta.server.handlers.resources.fleet.send.accept_fleet_send",
+        {
+            "target": {
+                "machine_id": "0" * 32,
+                "session_id": "0" * 32,
+                "activation_id": "1" * 32,
+                "execution_epoch": "2" * 32,
+            },
+            "operation_id": "op-1",
+            "text": "hello",
+        },
+    ),
     "telemetry_operation_evidence": (
         "zeta.server.session_visibility.require_session_visible",
         {"session_id": "0" * 32, "operation_id": "1" * 32},
@@ -388,6 +414,10 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             # test-contract: seam prove denied requests never reached the owner
             owner.assert_not_called()
             client._attention_forms = controller.runtime.loop.tool_registry.mcp_forms
+        if method in ("fleet.send", "fleet.brief"):
+            # fleet.send is served only on fleet_controller connections; fleet.brief
+            # checks session visibility first on every other connection.
+            client.role = "fleet_controller"
 
         with pytest.raises(ProtocolError) as caught:
             await handler(client, 7, params, controller)
@@ -641,6 +671,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "accounts",
         "brief",
         "decisions",
+        "fleet",
         "help",
         "inbox",
         "memory",
@@ -1803,6 +1834,30 @@ STRUCTURED_ERROR_FIXTURES = (
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"session tree budget storage failure","data":{"code":"session_tree_budget_storage_error"}}}\n',
     ),
+    (
+        ErrorDescriptor.FLEET_TARGET_OFFLINE,
+        "exact fleet activation is offline or unavailable",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"exact fleet activation is offline or unavailable","data":{"code":"fleet_target_offline"}}}\n',
+    ),
+    (
+        ErrorDescriptor.FLEET_OPERATION_CONFLICT,
+        "fleet send operation already has a different target or payload",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"fleet send operation already has a different target or payload","data":{"code":"fleet_operation_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.FLEET_SPOOL_FULL,
+        "fleet send spool capacity reached",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"fleet send spool capacity reached","data":{"code":"fleet_spool_full"}}}\n',
+    ),
+    (
+        ErrorDescriptor.FLEET_REMOTE_ROOT,
+        "the fleet root is on another machine; read it through that machine's serve",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"the fleet root is on another machine; read it through that machine\'s serve","data":{"code":"fleet_remote_root"}}}\n',
+    ),
 )
 
 
@@ -2004,6 +2059,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_health_v1",
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
+        "fleet_send_v1",
     } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
@@ -2012,10 +2068,12 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_health_v1",
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
+        "fleet_send_v1",
     }
     upgrade_22 = storage_upgrade(22)
     assert upgrade_22 is not None
     assert storage_upgrade_signal(upgrade_22)["unavailable_features"] == [
+        "fleet_send_v1",
         "openai_account_import_v1",
         "resident_budget_ceiling_v1",
         "session_tree_budget_set_v1",
@@ -2023,6 +2081,8 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None and upgrade_23.features == (
         StorageFeature.OPENAI_ACCOUNTS,
+        StorageFeature.CHILD_NOTICE_DISPOSITION,
+        StorageFeature.FLEET_DELIVERY,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
@@ -2034,60 +2094,100 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
-        "openai_account_import_v1", "resident_budget_ceiling_v1",
+        "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1",
     ]
     assert STORAGE_GATED_FEATURES[FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1] is StorageFeature.OPENAI_ACCOUNTS
+    assert STORAGE_GATED_FEATURES[FeatureDescriptor.FLEET_SEND_V1] is StorageFeature.FLEET_DELIVERY
     assert "openai_account_import_v1" in storage_gated_off(24)
     assert "openai_account_import_v1" not in storage_gated_off(25)
     assert "resident_budget_ceiling_v1" in storage_gated_off(25)
     assert "resident_budget_ceiling_v1" not in storage_gated_off(26)
+    assert "fleet_send_v1" in storage_gated_off(26)
+    assert "fleet_send_v1" in storage_gated_off(27)
+    assert "fleet_send_v1" in storage_gated_off(28)
+    assert "fleet_send_v1" in storage_gated_off(29)
+    assert "fleet_send_v1" in storage_gated_off(30)
+    assert "fleet_send_v1" in storage_gated_off(32)
+    assert "fleet_send_v1" not in storage_gated_off(33)
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (
-        StorageFeature.OPENAI_ACCOUNTS, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
-        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
-        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.OPENAI_ACCOUNTS,
+        StorageFeature.CHILD_NOTICE_DISPOSITION,
+        StorageFeature.FLEET_DELIVERY,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+        StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
-        "openai_account_import_v1", "resident_budget_ceiling_v1",
+        "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1",
     ]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
     assert upgrade_25.features == (
-        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
-        StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
-        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.INBOX_RETIREMENT,
+        StorageFeature.CHILD_NOTICE_DISPOSITION,
+        StorageFeature.FLEET_DELIVERY,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+        StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.MODEL_LISTING,
+        StorageFeature.INBOX_RETIREMENT,
     )
-    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1"]
+    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == [
+        "fleet_send_v1", "resident_budget_ceiling_v1",
+    ]
     upgrade_26 = storage_upgrade(26)
-    assert upgrade_26 is not None and upgrade_26.features == (
+    assert upgrade_26 is not None
+    assert upgrade_26.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
         StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT,
     )
-    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == []
+    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["fleet_send_v1"]
     upgrade_27 = storage_upgrade(27)
-    assert upgrade_27 is not None and upgrade_27.features == (
+    assert upgrade_27 is not None
+    assert upgrade_27.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
         StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.INBOX_RETIREMENT,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
-    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == []
+    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["fleet_send_v1"]
     # the attention default changes no negotiated feature: attention_card_v1 reports null below it
     upgrade_28 = storage_upgrade(28)
     assert upgrade_28 is not None and upgrade_28.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT,
     )
-    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == []
+    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["fleet_send_v1"]
     # catalog_login_id and model_listing change no serve method or field.
     upgrade_29 = storage_upgrade(29)
     assert upgrade_29 is not None and upgrade_29.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.INBOX_RETIREMENT,
     )
-    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == []
+    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == ["fleet_send_v1"]
     # inbox retirement changes no negotiated feature: maintenance is a CLI command
     upgrade_30 = storage_upgrade(30)
-    assert upgrade_30 is not None and upgrade_30.features == (StorageFeature.INBOX_RETIREMENT,)
-    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == []
-    assert storage_upgrade(32) is None
+    assert upgrade_30 is not None and upgrade_30.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.INBOX_RETIREMENT,
+    )
+    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == ["fleet_send_v1"]
+    # a home at 32 upgrades to fleet delivery (epoch 33) and child notice disposition (epoch 34).
+    upgrade_32 = storage_upgrade(32)
+    assert upgrade_32 is not None
+    assert upgrade_32.features == (StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY)
+    assert storage_upgrade_signal(upgrade_32)["unavailable_features"] == ["fleet_send_v1"]
+    # child notice disposition (epoch 34) changes stored notification rows only, no serve method or field.
+    upgrade_33 = storage_upgrade(33)
+    assert upgrade_33 is not None
+    assert upgrade_33.features == (StorageFeature.CHILD_NOTICE_DISPOSITION,)
+    assert storage_upgrade_signal(upgrade_33)["unavailable_features"] == []
+    assert storage_upgrade(34) is None

@@ -186,7 +186,7 @@ async def test_a_setup_failure_row_carries_no_timing_from_the_previous_turn(tmp_
         async def failing_setup() -> None:
             raise RuntimeError("mcp setup failed")
 
-        loop._ensure_mcp_servers = failing_setup
+        loop.ensure_mcp_servers_for_dispatch = failing_setup
         async for _ in loop.run_turn("second", origin=MessageOrigin.USER):
             pass
         rows = [

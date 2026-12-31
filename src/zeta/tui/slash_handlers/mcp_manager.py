@@ -34,7 +34,7 @@ class MCPManagerMixin:
         self._invalidate_prompt()
 
     async def _sync_mcp_manager(self) -> None:
-        await self.loop._ensure_mcp_servers()
+        await self.loop.ensure_mcp_servers()
         self._mcp_manager.service.mount = self.loop._mcp_mount
         await self._mcp_manager.service.sync_runtime()
         try:

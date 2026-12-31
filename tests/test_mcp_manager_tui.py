@@ -92,6 +92,9 @@ async def test_public_mcp_views_repair_a_committed_cancelled_add(
         async def wait_for_tool_refreshes(self):
             return None
 
+        async def wait_for_starts(self):
+            return None
+
         async def add_server(self, config, **_kwargs):
             self.configs[config.name] = config
 

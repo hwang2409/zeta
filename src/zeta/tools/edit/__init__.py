@@ -89,10 +89,24 @@ class _CurrentExcerpt(TypedDict):
 def _near_current(content: str, old: str) -> _CurrentExcerpt:
     """Prefer a surviving exact line, then a short prefix, then the file start."""
     anchors = [line.strip()[:120] for line in old.split("\n", 24)[:24] if line.strip()]
+    seen: dict[str, int] = {}
+
+    def find(key: str) -> int:
+        found = seen.get(key)
+        if found is None:
+            found = seen[key] = content.find(key)
+        return found
+
     position = -1
     for anchor in sorted(anchors, key=len, reverse=True):
+        if len(anchor) < 4:
+            break
+        # Every longer key starts with anchor[:12], so if that prefix is absent
+        # none of the longer keys can match.
+        if find(anchor[:12]) < 0:
+            continue
         for key in (anchor, anchor[:24], anchor[:12]):
-            if len(key) >= 4 and (position := content.find(key)) >= 0:
+            if (position := find(key)) >= 0:
                 break
         if position >= 0:
             break

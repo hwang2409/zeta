@@ -13,6 +13,7 @@ from typing import TypeVar
 
 from ..core.session_files import require_off_loop_lock
 from ..locking import domain_lock, identity_lock, open_created
+from ..locking.poll import LockPollBackoff
 from ..project_errors import (
     ProjectNotFoundError,
     ProjectRegistryBusyError,
@@ -23,7 +24,6 @@ from ..storage_format import StorageFeature, WriterLease, feature_enabled
 _READ_RETRIES = 10
 _PROJECT_REGISTRY_LOCK_TIMEOUT_SECONDS = 1.0
 _IDENTITY_WRITE_LOCK_TIMEOUT_SECONDS = 10.0
-_PROJECT_REGISTRY_LOCK_POLL_SECONDS = 0.05
 _T = TypeVar("_T")
 _ACTIVE_WRITER_LEASE: ContextVar[WriterLease | None] = ContextVar(
     "project_writer_lease", default=None
@@ -88,15 +88,16 @@ class ProjectLockingMixin:
     def _acquire_lock_with_timeout(
         lock_fd: int, mode: int, *, timeout_seconds: float
     ) -> None:
-        deadline = time.monotonic() + timeout_seconds
+        poll = LockPollBackoff(timeout_seconds, clock=time.monotonic)
         while True:
             try:
                 fcntl.flock(lock_fd, mode | fcntl.LOCK_NB)
                 return
             except BlockingIOError as exc:
-                if time.monotonic() >= deadline:
+                delay = poll.next_delay()
+                if delay is None:
                     raise ProjectRegistryBusyError() from exc
-                time.sleep(_PROJECT_REGISTRY_LOCK_POLL_SECONDS)
+                time.sleep(delay)
 
     @staticmethod
     def _acquire_identity_lock(lock_fd: int) -> None:

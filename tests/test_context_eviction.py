@@ -4678,6 +4678,57 @@ def test_recall_query_matches_non_ascii_text(tmp_path: Path, needle: str) -> Non
     assert f"seq {entry.seq}:" in found
 
 
+def test_recall_query_renders_only_shown_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        first_seq = 0
+        last_seq = 0
+        for idx in range(1_000):
+            if idx < 50:
+                body = f"entry {idx} alpha needle payload " + ("x" * 120)
+            elif idx < 55:
+                body = f"entry {idx} rare sentinel payload"
+            else:
+                body = f"entry {idx} unrelated filler payload " + ("y" * 120)
+            entry = store.append_message(
+                with_message_origin(text(MessageRole.USER, body), MessageOrigin.USER)
+            )
+            if idx == 0:
+                first_seq = entry.seq
+            last_seq = entry.seq
+        store.append_compaction_marker("summary", first_seq, last_seq)
+
+        original_render = eviction_module._render_entry
+        render_calls = 0
+
+        def counting_render(entry: ConversationEntry) -> str:
+            nonlocal render_calls
+            render_calls += 1
+            return original_render(entry)
+
+        # test-contract: complexity render count is the measured cost; no public interface exposes it
+        monkeypatch.setattr(eviction_module, "_render_entry", counting_render)
+
+        render_calls = 0
+        many = recall_history(store, query="alpha needle")
+        assert len(many.splitlines()) == 20
+        assert render_calls <= 20
+
+        render_calls = 0
+        few = recall_history(store, query="rare sentinel")
+        assert len(few.splitlines()) == 5
+        assert render_calls <= 5
+
+        render_calls = 0
+        none = recall_history(store, query="absent token")
+        assert none == eviction_module.RECALL_NO_QUERY_MATCH
+        assert render_calls == 0
+    finally:
+        store.close()
+
+
 @pytest.mark.asyncio
 async def test_view_with_nested_compaction_rows_is_valid(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)

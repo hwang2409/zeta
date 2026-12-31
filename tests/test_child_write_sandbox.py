@@ -96,7 +96,10 @@ def test_child_writes_its_roots_and_not_the_protected_trees(layout: Layout) -> N
     assert not (layout.checkout / "x").exists()
     assert not (layout.zeta_home / "sessions" / "x").exists()
     assert not (layout.home / ".ssh" / "x").exists()
-    assert results[0]["structuredContent"]["sandbox"] == {"state": "on", "reason": None}
+    assert results[0]["structuredContent"]["sandbox"] == {
+        "state": "on", "reason": None, "source": "stderr" if LINUX else "kernel",
+        "denials": [], "dropped": 0, "complete": True,
+    }
 
 
 def _linked_worktree(layout: Layout) -> tuple[Path, Path]:
@@ -338,6 +341,8 @@ def test_each_child_gets_a_short_private_tmux_dir(layout: Layout) -> None:
 
 def test_a_tmux_base_another_user_could_reach_is_not_used(layout: Layout) -> None:
     """S1-f: a pre-created base with group bits gives a mkdtemp dir and says so."""
+    if process_is_sandboxed():
+        pytest.skip("nested Seatbelt: the scope is inherited and has no tmux dir (CI covers this)")
     work = layout.t / "fake" / "work"
     work.mkdir()
     base = layout.tmux_root / f"zt-{os.getuid()}"
@@ -602,6 +607,12 @@ def test_child_bash_inside_code_enforces_the_write_sandbox(layout: Layout) -> No
     content = result["structuredContent"]
     assert content["exit_code"] != 0 and EPERM in content["stderr"], result
     assert content["error"]["kind"] == "exit_nonzero"
-    assert content["sandbox"] == {"state": "on", "reason": None}
+    assert content["sandbox"] == {
+        "state": "on", "reason": None, "source": "stderr" if LINUX else "kernel", "dropped": 0, "complete": True,
+        "denials": [{
+            "op": "file-write" if LINUX else "file-write-create",
+            "path": str(layout.checkout / "x"), "process": "touch", "count": 1,
+        }],
+    }
     assert (work / "ok").exists()
     assert not (layout.checkout / "x").exists()

@@ -41,6 +41,7 @@ from ..core.slash import (
     create_slash_registry,
 )
 from ..core.transcript_recovery.runtime import transcript_repair_available
+from ..fleet.slash import run_fleet_slash
 from ..fleet_brief import read_fleet_brief, render_brief
 from ..mcp.prompt_commands import SlashPromptError
 from ..memory.user_authorization import MemoryMutationAuthorization
@@ -274,16 +275,60 @@ class ServerSlashSession:
             return "batch must be a JSON array of objects with id and reply"
         return await self._run_decisions_batch(batch, from_session)
 
+    @staticmethod
+    def _group_decisions_batch(
+        validated: list[tuple[str, str]],
+        items: tuple[DecisionItem, ...],
+    ) -> tuple[dict[str, list[tuple[str, str]]], list[str]]:
+        by_id = {item.record.id: item for item in items}
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        refusals: list[str] = []
+        for attention_id, reply in validated:
+            item = by_id.get(attention_id)
+            if item is None:
+                refusals.append("attention item not found")
+                continue
+            if isinstance(item.record, Broken):
+                refusals.append(
+                    f"attention record {item.record.id} is broken "
+                    f"({item.record.reason}); repair {item.record.path} before replying"
+                )
+                continue
+            grouped.setdefault(item.session_id, []).append((attention_id, reply))
+        return grouped, refusals
+
     async def _run_decisions_batch(
         self, batch: list[tuple[str, str]], from_session: str
     ) -> str:
-        outcome = await self._run_attention_operation(
-            self._attention_replies(from_session).stage_and_flush,
-            batch,
+        from ..attention_replies import AttentionReplies, ReplyConflict
+
+        validated = [
+            (attention_id, AttentionReplies.validate_reply(reply))
+            for attention_id, reply in batch
+        ]
+        items = await asyncio.to_thread(
+            open_decisions,
+            self._runtime.home,
             from_session,
+            self._runtime.manager.project_registry_state,
         )
-        refusals = [item.detail for item in outcome.items if item.detail is not None]
-        replied = len(outcome.items) - len(refusals)
+        grouped, refusals = self._group_decisions_batch(validated, items)
+        replied = 0
+        for owner, group in grouped.items():
+            try:
+                outcome = await self._run_attention_operation(
+                    self._attention_replies(owner).stage_and_flush,
+                    group,
+                    from_session,
+                )
+            except ReplyConflict as exc:
+                detail = " ".join(str(exc).splitlines()).strip() or type(exc).__name__
+                for attention_id, _ in group:
+                    refusals.append(f"{attention_id}: {detail}")
+                continue
+            refused = [entry.detail for entry in outcome.items if entry.detail is not None]
+            refusals.extend(refused)
+            replied += len(outcome.items) - len(refused)
         lines = [f"replied to {replied} attention item(s)"] if replied else []
         return "\n".join([*lines, *refusals])
 
@@ -578,6 +623,19 @@ class ServerSlashSession:
 
     async def slash_resident_health(self, args: str) -> str:
         return await asyncio.to_thread(run_resident_health_slash, self._runtime.home, args)
+
+    async def slash_fleet(self, args: str) -> str:
+        current_session_id = (
+            self._runtime.opened.metadata.session_id
+            if self._runtime.opened is not None
+            else None
+        )
+        return await asyncio.to_thread(
+            run_fleet_slash,
+            self._runtime.home,
+            args,
+            current_session_id=current_session_id,
+        )
 
     async def slash_usage(self, args: str) -> str:
         """The same scoped read as ``usage_query``: the attached session, or ``fleet`` for the read scope."""

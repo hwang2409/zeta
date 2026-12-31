@@ -613,7 +613,7 @@ async def _run_child(
             if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
                 return failure(hold_error, code="state_unavailable", public_detail=True, refusal="held_backend")
             try:
-                await loop._ensure_mcp_servers()
+                await loop.ensure_mcp_servers()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - setup failures become receipts
@@ -705,7 +705,6 @@ async def _run_child(
             await run_shielded(idempotent_op.mark_failed("setup_failed", directory))
             raise ChildControlError("state_unavailable") from None
         raise
-    loop._background_owner.leases(child_store).enter_context(child_store)
     loop._background_owner.track_store(child_store)
     child_path = str(child_store.session_dir)
     explicit_finish = explicit_finish_eligible(
@@ -1017,6 +1016,7 @@ async def _run_installed_child(
                     child_session_path=child_path,
                     description=description,
                     text=error,
+                    category="scheduler_stall",
                 )
             except LookupError:
                 # The progress update is still visible if the parent closed.
