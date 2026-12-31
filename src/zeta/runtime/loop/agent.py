@@ -109,6 +109,7 @@ from ...tools.registry import (
     ToolOrigin,
     _validate_unique_tool_call_ids,
 )
+from ...upgrade.hooks import runtime_admission
 from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
@@ -794,6 +795,7 @@ class AgentLoop(
         task_deadline: float | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        runtime_admission(self, notification_turn=notification_turn)
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
