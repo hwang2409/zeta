@@ -380,40 +380,36 @@ def request_error[ErrorT: RuntimeError](
 
 
 
-# an aborted response close still gets this long to close its socket
-ABORTED_RESPONSE_CLOSE_BOUND = 2.0
-
-
-async def _uncut_response_close(
-    close: Awaitable[object], report_failure: Callable[[BaseException], None]
+async def _close_response(
+    close: Awaitable[object],
+    response: object,
+    report_failure: Callable[[BaseException], None],
 ) -> object:
-    """Close a response even when its caller is cancelled (an abort).
+    """Close a response; when an abort cuts the close, drop its connection.
 
-    An abort cancels the transport closes one step in. A cut httpx response
-    close stops before it closes its connection, so the socket (and the
-    provider's generation) stays open until the client closes. The close runs
-    as its own task that only ``ABORTED_RESPONSE_CLOSE_BOUND`` can cancel; a
-    cancelled caller stops waiting for it at once.
+    An abort (or a close bound) cancels the response close at its current
+    await. httpx then stops before it closes the connection, so the socket
+    stays open, and the provider keeps generating, until the client closes.
+    A cut close therefore closes the response's network stream itself: the
+    socket closes without a graceful wait, and nobody waits for it.
     """
-    task = asyncio.ensure_future(close)
-    bound = asyncio.get_running_loop().call_later(
-        ABORTED_RESPONSE_CLOSE_BOUND, task.cancel
-    )
-    task.add_done_callback(lambda _task: bound.cancel())
     try:
-        # test-contract: seam the caller's abort stops this wait, not the close
-        return await asyncio.shield(task)
+        return await close
     except asyncio.CancelledError:
-        if task.cancelled():
-            raise
-        _retain_background_closes((task,), lambda _index, error: report_failure(error))
+        extensions = getattr(response, "extensions", None)
+        stream = extensions.get("network_stream") if isinstance(extensions, Mapping) else None
+        if stream is not None:
+            _retain_background_closes(
+                (asyncio.ensure_future(stream.aclose()),),
+                lambda _index, error: report_failure(error),
+            )
         raise
 
 
 async def cleanup_transport[ErrorT: RuntimeError](
     *,
     stream_context: object | None,
-    entered: bool,
+    response: object | None,
     client: object,
     owns_client: bool,
     primary_exception: BaseException | None,
@@ -425,14 +421,15 @@ async def cleanup_transport[ErrorT: RuntimeError](
 
     closes: list[Awaitable[object]] = []
     resources: list[str] = []
-    if entered and stream_context is not None:
+    if response is not None and stream_context is not None:
         closes.append(
-            _uncut_response_close(
+            _close_response(
                 stream_context.__aexit__(  # type: ignore[attr-defined]
                     type(primary_exception) if primary_exception else None,
                     primary_exception,
                     primary_exception.__traceback__ if primary_exception else None,
                 ),
+                response,
                 lambda error: schedule_failure(0, error),
             )
         )

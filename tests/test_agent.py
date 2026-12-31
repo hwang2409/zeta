@@ -5292,7 +5292,7 @@ class _BlockingTransportClose:
         finally:
             primary = await cleanup_transport(
                 stream_context=self,
-                entered=True,
+                response=self,
                 client=self,
                 owns_client=True,
                 primary_exception=primary,
