@@ -18,10 +18,11 @@ from tests.support.branch_reads import (
     marker_view,
     resident_entries,
 )
-from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.fake_backend import FakeBackend, OfflineBackend, ScriptedTurn
 from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.processes import read_pty_until, reap_process
+from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.support.serve_contract import ServeContract
 from tests.test_fleet_presence import _PROMPT, _start_tui_pty, _wait_for_fleet_list
 from zeta.attention_forks import create_discussion_fork
@@ -47,7 +48,15 @@ from zeta.fleet.provenance import (
 )
 from zeta.fleet.spool import FleetSpoolError, accept_fleet_send, pending_fleet_sends
 from zeta.protocol.harness_data import is_harness_notification
-from zeta.protocol.types import Message, MessageRole, StreamEventType, TextContent
+from zeta.protocol.types import (
+    ErrorInfo,
+    Message,
+    MessageRole,
+    StreamEvent,
+    StreamEventType,
+    TextContent,
+)
+from zeta.providers.completion import owned_completion
 from zeta.providers.payload_common import provider_messages
 from zeta.runtime.loop import AgentLoop, fleet_delivery
 from zeta.session_incarnation import current_owner
@@ -547,6 +556,70 @@ async def test_serve_reconnect_does_not_rewake_stopped_notification(tmp_path: Pa
                     await client.close()
         finally:
             await contract.close()
+
+
+class _RejectingBackend(OfflineBackend):
+    """A provider that rejects every request with an error the retry policy does not repeat."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @owned_completion
+    async def complete(self, messages, tool_schemas):
+        del messages, tool_schemas
+        self.calls += 1
+        yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(
+            "invalid_request_error", "the model rejected the request", status_code=400, provider_error=True,
+        ))
+
+
+async def _frames_to_agent_end(client, what):
+    """Events in arrival order up to the next agent_end."""
+    frames = []
+    while (frame := await await_or_fail(client.event(), what=what))["event"] != "agent_end":
+        frames.append(frame)
+    return frames
+
+
+@pytest.mark.asyncio
+async def test_serve_model_switch_rewakes_stopped_notification(tmp_path: Path):
+    rejecting = _RejectingBackend()
+    accepting = FakeBackend([ScriptedTurn(content=[TextContent("noted")])] * 2)
+
+    def backends(provider, model, home):
+        del provider, home
+        return (accepting if model == "gpt-5.5" else rejecting), model or "gpt-5.4"
+
+    server = replay_server(tmp_path, "unix", backends)
+    client = None
+    await await_or_fail(server.start(), what="start serve")
+    try:
+        client = await await_or_fail(connect_replay(server, "unix"), what="connect controller")
+        await negotiate(client, replay=False, protocol_version="1.2")
+        created = await client.request(2, "new_session", {})
+        sid = created["result"]["session"]["session_id"]
+        loop = server.controllers.attached().runtime.loop
+        await loop.step_delivery.produce(_fleet_input("capacity probe"))
+        failed = await _frames_to_agent_end(client, "the failed wake")
+        assert any(frame["event"] == "error" for frame in failed) and rejecting.calls == 1, failed
+        switched = await client.request(3, "set_settings", {"session_id": sid, "model": "gpt-5.5", "approval_mode": "ask"})
+        assert "result" in switched, switched
+        # A send after the switch shows whether the switch itself started a wake.
+        await client.send(4, "send", {"text": "after switch"})
+        frames = await _frames_to_agent_end(client, "the turn after the switch")
+        starts = [frame for frame in frames if frame["event"] == "turn_start"]
+        assert starts and (starts[0].get("data") or {}).get("cause"), (
+            f"the model switch did not wake the stopped notification: {starts}"
+        )
+        sent = [block.text for message in accepting.calls[0][0] for block in message.content if isinstance(block, TextContent)]
+        assert any("capacity probe" in text for text in sent), "the new model received the notification"
+        assert loop.store.agent_notifications() == [], "the notification is delivered"
+    finally:
+        try:
+            if client is not None:
+                await client.close()
+        finally:
+            await await_or_fail(server.close(), what="close serve")
 
 
 async def _pty_token(proc, master, token, output):

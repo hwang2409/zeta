@@ -179,6 +179,8 @@ class StepDeliveryFlow:
         # cards claimed for a request no provider accepted yet, and those a failed turn showed
         self._claimed_cards: dict[str, ConversationEntry] = {}
         self._unaccepted_shown: set[str] = set()
+        # inputs of a wake whose automatic retry stopped; new input or a capacity change wakes again
+        self._stopped_wake: WakeInputs | None = None
         self._policies = deferred_policies or DeferredPolicies(store)
         self._active_steering: ClientSteeringClaim | None = None
         self._prompt_priority: str | None = None
@@ -973,11 +975,22 @@ class StepDeliveryFlow:
             else None
         )
 
+    def settle_stopped_wake(self, stopped: bool) -> None:
+        """Remember the pending inputs of a wake whose automatic retry stopped, or forget them."""
+        self._stopped_wake = self.wake_inputs() if stopped else None
+
+    @property
+    def wake_stopped(self) -> bool:
+        """The pending inputs are all from a stopped wake: only new input or a capacity change wakes them."""
+        stopped = self._stopped_wake
+        return stopped is not None and self.wake_inputs() <= stopped
+
     def capacity_changed(self) -> None:
         """Recheck deferred notifications after a model or account change."""
 
         self._require_owner_loop()
         self._last_inbox_wake = None
+        self._stopped_wake = None
         self._low_capacity_notifications = False
         self._low_capacity_notice_emitted = False
         if self.has_waking_notifications:
