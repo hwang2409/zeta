@@ -56,11 +56,10 @@ async def account_pool_status(client, request_id, params, controller):
     from ...resource_protocol import require_params, run_owner
 
     require_params(params)
-    context = getattr(controller.runtime.loop, "account_context", None)
 
     def read():
-        store = context.store if context is not None else AccountStore(account_home(client.server.home))
-        return store.pool.status()
+        # the pool is files only: no session or controller is needed to read it
+        return AccountStore(account_home(client.server.home)).pool.status()
 
     return await run_owner(
         client, read, family="account", project=project_pool,

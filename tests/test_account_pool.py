@@ -22,7 +22,7 @@ from rich.text import Text
 from websockets.asyncio.client import connect
 
 from tests.support.credentials import named_account_credentials
-from tests.support.owned import await_or_fail, hang_guard
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.serve_contract import ServeClient
 from tests.support.sockets import short_socket_path
 from tests.test_accounts_exhaustion import _codex_token
@@ -33,6 +33,7 @@ from zeta.accounts.store import AccountId, AccountStore
 from zeta.accounts.usage import UsageSnapshot, UsageWindow, record_usage_snapshot
 from zeta.core.session import SessionManager
 from zeta.oauth import OAuthTokens
+from zeta.providers.rate_limit_hold import local_stamp
 from zeta.storage_format import advance
 
 MODEL = "gpt-5.6-luna"
@@ -308,16 +309,17 @@ async def test_accounts_panel_renders_pool_and_account_rows(tmp_path: Path) -> N
         loop.session_metadata = opened.metadata
         loop.account_context = context
         app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
-        # test-contract: seam dispatch /accounts through the real slash command table.
-        assert await app._slash_commands.dispatch_async(app, "/accounts") == ""
-        output = StringIO()
-        # test-contract: seam render the open picker card exactly as the TUI paints it.
-        Console(file=output, force_terminal=False, width=100).print(app._picker_card())
-        plain = Text.from_ansi(output.getvalue()).plain
-        stamp = datetime.fromtimestamp(until).astimezone().strftime("%H:%M")
-        assert "pool · 2 accounts · 1 live pick · 1 skipped" in plain, plain
-        assert f"pool: usage limit until {stamp}" in plain, plain
-        assert "pool: 1 live pick" in plain, plain
+        async with owned_app(app):
+            # test-contract: seam dispatch /accounts through the real slash command table.
+            assert await app._slash_commands.dispatch_async(app, "/accounts") == ""
+            output = StringIO()
+            # test-contract: seam render the open picker card exactly as the TUI paints it.
+            Console(file=output, force_terminal=False, width=100).print(app._picker_card())
+            plain = Text.from_ansi(output.getvalue()).plain
+            stamp = local_stamp(datetime.fromtimestamp(until, UTC))
+            assert "pool · 2 accounts · 1 live pick · 1 skipped" in plain, plain
+            assert f"pool: usage limit until {stamp}" in plain, plain
+            assert "pool: 1 live pick" in plain, plain
     finally:
         await asyncio.to_thread(opened.store.close)
 
@@ -345,10 +347,11 @@ async def test_serve_account_pool_status_rows_carry_no_identity_or_token(
             hello = await client.request("hello", "hello", {
                 "protocol_version": "1.2", "features": ["account_pool_v1"],
             })
-            assert "account_pool_v1" in hello["result"]["features"]
+            assert "account_pool_status" in hello["result"]["capabilities"]["requests"]
             raw = await client.request("pool", "account_pool_status", {})
     finally:
         await await_or_fail(server.close(), what="serve close")
+    assert "result" in raw, raw
     rows = {row["account"]: row for row in raw["result"]["accounts"]}
     assert rows["codex:first"]["picks"] == 1
     assert rows["codex:first"]["headroom"] == pytest.approx(90.0)
