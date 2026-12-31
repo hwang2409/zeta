@@ -125,7 +125,7 @@ async def _run_producer_sites(env, run_id: str) -> object:
     fixture = Path(__file__).parents[1] / "fixtures" / "acp_agent.py"
     try:
         await session.start(ACPAgentConfig(sys.executable, (str(fixture), "ordinary")), str(child), run_id, "agy", commit)
-        assert (await session.prompt("fixture task", lambda _: None, lambda _: None)).endswith("fixture task")
+        assert (await session.prompt("fixture task", lambda _: None, lambda _: None)).text.endswith("fixture task")
     finally:
         await session.close()
     return tool
