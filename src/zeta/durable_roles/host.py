@@ -19,9 +19,10 @@ import socket
 import time
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..core.session_execution import execution_owner_state, session_owner
+from ..core.session_execution import execution_owner_state, session_owner_address
 from ..core.session_files import SessionError, require_off_loop_lock, session_directory
 from ..project_errors import ProjectRegistryBusyError, ProjectRegistryError
 from ..storage_format import StorageFeature, feature_enabled
@@ -30,8 +31,6 @@ from ._validation import check_id, resolve_role
 from .records import RoleRef
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from ..accounts.home import AccountHomes
     from ..core.session import OpenedSession, SessionManager
     from ..project_registry import ProjectRegistry
@@ -344,17 +343,18 @@ def _open_role(
     raise AssertionError("unreachable")
 
 
-def _holder(sessions: Path, root: str) -> tuple[str, int] | None:
+def _holder(sessions: Path, root: str) -> tuple[str, int, str | None] | None:
+    """(surface, pid, serve socket) of another process holding `root`'s lease, or None."""
     try:
         with session_directory(sessions, root, lifetime=True) as (_, fd):
             if execution_owner_state(fd) != "external":
                 return None
-            owner = session_owner(fd)
+            owner = session_owner_address(fd)
     except (OSError, SessionError):
         return None
     if owner is None or owner[0] is None:
         return None
-    return owner[0], owner[1]
+    return owner[0], owner[1], owner[2]
 
 
 def role_holder(sessions: Path, root: str) -> str | None:
@@ -363,10 +363,11 @@ def role_holder(sessions: Path, root: str) -> str | None:
     return None if holder is None else f"{holder[0]} pid {holder[1]}"
 
 
-def _take_over(home: Path, role_id: str, root: str, holder: tuple[str, int]) -> TookOver:
-    surface, pid = holder
+def _take_over(home: Path, role_id: str, root: str, holder: tuple[str, int, str | None]) -> TookOver:
+    surface, pid, control = holder
     if surface == "serve":
-        _request_release(home, role_id, root, pid)
+        # A lease from before serves recorded their socket names the default one.
+        _request_release(Path(control) if control else home / "run" / "serve.sock", role_id, root, pid)
     elif surface == "headless" and _resident_proved(home, root, pid):
         os.kill(pid, signal.SIGTERM)
         _wait_lease_free(home / "sessions", root)
@@ -405,10 +406,10 @@ def _wait_lease_free(sessions: Path, root: str) -> None:
         time.sleep(0.05)
 
 
-def _request_release(home: Path, role_id: str, root: str, pid: int) -> None:
+def _request_release(control: Path, role_id: str, root: str, pid: int) -> None:
     """Ask the hosting serve to retire this role's root; wait as its reply says, then return."""
     try:
-        reply = _release_call(home / "run" / "serve.sock", role_id, root)
+        reply = _release_call(control, role_id, root, pid)
     except (OSError, ValueError):
         raise RoleHeld(role_id, f"serve pid {pid}") from None
     error = reply.get("error")
@@ -425,11 +426,16 @@ def _request_release(home: Path, role_id: str, root: str, pid: int) -> None:
     raise RoleHeld(role_id, holder)
 
 
-def _release_call(path: Path, role_id: str, root: str) -> dict:
+def _release_call(path: Path, role_id: str, root: str, pid: int) -> dict:
+    from ..server.diagnostics import unix_peer_pid
+
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(_SOCKET_TIMEOUT)
         # A home deep enough to pass the AF_UNIX length limit may link a shorter socket path.
         client.connect(os.path.realpath(path))
+        if unix_peer_pid(client) != pid:
+            # Another serve answers on that path: only the lease holder may release the root.
+            raise ValueError("the serve on that socket does not hold the role")
         reader = client.makefile("rb")
         hello = _rpc(client, reader, 1, "hello", {
             "protocol_version": "1.0", "client_version": "1.2", "features": ["multi_controller", "durable_roles_v1"],

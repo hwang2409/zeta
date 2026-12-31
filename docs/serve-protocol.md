@@ -5023,9 +5023,13 @@ the close always runs to completion, approval publishers included, and only the
 runtime close releases the lease. A finished close returns `{"released": true}`; a
 close still running returns `role_busy` with `holder: "serve pid N"` and
 `retry_after_ms`, and the requester retries its claim once after that delay. A root
-this serve does not host returns `{"released": true}` once any close of that root
-still in flight has finished. After a release, this serve does not re-host that root
-for 30 s, counted from when its close finished.
+whose close is in flight here returns `{"released": true}` once that close has
+finished; a root this serve does not host returns `{"released": false}`, and the
+requester reports the role busy. A requester dials the socket the holding serve
+recorded in the root's execution lease (the default socket for an older lease) and
+sends `role_release` only when the serve on that socket has the holder's pid. After a
+release, this serve does not re-host that root for 30 s, counted from when its close
+finished.
 
 **re-host.** `zeta serve` keeps every role with live lanes hosted. At start and every
 15 s one worker reads the roles with a live or queued lead and, for each role no

@@ -432,6 +432,8 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "watch_spec.child": frozenset({"selector", "handle"}),
     "watch_spec.gh_run": frozenset({"selector", "repo", "run_id", "attempt"}),
     "watch_spec.pr_checks": frozenset({"selector", "repo", "pr", "head"}),
+    # sessions/<id>/runtime.lease; `control` (a serve's Unix socket path) is optional, epoch 31.
+    "runtime_lease_owner": frozenset({"execution_epoch", "pid", "process_start", "surface", "control"}),
 }
 
 

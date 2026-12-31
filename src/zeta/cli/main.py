@@ -193,7 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     session_group.add_argument(
         "--role",
         metavar="NAME",
-        help="host a durable role by name ([a-z][a-z0-9-], up to 64) or 32-hex id; take it over if releasable",
+        help="host a durable role by name ([a-z][a-z0-9-]*, up to 64 characters) or 32-hex id; take it over if releasable",
     )
     session_group.add_argument(
         "--no-session",

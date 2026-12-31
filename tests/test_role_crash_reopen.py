@@ -120,9 +120,6 @@ async def _serve(stack, env):
     )
     stack.push_async_callback(server.close)
     await server.start()
-    run = env.home / "run"
-    run.mkdir(mode=0o700, exist_ok=True)
-    (run / "serve.sock").symlink_to(socket_path)
     return server
 
 
@@ -226,8 +223,8 @@ async def test_released_root_is_not_rehosted_in_the_grace_and_the_tui_takeover_w
     async with AsyncExitStack() as stack:
         server = await _serve(stack, env)
         await _until_hosted(server, env.root)
-        # test-contract: seam the serve host runs in this process; name it as the external serve it stands for.
-        monkeypatch.setattr(host, "_holder", lambda _sessions, _root: ("serve", os.getpid()))
+        # test-contract: seam the serve host runs in this process; its lease reads as another process's.
+        monkeypatch.setattr(host, "execution_owner_state", lambda _fd: "external")
         client = await _client(stack, server)
         reply = await await_or_fail(
             client.request(2, "role_release", {"role_id": ROLE, "root_id": env.root}), what="release",
@@ -285,8 +282,8 @@ async def test_another_roles_takeover_does_not_stop_the_tick(role_home, monkeypa
         server = await _serve(stack, env)
         await _until_hosted(server, env.root)
         await _until_hosted(server, other_root)
-        # test-contract: seam the serve host runs in this process; name it as the external serve it stands for.
-        monkeypatch.setattr(host, "_holder", lambda _sessions, _root: ("serve", os.getpid()))
+        # test-contract: seam the serve host runs in this process; its lease reads as another process's.
+        monkeypatch.setattr(host, "execution_owner_state", lambda _fd: "external")
         client = await _client(stack, server)
         reply = await await_or_fail(
             client.request(2, "role_release", {"role_id": OTHER, "root_id": other_root}), what="release",

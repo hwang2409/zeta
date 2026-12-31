@@ -51,7 +51,7 @@ class PeerIdentity:
     user_agent: str | None = None
 
 
-def _peer_pid(sock: socket.socket) -> int | None:
+def unix_peer_pid(sock: socket.socket) -> int | None:
     """The connecting peer's pid for a unix socket, or None if unavailable."""
     try:
         if sys.platform == "darwin":
@@ -78,7 +78,7 @@ def capture_peer_identity(reader: object, writer: object) -> PeerIdentity:
         )
     sock = writer.get_extra_info("socket") if hasattr(writer, "get_extra_info") else None
     if sock is not None and sock.family == socket.AF_UNIX:
-        return PeerIdentity("unix", pid=_peer_pid(sock))
+        return PeerIdentity("unix", pid=unix_peer_pid(sock))
     peer = writer.get_extra_info("peername") if hasattr(writer, "get_extra_info") else None
     remote = f"{peer[0]}:{peer[1]}" if isinstance(peer, tuple) and len(peer) >= 2 else None
     return PeerIdentity("tcp", remote=remote)

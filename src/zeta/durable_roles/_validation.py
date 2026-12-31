@@ -8,7 +8,7 @@ import re
 MAX_GENERATION = (1 << 63) - 1
 _HEX = re.compile(r"[0-9a-f]{32}")
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
-ROLE_EXPECTED = "expected a name ([a-z][a-z0-9-], up to 64) or a 32-hex role id"
+ROLE_EXPECTED = "expected a name ([a-z][a-z0-9-]*, up to 64 characters) or a 32-hex role id"
 
 
 class RoleError(ValueError):

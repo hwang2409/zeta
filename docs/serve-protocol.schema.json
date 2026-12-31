@@ -17524,7 +17524,7 @@
         "additionalProperties": false,
         "properties": {
           "released": {
-            "const": true
+            "type": "boolean"
           }
         },
         "required": [

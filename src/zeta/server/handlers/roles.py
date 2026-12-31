@@ -155,9 +155,8 @@ async def role_release(client, request_id, params, controller):
     record = controllers.resident(root_id)
     opened = record.runtime.opened if record is not None else None
     if record is None or not isinstance(opened, RoleOpenedSession) or opened.record.role_id != role_id:
-        # Not hosted here, or a close is in flight: answer once no close of this root still holds its lease.
-        await controllers.wait_closed(root_id)
-        return {"released": True}
+        # A close in flight releases once it finishes; a root this serve never held is not its to release.
+        return {"released": await controllers.wait_closed(root_id)}
     busy = {"role_id": role_id, "holder": "serve client"}
     if record.control._controller_attached or controllers._resident_owner(record) is not None:
         raise ProtocolError(ErrorDescriptor.ROLE_BUSY, "role is attached to a serve client", busy)

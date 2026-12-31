@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Literal
 
 from ...locking import execution_lock
-from ...storage_format import RegistryLock, WriterLease, drain_releases
+from ...storage_format import (
+    RegistryLock,
+    StorageFormatError,
+    WriterLease,
+    drain_releases,
+    reject_unknown_keys,
+)
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
 from ..session_files import SessionError, SessionInUseError, open_session_file
@@ -88,16 +94,48 @@ class _OwnedLease:
 
 _REGISTRY: dict[tuple[int, int], _OwnedLease] = {}
 _REGISTRY_LOCK = RegistryLock()
+# One `zeta serve` process listens on one Unix socket: the address a takeover dials.
+_SERVE_CONTROL: str | None = None
+_CONTROL_MAX_BYTES = 1024
 
 
-def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | None]:
+def _control_address(value: object) -> str | None:
+    """An absolute, bounded socket path, or None; never anything a takeover should dial."""
+
+    if type(value) is not str or not value.startswith("/") or "\0" in value:
+        return None
+    return value if len(value.encode("utf-8", "surrogatepass")) <= _CONTROL_MAX_BYTES else None
+
+
+def publish_serve_control(path: Path | None) -> None:
+    """Name the Unix socket this process's serve leases record, or clear it with None."""
+
+    global _SERVE_CONTROL
+    _SERVE_CONTROL = None if path is None else _control_address(str(path))
+
+
+def _owner_record(fd: int) -> dict[str, object] | None:
     try:
         os.lseek(fd, 0, os.SEEK_SET)
         raw = os.read(fd, 4096)
         value = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None, None, None
+        return None
     if type(value) is not dict:
+        return None
+    try:
+        reject_unknown_keys(value, "runtime_lease_owner")
+    except StorageFormatError:
+        return None
+    return value
+
+
+def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | None]:
+    return _hint_fields(_owner_record(fd))
+
+
+def _hint_fields(value: dict[str, object] | None) -> tuple[OwnerSurface | None, int | None, str | None]:
+    if value is None:
         return None, None, None
     surface = value.get("surface")
     pid = value.get("pid")
@@ -111,17 +149,18 @@ def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | No
     return surface, pid, epoch
 
 
-def session_owner(directory_fd: int) -> tuple[OwnerSurface | None, int] | None:
-    """Read the live owner's (surface, pid) hint without taking the execution lock."""
+def session_owner_address(directory_fd: int) -> tuple[OwnerSurface | None, int, str | None] | None:
+    """Read the live owner's (surface, pid, serve socket) hint without taking the execution lock."""
 
     try:
         fd = open_session_file(directory_fd, RUNTIME_LEASE_NAME, os.O_RDONLY)
     except FileNotFoundError:
         return None
     try:
-        surface, pid, _epoch = _read_owner_hint(fd)
+        value = _owner_record(fd)
     finally:
         os.close(fd)
+    surface, pid, _epoch = _hint_fields(value)
     if pid is None or pid <= 0:
         return None
     try:
@@ -130,7 +169,15 @@ def session_owner(directory_fd: int) -> tuple[OwnerSurface | None, int] | None:
         return None
     except PermissionError:
         pass
-    return surface, pid
+    control = _control_address(value.get("control")) if value is not None and surface == "serve" else None
+    return surface, pid, control
+
+
+def session_owner(directory_fd: int) -> tuple[OwnerSurface | None, int] | None:
+    """Read the live owner's (surface, pid) hint without taking the execution lock."""
+
+    owner = session_owner_address(directory_fd)
+    return None if owner is None else (owner[0], owner[1])
 
 
 def session_owner_status(directory_fd: int) -> tuple[bool, int | None]:
@@ -182,13 +229,16 @@ def _consume_restart(session_id: str) -> bool:
 
 
 def _publish_owner(fd: int, owner: OwnerHint, epoch: str) -> None:
+    fields: dict[str, object] = {
+        "execution_epoch": epoch,
+        "pid": owner.pid,
+        "process_start": None,
+        "surface": owner.surface,
+    }
+    if owner.surface == "serve" and _SERVE_CONTROL is not None:
+        fields["control"] = _SERVE_CONTROL
     record = json.dumps(
-        {
-            "execution_epoch": epoch,
-            "pid": owner.pid,
-            "process_start": None,
-            "surface": owner.surface,
-        },
+        fields,
         separators=(",", ":"),
         sort_keys=True,
     ).encode()
