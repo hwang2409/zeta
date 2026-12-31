@@ -333,6 +333,7 @@ async def test_serve_new_session_refuses_before_creating_the_session(tmp_path: P
         hello = await negotiate(client, extra=("model_availability_v1",) if typed else (), protocol_version="1.2")
         assert "result" in hello, hello
         reply = await client.request(2, "new_session", {"provider": "codex", "model": UNLISTED})
+        assert "error" in reply, "the unlisted model must be refused before a session exists"
         error = reply["error"]
         if typed:
             assert error["code"] == -32005
