@@ -185,7 +185,9 @@ export function notifyView(onOpenSession = null) {
 
       if (!unavailableReason() && window.Notification.permission === "granted" && (hidden || !document.hasFocus())) {
         try {
-          const alert = new window.Notification(fixedText, {body: label, tag: sessionId});
+          // The OS alert can show on a lock screen: name the session, never its first prompt.
+          const body = sessionTitle(session && {...session, first_message_preview: null});
+          const alert = new window.Notification(fixedText, {body, tag: sessionId});
           alert.onclick = () => {
             window.focus?.();
             clearTitleCount();

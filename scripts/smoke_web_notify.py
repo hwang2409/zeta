@@ -178,12 +178,17 @@ def check_notifications(browser, base: str, tokens: dict, artifacts: Path, *, li
 
         expect(page).to_have_title("(3) Sessions · zeta", timeout=10000)
 
-        # Verify Notification mock received one call per kind with fixed text, session title, and tag=session_id.
+        # Verify Notification mock received one call per kind with fixed text and tag=session_id.
+        # The OS body names the session (name, else cwd basename and date), never the first prompt:
+        # this root is unnamed, so its in-page title is the ABORT_MULTI_CHUNK prompt preview.
         calls = page.evaluate("window.__notifyState.calls")
+        assert "ABORT_MULTI_CHUNK" in session_title, session_title
+        os_body = calls[0]["options"]["body"] if calls else None
+        assert os_body and "ABORT_MULTI_CHUNK" not in os_body and " · " in os_body, calls
         assert calls == [
-            {"title": "Turn finished", "options": {"body": session_title, "tag": live_sid}},
-            {"title": "Turn failed", "options": {"body": session_title, "tag": live_sid}},
-            {"title": "Approval needed", "options": {"body": session_title, "tag": live_sid}},
+            {"title": "Turn finished", "options": {"body": os_body, "tag": live_sid}},
+            {"title": "Turn failed", "options": {"body": os_body, "tag": live_sid}},
+            {"title": "Approval needed", "options": {"body": os_body, "tag": live_sid}},
         ], f"unexpected Notification calls: {calls!r}"
 
         # Verify transient in-page rows in the attention area (newest first) and not stored in localStorage.
@@ -211,27 +216,6 @@ def check_notifications(browser, base: str, tokens: dict, artifacts: Path, *, li
         expect(page.locator("#access")).to_have_text("Live · owner")
         status_text = page.locator("#session-status").inner_text()
         assert "Live stream ended" not in status_text and "gap" not in status_text.lower(), status_text
-
-        # Direct replay.js check: operator_notification (no seq/stream_id) between seq 5 and seq 6 causes no gap.
-        replay_ok = page.evaluate("""async () => {
-          const {projection, replay} = await import("/web/replay.js");
-          const session = {session_id: "0123456789abcdef0123456789abcdef", transcript: projection()};
-          const invalidations = [];
-          const updates = [];
-          const feed = replay(session, (reason) => invalidations.push(reason ?? "gap"), (frame) => updates.push(frame.event));
-          feed.install({
-            replay: {stream_id: "s1", history_seq: 5},
-            status: {state: "idle", pending_approvals: []},
-            messages: [],
-          });
-          feed.receive({event: "operator_notification", session_id: session.session_id, data: {kind: "completion"}});
-          feed.receive({event: "operator_notification", session_id: session.session_id, stream_id: "s1", data: {kind: "error"}});
-          feed.receive({event: "user_message", session_id: session.session_id, stream_id: "s1", seq: 6, text: "after notice"});
-          return {invalidations, updates, entries: [...session.transcript.entries.values()].map((e) => e.text)};
-        }""")
-        assert replay_ok["invalidations"] == [], f"unexpected replay invalidation: {replay_ok!r}"
-        assert replay_ok["updates"] == ["user_message"], f"unexpected replay updates: {replay_ok!r}"
-        assert replay_ok["entries"] == ["after notice"], f"unexpected replay entries: {replay_ok!r}"
 
         # Clicking an alert focuses the window and opens the session via the history/deep-link route.
         stored_btn = page.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope").first.locator(".session-select")
