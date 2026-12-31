@@ -1008,10 +1008,8 @@ class ChildWriteScope:
             environment["TMUX_TMPDIR"] = self.tmux_dir
 
     def allows_write(self, path: str | os.PathLike[str]) -> bool:
-        """Whether this scope permits writing to ``path`` (always True unless ``state == 'on'``)."""
+        """The kernel's answer for a real path when the state is ``on``."""
 
-        if self.state != "on":
-            return True
         real = os.path.realpath(path)
         if self.landlock is not None:
             return self.landlock.allows(real)
