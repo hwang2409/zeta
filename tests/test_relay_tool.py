@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from secrets import token_urlsafe
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -59,9 +60,9 @@ async def test_relay_rejects_identity_overrides(tmp_path, action, field):
 
 
 def _bridge(tmp_path, *, transport=None):
-    # These calls stop during initial join, before there can be an inbox import.
+    # These calls stop during initial join, before there can be an inbox import; the join reads only its epoch.
     return RelayBridge(
-        tmp_path, None, project_id="project", session_id=uuid4().hex, notify=lambda: None,
+        tmp_path, SimpleNamespace(observed_epoch=0), project_id="project", session_id=uuid4().hex, notify=lambda: None,
         notice=lambda _: None, transport=transport,
     )
 

@@ -11603,6 +11603,12 @@
         "session_replay_seq"
       ]
     },
+    "inbox_reply_cause_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "inbox_reply_to_v1": {
       "implies": [],
       "requires": [
