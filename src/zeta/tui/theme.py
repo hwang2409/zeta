@@ -498,6 +498,21 @@ __all__ = [
     "ThemeLoadError",
     "active_palette",
     "list_available",
+    "prompt_style_with_background",
     "resolve_palette",
     "set_active_palette",
 ]
+
+
+def prompt_style_with_background(
+    foreground: str, background: str, *, background_first: bool = False
+) -> str:
+    """Build a prompt-toolkit style without emitting an empty ``bg:`` token."""
+
+    background_style = f"bg:{background}" if background else ""
+    parts = (
+        (background_style, foreground)
+        if background_first
+        else (foreground, background_style)
+    )
+    return " ".join(part for part in parts if part)
