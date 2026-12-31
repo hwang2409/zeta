@@ -174,9 +174,18 @@ def _receipt_arguments(
     arguments = call.arguments
     name = call.name.lower()
     if name == "read":
+        if isinstance(files := arguments.get("files"), list):
+            return f"{len(files)} files"
         label = str(arguments.get("path", arguments.get("file", "")))
         limit = arguments.get("limit")
         return f"{label} [limit={limit}]" if limit is not None else label
+    if name == "search" and isinstance(structured, dict) and type(structured.get("match_count")) is int:
+        pattern = str(arguments.get("pattern", ""))
+        paths = arguments.get("paths")
+        location = f"{len(paths)} roots" if isinstance(paths, list) else "."
+        stopped = structured.get("stopped")
+        suffix = f" · {stopped}" if isinstance(stopped, str) else ""
+        return f'"{pattern}" in {location} · {structured["match_count"]} matches{suffix}'
     if name in SUMMARY_TOOLS:
         pattern = arguments.get(
             "pattern", arguments.get("query", arguments.get("path", ""))

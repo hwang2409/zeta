@@ -585,6 +585,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_session_detail` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `attention_form` | `1.1` | `attention_form_v1` | `session_mutation` | yes |
 | `home_settings_get` | `1.0` | `home_settings_v1` | `read` | no |
 | `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` | no |
 | `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` | no |
@@ -3228,6 +3229,32 @@ needs no feature negotiation; history rows do not carry it.
 {"jsonrpc":"2.0","method":"event","params":{"event":"assistant_message","session_id":"abc123","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}}
 ```
 
+Workspace tools use these same events. A batch `read` has
+`arguments.files: [{path, ranges?}]`, where each range is a 1-based
+inclusive pair. Its text has file headers and numbered lines by default;
+`structured_content.files` has one receipt per file. A batch `edit` has
+`arguments.files: [{path, edits}]` and returns one receipt per file only
+on success. A committed batch reports `outcome: "committed"`; cleanup
+errors after commit are `cleanup_warnings`, not a retryable failure. If
+rollback cannot restore every file or confirm directory durability, the
+error reports `outcome: "partial"`, `uncertain_paths`, and any retained
+`backup_paths`. Inspect these before retrying. Each rename is atomic, but
+the batch is not isolated from external writers or crash-atomic. The
+filesystem does not offer compare-and-rename: an external writer can still
+change a path between the final check and rename. On an exact-match miss, `structured_content.error.message`
+contains the diagnostic and `structured_content.current_excerpt` contains
+`{start_line, text}` (up to 800 characters) for a retry. The ordinary result
+also shows the excerpt in a separate text block. `search` has `pattern`,
+optional `paths`, `context`, and `max`. Install ripgrep (`rg`) on the
+zeta host and make it available on the host's `PATH` (`brew install ripgrep`
+on macOS, or `apt-get install ripgrep` on Debian/Ubuntu). CI provisions it
+in the runner dependency step when absent. A search opens all roots before
+scanning, pins approved root identities, and refuses recursive roots that
+may overlap restrictive search or read rules. Name narrower roots to avoid
+those paths. Its structured result gives `match_count` (matching lines, not context
+lines) and `stopped` (null if no limit stopped it). No new event types are
+required. Single-path read and edit rows keep their existing shapes.
+
 `tool_start` and `tool_end` carry `tool_call` (`id`, `name`, `arguments`) and
 `data`. Clients that negotiate `tool_approval_origin` also receive
 `approval_origin: "automatic" | "user"` on `tool_start` calls and history
@@ -4048,6 +4075,38 @@ but can still delete the shared credential and fence an earlier login.
 Disconnect cancels that connection's pending attempts; shutdown closes all
 attempts. A successful login stores credentials for the whole serve home,
 not for one connection or session.
+
+### Live server forms (`attention_form_v1` feature)
+
+`/decisions` lists open MCP server forms for the mounted session. The list has
+an opaque local ID, the configured server and tool, and a deadline. It does not
+contain the server message, schema, or answer. Clients that negotiate
+`attention_form_v1` receive `attention_forms_changed` (a count, not form data)
+and can use these control-lane requests while a turn is running:
+
+```json
+{"operation":"detail","session_id":"<mounted-session>","id":"<local-form-id>"}
+{"operation":"submit","session_id":"<mounted-session>","id":"<local-form-id>","action":"accept","content":{"label":"Example"}}
+```
+
+The direct detail result is `{form: {id, kind, server, tool, tool_call_id,
+expires_at, message, requested_schema, warning, code_parent_id?}}`.
+`kind` is `server_form`; `expires_at` is Unix time in seconds. Render server
+text literally, without links or markup, and warn the operator not to enter
+secrets. An explicit accept sends the typed values. `decline` and `cancel`
+omit `content`. A valid submission returns `{state: "claimed"}`; this closes
+the local item but is not a receipt from the MCP server. An invalid answer
+leaves the form pending. A stale, unknown, or already claimed form fails
+without exposing form data. Observers cannot use this method, and changing
+sessions does not transfer a form or its draft. Clear drafts if a form goes
+away, or on view exit or disconnect.
+
+Only the direct method carries details or answers; do not log or persist either.
+This does not grant tool approval, send a message to the agent, create an inbox
+record, or carry an answer into resume or replay. The remote server can keep
+what it receives. zeta uses the pinned MCP 2025-06-18 form wire shape, not URL
+elicitation. Legacy clients cannot act on a form and do not by themselves
+cause a connection to advertise elicitation.
 
 ### Remote MCP authorization (`mcp_auth_complete_v1` feature)
 
@@ -4970,6 +5029,7 @@ Event routing is:
 | `retry` | none | `read` | session | no | none | none |
 | `assistant_reset` | `assistant_reset` | `read` | session | no | none | none |
 | `approval_request` | none | `read` | session | no | none | none |
+| `attention_forms_changed` | `attention_form_v1` | `controller_read` | session | no | none | none |
 | `approval_end` | none | `read` | session | no | none | none |
 | `tool_start` | none | `read` | session | no | `started_at` needs `tool_timing_v1` | none |
 | `tool_output` | none | `read` | session | no | none | none |
@@ -5980,6 +6040,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `idempotent_child_run_spawn_v1` | `child_run_control_v1` | none | `child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; returns `duplicate` and `worktree {path, branch, base, base_sha}` (needs storage epoch 21) |
 | `child_run_spawn_worktree_repository_v1` | `idempotent_child_run_spawn_v1` | none | `child_run_spawn` accepts optional `worktree.repository`, the absolute real path (no symbolic link, at most 4096 UTF-8 bytes) of a main checkout root; the worktree is created in that repository instead of the repository of the session's shell directory. Any other path returns `-32602` and creates nothing; when present the field is part of the `operation_id` request identity |
 | `mcp_management_v1` | none | none | enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family |
+| `attention_form_v1` | none | none | enables live MCP server forms in `attention_form` and `attention_forms_changed` |
 | `mcp_auth_complete_v1` | `mcp_management_v1` | none | enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature) |
 | `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`, including OpenRouter OAuth; adds public failed-account identity to live auth errors for controllers and observers |
 | `openai_account_import_v1` | none | none | enables the [OpenAI key import](#openai-key-import-openai_account_import_v1-feature) resource family |

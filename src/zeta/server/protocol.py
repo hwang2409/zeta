@@ -412,6 +412,7 @@ class FeatureDescriptor(StrEnum):
         "child_run_spawn_worktree_repository_v1", ("idempotent_child_run_spawn_v1",)
     )
     MCP_MANAGEMENT_V1 = "mcp_management_v1"
+    ATTENTION_FORM_V1 = "attention_form_v1"
     MCP_AUTH_COMPLETE_V1 = "mcp_auth_complete_v1", ("mcp_management_v1",)
     ACCOUNT_LIST_IDLE_V1 = "account_list_idle_v1"
     OPENAI_ACCOUNT_IMPORT_V1 = "openai_account_import_v1"
@@ -534,6 +535,9 @@ class EventDescriptor(StrEnum):
     RETRY = "retry"
     ASSISTANT_RESET = "assistant_reset", _EventRoute(("assistant_reset",))
     APPROVAL_REQUEST = "approval_request"
+    ATTENTION_FORMS_CHANGED = "attention_forms_changed", _EventRoute(
+        ("attention_form_v1",), Access.CONTROLLER_READ,
+    )
     APPROVAL_END = "approval_end"
     TOOL_START = "tool_start", _EventRoute(field_features={"started_at": ("tool_timing_v1",)})
     TOOL_OUTPUT = "tool_output"
@@ -1065,6 +1069,15 @@ def feature_error(descriptor: MethodDescriptor | ResourceDescriptor) -> Protocol
     return ProtocolError(ErrorDescriptor.METHOD_NOT_FOUND, message)
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        result[key] = value
+    return result
+
+
 class FrameCodec:
     """Parse requests and serialize every bounded wire frame."""
 
@@ -1079,6 +1092,7 @@ class FrameCodec:
         try:
             value = json.loads(
                 line,
+                object_pairs_hook=_unique_json_object,
                 parse_int=_parse_integer,
                 parse_constant=_reject_constant,
             )
