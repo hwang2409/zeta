@@ -3,6 +3,7 @@
 from . import (
     account_list,
     agent_catalog,
+    attention_detail,
     child_control,
     home_instruction,
     home_settings,
@@ -46,4 +47,5 @@ FAMILIES = (
     telemetry_evidence,
     resident_health,
     session_compact,
+    attention_detail,
 )
