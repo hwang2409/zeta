@@ -228,15 +228,15 @@ def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp
     life.publish_parked(home=home, attempt=attempt, handoff=handoff, clean_teardown=True, writers_released=True)
     life.publish_outcome(home=home, attempt=attempt, outcome="aborted", parked=(handoff,))
 
-    def inherited_launch(*, inherited_handoff):
+    def inherited_launch(inherited):
         # test-contract: seam simulate trusted waiter inheritance without host exec.
-        monkeypatch.setattr(life, "_handoff", inherited_handoff)
+        monkeypatch.setattr(life, "_handoff", inherited)
         return True
 
     # test-contract: seam the inherited channel has its own subprocess test.
     monkeypatch.setattr(_waiter, "take_handoff", lambda: handoff)
     # test-contract: seam launch capture has its own subprocess test.
-    monkeypatch.setattr(life, "_capture_launch", inherited_launch)
+    monkeypatch.setattr(life, "_inherit_handoff", inherited_launch)
     # test-contract: seam one process-wide startup slot; restored after the test.
     monkeypatch.setattr(hooks, "_startup", None, raising=False)
     host.enter_handoff()

@@ -70,7 +70,7 @@ def enter_handoff() -> None:
     handoff = _waiter.take_handoff()
     if handoff is None:
         return
-    if not lifecycle._capture_launch(inherited_handoff=handoff):
+    if not lifecycle._inherit_handoff(handoff):
         raise SystemExit("zeta: upgrade recovery required; launch does not match the parked host")
     _arm_startup()
 

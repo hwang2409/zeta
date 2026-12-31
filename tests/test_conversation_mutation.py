@@ -5,6 +5,7 @@ import gc
 import json
 import multiprocessing
 import threading
+import warnings
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import ClassVar
@@ -1465,3 +1466,169 @@ async def test_transient_owner_cancellation_after_worker_start_defers_release(
         assert [entry.data["message"] for entry in resident_entries(reopened)] == ["waiter"]
     finally:
         await asyncio.to_thread(reopened.close)
+
+
+def _assistant(text: str) -> Message:
+    return Message(MessageRole.ASSISTANT, [TextContent(text)])
+
+
+def _texts(store: ConversationStore) -> list[str]:
+    return [
+        entry.data["message"]["content"][0]["text"]
+        for entry in resident_entries(store)
+        if entry.type == "message"
+    ]
+
+
+def _spy_installs(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, bool]]:
+    installs: list[tuple[int, bool]] = []
+    original = ConversationStore._install_committed_delta
+
+    def spy(store: ConversationStore, delta: object) -> None:
+        installs.append(
+            (len(delta.entries_to_install), delta._resident_patch.replace_entries)  # type: ignore[attr-defined]
+        )
+        original(store, delta)  # type: ignore[arg-type]
+
+    # test-contract: seam observes each resident delta installation
+    monkeypatch.setattr(ConversationStore, "_install_committed_delta", spy)
+    return installs
+
+
+def _assert_matches_cold_open(root: Path, store: ConversationStore) -> None:
+    fresh = ConversationStore(root, session_id=store.session_id)
+    try:
+        assert resident_entries(store) == resident_entries(fresh)
+        assert store._detach_log_state() == fresh._detach_log_state()
+    finally:
+        fresh.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer", ["cold", "warm"])
+async def test_unchanged_refresh_installs_no_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    seed = ConversationStore(tmp_path, session_id="resume")
+    for index in range(5):
+        seed.append_message(_assistant(f"row {index}"))
+    seed.close()
+    store = ConversationStore(tmp_path, session_id="resume")
+    try:
+        if writer == "warm":
+            await await_or_fail(store._refresh_off_loop(), what="warm writer")
+        rows = store._resident_rows
+        before = resident_entries(store)
+        installs = _spy_installs(monkeypatch)
+
+        await await_or_fail(store._refresh_off_loop(), what="resume refresh")
+
+        # A refresh that changes no row installs an empty delta and keeps the rows.
+        assert installs == [(0, False)]
+        assert store._resident_rows is rows
+        assert resident_entries(store) == before
+        _assert_matches_cold_open(tmp_path, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_cold", "before_warm", "during"])
+async def test_refresh_installs_external_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    store = ConversationStore(tmp_path, session_id="external")
+    try:
+        store.append_message(_assistant("own"))
+        if when == "before_warm":
+            await await_or_fail(store._refresh_off_loop(), what="warm writer")
+
+        def external_append() -> None:
+            other = ConversationStore(tmp_path, session_id="external")
+            try:
+                other.append_message(_assistant("external"))
+            finally:
+                other.close()
+
+        if when == "during":
+            await await_or_fail(store._refresh_off_loop(), what="warm writer")
+            # test-contract: seam appends after the writer prelude, before the refresh lock
+            monkeypatch.setattr(store, "_after_committed_mutation_started", external_append)
+        else:
+            external_append()
+
+        await await_or_fail(store._refresh_off_loop(), what="refresh")
+
+        assert _texts(store) == ["own", "external"]
+        _assert_matches_cold_open(tmp_path, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rewrite", ["truncate", "torn_tail"])
+async def test_refresh_replaces_rows_after_external_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rewrite: str
+) -> None:
+    store = ConversationStore(tmp_path, session_id="rewrite")
+    try:
+        for index in range(3):
+            store.append_message(_assistant(f"row {index}"))
+        await await_or_fail(store._refresh_off_loop(), what="warm writer")
+        lines = store.path.read_bytes().splitlines(keepends=True)
+
+        def rewrite_log() -> None:
+            if rewrite == "truncate":
+                store.path.write_bytes(b"".join(lines[:-1]))
+            else:
+                with store.path.open("ab") as log:
+                    log.write(b'{"torn":')
+
+        # test-contract: seam rewrites the log after the writer prelude, before the refresh lock
+        monkeypatch.setattr(store, "_after_committed_mutation_started", rewrite_log)
+        installs = _spy_installs(monkeypatch)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            await await_or_fail(store._refresh_off_loop(), what="refresh")
+
+        assert [replace for _count, replace in installs][-1] is True
+        expected = ["row 0", "row 1"] if rewrite == "truncate" else ["row 0", "row 1", "row 2"]
+        assert _texts(store) == expected
+        _assert_matches_cold_open(tmp_path, store)
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_generation_conflict_retry_installs_external_and_own_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path, session_id="retry")
+    try:
+        store.append_message(_assistant("own 0"))
+        await await_or_fail(store._refresh_off_loop(), what="warm writer")
+        original = ConversationStore._commit_async_unlocked
+        calls: list[bool] = []
+
+        async def conflict_once(
+            target: ConversationStore, command: object, expected: int, effect: object = None
+        ) -> object:
+            calls.append(command.accept_external_generation)  # type: ignore[attr-defined]
+            if len(calls) == 1:
+                other = ConversationStore(tmp_path, session_id="retry")
+                try:
+                    other.append_message(_assistant("external"))
+                finally:
+                    other.close()
+                raise ConversationGenerationConflict(expected, expected + 1)
+            return await original(target, command, expected, effect)  # type: ignore[arg-type]
+
+        # test-contract: seam forces the generation conflict that the retry handles
+        monkeypatch.setattr(ConversationStore, "_commit_async_unlocked", conflict_once)
+        await await_or_fail(store.append_message_async(_assistant("own 1")), what="append")
+
+        assert calls == [False, True]
+        assert _texts(store) == ["own 0", "external", "own 1"]
+        _assert_matches_cold_open(tmp_path, store)
+    finally:
+        store.close()

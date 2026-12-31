@@ -16,6 +16,7 @@ from ...project_inbox import (
     ProjectInboxScanner,
 )
 from ...project_inbox_replies.hook import AttentionReplyHook, ReplyNotice
+from ...project_inbox_retirement import DISPOSITIONS
 from ...project_inbox_sent import SentMessageTracker
 from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...project_registry import ProjectRegistryError
@@ -271,11 +272,12 @@ class ProjectInboxNotificationMixin:
             for key in tuple(pending):
                 if key[0] == message_id:
                     pending.pop(key)
-            if status not in {"claimed", "done"}:
+            if status not in {"claimed", "done", *DISPOSITIONS}:
                 continue
-            key = (message_id, status)
+            key = (message_id, "done" if status in DISPOSITIONS else status)
             reported = record.get("reported", [])
-            if status == "done" and record.get("reply_id") is not None:
+            # A retired message was not delivered: settle it without a "completed" note.
+            if status in DISPOSITIONS or (status == "done" and record.get("reply_id") is not None):
                 if self._inbox_scanner is not None:
                     worker = asyncio.create_task(
                         asyncio.to_thread(
