@@ -178,6 +178,29 @@ async def test_attention_badge_counts_fyi_and_other_project_decisions(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_tui_lists_auto_acked_fyi_without_counting_it(tmp_path: Path) -> None:
+    # The panel reads one shared owner walk; auto-acked FYIs must survive that path.
+    manager = SessionManager(tmp_path)
+    project = await asyncio.to_thread(manager.project_registry.create_project, "alpha", "git")
+    owner = await asyncio.to_thread(_session, tmp_path, project.project_id)
+    try:
+        decision = await asyncio.to_thread(_request, owner, project.project_id, "Choose a database")
+        note = await asyncio.to_thread(_request, owner, project.project_id, "Build completed", kind="answer")
+        assert note.auto_acknowledged and note.status == "resolved"
+        app = await _make_app(tmp_path, owner, owner.store.session_id)
+        async with owned_app(app):
+            action = _rendered_text(app)
+            assert "● 1 decision" in action and "1 FYI" not in action, action
+            assert decision.title in action and note.title not in action
+            assert app._decisions_fyi_count == 0
+            _press(app, "f")
+            fyi = _rendered_text(app)
+            assert note.title in fyi and decision.title not in fyi, fyi
+    finally:
+        owner.store.close()
+
+
+@pytest.mark.asyncio
 async def test_tui_renders_broken_attention_without_request_body(
     tmp_path: Path,
 ) -> None:
