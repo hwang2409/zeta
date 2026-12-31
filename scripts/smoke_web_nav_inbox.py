@@ -328,6 +328,7 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
     check_route_history(browser, base, tokens)
     check_slow_refresh_stale(browser, base, tokens)
     check_inbox_list_default(browser, base, tokens)
+    check_empty_older_page(browser, base, tokens)
     assert not page_errors, f"nav-inbox smoke page errors: {page_errors!r}"
     print("nav-inbox smoke: N2/N3/m4/m6/n5/m14, M6 history/deep-link, ownership table, and m8 stop parity checks passed")
 
@@ -390,3 +391,69 @@ def check_inbox_list_default(browser, base: str, tokens: dict) -> None:
         _connect(page, base, tokens["controller_token"])
         page.locator("#project-inbox summary").click()
         expect(page.locator("#inbox-project")).not_to_have_value("", timeout=15000)
+
+
+def check_empty_older_page(browser, base: str, tokens: dict) -> None:
+    """r5: an Older page with no renderable entries skips ahead automatically, or explains why it is empty."""
+    from playwright.sync_api import expect
+
+    target_sid: list[str] = []
+
+    with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+
+        def route(client):
+            upstream = client.connect_to_server()
+
+            def request(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session_history_read" and target_sid:
+                    params = frame.get("params") or {}
+                    if params.get("session_id") == target_sid[0]:
+                        cursor = params.get("cursor")
+                        if cursor is None:
+                            result = {
+                                "messages": [{"id": "m-newest", "role": "user", "content": [{"type": "text", "text": "Newest visible message"}]}],
+                                "next_cursor": "empty-slice",
+                            }
+                        elif cursor == "empty-slice":
+                            result = {
+                                "messages": [
+                                    {"event": "turn_start"},
+                                    {"role": "assistant", "agent_instance_id": "child:1", "content": [{"type": "text", "text": "nested only"}]},
+                                ],
+                                "next_cursor": "older-visible",
+                            }
+                        elif cursor == "older-visible":
+                            result = {
+                                "messages": [{"id": "m-older", "role": "user", "content": [{"type": "text", "text": "Older visible message after empty slice"}]}],
+                                "next_cursor": "only-empty-end",
+                            }
+                        else:
+                            result = {
+                                "messages": [{"event": "turn_start"}],
+                                "next_cursor": None,
+                            }
+                        client.send(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}))
+                        return
+                upstream.send(raw)
+
+            client.on_message(request)
+            upstream.on_message(client.send)
+
+        page.route_web_socket("**/web/socket", route)
+        _connect(page, base, tokens["controller_token"])
+        stored_btn = page.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope").first.locator(".session-select")
+        sid = stored_btn.get_attribute("data-session")
+        assert sid
+        target_sid.append(sid)
+        stored_btn.click()
+        expect(page.locator("#entries")).to_contain_text("Newest visible message", timeout=15000)
+
+        # Clicking Older once skips the empty-slice page and lands on the older visible message.
+        page.locator("#older").click()
+        expect(page.locator("#entries")).to_contain_text("Older visible message after empty slice", timeout=15000)
+
+        # Clicking Older again reaches an empty terminal slice and explains why it is empty.
+        page.locator("#older").click()
+        expect(page.locator("#transcript-empty")).to_contain_text("background or internal events", timeout=15000)

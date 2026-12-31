@@ -12,24 +12,34 @@ function node(tag, text, className) {
   return el;
 }
 
-export function resumeView(onResume) {
+export function resumeView(onResume, lookupSession = null) {
   const panel = $("resume-panel");
   let state = null;
   let seq = 0;
   let opening = false;
+  let lastRows = [];
+  let lastComplete = true;
 
-  const heading = node("h2", "Resume");
-  heading.id = "resume-title";
+  const disclosure = node("details", "", "resume-disclosure");
+  disclosure.id = "resume-disclosure";
+  const summary = node("summary", "Resume", "resume-summary");
+  summary.id = "resume-title";
+  const help = node("p", "Takes ownership of a stored session with unfinished child work.", "help resume-help");
+  help.id = "resume-help";
   const list = node("ol", "", "resume-rows");
   list.id = "resume-rows";
   list.setAttribute("aria-label", "Sessions to resume");
   const more = node("p", "More in the session list.", "help resume-more");
   more.id = "resume-more";
   more.hidden = true;
-  if (panel) panel.replaceChildren(heading, list, more);
+  disclosure.replaceChildren(summary, help, list, more);
+  if (panel) panel.replaceChildren(disclosure);
 
   function clear() {
     if (!panel) return;
+    lastRows = [];
+    lastComplete = true;
+    disclosure.open = false;
     list.replaceChildren();
     list.hidden = true;
     more.hidden = true;
@@ -48,7 +58,9 @@ export function resumeView(onResume) {
     const item = node("li", "", "resume-row");
     item.dataset.session = row.session_id;
     const head = node("div", "", "row-head");
-    const titleText = sessionTitle(row);
+    const listed = lookupSession?.(row.session_id);
+    const merged = listed ? {...listed, ...row, name: row.name || listed.name} : row;
+    const titleText = sessionTitle(merged);
     const title = node("span", titleText, "resume-name");
     title.id = `resume-name-${index}`;
     title.title = titleText;
@@ -97,12 +109,17 @@ export function resumeView(onResume) {
 
   function render(rows, complete) {
     if (!panel) return;
+    lastRows = rows;
+    lastComplete = complete;
     const visible = rows.slice(0, maxRows);
     const incomplete = complete === false;
     if (!visible.length && !incomplete) {
       clear();
       return;
     }
+    summary.textContent = visible.length ?
+      `Resume ${visible.length} ${visible.length === 1 ? "session" : "sessions"}` :
+      "Resume sessions";
     list.replaceChildren(...visible.map((row, index) => renderRow(row, index)));
     list.hidden = !visible.length;
     more.hidden = !incomplete;
@@ -152,6 +169,10 @@ export function resumeView(onResume) {
     },
     refresh() {
       if (supported(state)) void refresh();
+    },
+    rerender() {
+      if (!panel || panel.hidden) return;
+      render(lastRows, lastComplete);
     },
   };
 }

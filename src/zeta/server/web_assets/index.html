@@ -20,9 +20,13 @@
           <span class="masthead-role" id="masthead-role"></span>
         </span>
         <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
+        <span class="alerts-control" id="alerts-control" hidden>
+          <button type="button" id="enable-alerts" class="masthead-alerts">Enable alerts</button>
+        </span>
         <button type="button" id="masthead-disconnect" class="masthead-disconnect" hidden>Disconnect</button>
       </span>
     </div>
+    <p id="alerts-status" class="help masthead-alerts-status" role="status" hidden></p>
   </header>
   <main class="layout">
     <section class="rail" aria-labelledby="connection-title">
@@ -65,10 +69,6 @@
         </div>
       </div>
       <p role="status" id="project-status" class="help"></p>
-      <div class="alerts-control" id="alerts-control" hidden>
-        <button type="button" id="enable-alerts">Enable alerts</button>
-        <p id="alerts-status" class="help" role="status"></p>
-      </div>
       <section id="live-notices" class="live-notices" aria-label="Live notices" hidden>
         <div class="live-notices-head">
           <h3>Recent notices</h3>
@@ -218,12 +218,17 @@
               <option value="">All</option><option value="running">Running</option>
               <option value="failed">Failed</option><option value="done">Done</option>
             </select>
+            <label for="child-sort">Sort</label>
+            <select id="child-sort">
+              <option value="order">Run order</option><option value="running">Running first</option>
+            </select>
             <p class="help" id="child-filter-help">Filters the branches read so far.</p>
           </div>
           <p id="child-list-status" class="help" role="status"></p>
           <ul id="child-tree" aria-label="Child runs"></ul>
         </section>
-        <section class="child-detail-empty" id="child-detail-empty" aria-label="Child details">
+        <section class="child-detail-empty" id="child-detail-empty" aria-labelledby="child-detail-empty-title">
+          <h3 id="child-detail-empty-title" tabindex="0">Child details</h3>
           <p class="help" id="child-detail-empty-help">Select a child run to read its transcript.</p>
         </section>
         <section class="child-detail" id="child-detail" aria-labelledby="child-title" hidden>

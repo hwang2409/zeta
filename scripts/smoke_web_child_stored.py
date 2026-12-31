@@ -310,6 +310,19 @@ def check_tree_scale(browser, base: str, tokens: dict, home: Path, artifacts: Pa
                     "aria-current", "true")
                 expect(page.locator("#child-tree").get_by_role("button", name="Deep target", exact=True)).to_be_in_viewport()
                 page.screenshot(path=shots / f"deeplink-{width}-{scheme}.png")
+                # r2: same-tab hash change to a missing child clears the detail pane and shows not-found in view.
+                page.evaluate(f"() => {{ location.hash = '#session={sid}&panel=children&child={sid}:50:999'; }}")
+                expect(page.locator("#child-detail")).to_be_hidden(timeout=15000)
+                expect(page.locator("#child-list-status")).to_have_text("Child run not found.", timeout=15000)
+                expect(page.locator("#child-list-status")).to_be_in_viewport()
+                expect(page.locator("#child-detail-empty-help")).to_contain_text("Child run not found.")
+                assert "child=" not in page.url, page.url
+                # r2: same-tab hash change back to an existing nested child scrolls its row into view.
+                page.evaluate("() => { document.querySelector('.child-tree-pane').scrollTop = 0; }")
+                page.evaluate(f"() => {{ location.hash = '#session={sid}&panel=children&child={sid}:50:2:1'; }}")
+                expect(page.locator("#child-title")).to_have_text("Deep target", timeout=15000)
+                expect(page.locator("#child-tree").get_by_role("button", name="Deep target", exact=True)).to_be_in_viewport(
+                    timeout=15000)
             else:
                 page.get_by_role("button", name="Child tree", exact=True).click()
                 expect(page.locator("#child-tree").get_by_role("button", name="Deep target", exact=True)).to_be_visible()

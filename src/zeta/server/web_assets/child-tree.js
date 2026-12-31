@@ -29,7 +29,7 @@ const stateMatches = {
 export function childTree({select, expand}) {
   const list = $("child-tree");
   const overrides = new Map(); // run id -> open, set by the user
-  let signature, levels = new Map(), selected, meta = {}, filter = {text: "", state: ""};
+  let signature, levels = new Map(), selected, meta = {}, filter = {text: "", state: ""}, sortMode = "order";
   let rovingId = null;
   const hasNested = (row) => (Number.isInteger(row.child_count) && row.child_count > 0) ||
     Boolean(levels.get(row.run_id)?.rows.size);
@@ -42,7 +42,23 @@ export function childTree({select, expand}) {
     const needle = filter.text.toLowerCase();
     return childName(row).toLowerCase().includes(needle) || String(row.run_id).toLowerCase().includes(needle);
   }
-  const sorted = (level) => [...(level?.rows.values() ?? [])].sort(compareSiblings);
+  function hasRunning(row, depth = 0) {
+    if (!isTerminal(row.status)) return true;
+    if (depth > 64) return false;
+    const childLevel = levels.get(row.run_id);
+    if (!childLevel) return false;
+    for (const child of childLevel.rows.values()) {
+      if (hasRunning(child, depth + 1)) return true;
+    }
+    return false;
+  }
+  const sorted = (level) => [...(level?.rows.values() ?? [])].sort((a, b) => {
+    if (sortMode === "running") {
+      const diff = Number(hasRunning(b)) - Number(hasRunning(a));
+      if (diff !== 0) return diff;
+    }
+    return compareSiblings(a, b);
+  });
   // With a filter, a row shows when it or a loaded descendant matches.
   function visibleUnderFilter(row, depth = 0) {
     if (matches(row)) return true;
@@ -63,7 +79,7 @@ export function childTree({select, expand}) {
       }
     }
     const {approvals} = meta;
-    const key = JSON.stringify([selected, filter, [...overrides], [...levels].map(([parent, level]) => [
+    const key = JSON.stringify([selected, filter, sortMode, [...overrides], [...levels].map(([parent, level]) => [
       parent, level.status, Boolean(level.partial), sorted(level).map((r) => [
         r.run_id, childName(r), r.status, r.child_count ?? null,
         Boolean(approvals?.has(r.run_id) && !isTerminal(r.status)),
@@ -203,6 +219,10 @@ export function childTree({select, expand}) {
       filter = next;
       render();
     },
+    setSort(mode) {
+      sortMode = mode === "running" ? "running" : "order";
+      render();
+    },
     // Open branches that show now, in tree order: the ones a refresh reads again.
     openBranches() {
       const out = [];
@@ -215,7 +235,7 @@ export function childTree({select, expand}) {
       return out;
     },
     open(id) { overrides.set(id, true); },
-    reset() { overrides.clear(); rovingId = null; signature = undefined; },
+    reset() { overrides.clear(); rovingId = null; sortMode = "order"; signature = undefined; },
     show(id) {
       list.querySelector(`button[data-select][data-run="${CSS.escape(id ?? "")}"]`)?.scrollIntoView({block: "center"});
     },

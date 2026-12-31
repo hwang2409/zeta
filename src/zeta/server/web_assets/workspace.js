@@ -387,6 +387,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       value?.pending?.state !== "uncertain";
     $("delivery-status").textContent = value?.notice || (write && !canDeliver ? "This server did not negotiate guarded delivery. Update zeta to send." : "");
     const emptyText = !s.transcript ? (s.note || "No transcript loaded.") :
+      (s.older && s.olderEmptyReason) ? s.olderEmptyReason :
       (hasOlder || s.older || s.transcript.trimmed) ? "No messages on this page." : "No messages yet.";
     const canCopy = Boolean(value && controller() && !value.pending);
     view.update(s.older ?? s.transcript, emptyText, reset, anchor, {canCopy, hasEarlier: hasOlder, canLoadEarlier: canOlder});
@@ -399,7 +400,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     receiver = undefined;
     inCatalog = false;
     selected = {
-      row, ...row, note, cursors: [], eventRevision: 0,
+      row, ...row, note, cursors: [], olderEmptyReason: "", eventRevision: 0,
       reclaiming, reclaimable: false, takenOver: false, unloadWork: 0,
     };
     view.show(selected);
@@ -566,7 +567,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const response = await readStored(s);
     if (!active(s) || catalog !== connection) return;
     const fidelity = hasFeature(connection, "session_history_fidelity");
-    Object.assign(s, setPage(s, response, "stored", undefined, {fidelity}), {mode: "stored", newest: response.next_cursor, cursors: [], older: null,
+    Object.assign(s, setPage(s, response, "stored", undefined, {fidelity}), {mode: "stored", newest: response.next_cursor, cursors: [], older: null, olderEmptyReason: "",
       note: s.row.in_use ? "Owned by another process. This is a stored snapshot, not a live feed." :
         action(s) ? "Stored history. Resume to work here." : "Stored snapshot. This connection is read-only."});
     let anchor = null;
@@ -744,7 +745,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const fidelity = hasFeature(target, "session_history_fidelity");
     const livePage = setPage(s, page, "live", undefined, {fidelity});
     Object.assign(s, livePage, {turn: page.status.state, mode: "live", newest: livePage.next,
-      older: null, cursors: [], note: "", stopped: false, interrupted: false, reclaiming: false, takenOver: false, backgroundWork: 0,
+      older: null, olderEmptyReason: "", cursors: [], note: "", stopped: false, interrupted: false, reclaiming: false, takenOver: false, backgroundWork: 0,
       reclaimable: kind === "reader" ? Boolean(resident(s) && s.reclaimable) : false});
     feed.install(page);
     if (invalid) {
@@ -821,6 +822,16 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       }
     });
   }
+  function firstUserPreview(s) {
+    if (!s?.transcript?.entries) return "";
+    for (const entry of s.transcript.entries.values()) {
+      if (entry.kind === "user" && typeof entry.text === "string") {
+        const clean = entry.text.replace(/\s+/g, " ").trim();
+        if (clean) return clean.slice(0, 120);
+      }
+    }
+    return "";
+  }
   async function connect(s, kind, method, reclaim, {restore = true} = {}) {
     const connection = catalog;
     close();
@@ -829,7 +840,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (link === source && active(s)) {
         if (frame?.event === "operator_notification") {
           if (hasFeature(source, "operator_notification_v1") && frame.session_id === s.session_id) {
-            onNotice?.(frame, s);
+            const preview = s.first_message_preview || firstUserPreview(s);
+            onNotice?.(frame, preview ? {...s, first_message_preview: preview} : s);
           }
           return;
         }
@@ -1022,38 +1034,50 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       }
     }
     if (cursor == null) return;
-    let response;
-    if (s.mode === "stored") {
-      response = await readStored(s, cursor);
-    } else {
-      try {
-        response = await target.rpc.call("session_history", {
-          session_id: s.session_id, before: cursor, history_validator: s.validator,
-        });
-      } catch (error) {
-        if (error?.code !== -32009 || s.older || !active(s) || !s.live || link !== target) throw error;
-        const located = await locateWindowAnchor(s, target);
-        if (!active(s) || !s.live || link !== target) return;
-        if (located?.cursor == null || located.cursor <= 0) {
-          s.newest = s.next = null;
-          return;
-        }
-        s.newest = cursor = located.cursor;
-        s.validator = located.validator;
-        response = await target.rpc.call("session_history", {
-          session_id: s.session_id, before: cursor, history_validator: s.validator,
-        });
-      }
-    }
-    if (!active(s) || (s.mode === "live" && (!s.live || link !== target))) return;
     const connection = catalog;
-    const page = setPage(s, response, s.mode, cursor, {
-      hasNewer: true,
-      fidelity: hasFeature(s.mode === "stored" ? connection : target, "session_history_fidelity"),
-    });
+    const fidelity = hasFeature(s.mode === "stored" ? connection : target, "session_history_fidelity");
+    const maxEmptyOlderHops = 5;
+    let hops = 0;
+    let lastCursor = cursor;
+    let response;
+    let page;
+    while (true) {
+      if (s.mode === "stored") {
+        response = await readStored(s, lastCursor);
+      } else {
+        try {
+          response = await target.rpc.call("session_history", {
+            session_id: s.session_id, before: lastCursor, history_validator: s.validator,
+          });
+        } catch (error) {
+          if (error?.code !== -32009 || s.older || hops > 0 || !active(s) || !s.live || link !== target) throw error;
+          const located = await locateWindowAnchor(s, target);
+          if (!active(s) || !s.live || link !== target) return;
+          if (located?.cursor == null || located.cursor <= 0) {
+            s.newest = s.next = null;
+            return;
+          }
+          s.newest = lastCursor = located.cursor;
+          s.validator = located.validator;
+          response = await target.rpc.call("session_history", {
+            session_id: s.session_id, before: lastCursor, history_validator: s.validator,
+          });
+        }
+      }
+      if (!active(s) || (s.mode === "live" ? (!s.live || link !== target) : catalog !== connection)) return;
+      page = setPage(s, response, s.mode, lastCursor, {hasNewer: true, fidelity});
+      if (page.transcript.entries.size > 0 || page.next == null || hops >= maxEmptyOlderHops) break;
+      lastCursor = page.next;
+      hops++;
+    }
     if (s.toolNames?.size) s.transcript?.resolveToolNames(s.toolNames);
-    s.cursors.push(cursor); // Keep cursors, not previous pages.
+    s.cursors.push(lastCursor); // Keep cursors, not previous pages.
     s.older = page.transcript;
+    s.olderEmptyReason = page.transcript.entries.size === 0 ?
+      (page.next != null ?
+        "This history slice contains only background or internal events. Click Older to keep looking." :
+        "No visible messages in this earlier history (only background or internal events).") :
+      "";
     s.next = page.next;
     await resolveLeadingToolNames(s, page.transcript, {
       mode: s.mode, cursor: page.next, validator: s.validator, target, connection,
@@ -1092,6 +1116,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   function latest(s) {
     s.cursors = [];
     s.older = null;
+    s.olderEmptyReason = "";
     s.next = s.newest;
     paint(true);
     view.latest();
