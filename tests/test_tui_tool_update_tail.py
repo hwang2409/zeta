@@ -9,7 +9,11 @@ from rich.text import Text
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
 from zeta.tui.cards import base as cards_base
 from zeta.tui.render import render_event
-from zeta.tui.transcript import MAX_TOOL_TAIL_CHARS, TranscriptPresenter, TranscriptWidget
+from zeta.tui.transcript import (
+    MAX_TOOL_TAIL_CHARS,
+    TranscriptPresenter,
+    TranscriptWidget,
+)
 
 CHUNK = 65_536
 WIDTH = 100
