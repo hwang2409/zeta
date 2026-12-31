@@ -185,7 +185,8 @@ export function childrenView(onNavChange = null) {
     if (!root) return false;
     pendingChildId = childId || null;
     if (paneOpen()) {
-      if (childId && known(childId)) {
+      // Cached levels can know the run before this reader lists it: refresh selects it then.
+      if (childId && scope?.listed && known(childId)) {
         pendingChildId = null;
         select(childId, {fromHistory: true});
       } else if (childId && scope?.listed) {
