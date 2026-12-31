@@ -1379,6 +1379,7 @@ def _register_builtins(
         ("tasks", "slash_tasks", "inspect background processes", loop_owned),
         ("watch", "slash_watch", "register, list or cancel watches for this view", loop_owned),
         ("role", "slash_role", "list this project's roles, or take one over: /role [<role-id>]", loop_owned),
+        ("lane", "slash_lane", "list or steer managed lanes: /lane [hold|release|retry|skip|queue <lane> ...]", loop_owned),
     ):
         registry.register(safe(name, delegate(method), description, reason=reason))
     for name, method, description in (
