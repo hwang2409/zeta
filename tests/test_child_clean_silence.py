@@ -277,6 +277,7 @@ async def test_real_child_clean_silence_preserves_only_explicit_finish_idle(
     silence_done = asyncio.Event()
     child_ended = asyncio.Event()
     terminal_done = asyncio.Event()
+    reparked = asyncio.Event()
     handle: str | None = None
     deferred_update = False
     child_flow: StepDeliveryFlow | None = None
@@ -315,6 +316,7 @@ async def test_real_child_clean_silence_preserves_only_explicit_finish_idle(
                 silence_done.set()
                 terminal_done.set()
         elif ending != "low_capacity" or deferred_update:
+            reparked.set()
             status_at_clean_silence = _read_agent_status(
                 store,
                 requested_handle=child_instance_id,
@@ -377,6 +379,9 @@ async def test_real_child_clean_silence_preserves_only_explicit_finish_idle(
             await await_or_fail(first.started.wait(), what="first grandchild starts")
             await await_or_fail(second.started.wait(), what="second grandchild starts")
             first.release.set()
+            # The first completion is deferred while the second grandchild still runs,
+            # so the child parks again on it before it can go idle.
+            await await_or_fail(reparked.wait(), what="child parks on the second grandchild")
             second.release.set()
         else:
             registry = child_registries[0]
