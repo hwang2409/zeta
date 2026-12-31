@@ -18,6 +18,7 @@ from typing import IO, TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
+    from .sandbox import ChildWriteScope
 
 from ...core.delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
@@ -86,6 +87,7 @@ class BackgroundTaskRegistry:
         notification_exists: Callable[[str], bool] | None = None,
         command_niceness: int = 10,
         storage_lease: WriterLease | None = None,
+        write_scope: ChildWriteScope | None = None,
     ) -> None:
         if type(output_limit) is not int or output_limit < 1:
             raise ValueError("output_limit must be a positive integer")
@@ -102,6 +104,8 @@ class BackgroundTaskRegistry:
         self.term_grace = term_grace
         self.stdin_drain_timeout = stdin_drain_timeout
         self.command_niceness = command_niceness
+        # A child agent's tasks run in the child's OS write sandbox.
+        self.write_scope = write_scope
         self._notice_sink = notice_sink
         self._committed_transition_sink: Callable[[BackgroundTaskNotice], None] | None = None
         self._notification_sink = notification_sink
@@ -379,12 +383,15 @@ class BackgroundTaskRegistry:
             self._require_open()
             try:
                 environment = await asyncio.to_thread(tool_subprocess_env, environment)
+                if self.write_scope is not None:
+                    self.write_scope.apply_env(environment)
                 spawn_kwargs = {
                     "stdin": asyncio.subprocess.PIPE,
                     "stdout": asyncio.subprocess.PIPE,
                     "stderr": asyncio.subprocess.STDOUT,
                     "env": environment,
                     "niceness": self.command_niceness,
+                    "sandbox": self.write_scope.os_payload() if self.write_scope is not None else None,
                 }
                 if cwd_fd is None:
                     spawn = create_tool_subprocess_shell(
@@ -1156,16 +1163,18 @@ class BackgroundTaskRegistry:
 
 
 def background_tasks_for_session(
-    store: ConversationStore | None, *, command_niceness: int
+    store: ConversationStore | None, *, command_niceness: int,
+    write_scope: ChildWriteScope | None = None,
 ) -> BackgroundTaskRegistry:
     if store is None:
-        return BackgroundTaskRegistry(command_niceness=command_niceness)
+        return BackgroundTaskRegistry(command_niceness=command_niceness, write_scope=write_scope)
     return BackgroundTaskRegistry(
         session_dir=store.session_dir,
         directory_fd=store.directory_fd,
         command_niceness=command_niceness,
         storage_lease=store._storage_lease,
         notification_exists=store.has_task_exit_notification,
+        write_scope=write_scope,
     )
 
 
