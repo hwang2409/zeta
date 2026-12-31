@@ -240,6 +240,8 @@ def check_replay(browser, base, tokens, release, artifacts):
         sends = []
         hellos = []
         held = False
+        opened = False
+        late_lists = []
 
         def route(client):
             nonlocal held
@@ -248,8 +250,9 @@ def check_replay(browser, base, tokens, release, artifacts):
             root = None
 
             def request(raw):
-                nonlocal send_id, root
+                nonlocal send_id, root, opened
                 frame = json.loads(raw)
+                opened = opened or frame["method"] == "new_session"
                 if frame["method"] == "hello":
                     hellos.append(frame["params"].get("session_id"))
                 if frame["method"] == "send":
@@ -261,6 +264,9 @@ def check_replay(browser, base, tokens, release, artifacts):
             def response(raw):
                 nonlocal held
                 frame = json.loads(raw)
+                if opened and not held and "sessions" in (frame.get("result") or {}):
+                    late_lists.append((client, raw))  # the first catalog page after new_session lands late
+                    return
                 if root and not held and frame.get("method") == "event" and (
                     frame["params"]["event"] == "user_message"
                 ):
@@ -277,6 +283,7 @@ def check_replay(browser, base, tokens, release, artifacts):
             upstream.on_message(response)
 
         page.route_web_socket("**/web/socket", route)
+        page.clock.install()
         page.goto(base)
         token = page.get_by_label("Serve token")
         token.fill(tokens["controller_token"])
@@ -289,10 +296,24 @@ def check_replay(browser, base, tokens, release, artifacts):
         draft.press("Enter")
         draft.press("End")
         draft.press_sequentially("exactly once")
+        deadline = time.monotonic() + 15
+        while not late_lists and time.monotonic() < deadline:
+            page.wait_for_timeout(20)
+        # Freeze page timers so the owner reclaim stays scheduled while catalog pages land.
+        page.clock.pause_at(page.evaluate("Date.now()") + 1)
         draft.press("Control+Enter")
+        expect(page.locator("#access")).to_have_text("Interrupted")
+        assert len(late_lists) == 1
+        catalog_client, catalog_raw = late_lists.pop()
+        catalog_client.send(catalog_raw)
+        expect(page.locator("#refresh")).to_have_attribute("aria-disabled", "false")
+        page.get_by_role("button", name="Refresh").click()
+        expect(page.locator("#list-status")).to_contain_text("Showing")
+        page.clock.resume()
         expect(page.locator("#delivery-status")).to_have_text("Message accepted.", timeout=15000)
+        expect(page.locator("#access")).to_have_text("Live · owner")
         expect(draft).to_have_value("")
-        expect(page.get_by_text("Synthetic replay\nexactly once", exact=True)).to_have_count(1)
+        expect(page.locator("#entries").get_by_text("Synthetic replay\nexactly once", exact=True)).to_have_count(1)
         assert held and len(sends) == 1 and hellos[-1] == root
         expect(page.get_by_text("Fixture reply:", exact=True)).to_be_visible()
         release.set()

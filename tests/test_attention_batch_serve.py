@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.serve_close import close_serve
+from tests.support.server_client import read_until
 from tests.test_attention_batch_ui import (
     _make_app,
     _press,
@@ -867,6 +868,22 @@ async def test_serve_decisions_batch_reports_partial_commit_on_later_group_confl
             AttentionStore(other.store.session_dir, writer_epoch=5).get, other_staged.id
         )
         assert other_stored is not None and other_stored.status == "open"
+
+        # The reply to own_record is delivered into this session and wakes it.
+        # Mutating /decisions forms refuse while that wake runs, so let it end.
+        await read_until(
+            reader,
+            lambda frame: frame.get("params", {}).get("event") == "agent_end"
+            and frame["params"].get("session_id") == session_id,
+            what="the wake turn for the own reply to end",
+        )
+        control = server.controllers.attached().control
+        try:
+            async with asyncio.timeout(hang_guard(10)):
+                while control.state_change_busy():
+                    await asyncio.sleep(0)
+        except TimeoutError:
+            raise AssertionError("the session stayed busy after its wake turn ended") from None
 
         # Within one owner group, a conflict keeps the whole group all-or-nothing
         # and emits one refusal line per item in that failed group.
