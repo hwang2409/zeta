@@ -337,6 +337,89 @@ def take_explicitly(page):
     acquire.click()
 
 
+def retire_resident_sessions(
+    base: str,
+    tokens: dict,
+    *,
+    keep_ids: tuple[str, ...] = (),
+    keep_names: tuple[str, ...] = (),
+) -> None:
+    """Retire idle resident sessions by swapping through them on one non-parking controller socket.
+
+    Serve keeps closed tabs' sessions resident for the 90 s reconnect grace, capped at 20.
+    Swapping across resident sessions without ``session_park`` retires each outgoing session
+    immediately, leaving only the kept session(s) (or one keeper) resident.
+    """
+    from urllib.parse import urlsplit
+
+    from websockets.sync.client import connect as ws_connect
+
+    parsed = urlsplit(base)
+    ws_url = f"ws://{parsed.netloc}/web/socket"
+    origin = f"http://{parsed.netloc}"
+    req_id = 0
+
+    def call(ws, method: str, params: dict) -> dict:
+        nonlocal req_id
+        req_id += 1
+        cid = req_id
+        ws.send(json.dumps({"jsonrpc": "2.0", "id": cid, "method": method, "params": params}))
+        while True:
+            frame = json.loads(ws.recv(timeout=15))
+            if frame.get("id") == cid:
+                return frame
+
+    with ws_connect(
+        ws_url,
+        subprotocols=["zeta.v1", f"zeta.bearer.{tokens['controller_token']}"],
+        origin=origin,
+        open_timeout=15,
+        close_timeout=10,
+    ) as ws:
+        hello = call(ws, "hello", {
+            "protocol_version": "1.1",
+            "role": "controller",
+            "features": ["multi_controller", "list_sessions_paging", "resume_attach"],
+        })
+        if "error" in hello:
+            raise AssertionError(f"retire hello failed: {hello!r}")
+
+        resident: list[dict] = []
+        offset = 0
+        while True:
+            page = call(ws, "list_sessions", {"offset": offset, "limit": 50})
+            if "error" in page:
+                raise AssertionError(f"retire list_sessions failed: {page!r}")
+            result = page.get("result") or {}
+            for row in result.get("sessions") or []:
+                if row.get("resident"):
+                    resident.append(row)
+            nxt = result.get("next_offset")
+            if nxt is None:
+                break
+            offset = nxt
+
+        if len(resident) <= 1:
+            return
+
+        keep_id_set = set(keep_ids)
+        keep_name_set = set(keep_names)
+        kept = [
+            row["session_id"] for row in resident
+            if row["session_id"] in keep_id_set or row.get("name") in keep_name_set
+        ]
+        kept_set = set(kept)
+        to_retire = [row["session_id"] for row in resident if row["session_id"] not in kept_set]
+        if not to_retire:
+            return
+        if not kept:
+            kept = [to_retire.pop()]
+        for sid in [*to_retire, kept[0]]:
+            resp = call(ws, "resume", {"session_id": sid})
+            if "error" in resp:
+                raise AssertionError(f"retire resume({sid}) failed: {resp!r}")
+
+
 def check_replay(browser, base, tokens, release, artifacts):
     from playwright.sync_api import expect
 
@@ -346,6 +429,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         hellos = []
         held = False
         opened = False
+        late_list_keys = set()
         late_lists = []
 
         def route(client):
@@ -358,6 +442,8 @@ def check_replay(browser, base, tokens, release, artifacts):
                 nonlocal send_id, root, opened
                 frame = json.loads(raw)
                 opened = opened or frame["method"] == "new_session"
+                if opened and not held and frame["method"] == "list_sessions":
+                    late_list_keys.add((client, frame["id"]))
                 if frame["method"] == "hello":
                     hellos.append(frame["params"].get("session_id"))
                 if frame["method"] == "send":
@@ -369,8 +455,12 @@ def check_replay(browser, base, tokens, release, artifacts):
             def response(raw):
                 nonlocal held
                 frame = json.loads(raw)
-                if opened and not held and "sessions" in (frame.get("result") or {}):
-                    late_lists.append((client, raw))  # the first catalog page after new_session lands late
+                if (
+                    not held
+                    and (client, frame.get("id")) in late_list_keys
+                    and "sessions" in (frame.get("result") or {})
+                ):
+                    late_lists.append((client, raw))  # post-new_session catalog pages land during reclaim
                     return
                 if root and not held and frame.get("method") == "event" and (
                     frame["params"]["event"] == "user_message"
@@ -408,9 +498,10 @@ def check_replay(browser, base, tokens, release, artifacts):
         page.clock.pause_at(page.evaluate("Date.now()") + 1)
         draft.press("Control+Enter")
         expect(page.locator("#access")).to_have_text("Interrupted")
-        assert len(late_lists) == 1
-        catalog_client, catalog_raw = late_lists.pop()
-        catalog_client.send(catalog_raw)
+        assert len(late_lists) >= 1
+        for catalog_client, catalog_raw in late_lists:
+            catalog_client.send(catalog_raw)
+        late_lists.clear()
         expect(page.locator("#refresh")).to_have_attribute("aria-disabled", "false")
         page.get_by_role("button", name="Refresh", exact=True).click()
         expect(page.locator("#list-status")).to_contain_text("Showing")
@@ -1755,6 +1846,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
             f"item 1: activeElement after last Earlier page must be #transcript-scroll, not BODY: {active_info!r}"
         )
         expect(page.locator("#transcript-scroll")).to_be_focused(timeout=5000)
+    retire_resident_sessions(base, tokens)
 
     # --- M3: landscape phone 844x390 with touch emulation + 844x200 keyboard ---
     with browser.new_context(
@@ -1813,6 +1905,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
             f"M3: Send off screen at 844x200: {kbd_send!r}"
         )
         page.screenshot(path=artifacts / "12-landscape-kbd-844x200-dark.png")
+    retire_resident_sessions(base, tokens)
 
     # --- m-A: short desktop/fine-pointer window (844x390 without touch emulation) pins composer in view ---
     with browser.new_context(viewport={"width": 844, "height": 390}, color_scheme="dark") as ctx:
@@ -1840,6 +1933,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         assert fine_draft and fine_draft["y"] + fine_draft["height"] + 5.0 <= 390.0, (
             f"m-A/n-C: #draft focus ring clipped at 844x390 fine: {fine_draft!r}"
         )
+    retire_resident_sessions(base, tokens)
 
     # --- B1: settledWithoutResult cleared after turn end / eviction (bounded cap, no fixed sleeps) ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -1933,6 +2027,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         assert not cap_check["hasOldest"] and cap_check["hasNewest"] and cap_check["afterClear"] == 0, (
             f"B1 cap eviction/clear failed: {cap_check!r}"
         )
+    retire_resident_sessions(base, tokens)
 
     # --- B2: first live Older page with partial group at 256-entry boundary (no gap, no duplicate) ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -1960,6 +2055,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
         page.locator("#older").click()
         expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+    retire_resident_sessions(base, tokens, keep_names=("Partial group fixture",))
 
     # --- B3 (M4/M5): split tool resolves name on FIRST OPEN with real serve rows; older page never says Running ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -2178,6 +2274,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
           const sc = document.getElementById('transcript-scroll');
           return sc.scrollHeight > sc.clientHeight && sc.scrollHeight - sc.scrollTop - sc.clientHeight < 32;
         }""", timeout=5000)
+    retire_resident_sessions(base, tokens, keep_names=("Live split tool fixture",))
 
     # --- B5: dropped steer without delivery_id shows notice without marking any row ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -2229,6 +2326,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         page.get_by_role("button", name="Reload transcript").click()
         expect(page.locator("#entries")).to_contain_text("Steering dropped · abort", timeout=15000)
         expect(page.locator('#entries li[data-dropped="true"]')).to_have_count(0)
+    retire_resident_sessions(base, tokens, keep_names=("Live split tool fixture",))
 
     # --- B6: refused Send and Steer return focus to #draft and never drop to <body> ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -2298,6 +2396,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         assert not saw_body_steer, "B6: refused Steer dropped focus to <body>"
         release.set()
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+    retire_resident_sessions(base, tokens, keep_names=("Live split tool fixture",))
 
     print("followup smoke: 390px phone layout/panels and B1-B6 transcript invariants passed")
 
@@ -2975,27 +3074,36 @@ def check_browser(
         expect(token).to_have_value("")
         page.close()
         check_replay(browser, base, tokens, release, artifacts)
+        retire_resident_sessions(base, tokens)
         check_ux_regressions(browser, base, tokens, release)
+        retire_resident_sessions(base, tokens)
         check_approval_reclaim_and_rejoin(browser, base, tokens)
+        retire_resident_sessions(base, tokens)
         attention = runpy.run_path(str(Path(__file__).with_name("smoke_web_attention.py")))
         attention["check_attention"](browser, base, tokens, home, artifacts)
+        retire_resident_sessions(base, tokens)
         check_children(
             browser, base, tokens, release, child_release, nested_release,
             outer_resume_release, gamma_release, beta_release, artifacts,
         )
+        retire_resident_sessions(base, tokens)
         check_followups(browser, base, tokens, home, release, artifacts)
         child_stored = runpy.run_path(str(Path(__file__).with_name("smoke_web_child_stored.py")))
         child_stored["check_child_stored"](browser, base, tokens, home, artifacts)
         read_render = runpy.run_path(str(Path(__file__).with_name("smoke_web_read_render.py")))
         read_render["check_read_render"](browser, base, tokens, home)
         check_diffs(browser, base, tokens, home, release, artifacts)
+        retire_resident_sessions(base, tokens)
         steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
         steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
+        retire_resident_sessions(base, tokens)
         # Each closed tab keeps its session resident for the 90 s reconnect grace, near serve's
         # resident cap: nav-inbox reuses the M-1 root rather than starting another session.
         aborted_root = check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
+        retire_resident_sessions(base, tokens, keep_ids=(aborted_root,))
         nav_inbox = runpy.run_path(str(Path(__file__).with_name("smoke_web_nav_inbox.py")))
         nav_inbox["check_nav_and_m1"](browser, base, tokens, release, live_sid=aborted_root)
+        retire_resident_sessions(base, tokens)
 
 
 def main(artifacts: Path) -> None:
