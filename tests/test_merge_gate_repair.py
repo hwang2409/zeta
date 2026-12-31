@@ -516,10 +516,10 @@ def test_unattributed_red_with_no_test_owner_tells_every_pr_of_the_range(gate: H
     output = confirmed(gate, main)
     state = intent(gate, main.red)
     assert state["phase"] == "unattributed", output
-    assert state["attribution"]["orphans"] == ["tests/test_x.py"]
-    assert "every PR of the range is told" in state["reason"], state
-    assert count(gate, "POST issues/22/comments") == count(gate, "POST issues/23/comments") == 1
+    assert count(gate, "POST issues/22/comments") == count(gate, "POST issues/23/comments") == 1, gate.calls()
     assert count(gate, "POST pulls") == 0
+    assert "every PR of the range is told" in state["reason"], state
+    assert state["attribution"]["orphans"] == ["tests/test_x.py"]
 
 
 def test_red_with_unknown_reach_reverts_the_whole_range(gate: Harness) -> None:
