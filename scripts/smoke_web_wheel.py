@@ -2312,6 +2312,8 @@ def check_browser(
             outer_resume_release, gamma_release, beta_release, artifacts,
         )
         check_followups(browser, base, tokens, home, release, artifacts)
+        read_render = runpy.run_path(str(Path(__file__).with_name("smoke_web_read_render.py")))
+        read_render["check_read_render"](browser, base, tokens, home)
         steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
         steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
 

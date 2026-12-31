@@ -92,7 +92,7 @@ function setActionDisabled(el, disabled) {
 
 export function childrenView() {
   const panel = $("children"), draft = $("child-draft"), detail = $("child-detail");
-  const transcript = childTranscript();
+  const transcript = childTranscript(() => void older());
   const tree = childTree(select);
   let root, scope, selection;
   let savedRootScroll = null;
@@ -302,9 +302,13 @@ export function childrenView() {
         "Child transcript not connected."));
     const page = s.older ?? s.newest;
     note("child-position", s.older ? "Earlier child history" : page?.model.trimmed ? "Recent child history · preview limited" : page ? "Newest child history" : "");
-    setActionDisabled($("child-older"), !(s.live || s.historyOnly && scope?.rows) || s.paging || page?.before == null);
+    const hasEarlier = Boolean((s.live || s.historyOnly && scope?.rows) && page?.before != null);
+    const canOlder = Boolean(hasEarlier && !s.paging);
+    setActionDisabled($("child-older"), !canOlder);
     setActionDisabled($("child-latest"), !s.newest || s.paging);
-    transcript(page?.model, s.joining ? "Opening child transcript…" : page ? "No messages on this page." : "No child transcript loaded.", reset);
+    transcript(page?.model, s.joining ? "Opening child transcript…" : page ? "No messages on this page." : "No child transcript loaded.", reset, {
+      hasEarlier, canLoadEarlier: canOlder,
+    });
     if (terminal && s.draft.queued && !s.draft.pending && !s.draft.uncertain) {
       s.draft.queued = false;
       s.draft.notice = deliveredNotice;

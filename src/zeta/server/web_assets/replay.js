@@ -1,4 +1,5 @@
 // One chronological root projection. A child view will need its own projection and stream.
+import {summarizeToolCall} from "./tool-summary.js";
 const entryLimit = 256;
 const textLimit = 12000;
 const clipped = (text) => text.length > textLimit ? `${text.slice(0, textLimit)}\n… preview truncated` : text;
@@ -125,6 +126,7 @@ export function projection(toolNames = null) {
     put(key, {
       kind: "tool", toolId: id, name,
       args: call?.arguments === undefined ? previous?.args : clipped(formatArguments(call.arguments)),
+      summary: summarizeToolCall(name, call?.arguments, result, previous?.summary ?? ""),
       state,
       text: result ? plain(result.content) : clipped(((previous?.text ?? "") + (output ?? "")).slice(-textLimit)),
       ...(cursor !== undefined ? {cursor} : {}),

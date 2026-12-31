@@ -24,6 +24,8 @@ _ASSETS = {
     "/web/workspace.js": ("workspace.js", "text/javascript"),
     "/web/replay.js": ("replay.js", "text/javascript"),
     "/web/transcript.js": ("transcript.js", "text/javascript"),
+    "/web/markdown.js": ("markdown.js", "text/javascript"),
+    "/web/tool-summary.js": ("tool-summary.js", "text/javascript"),
     "/web/approvals.js": ("approvals.js", "text/javascript"),
     "/web/inbox.js": ("inbox.js", "text/javascript"),
     "/web/delivery.js": ("delivery.js", "text/javascript"),

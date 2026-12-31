@@ -1,3 +1,6 @@
+import {renderMarkdown} from "./markdown.js";
+import {renderToolCard} from "./tool-summary.js";
+
 export const $ = (id) => document.getElementById(id);
 export const phoneMedia = "(max-width: 44rem), (max-height: 30rem)";
 
@@ -12,28 +15,21 @@ function entry(row) {
   const li = element("li", "entry");
   li.dataset.kind = row.kind;
   if (row.kind === "tool") {
-    const details = element("details", "tool");
-    const summary = element("summary");
-    summary.append(element("strong"), element("span"));
-    const body = element("div", "tool-body");
-    body.append(element("p", "entry-label", "Arguments"), element("pre", "tool-output"),
-      element("p", "entry-label", "Output"), element("pre", "tool-output"));
-    details.append(summary, body);
-    li.append(details);
+    li.append(element("details", "tool"));
+  } else if (row.kind === "assistant") {
+    li.append(element("p", "entry-label", "Assistant"), element("div", "entry-text entry-markdown"));
   } else {
-    li.append(element("p", "entry-label", {user: "You", assistant: "Assistant", notice: "Session"}[row.kind]),
+    li.append(element("p", "entry-label", {user: "You", notice: "Session"}[row.kind]),
       element("p", "entry-text"));
   }
   return li;
 }
 
-function render(li, row, {canCopy = false, onCopyToDraft = null} = {}) {
+function render(li, row, {canCopy = false, onCopyToDraft = null, hasEarlier = false, canLoadEarlier = false, onLoadEarlier = null} = {}) {
   if (row.kind === "tool") {
-    const [summary, body] = li.firstChild.children;
-    summary.firstChild.textContent = row.name;
-    summary.lastChild.textContent = row.state;
-    body.children[1].textContent = row.args || "Not available";
-    body.children[3].textContent = row.text || "No output";
+    renderToolCard(li.firstChild, row, {hasEarlier, canLoadEarlier, onLoadEarlier});
+  } else if (row.kind === "assistant") {
+    renderMarkdown(li.children[1], row.text);
   } else {
     if (row.kind === "user") {
       li.firstChild.textContent = row.dropped ? "You · dropped" : "You";
@@ -53,7 +49,7 @@ function render(li, row, {canCopy = false, onCopyToDraft = null} = {}) {
   }
 }
 
-export function transcriptView(onBeforeHide, onCopyToDraft = null) {
+export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier = null) {
   const layout = document.querySelector(".layout");
   const scroll = $("transcript-scroll");
   $("skip").addEventListener("click", () => {
@@ -66,6 +62,8 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
   let scheduled = false;
   let model;
   let canCopyDraft = false;
+  let hasEarlier = false;
+  let canLoadEarlier = false;
   let shownSession = null;
   let follow = true;
   let pendingAnchor = null;
@@ -90,11 +88,12 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
     }
     for (const [key, row] of model?.entries ?? []) {
       const previous = nodes.get(key);
-      if (previous?.row === row && previous?.canCopy === canCopyDraft) continue;
+      if (previous?.row === row && previous?.canCopy === canCopyDraft &&
+          previous?.hasEarlier === hasEarlier && previous?.canLoadEarlier === canLoadEarlier) continue;
       const li = previous?.li ?? entry(row);
-      render(li, row, {canCopy: canCopyDraft, onCopyToDraft});
+      render(li, row, {canCopy: canCopyDraft, onCopyToDraft, hasEarlier, canLoadEarlier, onLoadEarlier});
       if (!previous) list.append(li);
-      nodes.set(key, {row, li, canCopy: canCopyDraft});
+      nodes.set(key, {row, li, canCopy: canCopyDraft, hasEarlier, canLoadEarlier});
     }
     $("transcript-empty").hidden = nodes.size !== 0;
     if (pendingAnchor && nodes.size) {
@@ -166,7 +165,7 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
       }
       return {follow: false, anchor: chosen};
     },
-    update(next, empty, reset = false, anchor = null, {canCopy = false} = {}) {
+    update(next, empty, reset = false, anchor = null, {canCopy = false, hasEarlier: earlier = false, canLoadEarlier: canEarlier = false} = {}) {
       if (anchor) {
         pendingAnchor = anchor;
         follow = false;
@@ -176,6 +175,8 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null) {
       }
       model = next;
       canCopyDraft = Boolean(canCopy);
+      hasEarlier = Boolean(earlier);
+      canLoadEarlier = Boolean(canEarlier);
       $("transcript-empty").textContent = empty;
       if (!scheduled) {
         scheduled = true;
