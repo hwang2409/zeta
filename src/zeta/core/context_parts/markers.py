@@ -64,7 +64,9 @@ class ProjectionCache:
         """The entry's stored message, decoded once. Read it; never mutate it."""
         record = self._record(entry)
         if record.decoded is None:
-            record.decoded = Message.from_dict(entry.data["message"])
+            record.decoded = Message.from_dict(
+                entry.data["message"], images_validated=entry.images_validated
+            )
         return record.decoded
 
     def stored_message(self, entry: ConversationEntry) -> Message:

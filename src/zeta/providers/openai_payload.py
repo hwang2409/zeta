@@ -8,8 +8,7 @@ from typing import Any
 
 from ..media.images import (
     SUPPORTED_IMAGE_MEDIA_TYPES,
-    decoded_image_bytes,
-    image_signature_matches,
+    check_image_block,
 )
 from ..models.catalog import OpenAIModelMetadata
 from ..protocol.harness_data import in_system_prompt, marked
@@ -61,9 +60,8 @@ def _replay(message: Message, scope: str) -> tuple[dict, dict]:
 def _image(block: dict, metadata: OpenAIModelMetadata) -> dict:
     if "image" not in metadata.input_modalities:
         raise OpenAICompatError("OpenAI-compatible model does not support image input", code="invalid_request")
-    data = decoded_image_bytes(block)
     mime = block["mimeType"]
-    if data is None or mime not in SUPPORTED_IMAGE_MEDIA_TYPES or not image_signature_matches(mime, data):
+    if mime not in SUPPORTED_IMAGE_MEDIA_TYPES or not check_image_block(block).signature:
         raise OpenAICompatError("OpenAI-compatible image input is invalid", code="invalid_request")
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{block['data']}"}}
 

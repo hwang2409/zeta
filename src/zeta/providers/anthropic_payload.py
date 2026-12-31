@@ -8,10 +8,8 @@ from typing import Any
 from ..media.image_policy import ANTHROPIC_IMAGE_POLICY
 from ..media.images import (
     SUPPORTED_IMAGE_MEDIA_TYPES,
-    decoded_image_bytes,
+    check_image_block,
     image_description,
-    image_dimensions,
-    image_signature_matches,
 )
 from ..protocol.harness_data import in_system_prompt, marked
 from ..protocol.tool_batches import complete_tool_batches
@@ -55,11 +53,11 @@ def _image_block_from_content(content: ImageContent) -> ToolImageBlock:
 def _image_wire_block(
     image: ToolImageBlock,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    data = decoded_image_bytes(image)
-    dimensions = image_dimensions(image, data)
     if image["mimeType"] not in SUPPORTED_IMAGE_MEDIA_TYPES:
         return None, f"unsupported media type {image['mimeType']}"
-    if data is None:
+    check = check_image_block(image)
+    dimensions = check.dimensions
+    if not check.decodable:
         return None, "invalid base64 payload"
     if (
         ANTHROPIC_MAX_BASE64_CHARACTERS is not None
@@ -69,7 +67,7 @@ def _image_wire_block(
             f"encoded image is {len(image['data'])} characters; limit is "
             f"{ANTHROPIC_MAX_BASE64_CHARACTERS} characters"
         )
-    if not image_signature_matches(image["mimeType"], data):
+    if not check.signature:
         return None, "invalid image data"
     if dimensions is not None and any(
         dimension > ANTHROPIC_MAX_IMAGE_DIMENSION for dimension in dimensions

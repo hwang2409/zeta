@@ -33,6 +33,7 @@ from ..media.images import (
     image_description,
     image_signature_matches,
     image_validation_status,
+    signature_proven,
 )
 from ..storage_format import reject_unknown_keys, require_closed_variant
 
@@ -329,6 +330,7 @@ def validate_tool_content_block(
     *,
     complete_image: bool = False,
     allow_transient_meta: bool = False,
+    images_validated: bool = False,
 ) -> ToolContentBlock:
     prefix = f"content[{index}]"
     if type(block) is not dict:
@@ -344,6 +346,7 @@ def validate_tool_content_block(
             block,
             complete_image=complete_image,
             allow_transient_meta=allow_transient_meta,
+            images_validated=images_validated,
         )
     if block_type == "resource":
         return _validate_resource_block(
@@ -401,12 +404,32 @@ def _validate_text_block(
     return normalized
 
 
+def _validate_image_payload(
+    prefix: str, block: dict[str, Any], *, complete_image: bool
+) -> None:
+    try:
+        data = base64.b64decode(block["data"], validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError(f"{prefix}.data must be valid base64") from None
+    mime_type = block.get("mimeType")
+    if type(mime_type) is not str or not mime_type:
+        return
+    if not image_signature_matches(mime_type, data):
+        raise ValueError(f"{prefix}.data does not match media type {mime_type}")
+    if complete_image and (
+        mime_type in SUPPORTED_IMAGE_MEDIA_TYPES
+        and image_validation_status(mime_type, data) != "valid"
+    ):
+        raise ValueError(f"{prefix}.data is not a complete image")
+
+
 def _validate_image_block(
     prefix: str,
     block: dict[str, Any],
     *,
     complete_image: bool,
     allow_transient_meta: bool = False,
+    images_validated: bool = False,
 ) -> ToolImageBlock:
     required_keys = {"type", "data", "mimeType"}
     try:
@@ -419,21 +442,16 @@ def _validate_image_block(
         raise ValueError(f"{prefix}.data must be a string")
     if not block["data"]:
         raise ValueError(f"{prefix}.data must be nonempty base64")
-    try:
-        data = base64.b64decode(block["data"], validate=True)
-    except (binascii.Error, ValueError):
-        raise ValueError(f"{prefix}.data must be valid base64") from None
+    if not (
+        images_validated
+        and type(block.get("mimeType")) is str
+        and signature_proven(block["mimeType"], block["data"])
+    ):
+        _validate_image_payload(prefix, block, complete_image=complete_image)
     if type(block.get("mimeType")) is not str:
         raise ValueError(f"{prefix}.mimeType must be a string")
     if not block["mimeType"]:
         raise ValueError(f"{prefix}.mimeType must be nonempty")
-    if not image_signature_matches(block["mimeType"], data):
-        raise ValueError(f"{prefix}.data does not match media type {block['mimeType']}")
-    if complete_image and (
-        block["mimeType"] in SUPPORTED_IMAGE_MEDIA_TYPES
-        and image_validation_status(block["mimeType"], data) != "valid"
-    ):
-        raise ValueError(f"{prefix}.data is not a complete image")
     normalized_image: ToolImageBlock = {
         "type": "image",
         "data": block["data"],
@@ -706,7 +724,9 @@ class StructuredToolResult(TypedDict):
     isCanceled: NotRequired[bool]
 
 
-def content_from_dict(value: Mapping[str, Any]) -> ContentBlock:
+def content_from_dict(
+    value: Mapping[str, Any], *, images_validated: bool = False
+) -> ContentBlock:
     content_type_value = value.get("type")
     if type(content_type_value) is not str:
         raise ValueError("content type must be a string")
@@ -733,14 +753,15 @@ def content_from_dict(value: Mapping[str, Any]) -> ContentBlock:
             raise ValueError("image content data must be nonempty base64")
         if type(mime_type) is not str or not mime_type:
             raise ValueError("image content mimeType must be nonempty")
-        try:
-            decoded = base64.b64decode(data, validate=True)
-        except (binascii.Error, ValueError):
-            raise ValueError("image content data must be valid base64") from None
-        if not image_signature_matches(mime_type, decoded):
-            raise ValueError(
-                f"image content data does not match media type {mime_type}"
-            )
+        if not (images_validated and signature_proven(mime_type, data)):
+            try:
+                decoded = base64.b64decode(data, validate=True)
+            except (binascii.Error, ValueError):
+                raise ValueError("image content data must be valid base64") from None
+            if not image_signature_matches(mime_type, decoded):
+                raise ValueError(
+                    f"image content data does not match media type {mime_type}"
+                )
         if path is not None and (type(path) is not str or not path):
             raise ValueError("image content path must be a nonempty string")
         if size is not None and (type(size) is not int or size < 0):
@@ -800,7 +821,12 @@ class ToolResult:
         return result
 
     @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> ToolResult:
+    def from_dict(
+        cls, value: Mapping[str, Any], *, images_validated: bool = False
+    ) -> ToolResult:
+        """Parse a stored tool result. ``images_validated`` says a load already
+        validated every image of this exact value fully, so a decoded header
+        prefix is enough to accept each one again."""
         tool_call_id = value.get("tool_call_id")
         content = value.get("content")
         is_error = value.get("is_error")
@@ -823,7 +849,12 @@ class ToolResult:
             for index, block in enumerate(content_blocks):
                 try:
                     normalized_blocks.append(
-                        validate_tool_content_block(index, block, complete_image=True)
+                        validate_tool_content_block(
+                            index,
+                            block,
+                            complete_image=True,
+                            images_validated=images_validated,
+                        )
                     )
                 except ValueError as exc:
                     # Historical tool results keep their receipt if an image
@@ -915,7 +946,9 @@ class Message:
         return result
 
     @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> Message:
+    def from_dict(
+        cls, value: Mapping[str, Any], *, images_validated: bool = False
+    ) -> Message:
         role_value = value.get("role")
         content_value = value.get("content")
         if type(role_value) is not str:
@@ -932,14 +965,35 @@ class Message:
             raise ValueError("message metadata must be an object")
         return cls(
             role=MessageRole(role_value),
-            content=[content_from_dict(block) for block in content_value],
+            content=[
+                content_from_dict(block, images_validated=images_validated)
+                for block in content_value
+            ],
             tool_result=(
-                ToolResult.from_dict(tool_result_value)
+                ToolResult.from_dict(
+                    tool_result_value, images_validated=images_validated
+                )
                 if tool_result_value is not None
                 else None
             ),
             metadata=dict(metadata_value),
         )
+
+
+def kept_every_image(value: Mapping[str, Any], message: Message) -> bool:
+    """True when ``Message.from_dict(value)`` kept every tool result image.
+
+    A stored image that fails full validation is dropped with a warning, so a
+    later header-only decode of the same value must not see it as valid.
+    """
+
+    if message.tool_result is None or message.tool_result.content_blocks is None:
+        return True
+    raw = value["tool_result"]["content_blocks"]
+    kept = message.tool_result.content_blocks
+    return sum(type(block) is dict and block.get("type") == "image" for block in raw) == sum(
+        block["type"] == "image" for block in kept
+    )
 
 
 def bounded_child_harness(value: object) -> str | None:

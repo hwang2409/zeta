@@ -86,6 +86,9 @@ class ConversationEntry:
     data: dict[str, Any]
     # Never persisted: a live eviction marker's resolved view (store/eviction_view.py).
     resolved_view: Any = field(default=None, init=False, repr=False, compare=False)
+    # Never persisted: the store validated every image of this row's message in
+    # full and dropped none, so a later decode may accept each image by its header.
+    images_validated: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def entry_type(self) -> str:

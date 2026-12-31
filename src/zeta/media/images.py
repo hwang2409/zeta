@@ -6,6 +6,7 @@ import base64
 import binascii
 import struct
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -20,10 +21,24 @@ IMAGE_DEGRADATION_WARNING = "[image block unavailable: invalid stored image data
 _MAX_JPEG_HEADER_SCAN = 8 * 1024 * 1024
 
 
+class _NeedMore:
+    """A header scan ran out of bytes; a longer prefix can still answer."""
+
+
+_MORE = _NeedMore()
+
+
 def jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
     """Find a JPEG SOF marker without decoding pixels, within a bounded prefix."""
 
-    data = data[:_MAX_JPEG_HEADER_SCAN]
+    found = _jpeg_sof(data[:_MAX_JPEG_HEADER_SCAN])
+    return None if found is _MORE else found
+
+
+def _jpeg_sof(data: bytes) -> tuple[int, int] | None | _NeedMore:
+    """Scan JPEG segments for SOF. Every answer other than ``_MORE`` reads only
+    bytes inside ``data``, so a prefix gives the same answer as the whole."""
+
     if len(data) < 2 or data[:2] != b"\xff\xd8":
         return None
     offset = 2
@@ -33,7 +48,7 @@ def jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
         while offset < len(data) and data[offset] == 0xFF:
             offset += 1
         if offset >= len(data):
-            return None
+            return _MORE
         marker = data[offset]
         offset += 1
         if marker == 0xDA or marker == 0xD9:
@@ -41,10 +56,12 @@ def jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
         if marker == 0x00 or marker == 0xD8 or 0xD0 <= marker <= 0xD7:
             continue
         if offset + 2 > len(data):
-            return None
+            return _MORE
         segment_size = int.from_bytes(data[offset : offset + 2], "big")
-        if segment_size < 2 or offset + segment_size > len(data):
+        if segment_size < 2:
             return None
+        if offset + segment_size > len(data):
+            return _MORE
         if (0xC0 <= marker <= 0xC3 or 0xC5 <= marker <= 0xC7
                 or 0xC9 <= marker <= 0xCB or 0xCD <= marker <= 0xCF):
             if segment_size < 7:
@@ -53,7 +70,7 @@ def jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
             width = int.from_bytes(data[offset + 5 : offset + 7], "big")
             return (width, height) if width and height else None
         offset += segment_size
-    return None
+    return _MORE
 
 
 def detect_image_media_type(data: bytes, *, complete: bool = False) -> str | None:
@@ -349,6 +366,112 @@ def decoded_image_bytes(block: ToolImageBlock) -> bytes | None:
         return None
 
 
+# Leading decoded bytes that decide image_signature_matches for each type.
+_SIGNATURE_BYTES = {"image/png": 24, "image/gif": 10, "image/jpeg": 3}
+_JPEG_FIRST_PREFIX = 4096
+
+
+def _decoded_prefix(data: str, size: int) -> bytes | None:
+    """The first ``size`` decoded bytes of ``data``, or None when unproven.
+
+    Base64 decodes each 4-character group on its own, so the groups before the
+    end decode to exactly the leading bytes of the whole payload. The string
+    must run past the prefix, so padding cannot fall inside it.
+    """
+
+    chars = -(-size // 3) * 4
+    if len(data) <= chars or len(data) % 4:
+        return None
+    try:
+        return base64.b64decode(data[:chars], validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def signature_proven(mime_type: str, data: str) -> bool:
+    """True when a decoded prefix proves the media type signature.
+
+    False means not proven, not invalid: decode the whole payload to decide.
+    """
+
+    return _signature_prefix(mime_type, data) is not None
+
+
+def _signature_prefix(mime_type: str, data: str) -> bytes | None:
+    size = _SIGNATURE_BYTES.get(mime_type)
+    prefix = None if size is None else _decoded_prefix(data, size)
+    if prefix is None or not image_signature_matches(mime_type, prefix):
+        return None
+    return prefix
+
+
+@dataclass(frozen=True, slots=True)
+class ImageCheck:
+    """What a provider payload needs from an image block."""
+
+    decodable: bool
+    signature: bool
+    dimensions: tuple[int, int] | None
+
+
+def check_image_block(block: ToolImageBlock) -> ImageCheck:
+    """Check a stored image block, decoding only its header when that suffices.
+
+    Stored blocks were fully validated when the transcript loaded or the tool
+    returned, so a prefix that proves the signature and header dimensions gives
+    the same answer as a full decode. Anything a prefix cannot prove takes the
+    full decode.
+    """
+
+    mime_type = block["mimeType"]
+    header = _signature_prefix(mime_type, block["data"])
+    if header is not None:
+        if mime_type == "image/png":
+            dimensions = struct.unpack(">II", header[16:24])
+        elif mime_type == "image/gif":
+            dimensions = struct.unpack("<HH", header[6:10])
+        else:
+            dimensions = _jpeg_prefix_dimensions(block["data"])
+        if dimensions is not _MORE:
+            return ImageCheck(True, True, dimensions or _declared_dimensions(block))
+    data = decoded_image_bytes(block)
+    if data is None:
+        return ImageCheck(False, False, image_dimensions(block, b""))
+    return ImageCheck(
+        True, image_signature_matches(mime_type, data), image_dimensions(block, data)
+    )
+
+
+def _jpeg_prefix_dimensions(data: str) -> tuple[int, int] | None | _NeedMore:
+    """jpeg_dimensions of the whole payload, decoding a growing prefix."""
+
+    # Every group but the last, which may hold padding.
+    limit = (len(data) // 4 - 1) * 3
+    size = min(_JPEG_FIRST_PREFIX, limit)
+    while size > 0:
+        prefix = _decoded_prefix(data, size)
+        if prefix is None:
+            return _MORE
+        prefix = prefix[:_MAX_JPEG_HEADER_SCAN]
+        found = _jpeg_sof(prefix)
+        if found is not _MORE:
+            return found
+        if len(prefix) == _MAX_JPEG_HEADER_SCAN:
+            return None
+        if size == limit:
+            return _MORE
+        size = min(size * 4, limit, _MAX_JPEG_HEADER_SCAN)
+    return _MORE
+
+
+def _declared_dimensions(block: ToolImageBlock) -> tuple[int, int] | None:
+    width = block.get("width")
+    height = block.get("height")
+    if type(width) is int and type(height) is int:
+        return width, height
+    return None
+
+
 def image_dimensions(
     block: ToolImageBlock, data: bytes | None = None
 ) -> tuple[int, int] | None:
@@ -380,11 +503,7 @@ def image_dimensions(
         dimensions = jpeg_dimensions(data)
         if dimensions is not None:
             return dimensions
-    width = block.get("width")
-    height = block.get("height")
-    if type(width) is int and type(height) is int:
-        return width, height
-    return None
+    return _declared_dimensions(block)
 
 
 def _webp_dimensions(data: bytes) -> tuple[int, int] | None:

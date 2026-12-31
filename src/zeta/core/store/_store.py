@@ -20,6 +20,7 @@ from ...protocol.types import (
     MessageRole,
     ToolResult,
     ToolUseContent,
+    kept_every_image,
     memory_excluded,
     require_new_message_origin,
 )
@@ -650,6 +651,8 @@ class ConversationStore(
             raise ConversationIntegrityError(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
+        if isinstance(payload, Message) and kept_every_image(entry.data["message"], payload):
+            object.__setattr__(entry, "images_validated", True)
         if (
             entry.type == "compaction"
             and ("view_zlib" in entry.data or "view_base" in entry.data)

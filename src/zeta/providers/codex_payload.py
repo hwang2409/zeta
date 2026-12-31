@@ -9,9 +9,8 @@ from typing import Any
 from ..codex import CodexHTTPError
 from ..media.images import (
     SUPPORTED_IMAGE_MEDIA_TYPES,
-    decoded_image_bytes,
+    check_image_block,
     image_description,
-    image_signature_matches,
 )
 from ..protocol.harness_data import in_system_prompt, marked
 from ..protocol.tool_batches import complete_tool_batches
@@ -35,11 +34,9 @@ from .payload_common import (
 
 
 def _image_input_block(image: ToolImageBlock) -> dict[str, Any] | None:
-    data = decoded_image_bytes(image)
     if (
-        data is None
-        or image["mimeType"] not in SUPPORTED_IMAGE_MEDIA_TYPES
-        or not image_signature_matches(image["mimeType"], data)
+        image["mimeType"] not in SUPPORTED_IMAGE_MEDIA_TYPES
+        or not check_image_block(image).signature
     ):
         return None
     return {
