@@ -101,7 +101,7 @@ async def _scan(
         cleanup = DeferredCancellation()
         executable.close_pipes()
         try:
-            await cleanup.finish(executable.stop(0.1))
+            await cleanup.finish(executable.stop(0))
         finally:
             stderr.cancel()
             await cleanup.finish(asyncio.gather(stderr, return_exceptions=True))

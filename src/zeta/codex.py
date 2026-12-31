@@ -96,6 +96,11 @@ class CodexStreamError(CodexBackendError):
 
 
 CODEX_API_URL = "https://chatgpt.com/backend-api/codex/responses"
+CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
+# The catalog hides models whose minimum client version is above the request's, so a
+# version above every release lists them all and never goes stale. Probe 2026-12-30:
+# 0.174.0, 1.0.0, 99.0.0, and 999.0.0 list the same slugs on every account; 0.100.0 lists 1.
+CODEX_CATALOG_CLIENT_VERSION = "999.0.0"
 CODEX_AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
