@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 26
+WRITER_EPOCH: Final = 27
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -68,6 +68,7 @@ class StorageFeature(StrEnum):
     SESSION_TREE_BUDGET_MUTATION = "session_tree_budget_mutation"
     SESSION_TREE_BUDGET_RESIDENT_V1 = "session_tree_budget_resident_v1"
     SESSION_TREE_BUDGET_RESIDENT_CEILINGS = "session_tree_budget_resident_ceilings"
+    MODEL_CATALOG_TERMINAL_ERROR = "model_catalog_terminal_error"
     GOOGLE_ACCOUNT = "google_account"  # stored google entries stay readable; no writer
     EVICTION_VIEW_ZLIB = "eviction_view_zlib"
 
@@ -104,6 +105,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET_MUTATION: 23,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1: 22,
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: 26,
+    StorageFeature.MODEL_CATALOG_TERMINAL_ERROR: 27,
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,

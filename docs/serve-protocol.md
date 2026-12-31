@@ -628,6 +628,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
+| `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -3464,6 +3465,16 @@ The same optional object is written alongside `final_result` in the child's
 Completed and canceled children omit it; older lifecycle files and completion
 rows may omit it even when failed.
 
+For Codex HTTP 400 or 404 with a nested `model_not_found` error code, the
+receipt `text` and lifecycle `final_result` carry the locally generated model
+selection diagnostic at all storage epochs. For this code only, the object is
+written at home epoch 27 (`model_catalog_terminal_error`) or newer. Its optional
+`reason` has one allowed value, `"model_not_in_accessible_catalog"`; other
+provider subreasons are discarded. At older epochs this failure is text-only.
+The Codex error reader examines at most 8192 bytes. If that bound leaves an
+unparseable HTTP 400 or 404 error, zeta reports a generic `http_error` without
+retaining or echoing the prefix; it does not guess a code from partial JSON.
+
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
 and `text`. History shows the same notice as a harness-authored system
@@ -4734,6 +4745,43 @@ I/O and the Git check run off the event loop.
 ```
 
 `items` is empty when no live proxy reports a save; otherwise it contains the nearest deadline, with PID and start nonce breaking ties. clients can read on connect and poll no more than once per second. there is no push, session status, history, or replay. this method cannot stop a proxy. clients without `process_status_v1` can ignore it.
+
+### resume candidates (`resume_candidates_v1` feature)
+
+`resume_candidates` takes `{}` and returns up to three sessions the TUI first screen
+offers to resume, newest first. It reads only compact state (session metadata, the
+runtime owner hint, child markers, child lifecycles, and cancel markers), never a
+transcript:
+
+```json
+{"sessions":[{"session_id":"0123456789abcdef0123456789abcdef","name":"orchestrator","updated_at":"2026-12-30T08:00:00+00:00","unfinished_children":2,"latest_child":"model-registry lead"}],"complete":true}
+```
+
+- **Visibility:** a row is emitted only when the [session visibility](#session-visibility)
+  rule lets this connection read the session (the `in_scope` rule, one registry
+  snapshot). A project-less launch also keeps only sessions stored at serve's launch
+  directory. When the launch scope or the registry cannot be read, the request fails
+  with `-32005 state_unavailable`; it never falls back to stored ids.
+- **Rows:** no live process owns the session, and restart recovery would take up at
+  least one of its children: a background child with a resume descriptor that was not
+  canceled and has not finished or started its finish, at any depth. Recovery's subtree
+  rule applies: when any node under an immediate child is owned by another process or
+  has an unreadable lifecycle or state, recovery leaves that whole subtree, and none of
+  it counts. `unfinished_children` is a count from compact state: a completion notice
+  or an accepted finish report lives only in transcripts, so recovery may still settle
+  a counted child. `latest_child` is the description of the most recently started one
+  (a child not started yet comes first).
+- **Bounds:** one scan has one work budget: 8192 units, one per session directory
+  listed and one per child node, and 64 MiB read across every metadata, lifecycle,
+  and state file, 4 MiB per file. `complete: false` means the budget ran out: the
+  rows returned are whole, and the sessions not checked are listed by `zeta --resume`.
+  It can come with no rows. An unreadable child subtree is skipped as recovery skips
+  it and does not make the result incomplete.
+- **Execution:** concurrent calls share one scan on its own thread, not a serve read
+  worker. A call ends when its connection's peer is lost; when no call waits any
+  longer, the scan stops at its next file read.
+- A row is a hint, not a reservation: `resume` takes the execution lease, and another
+  process may claim the session first.
 
 ### idle-time compaction (`session_compact_v1` feature)
 
@@ -6007,6 +6055,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
