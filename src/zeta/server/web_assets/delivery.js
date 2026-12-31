@@ -1,4 +1,14 @@
 // Page-memory drafts and delivery records are independent of pane and transport.
+const contentText = (content) => {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((block) => {
+    if (typeof block === "string") return block;
+    if (block?.type === "text" && typeof block.text === "string") return block.text;
+    return "";
+  }).filter(Boolean).join("\n");
+};
+
 export function deliveries(refresh) {
   const drafts = new Map();
   const limit = 32;
@@ -71,23 +81,43 @@ export function deliveries(refresh) {
   const acceptedNotice = (notice) => notice === "Message accepted." || notice === "Steer accepted.";
   return {
     draft,
-    event(id, frame) {
-      const value = drafts.get(id);
-      if (!value) return;
-      const record = value.pending;
+    event(id, frame, {owner = false} = {}) {
+      let value = drafts.get(id);
+      if (!value && !(owner && frame.event === "delivery_status" && frame.status === "dropped")) return;
+      const record = value?.pending;
       if (record && typeof frame.delivery_id === "string" && frame.delivery_id === record.id) {
         if (frame.event === "delivery_status") settle(value, record, frame.status);
         else if (frame.event === "user_message") settle(value, record, record.method === "send" ? "delivered" : "queued");
         return;
       }
-      if (typeof frame.delivery_id === "string" && frame.event === "delivery_status" && value.steers.has(frame.delivery_id)) {
+      if (typeof frame.delivery_id === "string" && frame.event === "delivery_status" && value?.steers.has(frame.delivery_id)) {
         if (frame.status === "dropped") dropRemembered(value, frame.delivery_id);
         else if (frame.status === "delivered") value.steers.delete(frame.delivery_id);
+      } else if (owner && frame.event === "delivery_status" && frame.status === "dropped") {
+        const droppedText = contentText(frame.content);
+        if (droppedText) {
+          value ??= draft(id);
+          if (value) {
+            const restored = restoreIfEmpty(value, droppedText);
+            value.notice = restored ? "Steer dropped. Restored to draft." : "Steer dropped.";
+            refresh();
+          }
+        }
       }
-      if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event) && !value.pending && acceptedNotice(value.notice)) {
+      if (value && ["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event) && !value.pending && acceptedNotice(value.notice)) {
         value.notice = "";
         refresh();
       }
+    },
+    copyToDraft(id, text) {
+      if (!id || !text) return false;
+      const value = drafts.get(id) ?? draft(id);
+      if (!value || value.pending) return false;
+      value.text = text;
+      value.revision++;
+      value.notice = "Dropped steer copied to draft.";
+      refresh();
+      return true;
     },
     turnEnded(id) {
       const value = drafts.get(id);

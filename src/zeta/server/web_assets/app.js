@@ -291,8 +291,13 @@ async function negotiate(state, role, restoring = false) {
     $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
     $("refresh").disabled = false;
     await loadSessions(state, [0]);
-    if (!restoring && state === current && role === "controller" && requests.includes("list_projects")) {
-      loadProjects(state);
+    if (!restoring && state === current) {
+      if (document.activeElement === $("disconnect") || document.activeElement === document.body) {
+        ($("rows").querySelector(".session-select") ?? $("catalog-title")).focus();
+      }
+      if (role === "controller" && requests.includes("list_projects")) {
+        loadProjects(state);
+      }
     }
   } catch (error) {
     if (current !== state) return;

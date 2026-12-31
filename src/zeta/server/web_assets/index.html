@@ -40,7 +40,7 @@
     </section>
     <section class="catalog" id="catalog" tabindex="-1" aria-labelledby="catalog-title">
       <div class="catalog-heading">
-        <h1 id="catalog-title">Sessions</h1>
+        <h1 id="catalog-title" tabindex="-1">Sessions</h1>
         <div class="actions"><button type="button" id="refresh" disabled>Refresh</button>
           <button type="button" id="new-session" hidden>New session</button></div>
       </div>
@@ -181,6 +181,9 @@
           <button type="button" id="child-refresh">Refresh child agents</button>
           <p id="child-list-status" class="help" role="status"></p>
           <ul id="child-tree" aria-label="Child runs"></ul>
+        </section>
+        <section class="child-detail-empty" id="child-detail-empty" aria-label="Child details">
+          <p class="help">Select a child run to inspect its transcript and send follow-ups.</p>
         </section>
         <section class="child-detail" id="child-detail" aria-labelledby="child-title" hidden>
           <header>

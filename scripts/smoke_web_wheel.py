@@ -615,7 +615,7 @@ def check_ux_regressions(browser, base, tokens, release):
         stop_btn.focus()
         stop_btn.press("Enter")
         expect(page.locator("#session-status")).to_have_text("Turn stopped.", timeout=15000)
-        expect(stop_btn).to_be_focused()
+        expect(draft).to_be_focused()
         expect(page.locator("details.tool summary span").last).to_have_text("Stopped", timeout=15000)
 
         # N6 + N5: same-tab switch-back, second-tab Join, and tab-reload reclaim.
@@ -1373,7 +1373,7 @@ def check_children(
             owner.locator("#child-entries li[data-kind='user'] .entry-text", has_text="FOLLOWUP live prompt check")
         ).to_have_count(1, timeout=15000)
         expect(owner.locator("#child-state")).to_contain_text("completed", timeout=15000)
-        expect(owner.locator("#child-send-status")).to_have_text("Delivered · child finished", timeout=15000)
+        expect(owner.locator("#child-send-status")).to_have_text("Follow-up delivered.", timeout=15000)
         expect(owner.locator("#child-send-scope")).to_have_text("", timeout=15000)
         expect(owner.locator("#child-compose")).to_be_hidden(timeout=15000)
         expect(owner.locator("#child-replay-status")).to_have_text("Child finished · transcript complete", timeout=15000)
@@ -2758,6 +2758,8 @@ def check_browser(
         )
         check_followups(browser, base, tokens, home, release, artifacts)
         check_diffs(browser, base, tokens, home, release, artifacts)
+        steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
+        steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
 
 
 def main(artifacts: Path) -> None:

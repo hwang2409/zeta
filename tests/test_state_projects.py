@@ -1,6 +1,7 @@
 """Project state privacy, consistency, and paging through authenticated serve."""
 
 import asyncio
+import json
 from hashlib import sha256
 from unittest.mock import patch
 
@@ -314,5 +315,69 @@ async def test_state_memory_profile_kinds(tmp_path):
         assert [row["kind"] for row in legacy] == ["legacy"], "a client without the feature keeps the closed kind set"
         refused = await old.request("old-filter", "state_memory", {**params, "kind": "people"})
         assert refused["error"]["code"] == -32602
+    finally:
+        await contract.close()
+
+
+def _card_item(home):
+    manager = SessionManager(home)
+    try:
+        # no project, so a connection with no attached session may read it by id
+        session = manager.create(provider="codex", model="gpt-5.6-luna", cwd=str(home))
+        session_id = session.metadata.session_id
+        session.store.close()
+    finally:
+        manager._storage_lease.close()
+    store = attention_records.AttentionStore(home / "sessions" / session_id, writer_epoch=WRITER_EPOCH)
+    record = store.request(
+        session_id=session_id, project_id=None, entry_id=None, entry_seq=None,
+        title="Ship the fix now?", why="card context", options=["ship now", "wait"], default="wait",
+    )
+    return session_id, record.id
+
+
+async def test_state_attention_card_rows_need_feature_and_controller(tmp_path):
+    home = tmp_path / "home"
+    project_id, ids = await await_or_fail(asyncio.to_thread(seed, home), what="seed state")
+    session_id, card_id = await await_or_fail(asyncio.to_thread(_card_item, home), what="card item")
+    card_keys = {*ATTENTION_KEYS.split(), "options", "default", "recommendation", "why"}
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        card = await contract.connect()
+        hello = await card.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["state_read_v1", "attention_card_v1", "multi_controller"],
+        })
+        assert "attention_card_v1" in hello["result"]["capabilities"]["features"]
+        listed = (await card.request("list", "state_attention", {}))["result"]["items"]
+        by_id = {row["attention_id"]: row for row in listed}
+        assert set(by_id) == {*ids["state_attention"], card_id}
+        assert all(set(row) == card_keys for row in listed)
+        assert by_id[card_id] | {"created_ns": 0, "updated_ns": 0} == {
+            "attention_id": card_id, "project_id": None, "session_id": session_id, "kind": "decision",
+            "requires_action": True, "status": "open", "title": "Ship the fix now?",
+            "created_ns": 0, "updated_ns": 0,
+            "options": ["ship now", "wait"], "default": 1, "recommendation": None, "why": "card context",
+        }
+        older = by_id[ids["state_attention"][0]]
+        assert (older["options"], older["default"], older["recommendation"], older["why"]) == ([], None, None, MARKER)
+        session = await card.request("session", "state_session", {
+            "session_id": session_id, "collection": "attention",
+        })
+        assert session["result"]["items"] == [by_id[card_id]]
+
+        observer = await contract.connect("observer")
+        assert "result" in await observer.request("hello", "hello", {
+            "protocol_version": "1.2", "role": "observer",
+            "features": ["state_read_v1", "attention_card_v1", "serve_observers"],
+        })
+        plain = await contract.connect()
+        assert "result" in await plain.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["state_read_v1", "multi_controller"],
+        })
+        for client in (observer, plain):
+            raw = await client.request_raw("list", "state_attention", {"project_id": project_id})
+            rows = json.loads(raw)["result"]["items"]
+            assert rows and all(set(row) == set(ATTENTION_KEYS.split()) for row in rows)
+            assert MARKER not in raw, "an observer or unnegotiated client must not get the item context"
     finally:
         await contract.close()

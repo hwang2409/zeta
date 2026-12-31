@@ -7,6 +7,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,7 +23,7 @@ _LONG_WHY = ("L" + "长问题文本" * 20 + "\n") * 260  # > 64 KiB UTF-8, < 32,
 
 
 def seed(home):
-    from zeta.attention_records import AttentionStore
+    from zeta.attention_records import AttentionStore, encode_record
     from zeta.core.session import SessionManager
     from zeta.storage_format import WRITER_EPOCH
 
@@ -50,10 +51,13 @@ def seed(home):
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
                               entry_seq=None, title="Waiting for reply", why="Synthetic queue detail", kind="decision"),
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
-                              entry_seq=None, title="Long why decision", why=_LONG_WHY,
+                              entry_seq=None, title="Long why decision", why="Short until rewritten",
                               options=["Option one " + "o" * 300, "Option two"],
                               recommendation="Recommend option two " + "r" * 200, kind="decision"),
             ]
+            # New requests cap why; a longer why exists only in a record an older writer stored.
+            records[-1] = replace(records[-1], why=_LONG_WHY)
+            (store.directory / f"{records[-1].id}.json").write_bytes(encode_record(records[-1]))
         finally:
             session.store.close()
     return project.project_id, root, owner, [item.id for item in records]
@@ -87,10 +91,16 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     expect(first_meta.locator("time")).to_be_visible()
     assert not _HEX32.search(first_meta.inner_text()), f"raw id in action row meta: {first_meta.inner_text()!r}"
     # m2 + m3 + m4 + Nit 3: truncated note sits right after cut why, options/rec are capped, Escape closes.
+    # m-1: opening an inbox reply form must keep the desktop sidebar width stable.
+    before_sidebar = page.locator("#catalog").bounding_box()
     long_btn = page.get_by_role("button", name="Review actions: Long why decision")
     long_li = rows.locator("> li", has=long_btn)
     long_btn.click()
     expect(long_li.locator("#inbox-compose")).to_be_visible()
+    after_sidebar = page.locator("#catalog").bounding_box()
+    assert before_sidebar and after_sidebar and abs(after_sidebar["width"] - before_sidebar["width"]) <= 1.0, (
+        f"m-1: sidebar widened on inbox reply form open: {before_sidebar['width']:.1f} -> {after_sidebar['width']:.1f}"
+    )
     long_question = long_li.locator("#inbox-question")
     expect(long_question.locator(".question-why + .question-truncated")).to_have_text(
         "Question cut at 64 KiB. Open it in the zeta TUI to read the rest."
@@ -179,6 +189,19 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     page.get_by_role("button", name="Dismiss", exact=True).click()
     expect(page.locator("#inbox-feedback")).to_have_text(f"Dismissed {page2_title}")
     assert not _HEX32.search(page.locator("#inbox-feedback").inner_text())
+    # m-2: confirmation stays inside the visible viewport after acting on a lower row.
+    fb_vis = page.evaluate("""() => {
+      const fb = document.getElementById('inbox-feedback');
+      const cat = document.getElementById('catalog');
+      if (!fb || !cat) return null;
+      const r = fb.getBoundingClientRect();
+      const c = cat.getBoundingClientRect();
+      const top = Math.max(0, c.top);
+      const bottom = Math.min(window.innerHeight, c.bottom);
+      return {top: Math.round(r.top), bottom: Math.round(r.bottom), clipTop: Math.round(top), clipBottom: Math.round(bottom),
+              inView: r.height > 0 && r.top >= top - 1 && r.bottom <= bottom + 1};
+    }""")
+    assert fb_vis and fb_vis["inView"], f"m-2: #inbox-feedback out of viewport after dismiss: {fb_vis!r}"
     expect(rows.locator("> li")).to_have_count(21)
     expect(page.locator("#inbox-status")).to_have_text("21 shown")
     expect(rows.locator("> li").nth(20).locator("button")).to_be_focused()
@@ -741,12 +764,7 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(cards.locator(".meta time")).to_have_count(0)
         expect(cards.locator(".meta")).to_have_count(0)
         assert request_id not in cards.locator("strong").inner_text()
-        expect(owner.locator("#approval-jump")).to_be_visible()
-        draft.focus()
-        owner.keyboard.press("Shift+Tab")
-        expect(owner.locator("#approval-jump")).to_be_focused()
-        owner.locator("#approval-jump").press("Enter")
-        expect(cards.get_by_role("button", name="Approve once")).to_be_focused()
+        expect(owner.locator("#approval-jump")).to_be_hidden()
         owner.get_by_role("button", name="Reload transcript").click()
         expect(cards).to_have_count(1)
         expect(cards.locator(".approval-id code")).to_have_text(request_id)
@@ -891,6 +909,16 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(owner.locator("#send")).to_be_enabled()
         draft.press("Control+Enter")
         expect(cards).to_have_count(1)
+        # m-4: read-only observer sees observer-specific approval text and no "tap Approvals to review" CTA.
+        observer.set_viewport_size({"width": 390, "height": 844})
+        observer.get_by_role("button", name="Approval owner", exact=True).click()
+        expect(observer.locator("#session-status")).to_contain_text("1 approval waiting", timeout=15000)
+        expect(observer.locator("#session-status")).not_to_contain_text("tap Approvals to review")
+        observer.locator("#open-approvals").click()
+        expect(observer.locator("#approval-help")).to_have_text("Read-only observer. A controller must decide.")
+        expect(observer.locator("#approval-help")).not_to_contain_text("Join live work")
+        observer.locator("#close-approvals").click()
+        observer.set_viewport_size({"width": 1280, "height": 900})
         stale = cards.get_by_role("button", name="Deny").element_handle()
         owner.get_by_role("button", name="Stored predecessor", exact=True).click()
         expect(owner.locator("#session-title")).to_have_text("Stored predecessor")

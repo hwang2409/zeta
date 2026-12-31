@@ -50,6 +50,39 @@ export function approvalView(reconcile) {
   let notice = null;
   let pendingDecision = null;
   let panelOpen = false;
+  let panelOnScreen = false;
+
+  function syncJumpVisibility() {
+    if (!jump) return;
+    const hideJump = !cards.size || panelOnScreen;
+    if (hideJump && document.activeElement === jump) {
+      (firstEnabledButton() ?? $("approval-panel"))?.focus();
+    }
+    jump.hidden = hideJump;
+    if (cards.size) {
+      jump.textContent = cards.size === 1 ? "Jump to pending approval" : `Jump to pending approvals (${cards.size})`;
+    }
+  }
+
+  function refreshPanelOnScreen() {
+    if (!panel || panel.hidden) {
+      panelOnScreen = false;
+      syncJumpVisibility();
+      return;
+    }
+    const r = panel.getBoundingClientRect();
+    panelOnScreen = r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+    syncJumpVisibility();
+  }
+
+  if (panel && typeof IntersectionObserver !== "undefined") {
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries.at(-1);
+      panelOnScreen = Boolean(entry && entry.isIntersecting && !panel.hidden);
+      syncJumpVisibility();
+    }, {threshold: 0.1});
+    observer.observe(panel);
+  }
 
   function firstEnabledButton() {
     return [...cards.values()]
@@ -116,11 +149,11 @@ export function approvalView(reconcile) {
     return false;
   };
 
-  function setNotice(requestId, text, kind, {whilePending = false} = {}) {
+  function setNotice(requestId, text, kind, {whilePending = false, awaitingResolution = false, method = null} = {}) {
     if (!text || hasOtherPending(scope?.pending, requestId)) {
       notice = null;
     } else {
-      notice = {requestId, text, kind, whilePending, seenLastId: scope?.lastApprovalId};
+      notice = {requestId, text, kind, whilePending, awaitingResolution, method, seenLastId: scope?.lastApprovalId};
     }
     status.textContent = notice?.text ?? "";
   }
@@ -128,8 +161,18 @@ export function approvalView(reconcile) {
   async function decide(card, method) {
     const {root, link, pending, writable} = scope;
     const id = card.row.request_id;
-    if (!writable || cards.get(id) !== card || pending?.get(id) !== card.row ||
-        card.waiting || card.row.resolution_pending || !link?.requests.includes(method)) return;
+    if (!writable || card.waiting || !link?.requests.includes(method)) return;
+    if (cards.get(id) !== card || pending?.get(id) !== card.row) {
+      const decision = scope.resolutions?.get(id);
+      if (decision) setNotice(id, outcomeText(method, decision, true), "outcome");
+      return;
+    }
+    if (card.row.resolution_pending) {
+      setNotice(id, outcomeText(method, card.row.resolution_pending, true), "outcome", {
+        awaitingResolution: true, method,
+      });
+      return;
+    }
     const row = card.row;
     card.waiting = true;
     buttons(card);
@@ -153,12 +196,18 @@ export function approvalView(reconcile) {
         "Decision not confirmed. Checking live state…", "pending", {whilePending: true});
       await reconcile(root, link);
       if (current()) {
-        const stillPending = Boolean(scope.pending?.has(id));
-        const decision = scope.resolutions?.get(id);
-        const text = error.code === -32006 ? outcomeText(method, decision, true) :
+        const pendingRow = scope.pending?.get(id);
+        const stillPending = Boolean(pendingRow);
+        const decision = scope.resolutions?.get(id) ?? pendingRow?.resolution_pending;
+        const lostRace = error.code === -32006;
+        const text = lostRace ? outcomeText(method, decision, true) :
           stillPending ? "Decision not confirmed. Check the current requests before trying again." :
             outcomeText(method, decision, false);
-        setNotice(id, text, "outcome", {whilePending: stillPending});
+        setNotice(id, text, "outcome", {
+          whilePending: !lostRace && stillPending,
+          awaitingResolution: lostRace && stillPending,
+          method,
+        });
         // Do not re-enable an uncertain request from the old snapshot.
         if (scope.pending?.get(id) === row) buttons(card);
       }
@@ -241,6 +290,10 @@ export function approvalView(reconcile) {
         notice = null;
       } else if (next.lastApprovalId && next.lastApprovalId !== notice.requestId && next.lastApprovalId !== notice.seenLastId) {
         notice = null;
+      } else if (notice.awaitingResolution) {
+        const resolved = next.resolutions?.get(notice.requestId) ?? pending?.get(notice.requestId)?.resolution_pending;
+        if (resolved) notice.text = outcomeText(notice.method, resolved, true);
+        if (!pending?.has(notice.requestId) && !next.disconnected) notice.awaitingResolution = false;
       } else if (notice.whilePending && !pending?.has(notice.requestId) && !next.disconnected) {
         notice = null;
       }
@@ -274,18 +327,14 @@ export function approvalView(reconcile) {
       trigger.textContent = cards.size ? `Approvals (${cards.size})` : "Approvals";
       trigger.dataset.pending = cards.size ? "true" : "false";
     }
-    if (jump) {
-      jump.hidden = !cards.size;
-      if (cards.size) {
-        jump.textContent = cards.size === 1 ? "Jump to pending approval" : `Jump to pending approvals (${cards.size})`;
-      }
-    }
     status.textContent = notice?.text ?? "";
     if (emptyNote) emptyNote.hidden = cards.size > 0 || Boolean(next.truncated);
     $("approval-panel").hidden = !cards.size && !next.truncated && !panelOpen;
+    refreshPanelOnScreen();
     $("approval-help").textContent = [
       cards.size && !writable ? (
         next.disconnected ? "Connection lost. You can decide after the session reconnects." :
+        next.observer ? "Read-only observer. A controller must decide." :
         next.readOnly ? "Read-only. Join live work or resume this session to decide." : "Updating live state…"
       ) : "",
       next.truncated ? "Serve limited this list. Reload the transcript to check for more requests." : "",

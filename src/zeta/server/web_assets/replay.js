@@ -191,7 +191,8 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
       markDropped(row.delivery_id);
       const droppedKey = rowId ? `row:${rowId}:dropped` :
         (typeof row.delivery_id === "string" && row.delivery_id ? `delivery:${row.delivery_id}:dropped` : undefined);
-      text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`, droppedKey, baseMeta);
+      text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`,
+        droppedKey, droppedText ? {...baseMeta, droppedText} : baseMeta);
     }
     return replaced;
   }

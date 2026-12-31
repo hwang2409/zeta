@@ -216,7 +216,7 @@ def _load_child_project_context(
         )
         return load_project_context(
             cwd=child_cwd,
-            repo_root=discovery.primary_root or discovery.cwd,
+            project_discovery=discovery,
             zeta_home=zeta_home,
             catalog=(
                 child_registry.skill_catalog

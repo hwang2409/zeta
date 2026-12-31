@@ -131,7 +131,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 }
 
 /* The catalog becomes a rail once a transcript is selected. */
-.layout.in-session { grid-template-columns: minmax(15rem, 19rem) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: calc(100dvh - 3.25rem); }
+.layout.in-session { grid-template-columns: minmax(0, 304px) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: calc(100dvh - 3.25rem); }
 .layout.in-session .rail { padding: .8rem 1rem; }
 .layout.in-session .rail h2 { display: none; }
 .layout.in-session .identity { margin: 0 0 .35rem; }
@@ -157,6 +157,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .entry[data-kind="user"] .entry-label { color: var(--accent); }
 .entry[data-dropped="true"] { opacity: .65; }
 .entry-text, .tool-output { white-space: pre-wrap; overflow-wrap: anywhere; margin: .15rem 0 0; max-width: 88ch; }
+.entry-action { margin-top: .35rem; }
 .tool { border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--canvas); min-width: 0; max-width: 100%; }
 .tool summary { cursor: pointer; padding: .45rem .65rem; }
 .tool summary:focus-visible { outline-offset: -2px; }
@@ -294,6 +295,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   }
   .layout.in-session[data-panel="approvals"] .panel-close { display: inline-flex; align-items: center; justify-content: center; }
   .layout.in-session[data-panel="approvals"] #approval-title { margin: 0; font-size: 1rem; line-height: 1.25; }
+  .layout.in-session[data-panel="approvals"] #approval-cards > li:first-child { border-top: 0; padding-top: 0; }
 
   .layout.in-session[data-panel="inbox"] .transcript { display: none; }
   .layout.in-session[data-panel="inbox"] .catalog {
@@ -363,12 +365,15 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .inbox-controls, #inbox-compose:not([hidden]), #inbox-message-fields:not([hidden]) { display: grid; gap: .35rem; min-width: 0; }
 .inbox-controls, #inbox-compose:not([hidden]) { margin-block: .5rem; }
 #inbox-rows #inbox-compose { margin-top: .5rem; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); }
+#inbox-compose .actions { flex-wrap: wrap; }
+#inbox-compose .actions button { max-width: 100%; white-space: normal; text-align: center; }
+#inbox-rows #inbox-feedback:not(:empty) { margin-block: 0 .45rem; padding: .35rem .5rem; border: 1px solid var(--accent); border-radius: var(--radius-control); background: var(--tint); color: var(--accent); }
+#inbox-rows > li > #inbox-feedback:last-child:not(:empty) { margin-block: .45rem 0; }
 .inbox-question { padding: .45rem .55rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); display: grid; gap: .3rem; min-width: 0; }
 #inbox-rows #inbox-compose .inbox-question { background: var(--canvas); }
 .question-options { margin: 0; padding-inline-start: 1.25rem; font-size: .875rem; display: grid; gap: .2rem; max-height: 7rem; overflow: auto; }
 .question-recommendation { font-size: .875rem; overflow-wrap: anywhere; max-height: 5rem; overflow: auto; }
 @media (min-width: 44.01rem) {
-  .layout.in-session:has(#inbox-compose:not([hidden])) { grid-template-columns: minmax(24rem, 46%) minmax(0, 1fr); }
   #project-inbox .question-why { max-height: min(34rem, 50dvh); }
   .question-options { max-height: min(12rem, 20dvh); }
   .question-recommendation { max-height: min(10rem, 16dvh); }

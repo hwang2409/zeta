@@ -45,6 +45,18 @@ function markLastAssistantMidStream(model) {
   }
 }
 
+function markFollowups(model, hasEarlier) {
+  let sawPrompt = Boolean(hasEarlier);
+  for (const [key, row] of model.entries) {
+    if (row.kind !== "user") continue;
+    if (sawPrompt) {
+      if (!row.followup) model.entries.set(key, {...row, followup: true});
+    } else {
+      sawPrompt = true;
+    }
+  }
+}
+
 export function childPage(page, runId, {hasNewer = false, terminal = false, fidelity = false} = {}) {
   if (!Array.isArray(page?.messages)) throw new Error("Invalid child history");
   const model = projection(null, {fidelity});
@@ -55,6 +67,7 @@ export function childPage(page, runId, {hasNewer = false, terminal = false, fide
       else if (row?.event === "turn_aborted") model.settleStaticTools("Stopped");
     }
   }
+  markFollowups(model, page.next_before != null);
   if (hasNewer) model.settleStaticTools("Result on newer page");
   else if (terminal) model.settleStaticTools("Done");
   return {model, before: page.next_before, validator: page.history_validator};
@@ -72,6 +85,7 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
   let partialText = "";
   let partialMidStream = false;
   let lastLiveAssistant = null;
+  let hasEarlier = false;
   const pendingApprovals = new Map();
   function receive(frame) {
     if (invalid || frame?.session_id !== sessionId || typeof frame.stream_id !== "string") return;
@@ -120,10 +134,12 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
       lastLiveAssistant = null;
       if (typeof frame.text === "string" && frame.text) {
         model.event(unscoped(frame));
+        markFollowups(model, hasEarlier);
         onActivity?.({event: frame.event, frame});
         changed();
       } else if (frame.message) {
         model.message({...frame.message, agent_instance_id: undefined, delegated: undefined});
+        markFollowups(model, hasEarlier);
         onActivity?.({event: frame.event, frame});
         changed();
       }
@@ -210,6 +226,7 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
         if (partialMidStream) markLastAssistantMidStream(fresh.model);
       }
       model = fresh.model;
+      hasEarlier = fresh.before != null;
       return fresh;
     },
     install(response, proj) {
@@ -217,6 +234,7 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
           !Number.isSafeInteger(response.replay.history_seq)) throw new Error("Invalid child replay");
       ({stream_id: stream, history_seq: seq} = response.replay);
       model = proj;
+      hasEarlier = response.next_before != null;
       joinedWhileRunning = Boolean(response.child && !isTerminal(response.child.status) && response.child.current_step !== "starting");
       for (const request of response.status?.pending_approvals ?? []) {
         if (request?.agent_instance_id === runId && request.tool_call?.id) {
@@ -244,7 +262,7 @@ function sameRow(a, b) {
   if (a.kind === "tool") {
     return a.name === b.name && a.state === b.state && a.args === b.args && a.text === b.text && sameDiff(a.diff, b.diff);
   }
-  return a.text === b.text && Boolean(a.midStream) === Boolean(b.midStream);
+  return a.text === b.text && Boolean(a.midStream) === Boolean(b.midStream) && Boolean(a.followup) === Boolean(b.followup);
 }
 
 export function childTranscript() {
@@ -286,7 +304,7 @@ export function childTranscript() {
           if (!prior) li.append(element("p", "entry-label", ""), element("p", "entry-text"));
           li.firstChild.textContent = row.kind === "assistant" ?
             (row.midStream ? "Child assistant · joined mid-message" : "Child assistant") :
-            row.kind === "user" ? "Child prompt" : "Child event";
+            row.kind === "user" ? (row.followup ? "Your follow-up" : "Child prompt") : "Child event";
           li.lastChild.textContent = row.text;
         }
       }
