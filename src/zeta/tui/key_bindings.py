@@ -824,7 +824,7 @@ def build_key_bindings(
 
     if on_decisions_key is not None:
         for decisions_key_name in (
-            "up", "down", "j", "k", "pageup", "pagedown", "enter", "a", "d", "f", "backspace",
+            "up", "down", "j", "k", "pageup", "pagedown", "enter", "a", "d", "x", "f", "backspace",
             "1", "2", "3", "4", "5", "6", "7", "8", "9",
         ):
 
@@ -837,7 +837,7 @@ def build_key_bindings(
                 del event
                 on_decisions_key(key)
 
-        for decisions_page_key in ("pageup", "pagedown"):
+        for decisions_page_key in ("pageup", "pagedown", "tab", "s-tab", "c-s"):
             @bindings.add(decisions_page_key, filter=decisions_answer_mode, eager=True)
             def decisions_answer_page(
                 event: KeyPressEvent, key: str = decisions_page_key

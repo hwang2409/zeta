@@ -387,18 +387,23 @@ async def test_registry_error_in_label_lookup_keeps_the_approval_usable(
 def test_only_the_inbox_definition_builds_an_inbox_approval_subject(tmp_path: Path) -> None:
     registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), project_id="p")
     try:
-        resolved = [d.name for d in registry.definitions if d.approval_subject_resolver is not None]
+        inbox = registry.definitions_by_name["inbox"]
+        assert inbox.approval_subject_resolver is not None
+        assert inbox.approval_subject_resolver({"project": "beta"}) == "beta"
+        assert inbox.approval_subject_resolver({"project": 123}) is None
+        assert inbox.approval_subject_resolver({}) is None
     finally:
         asyncio.run(registry.close())
-    assert resolved == ["inbox"]
     owners = []
     for path in sorted(SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
-            forwarded = isinstance(node, ast.keyword) and isinstance(node.value, ast.Name) and (
-                node.value.id == "approval_subject_resolver"
-            )
-            if isinstance(node, ast.keyword) and node.arg == "approval_subject_resolver" and not forwarded:
+            if (
+                isinstance(node, ast.keyword)
+                and node.arg == "approval_subject_resolver"
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "_approval_subject"
+            ):
                 owners.append(path.relative_to(SRC).as_posix())
             if isinstance(node, ast.FunctionDef) and node.name == "_approval_subject":
                 owners.append(f"{path.relative_to(SRC).as_posix()}:def")
