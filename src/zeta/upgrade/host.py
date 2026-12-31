@@ -9,7 +9,8 @@ before any admission. It never cancels work, signals a process, or guesses a roo
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import _waiter, drain, hooks, lifecycle, reopen
@@ -27,6 +28,8 @@ async def drain_host(
     A negative result leaves the host running with admission reopened. A
     positive one keeps admission closed and arms `park_finished` for the
     post-close seam; the close itself must not cancel work, since none is left.
+    A close request that fails reopens admission: a finish proof without a
+    parked acknowledgment never authorizes the upgrade.
     """
     global _finished
     if _finished is not None:
@@ -35,8 +38,12 @@ async def drain_host(
                                        deadline=drain_deadline, recoverable=recoverable)
     if finished is None:
         return False
+    try:
+        close()
+    except BaseException:
+        finished.abandon(fence)
+        raise
     _finished = (finished, park_deadline)
-    close()
     return True
 
 
@@ -63,37 +70,44 @@ def enter_handoff() -> None:
         return
     if not lifecycle._capture_launch(inherited_handoff=handoff):
         raise SystemExit("zeta: upgrade recovery required; launch does not match the parked host")
-    hooks._startup_reopen = _reopen
+    _arm_startup()
 
 
-async def _reopen(surface: str, host: object) -> None:
-    match surface:
-        case "tui":
-            await _reopen_tui(host)
-        case "serve":
-            await _reopen_serve(host)
-        case _:
-            raise lifecycle.RecoveryRequired("upgrade handoff names an unknown surface")
+def _arm_startup() -> None:
+    # Input stays refused and new turns held until every proven root is restored.
+    hooks.close_admission()
+    hooks._startup = _Startup()
 
 
-async def _reopen_tui(app) -> None:
-    # The relaunch already opened its root through the ordinary --resume path.
-    store = app.loop.store
-    home, session_id = Path(store.root_dir).parent, store.session_id
+class _Startup:
+    def __init__(self) -> None:
+        self._tui: tuple[Path, lifecycle.ReopenClaim] | None = None
 
-    async def activate(claim: lifecycle.ReopenClaim) -> None:
-        if claim.root.session_id != session_id:
-            raise lifecycle.RecoveryRequired(f"upgrade recovery required for session {claim.root.session_id}")
-        reopen.verify_opened_root(home=home, session_id=session_id)
+    @contextmanager
+    def tui_opening(self, home: Path, session_id: str) -> Iterator[None]:
+        # The relaunch opens its one root through the ordinary --resume path.
+        claims = lifecycle.pending_reopens(home=home, surface="tui")
+        if self._tui is not None or len(claims) != 1 or claims[0].root.session_id != session_id:
+            raise lifecycle.RecoveryRequired(f"upgrade recovery required for session {session_id}")
+        with reopen.opening_root(home=home, claim=claims[0]):
+            yield
+        self._tui = (home, claims[0])
 
-    await reopen.reopen_roots(home=home, surface="tui", activate=activate)
+    async def reopen_tui(self) -> None:
+        if self._tui is None:
+            raise lifecycle.RecoveryRequired("upgrade recovery required; the TUI did not open its proven root")
+        home, verified = self._tui
 
+        async def activate(claim: lifecycle.ReopenClaim) -> None:
+            if claim != verified:
+                raise lifecycle.RecoveryRequired(f"upgrade recovery required for session {claim.root.session_id}")
 
-async def _reopen_serve(server) -> None:
-    # Reached only on a verified handoff; the serve host owns how one root resumes.
-    from ..server.upgrade_host import reopen_root
+        await reopen.reopen_roots(home=home, surface="tui", activate=activate)
+        hooks.reopen_admission()
 
-    async def activate(claim: lifecycle.ReopenClaim) -> None:
-        await reopen_root(server, claim.root.session_id)
+    async def reopen_serve(self, home: Path, reopen_root: hooks.ReopenRoot) -> None:
+        async def activate(claim: lifecycle.ReopenClaim) -> None:
+            await reopen_root(claim.root.session_id)
 
-    await reopen.reopen_roots(home=server.home, surface="serve", activate=activate)
+        await reopen.reopen_roots(home=home, surface="serve", activate=activate)
+        hooks.reopen_admission()

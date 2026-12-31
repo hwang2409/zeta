@@ -83,6 +83,7 @@ from .session_controllers import (
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
+from .upgrade_host import reopen_root
 
 logger = logging.getLogger(__name__)
 
@@ -470,7 +471,7 @@ class ZetaServer:
         )
         if (await self.refresh_home_settings())["settings_malformed"]:
             raise SessionError("settings.toml is malformed")
-        await serve_startup(self)
+        await serve_startup(self.home, lambda session_id: reopen_root(self, session_id))
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(

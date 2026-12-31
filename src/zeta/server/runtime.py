@@ -88,7 +88,7 @@ from ..storage_format import StorageFormatError
 from ..telemetry import Telemetry
 from ..tools._shared.background_task_types import BackgroundTaskNotice
 from ..tools._shared.run_work import background_task_row
-from ..upgrade.reopen import verify_opened_root
+from ..upgrade.reopen import claims_root, verify_opened_root
 from .protocol import EventDescriptor
 from .session_visibility import ReadScope
 
@@ -920,8 +920,9 @@ class ServerRuntime:
     ) -> RuntimeComposition:
         opened = await asyncio.to_thread(self.manager.open, session_id)
         try:
-            # under the opened root's execution lease, before composition
-            await asyncio.to_thread(verify_opened_root, home=self.home, session_id=session_id)
+            if claims_root(session_id):
+                # under the opened root's execution lease, before composition
+                await asyncio.to_thread(verify_opened_root, home=self.home, session_id=session_id)
             if budget_limits is not None:
                 # Check before composition repairs interrupted children or schedules recovery.
                 store = opened.store

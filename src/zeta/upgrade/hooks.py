@@ -12,10 +12,23 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
+from pathlib import Path
+from typing import Protocol
 
 # The private exec channel a parked upgrade host passes to its relaunch.
 HANDOFF_ENV = "_ZETA_UPGRADE_HANDOFF_FD"
-Reopen = Callable[[str, object], Awaitable[None]]
+ReopenRoot = Callable[[str], Awaitable[None]]
+
+
+class Startup(Protocol):
+    """A verified upgrade handoff's ordered reopen of its exact proven roots."""
+
+    def tui_opening(self, home: Path, session_id: str) -> AbstractContextManager[None]: ...
+
+    async def reopen_tui(self) -> None: ...
+
+    async def reopen_serve(self, home: Path, reopen_root: ReopenRoot) -> None: ...
 
 
 class _Gate:
@@ -28,8 +41,9 @@ class _Gate:
 
 
 _gate = _Gate()
-# Set only after a trusted console entry verified an inherited upgrade handoff.
-_startup_reopen: Reopen | None = None
+# Set only after a trusted console entry verified an inherited upgrade handoff;
+# admission then stays closed until the exact roots are restored.
+_startup: Startup | None = None
 
 
 def close_admission() -> None:
@@ -42,6 +56,10 @@ def reopen_admission() -> None:
     if (opened := _gate.opened) is not None:
         _gate.opened = None
         opened.set()
+
+
+def admission_closed() -> bool:
+    return _gate.closed
 
 
 def admission_held() -> int:
@@ -61,7 +79,11 @@ async def _hold() -> None:
 
 
 def cli_startup() -> None:
-    """Enter the installed launcher before process naming or host imports."""
+    """Enter the installed launcher in its final image, before host imports.
+
+    Call after process naming: a Darwin alias exec keeps the handoff environment
+    and inheritable channel, so only the image that runs the host consumes them.
+    """
     if HANDOFF_ENV in os.environ:
         # Only an exec from a parked upgrade host reaches this import.
         from .host import enter_handoff
@@ -69,10 +91,15 @@ def cli_startup() -> None:
         enter_handoff()
 
 
-async def tui_startup(app: object) -> None:
+def tui_root_opening(home: Path, session_id: str) -> AbstractContextManager[None]:
+    """Around the TUI's open of its resumed root, before composition."""
+    return nullcontext() if _startup is None else _startup.tui_opening(home, session_id)
+
+
+async def tui_startup() -> None:
     """Reach prompt preparation after ordinary TUI activation."""
-    if _startup_reopen is not None:
-        await _startup_reopen("tui", app)
+    if _startup is not None:
+        await _startup.reopen_tui()
 
 
 def tui_input_admission(app: object) -> bool:
@@ -81,14 +108,13 @@ def tui_input_admission(app: object) -> bool:
     return not _gate.closed
 
 
-def tui_admission(pipeline: object, message: object) -> None:
-    """Reach the submission queue, including wakes and completion messages."""
+async def serve_startup(home: Path, reopen_root: ReopenRoot) -> None:
+    """Reach listener startup after validating the server settings.
 
-
-async def serve_startup(server: object) -> None:
-    """Reach listener startup after validating the server settings."""
-    if _startup_reopen is not None:
-        await _startup_reopen("serve", server)
+    `reopen_root` resumes one session the ordinary serve way, before listeners.
+    """
+    if _startup is not None:
+        await _startup.reopen_serve(home, reopen_root)
 
 
 async def serve_request_admission(client: object, *, settles: bool) -> None:
@@ -96,10 +122,6 @@ async def serve_request_admission(client: object, *, settles: bool) -> None:
     del client
     if _gate.closed and not settles:
         await _hold()
-
-
-def serve_admission(controllers: object, session_id: str) -> None:
-    """Reach the controller's exact-session reservation path."""
 
 
 async def runtime_admission(loop: object, *, notification_turn: bool) -> None:

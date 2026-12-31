@@ -12,6 +12,7 @@ import math
 import re
 import subprocess
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -249,16 +250,27 @@ def _check_home(attempt: Attempt, identity) -> None:
         raise ValueError("upgrade attempt names another home")
 
 
+class StaleProof(ValueError):
+    """Publication refused by its checks, before any receipt write."""
+
+
 def publish_finish(*, home: Path, proof: FinishProof) -> None:
-    """Publish while the same holder still pins its writer lease."""
+    """Publish while the same holder still pins its writer lease.
+
+    Raises `StaleProof` only when nothing was written; any other error is uncertain.
+    """
     attempt = proof.attempt
-    with _receipt.home_dir(home) as (fd, identity):
-        _check_home(attempt, identity)
-        handoff = proof.handoff
-        if (handoff.attempt_id != attempt.attempt_id or not handoff.is_current()
-                or _actual_build() != attempt.old_build or _receipt.epoch(fd) != attempt.old_epoch
-                or not all(item.root.is_current(home) for item in proof.roots)):
-            raise ValueError("finish proof no longer matches holder")
+    with ExitStack() as stack:
+        try:
+            fd, identity = stack.enter_context(_receipt.home_dir(home))
+            _check_home(attempt, identity)
+            handoff = proof.handoff
+            if (handoff.attempt_id != attempt.attempt_id or not handoff.is_current()
+                    or _actual_build() != attempt.old_build or _receipt.epoch(fd) != attempt.old_epoch
+                    or not all(item.root.is_current(home) for item in proof.roots)):
+                raise ValueError("finish proof no longer matches holder")
+        except _INVALID as exc:
+            raise StaleProof("finish proof no longer matches holder") from exc
         with _receipt.records(fd, create=True) as records:
             _receipt.publish(records, f"{handoff.key}.finish.json", _encode_finish(proof))
 

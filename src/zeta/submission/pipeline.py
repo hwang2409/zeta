@@ -26,7 +26,6 @@ from ..protocol.types import (
 from ..tools._shared.shell import run_inline_shell_batch
 from ..tui.composer import UndoCandidate, parse_input
 from ..tui.user import USER_DISPLAY_TEXT_METADATA
-from ..upgrade.hooks import tui_admission
 from ._approval_pipeline import ApprovalPipelineMixin
 from .messages import (
     _AbortAction,
@@ -397,7 +396,6 @@ class SubmissionPipeline(ApprovalPipelineMixin):
     def _send(self, message: _Message) -> None:
         if self._closed:
             return
-        tui_admission(self, message)
         self._ensure_consumer()
         self._messages.put_nowait(message)
 

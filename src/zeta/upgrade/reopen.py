@@ -24,6 +24,12 @@ def _failed(root: lifecycle.Root) -> lifecycle.RecoveryRequired:
     return lifecycle.RecoveryRequired(f"upgrade recovery required for session {root.session_id}")
 
 
+def claims_root(session_id: str) -> bool:
+    """Whether an ordered upgrade reopen is opening exactly this root now."""
+    opening = _opening.get()
+    return opening is not None and opening.claim.root.session_id == session_id
+
+
 def verify_opened_root(*, home: Path, session_id: str) -> None:
     """Call under the exact opened root's execution lease, before composing it."""
     opening = _opening.get()

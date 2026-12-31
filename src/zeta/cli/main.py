@@ -1127,7 +1127,8 @@ def _exec_restart(entrypoint: str, argv: list[str], session_id: str) -> int:
 def _has_console_message(exc: Exception) -> bool:
     from ..accounts import AccountError
     from ..oauth import CredentialReadError
-    return isinstance(exc, StorageFormatError | AccountError | CredentialReadError)
+    # An upgrade relaunch that cannot restore its exact root names it and stops.
+    return isinstance(exc, StorageFormatError | AccountError | CredentialReadError | RecoveryRequired)
 def _run_console(run: Callable[[], int]) -> int:
     try:
         return run()

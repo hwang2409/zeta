@@ -14,6 +14,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..upgrade import hooks as upgrade_hooks
 from ..upgrade.hooks import cli_startup
 
 _ORIGINAL_PYTHON = "_ZETA_ORIGINAL_PYTHON"
@@ -35,8 +36,9 @@ class _QualifiedSource:
 
 
 def main() -> int:
-    cli_startup()
     _name_console_process()
+    # After naming: a Darwin alias exec must not run before the handoff is consumed.
+    cli_startup()
     from .main import main as run
 
     return run()
@@ -417,6 +419,7 @@ def ensure_darwin_process_name_after_admission(home: Path) -> None:
     global _EXEC_RESTORED
     if (
         _EXEC_RESTORED
+        or upgrade_hooks._startup is not None  # a consumed upgrade handoff would not survive the exec
         or sys.platform != "darwin"
         or Path(sys.argv[0]).name != "zeta"
         or sys.argv != sys.orig_argv[1:]

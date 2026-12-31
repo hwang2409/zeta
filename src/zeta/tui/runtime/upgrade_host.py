@@ -4,11 +4,14 @@ The drain closes TUI input admission, waits for a positive idle snapshot of the
 one visible root, and then takes the ordinary `/restart` close. The CLI's
 post-close seam parks the process instead of exec'ing the restart command.
 A hidden discussion fork, a draft, queued input, or any running or held work is
-not quiet, so the drain times out and reopens admission instead.
+not quiet, so the drain times out and reopens admission instead. So is a live
+owner that writes outside the gate (retention episodes, idle compaction, the
+memory worker): without a join it is unproven, not idle.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
@@ -33,6 +36,8 @@ class _TUIFence:
         app = self._app
         controller = app._fork_controller
         loop = app.loop
+        retention = getattr(app, "_retention_owner", None)  # attached by the CLI lifecycle
+        memory = loop.memory_reconciler
         if (
             hooks.admission_held()
             or controller is None
@@ -47,6 +52,9 @@ class _TUIFence:
             or not app._submissions.quiet
             or loop.notification_turn_state != "idle"
             or loop.tool_registry.background_tasks.exit_delivery_pending
+            or (retention is not None and not _joined(retention.task))
+            or not _joined(loop.idle_compaction._task)
+            or (memory is not None and not _joined(memory._worker_task))
         ):
             return None
         store = loop.store
@@ -55,7 +63,13 @@ class _TUIFence:
             return None
         kind = "parked_recoverable" if store.session_id in self._parked_leads else "finished"
         root = lifecycle.Root(store.session_id, owner.source_incarnation_id)
-        return (lifecycle.RootDrain(root, True, True, True, (), kind),)
+        # committed and children_terminal are the positive idle checks above
+        return (lifecycle.RootDrain(root, hooks.admission_closed(), True, True, (), kind),)
+
+
+def _joined(task: asyncio.Task[object] | None) -> bool:
+    # A waiting owner can start a write at any moment; only an absent or ended one is idle.
+    return task is None or task.done()
 
 
 async def drain_tui(

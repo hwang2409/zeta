@@ -204,7 +204,7 @@ class PromptRuntimeMixin:
                 if exited:
                     return self._run_result
                 await activation_task
-                await tui_startup(self)
+                await tui_startup()
                 startup_task = asyncio.create_task(self._prepare_prompt(resume_ui=resume_ui))
                 try:
                     if prompt_task is not None:

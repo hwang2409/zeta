@@ -120,8 +120,16 @@ def _wait(home: Path, handoff: Handoff, command: tuple[str, ...], deadline: floa
         if time.monotonic() >= deadline:
             break
         with _handoff_pipe(handoff) as fd:
-            os.execve(command[0], command, {**os.environ, _INHERITED: fd})
+            os.execve(command[0], command, _relaunch_env(fd))
     raise RecoveryRequired("upgrade outcome wait expired")
+
+
+def _relaunch_env(fd: str) -> dict[str, str]:
+    # The installed command takes no -B: launch verification requires the
+    # interpreter not to write or redirect bytecode, since a cached .pyc in the
+    # package is unverified source. Leave the rest of the environment unchanged.
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPYCACHEPREFIX"}
+    return {**env, "PYTHONDONTWRITEBYTECODE": "1", _INHERITED: fd}
 
 
 def _main() -> NoReturn:

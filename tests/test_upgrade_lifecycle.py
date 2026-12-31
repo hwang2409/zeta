@@ -284,7 +284,9 @@ def make_builds(tmp_path):
     source = Path(life.__file__).resolve().parents[1]
     for name in ("__init__.py", "_unix_permissions.py", "session_incarnation/__init__.py",
                  "subscription_proxy/status.py", "upgrade/__init__.py", "upgrade/_receipt.py",
-                 "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py", "upgrade/hooks.py"):
+                 "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py", "upgrade/hooks.py",
+                 "upgrade/host.py", "upgrade/drain.py", "upgrade/reopen.py", "cli/__init__.py",
+                 "cli/process_name.py"):
         destination = package / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, destination)
@@ -369,7 +371,7 @@ with Path('writer.lock').open('wb') as writer:
                                          deadline=time.monotonic() + 10))
     assert proof is not None
     life.publish_finish(home=home, proof=proof)
-_waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, '-B', *sys.argv),
+_waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, *sys.argv),
                     deadline=time.monotonic() + float(sys.argv[2]))
 """, encoding="utf-8")
     timeout = hang_guard(20)
@@ -416,9 +418,104 @@ _waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, '-B', *
                       if case == "done" else None}
 
 
+_CONSOLE = """
+import asyncio, json, os, sys, time, types
+from dataclasses import replace
+from pathlib import Path
+from zeta.upgrade import _waiter, hooks, lifecycle as life
+
+home = Path('home').resolve()
+root = life.Root('lead', '1' * 32)
+
+
+def run():
+    activated = []
+
+    async def reopen_root(session_id):
+        activated.append(session_id)
+
+    armed = life._handoff is not None
+    if armed:
+        asyncio.run(hooks.serve_startup(home, reopen_root))
+    print(json.dumps({'pid': os.getpid(), 'armed': armed, 'activated': activated,
+                      'pending': [claim.root.session_id for claim in life.pending_reopens(home=home, surface='serve')],
+                      'admitting': hooks.tui_input_admission(None), 'args': sys.argv[1:]}))
+    return 0
+
+
+if hooks.HANDOFF_ENV in os.environ or 'FIXTURE_ALIASED' in os.environ:
+    # The relaunch enters through the installed console entry, unchanged.
+    from zeta.cli import process_name
+
+    def name_process():
+        # Stand-in for the Darwin alias exec: a fresh image with the same pid, env and fds.
+        if sys.argv[2] == 'alias' and 'FIXTURE_ALIASED' not in os.environ:
+            os.environ['FIXTURE_ALIASED'] = '1'
+            os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+
+    startup = process_name.cli_startup
+
+    def startup_then_host():
+        startup()
+        sys.modules['zeta.cli.main'] = types.SimpleNamespace(main=run)  # no real host imports
+
+    process_name._name_console_process = name_process
+    process_name.cli_startup = startup_then_host
+    sys.exit(process_name.main())
+
+assert life._capture_launch()
+handoff = life.Handoff('a' * 32, 'serve', *life.process_identity(), 'c' * 32)
+old = life._actual_build()
+attempt = life.Attempt(handoff.attempt_id, life.identify_home(home), old, replace(old, sha='2' * 40), 26, 27)
+snapshot = life.RootDrain(root, True, True, True, ())
+proof = asyncio.run(life.prove_finish(home=home, attempt=attempt, handoff=handoff, roots=(snapshot,),
+                                     deadline=time.monotonic() + 10))
+life.publish_finish(home=home, proof=proof)
+# The ordinary installed command: no interpreter flags.
+_waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, *sys.argv),
+                    deadline=time.monotonic() + float(sys.argv[1]))
+"""
+
+
+@pytest.mark.parametrize("entry", ["direct", "alias"])
+def test_relaunch_through_console_entry_reopens_its_roots(tmp_path, upgrade_home, entry):
+    fixture = upgrade_home("serve")
+    _, env, _, _, _ = make_builds(tmp_path)
+    program = tmp_path / "console.py"
+    program.write_text(_CONSOLE, encoding="utf-8")
+    timeout = hang_guard(20)
+    args = [str(timeout), entry]
+    # Only the parked host itself starts uncached; its relaunch command has no -B.
+    with subprocess.Popen([sys.executable, "-B", str(program), *args], env=env, cwd=tmp_path,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as host:
+        try:
+            parked_path = fixture.terminal.parent / f"{fixture.handoff.key}.parked.json"
+            ready = subprocess.run(shlex.split(wait_for_path_command(parked_path, timeout=timeout)),
+                                   timeout=hang_guard(30), check=False)
+            if ready.returncode != 0:
+                if host.poll() is not None:
+                    pytest.fail(f"fixture host exited before parking: {host.communicate()[1]}")
+                pytest.fail("fixture host did not park before deadline")
+            handoff = life.Handoff(**json.loads(parked_path.read_text(encoding="utf-8"))["handoff"])
+            with life._receipt.home_dir(fixture.home) as (fd, _), life._receipt.records(fd) as records:
+                attempt = life._decode_attempt(life._receipt.read(records, f"{handoff.key}.finish.json")["attempt"])
+            life.publish_outcome(home=fixture.home, attempt=attempt, outcome="aborted", parked=(handoff,))
+            stdout, stderr = host.communicate(timeout=timeout)
+        finally:
+            if host.poll() is None:
+                host.kill()
+                host.communicate(timeout=timeout)
+
+    assert host.returncode == 0, stderr
+    assert json.loads(stdout) == {"pid": host.pid, "armed": True, "activated": ["lead"], "pending": [],
+                                  "admitting": True, "args": args}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["allow", "refuse", "child-running", "unknown-ingress"])
+@pytest.mark.parametrize("kind", ["allow", "refuse", "child-running", "unknown-ingress", "epoch-moved",
+                                  "root-replaced"])
 async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade_home, monkeypatch, kind):
+    from zeta import storage_format
     from zeta.storage_format import open_writer
     from zeta.upgrade import _waiter
     from zeta.upgrade.drain import finish_host
@@ -428,9 +525,18 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
     writer = await asyncio.to_thread(open_writer, home)
     joined = asyncio.get_running_loop().create_future()
     joined.set_result(None)
+    pins = []
+
+    def pin_writer(*args, **kwargs):
+        pins.append(lease := open_writer(*args, **kwargs))
+        return lease
+
+    # test-contract: seam observe the drain's retained lease pin; the lease itself is real.
+    monkeypatch.setattr(storage_format, "open_writer", pin_writer)
 
     class Fence:
         closed = False
+        snapshots = 0
 
         def close_admission(self):
             self.closed = True
@@ -442,10 +548,16 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
             assert self.closed
             if kind == "unknown-ingress":
                 return None
+            self.snapshots += 1
+            if self.snapshots == 2:  # after the proof, before its publication
+                if kind == "epoch-moved":
+                    fixture.epoch(27)
+                if kind == "root-replaced":
+                    state_file(home / "sessions" / fixture.root.session_id / ".session-incarnation", "3" * 32 + "\n")
             return (life.RootDrain(fixture.root, True, True, kind != "child-running", (joined,), "parked_recoverable"),)
 
     fence = Fence()
-    check = Check(kind == "allow")
+    check = Check(kind in {"allow", "epoch-moved", "root-replaced"})
     parked = []
 
     def capture_exec(**kwargs):
@@ -457,12 +569,17 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
     deadline = time.monotonic() + (0.01 if kind in {"child-running", "unknown-ingress"} else hang_guard(10))
     finished = None
     try:
-        finished = await finish_host(home=home, surface="tui", attempt=fixture.attempt, fence=fence,
-                                     deadline=deadline, recoverable=check)
+        try:
+            finished = await finish_host(home=home, surface="tui", attempt=fixture.attempt, fence=fence,
+                                         deadline=deadline, recoverable=check)
+        finally:
+            if kind != "allow":
+                # A refusal, including a publication check that wrote nothing, leaves the host admitting.
+                assert not fence.closed and all(pin._closed for pin in pins), "refused drain kept the host fenced"
         if kind != "allow":
-            assert finished is None and not fence.closed
+            assert finished is None
             assert not fixture.terminal.parent.exists()
-            assert len(check.calls) == (1 if kind == "refuse" else 0)
+            assert len(check.calls) == (0 if kind in {"child-running", "unknown-ingress"} else 1)
             return
         assert finished is not None and fence.closed and not parked
         assert finished.proof.roots == (life.RootProof(fixture.root, "parked_recoverable"),)

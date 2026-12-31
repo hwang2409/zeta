@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.support.owned import await_or_fail, hang_guard
+from tests.support.owned import await_or_fail, close_owned_app, hang_guard
 from tests.test_server_in_flight_replay import GatedBackend, _server
 from tests.test_server_session_park import FEATURES, _open
 from tests.test_upgrade_lifecycle import (  # noqa: F401 - shared fixture
@@ -83,6 +83,7 @@ class App:
         self.loop = SimpleNamespace(
             store=SimpleNamespace(session_id=session_id), notification_turn_state="idle",
             tool_registry=SimpleNamespace(background_tasks=SimpleNamespace(exit_delivery_pending=False)),
+            idle_compaction=SimpleNamespace(_task=None), memory_reconciler=None,
         )
         self._fork_controller = Controller(self)
         self.composer_empty = True
@@ -91,6 +92,12 @@ class App:
         self._startup_submissions = []
         self.ephemeral_root = None
         self._submissions = SimpleNamespace(quiet=True)
+        self._retention_owner = None
+
+
+def live_task():
+    # An owner's task that has not joined: waiting or writing, it is not proven idle.
+    return asyncio.get_running_loop().create_future()
 
 
 BUSY = {
@@ -102,6 +109,9 @@ BUSY = {
     "notification-turn": lambda app: setattr(app.loop, "notification_turn_state", "running"),
     "fork-open": lambda app: setattr(app._fork_controller, "visible", object()),
     "held-turn": lambda app: None,
+    "retention-episode": lambda app: setattr(app, "_retention_owner", SimpleNamespace(task=live_task())),
+    "idle-compaction": lambda app: setattr(app.loop.idle_compaction, "_task", live_task()),
+    "memory-worker": lambda app: setattr(app.loop, "memory_reconciler", SimpleNamespace(_worker_task=live_task())),
 }
 
 
@@ -149,6 +159,95 @@ async def test_tui_drain_closes_and_parks_only_a_quiet_root(upgrade_home, fresh_
             await await_or_fail(held, what="held turn after reopen")
         if host._finished is not None:
             host._finished[0]._pin.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_close_request_reopens_the_finished_host(upgrade_home, fresh_host):  # noqa: F811
+    from zeta.tui.runtime.upgrade_host import drain_tui
+
+    fixture = upgrade_home()
+    app = App(fixture.root.session_id)
+
+    def refuse_close():
+        raise RuntimeError("close request failed")
+
+    app._fork_controller.request_restart = refuse_close
+    writer = await asyncio.to_thread(open_writer, fixture.home)
+    try:
+        with pytest.raises(RuntimeError, match="close request failed"):
+            await drain_tui(app, home=fixture.home, attempt=fixture.attempt,
+                            drain_deadline=time.monotonic() + hang_guard(10),
+                            park_deadline=time.monotonic() + hang_guard(10))
+        assert hooks.tui_input_admission(app), "a host whose close never started must admit input again"
+        host.park_finished(command=("/installed/zeta",))
+        assert fresh_host == []
+    finally:
+        writer.close()
+        if host._finished is not None:
+            host._finished[0]._pin.close()
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp_path, monkeypatch, replaced):
+    from tests.test_session import _args
+    from zeta.session_incarnation import SIDECAR, current_owner
+    from zeta.tui.bootstrap import create_app
+
+    home = tmp_path.resolve() / "home"
+    home.mkdir(mode=0o700)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(project)
+    first = create_app(_args())
+    session_id = first.loop.store.session_id
+    asyncio.run(close_owned_app(first))
+
+    build = life.Build("1" * 40, "/old/src/zeta/__init__.py", "/old/bin/python")
+    process = life.process_identity()
+    # test-contract: seam inject pinned evidence; real provenance has a subprocess test.
+    monkeypatch.setattr(life, "_launch", life._Launch(build, process))
+    # test-contract: seam reset process-local activation ledger for this fake launch.
+    monkeypatch.setattr(life, "_activated", set())
+    with life._receipt.home_dir(home) as (fd, identity):
+        epoch = life._receipt.epoch(fd)
+    root = life.Root(session_id, current_owner(home, session_id).source_incarnation_id)
+    handoff = life.Handoff("a" * 32, "tui", *process, "c" * 32)
+    attempt = life.Attempt(handoff.attempt_id, identity, build, replace(build, sha="2" * 40), epoch, epoch + 1)
+    proof = asyncio.run(life.prove_finish(home=home, attempt=attempt, handoff=handoff,
+                                          roots=(life.RootDrain(root, True, True, True, ()),),
+                                          deadline=time.monotonic() + hang_guard(10)))
+    life.publish_finish(home=home, proof=proof)
+    life.publish_parked(home=home, attempt=attempt, handoff=handoff, clean_teardown=True, writers_released=True)
+    life.publish_outcome(home=home, attempt=attempt, outcome="aborted", parked=(handoff,))
+
+    def inherited_launch(*, inherited_handoff):
+        # test-contract: seam simulate trusted waiter inheritance without host exec.
+        monkeypatch.setattr(life, "_handoff", inherited_handoff)
+        return True
+
+    # test-contract: seam the inherited channel has its own subprocess test.
+    monkeypatch.setattr(_waiter, "take_handoff", lambda: handoff)
+    # test-contract: seam launch capture has its own subprocess test.
+    monkeypatch.setattr(life, "_capture_launch", inherited_launch)
+    # test-contract: seam one process-wide startup slot; restored after the test.
+    monkeypatch.setattr(hooks, "_startup", None, raising=False)
+    host.enter_handoff()
+    if replaced:
+        (home / "sessions" / session_id / SIDECAR).write_text("3" * 32 + "\n", encoding="utf-8")
+        with pytest.raises(life.RecoveryRequired, match=session_id):
+            create_app(_args("--resume", session_id))
+        assert not hooks.tui_input_admission(None), "input must stay held while recovery is required"
+        assert [claim.root for claim in life.pending_reopens(home=home, surface="tui")] == [root]
+        return
+    app = create_app(_args("--resume", session_id))
+    try:
+        assert not hooks.tui_input_admission(app), "input must wait for the restore"
+        asyncio.run(hooks.tui_startup())
+        assert hooks.tui_input_admission(app)
+        assert life.pending_reopens(home=home, surface="tui") == ()
+    finally:
+        asyncio.run(close_owned_app(app))
 
 
 def test_ordinary_close_does_not_park(fresh_host):

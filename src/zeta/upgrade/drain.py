@@ -37,6 +37,13 @@ class FinishedHost:
     home: Path
     _pin: WriterLease
 
+    def abandon(self, fence: HostFence) -> None:
+        """The ordinary close could not start: keep running, unparked and admitting."""
+        try:
+            fence.reopen_admission()
+        finally:
+            self._pin.close()
+
     def park_after_close(self, *, command: tuple[str, ...], deadline: float) -> NoReturn:
         """Called only after the ordinary host lifecycle and every close returned cleanly."""
         self._pin.close()
@@ -57,10 +64,15 @@ async def finish_host(
         return None
     if lifecycle._actual_build() != attempt.old_build or lifecycle.identify_home(home) != attempt.home:
         return None
-    from ..storage_format import open_writer
+    from ..storage_format import StorageFormatError, open_writer
 
-    pin = open_writer(home, expected_identity=attempt.home[1:])  # retain the host's already held lease
-    publishing = False
+    try:
+        # Retain the host's already held lease; on the loop this never takes a new one.
+        pin = open_writer(home, expected_identity=attempt.home[1:])
+    except StorageFormatError:
+        return None  # no held lease: this is not a live writer host
+    # Set only while a receipt write may have started; that generation never reopens.
+    keep_closed = False
     fence.close_admission()
     try:
         handoff = lifecycle.Handoff(attempt.attempt_id, surface, *lifecycle.process_identity(), uuid4().hex)
@@ -75,14 +87,16 @@ async def finish_host(
                     return None
                 if time.monotonic() >= deadline:
                     return None
-                # Once publication starts, an I/O error can leave an uncertain
-                # receipt. Never reopen this generation or treat it as parked.
-                publishing = True
-                await asyncio.to_thread(lifecycle.publish_finish, home=home, proof=proof)
+                keep_closed = True
+                try:
+                    await asyncio.to_thread(lifecycle.publish_finish, home=home, proof=proof)
+                except lifecycle.StaleProof:
+                    keep_closed = False  # refused before any write
+                    return None
                 return FinishedHost(proof, home, pin)
             await asyncio.sleep(min(remaining, 0.05))
     finally:
-        if not publishing:
+        if not keep_closed:
             try:
                 fence.reopen_admission()
             finally:

@@ -51,7 +51,7 @@ class _ServeFence:
                 return None
             kind = "parked_recoverable" if session_id in self._parked_leads else "finished"
             root = lifecycle.Root(session_id, owner.source_incarnation_id)
-            roots[session_id] = lifecycle.RootDrain(root, True, True, True, (), kind)
+            roots[session_id] = lifecycle.RootDrain(root, hooks.admission_closed(), True, True, (), kind)
         return tuple(roots.values()) or None
 
 
