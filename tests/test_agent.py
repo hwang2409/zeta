@@ -14665,7 +14665,10 @@ async def test_nudge_notification_provider_shape(provider: str, tmp_path: Path) 
         payload = build_messages_payload(
             request_messages, [], model="claude-test", max_tokens=16384
         )
-        roles = [message["role"] for message in payload["messages"]]
+        # the working-directory notice leads as its own user turn; the
+        # nudge and notification after it still alternate
+        assert "working directory: " in json.dumps(payload["messages"][0]["content"])
+        roles = [message["role"] for message in payload["messages"][1:]]
         assert all(left != right for left, right in pairwise(roles))
     else:
         from zeta.providers.codex import build_responses_payload
@@ -24723,7 +24726,9 @@ async def test_session_host_commands_provider_retry_keeps_turn_snapshot(
             )
             for request in backend.calls[:3]
             for message in request
+            # the working-directory notice is harness data, not the turn snapshot
             if message.role is MessageRole.SYSTEM
+            and message.metadata.get("zeta_event") != "session_cwd"
         )
 
         await _collect(
