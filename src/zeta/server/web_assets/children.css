@@ -47,7 +47,7 @@
   #children:not([data-narrow="detail"]) .child-detail { display: none; }
   #child-back-tree { display: inline-block; }
 }
-@media (max-width: 44rem), (max-height: 30rem) and (pointer: coarse) {
+@media (max-width: 44rem), (max-height: 30rem) {
   .layout.in-session:has(#children:not([hidden])) .catalog { display: none; }
   #children {
     flex: 1; min-height: 0; height: auto;

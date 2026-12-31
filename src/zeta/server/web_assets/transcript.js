@@ -1,5 +1,5 @@
 export const $ = (id) => document.getElementById(id);
-export const phoneMedia = "(max-width: 44rem), (max-height: 30rem) and (pointer: coarse)";
+export const phoneMedia = "(max-width: 44rem), (max-height: 30rem)";
 
 function element(tag, className, text = "") {
   const node = document.createElement(tag);

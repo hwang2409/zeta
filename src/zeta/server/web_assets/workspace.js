@@ -290,8 +290,12 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
     if (s.older) $("transcript").dataset.browsingHistory = "true";
     else delete $("transcript").dataset.browsingHistory;
-    $("load-earlier").hidden = !hasOlder;
-    setActionDisabled($("load-earlier"), !canOlder);
+    const loadEarlier = $("load-earlier");
+    if (!hasOlder && document.activeElement === loadEarlier) {
+      $("transcript-scroll").focus({preventScroll: true});
+    }
+    loadEarlier.hidden = !hasOlder;
+    setActionDisabled(loadEarlier, !canOlder);
     $("transcript-nav").hidden = !s.transcript;
     setActionDisabled($("older"), !canOlder);
     setActionDisabled($("newer"), !canNewer);
@@ -305,7 +309,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     $("check-delivery").hidden = !write || s.authority !== "owner" || !has(link, "delivery_status", "delivery_id") ||
       value?.pending?.state !== "uncertain";
     $("delivery-status").textContent = value?.notice || (write && !canDeliver ? "This server did not negotiate guarded delivery. Update zeta to send." : "");
-    view.update(s.older ?? s.transcript, s.transcript ? "No messages on this page." : s.note || "No transcript loaded.", reset, anchor);
+    const emptyText = !s.transcript ? (s.note || "No transcript loaded.") :
+      (hasOlder || s.older || s.transcript.trimmed) ? "No messages on this page." : "No messages yet.";
+    view.update(s.older ?? s.transcript, emptyText, reset, anchor);
   }
   function initialize(row, note, {focus = true, reclaiming = false} = {}) {
     saveReading(selected);
@@ -889,7 +895,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     }
     return {cursor: fallback, validator};
   }
-  async function older(s) {
+  async function older(s, {focusScroll = false} = {}) {
     if (s.mode === "live" && (!s.live || !has(link, "session_history"))) return;
     const target = link;
     let cursor = s.next;
@@ -948,18 +954,22 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       delivery.reconcile(s.session_id, response.messages, {checkPending: true, idle: false});
     }
     paint(true);
+    if (focusScroll && $("transcript-scroll").offsetHeight &&
+        (document.activeElement === $("load-earlier") || document.activeElement === document.body)) {
+      $("transcript-scroll").focus({preventScroll: true});
+    }
   }
-  const triggerOlder = () => {
+  const triggerOlder = (focusScroll = false) => {
     const s = selected;
-    void lock(s, () => older(s));
+    void lock(s, () => older(s, {focusScroll}));
   };
   $("load-earlier").onclick = () => {
     if ($("load-earlier").getAttribute("aria-disabled") === "true") return;
-    triggerOlder();
+    triggerOlder(true);
   };
   $("older").onclick = () => {
     if ($("older").getAttribute("aria-disabled") === "true") return;
-    triggerOlder();
+    triggerOlder(false);
   };
   $("newer").onclick = () => {
     if ($("newer").getAttribute("aria-disabled") === "true") return;

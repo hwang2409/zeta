@@ -1,4 +1,4 @@
-import {$} from "./transcript.js";
+import {$, phoneMedia} from "./transcript.js";
 import {childFeatures, childPage, childReplay, childTranscript, isTerminal} from "./child-replay.js";
 import {childTree, childName} from "./child-tree.js";
 
@@ -574,7 +574,19 @@ export function childrenView() {
   }
 
   $("open-children").onclick = open;
-  $("child-back-root").onclick = () => close(true);
+  $("child-back-root").onclick = () => {
+    const hasPending = (root?.pendingApprovals?.size ?? 0) > 0;
+    if (!hasPending) {
+      close(true);
+      return;
+    }
+    close(false);
+    if (window.matchMedia?.(phoneMedia)?.matches) {
+      if ($("open-approvals")?.getAttribute("aria-expanded") !== "true") $("open-approvals")?.click();
+    } else {
+      $("approval-jump")?.click();
+    }
+  };
   $("child-back-tree").onclick = () => { panel.dataset.narrow = "tree"; tree.focus(selection?.id); };
   $("child-refresh").onclick = () => {
     if ($("child-refresh").getAttribute("aria-disabled") === "true") return;
