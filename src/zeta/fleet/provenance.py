@@ -52,6 +52,34 @@ def _claim(value: object) -> FleetAttributionClaim | None:
     return FleetAttributionClaim(value["label"])
 
 
+_ADDRESS_FIELDS = frozenset({"machine_id", "session_id", "activation_id", "execution_epoch"})
+
+
+def _validate_address(target: object) -> None:
+    """A fleet address names one top-level root activation; child run ids contain ``:``."""
+    if type(target) is not FleetAddress or any(
+        type(value) is not str or _HEX_ID.fullmatch(value) is None
+        for value in (target.machine_id, target.activation_id, target.execution_epoch)
+    ):
+        raise InvalidFleetSend("invalid fleet target")
+    _bounded_text(target.session_id, 240, "session id")
+    if ":" in target.session_id:
+        raise InvalidFleetSend("invalid session id")
+    try:
+        validate_session_id(target.session_id)
+    except SessionError:
+        raise InvalidFleetSend("invalid session id") from None
+
+
+def address_from_wire(value: object) -> FleetAddress:
+    """The one decoder of the closed ``address`` object that ``fleet.list`` returns."""
+    if not isinstance(value, Mapping) or set(value) != _ADDRESS_FIELDS:
+        raise InvalidFleetSend("invalid fleet target fields")
+    address = FleetAddress(**value)
+    _validate_address(address)
+    return address
+
+
 @dataclass(frozen=True, slots=True)
 class FleetAttributionClaim:
     """Self-reported attribution. It grants neither identity nor delegation."""
@@ -75,17 +103,7 @@ class FleetSendRequest:
     on_behalf_of: FleetAttributionClaim | None = None
 
     def __post_init__(self) -> None:
-        target = self.target
-        if type(target) is not FleetAddress or any(
-            type(value) is not str or _HEX_ID.fullmatch(value) is None
-            for value in (target.machine_id, target.activation_id, target.execution_epoch)
-        ):
-            raise InvalidFleetSend("invalid fleet target")
-        _bounded_text(target.session_id, 240, "session id")
-        try:
-            validate_session_id(target.session_id)
-        except SessionError:
-            raise InvalidFleetSend("invalid session id") from None
+        _validate_address(self.target)
         if type(self.operation_id) is not str or _OPERATION_ID.fullmatch(self.operation_id) is None:
             raise InvalidFleetSend("invalid operation id")
         _bounded_text(self.text, MAX_TEXT_BYTES, "text")
@@ -97,12 +115,7 @@ class FleetSendRequest:
         required = {"target", "operation_id", "text"}
         if not isinstance(value, Mapping) or not required <= value.keys() <= required | {"on_behalf_of"}:
             raise InvalidFleetSend("invalid fleet send fields")
-        target = value["target"]
-        if not isinstance(target, Mapping) or set(target) != {
-            "machine_id", "session_id", "activation_id", "execution_epoch",
-        }:
-            raise InvalidFleetSend("invalid fleet target fields")
-        return cls(FleetAddress(**target), value["operation_id"], value["text"], _claim(value.get("on_behalf_of")))
+        return cls(address_from_wire(value["target"]), value["operation_id"], value["text"], _claim(value.get("on_behalf_of")))
 
 
 @dataclass(frozen=True, slots=True)
