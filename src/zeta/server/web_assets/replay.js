@@ -1,5 +1,7 @@
 // One chronological root projection. A child view will need its own projection and stream.
+import {buildToolDiff} from "./diff.js";
 import {summarizeToolCall} from "./tool-summary.js";
+
 const entryLimit = 256;
 const textLimit = 12000;
 const clipped = (text) => text.length > textLimit ? `${text.slice(0, textLimit)}\n… preview truncated` : text;
@@ -38,7 +40,7 @@ export function rememberToolName(toolNames, id, name) {
   while (toolNames.size > maxToolNames) toolNames.delete(toolNames.keys().next().value);
 }
 
-export function projection(toolNames = null) {
+export function projection(toolNames = null, {fidelity = false} = {}) {
   const entries = new Map();
   const settledWithoutResult = new Set();
   const pendingApprovals = new Map();
@@ -99,6 +101,20 @@ export function projection(toolNames = null) {
   function text(kind, value, key = ++lastKey, extra) {
     if (value) put(key, {kind, text: clipped(value), ...extra});
   }
+  function fidelityFields(call, result, previous, state, name) {
+    if (!fidelity) return {};
+    const rawArgs = call?.arguments !== undefined ? call.arguments : previous?.rawArgs;
+    const argumentsTruncated = typeof call?.arguments_truncated === "boolean" ?
+      call.arguments_truncated : Boolean(previous?.argumentsTruncated);
+    const hasResult = Boolean(result || previous?.hasResult);
+    const structuredContent = result ? (result.structured_content ?? null) : (previous?.structuredContent ?? null);
+    const isError = result ? Boolean(result.is_error) : Boolean(previous?.isError);
+    const isCanceled = result ? Boolean(result.is_canceled) : Boolean(previous?.isCanceled);
+    const diff = buildToolDiff({
+      name, args: rawArgs, structured: structuredContent, hasResult, isError, isCanceled, state, argumentsTruncated,
+    });
+    return {rawArgs, argumentsTruncated, hasResult, structuredContent, isError, isCanceled, diff};
+  }
   function tool(call, result, output, forcedState, meta) {
     const id = call?.id ?? result?.tool_call_id;
     if (!id) return;
@@ -123,12 +139,16 @@ export function projection(toolNames = null) {
     const cursor = previous?.cursor !== undefined ? previous.cursor : meta?.cursor;
     const rowId = previous?.rowId !== undefined ? previous.rowId : meta?.rowId;
     const groupKey = previous?.groupKey !== undefined ? previous.groupKey : meta?.groupKey;
+    const args = call?.arguments === undefined ? previous?.args : clipped(formatArguments(call.arguments));
+    // An approval request that carries no arguments has none on any page either.
+    const argsUnavailable = args === undefined && Boolean(meta?.approval || previous?.argsUnavailable);
     put(key, {
-      kind: "tool", toolId: id, name,
-      args: call?.arguments === undefined ? previous?.args : clipped(formatArguments(call.arguments)),
+      kind: "tool", toolId: id, name, args,
+      ...(argsUnavailable ? {argsUnavailable} : {}),
       summary: summarizeToolCall(name, call?.arguments, result, previous?.summary ?? ""),
       state,
       text: result ? plain(result.content) : clipped(((previous?.text ?? "") + (output ?? "")).slice(-textLimit)),
+      ...fidelityFields(call, result, previous, state, name),
       ...(cursor !== undefined ? {cursor} : {}),
       ...(rowId !== undefined ? {rowId} : {}),
       ...(groupKey !== undefined ? {groupKey} : {}),
@@ -201,7 +221,7 @@ export function projection(toolNames = null) {
       if (row.kind !== "tool") continue;
       const toolId = row.toolId ?? String(key).slice(5);
       if (row.state === "Running" || (row.state === "Waiting for approval" && !hasPendingApproval(toolId))) {
-        entries.set(key, {...row, state: "Stopped"});
+        entries.set(key, {...row, state: "Stopped", ...(fidelity ? {diff: null} : {})});
         markSettledWithoutResult(toolId);
         changed = true;
       }
@@ -252,7 +272,12 @@ export function projection(toolNames = null) {
       if (row.kind !== "tool" || (row.name && row.name !== "Tool")) continue;
       const resolved = names.get(row.toolId ?? String(key).slice(5));
       if (resolved) {
-        entries.set(key, {...row, name: resolved});
+        const result = row.structuredContent ? {structured_content: row.structuredContent} : null;
+        entries.set(key, {
+          ...row, name: resolved,
+          summary: summarizeToolCall(resolved, row.rawArgs, result, row.summary ?? ""),
+          ...fidelityFields(null, null, row, row.state, resolved),
+        });
         changed = true;
       }
     }
@@ -284,7 +309,7 @@ export function projection(toolNames = null) {
       case "approval_request":
         if (frame.tool_call?.id) {
           if (typeof frame.request_id === "string") pendingApprovals.set(frame.request_id, frame.tool_call.id);
-          tool(frame.tool_call, null, null, "Waiting for approval");
+          tool(frame.tool_call, null, null, "Waiting for approval", {approval: true});
         }
         break;
       case "approval_end": {

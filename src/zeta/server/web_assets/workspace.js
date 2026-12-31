@@ -4,8 +4,8 @@ import {deliveries} from "./delivery.js";
 import {approvalView} from "./approvals.js";
 
 export const workFeatures = ["session_replay_seq", "in_flight_replay", "session_history_read_v1",
-  "shared_session_interaction", "assistant_reset", "approval_reconnect", "turn_reconnect", "approval_history",
-  "served_turn_end", "delivery_id", "delivery_session_guard", "user_message_delivery_id"];
+  "session_history_fidelity", "shared_session_interaction", "assistant_reset", "approval_reconnect", "turn_reconnect",
+  "approval_history", "served_turn_end", "delivery_id", "delivery_session_guard", "user_message_delivery_id"];
 
 const joinMethod = "session_history_and_subscribe";
 const sharedMethod = "session_interaction_join";
@@ -18,6 +18,7 @@ const endsHistoryGroup = (row) => Boolean(row && (
 ));
 const has = (link, method, ...features) => link?.requests.includes(method) &&
   features.every((name) => link.features.includes(name));
+const hasFeature = (link, name) => Boolean(link?.features?.includes(name));
 const canReplay = (link) => has(link, joinMethod, "session_replay_seq", "in_flight_replay");
 const reclaimable = (link) => link?.features.includes("approval_reconnect") && link.features.includes("turn_reconnect");
 const ownerConnected = (error) => error?.code === -32014 ||
@@ -425,10 +426,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (s.transcript && s.transcript !== pageTranscript) s.transcript.resolveToolNames(names);
     } catch { /* Best-effort bounded name lookup; keep fallback when history changed or unavailable. */ }
   }
-  function setPage(s, response, mode, pageEnd = response?.history_validator?.end, {hasNewer = false} = {}) {
+  function setPage(s, response, mode, pageEnd = response?.history_validator?.end, {hasNewer = false, fidelity = false} = {}) {
     if (!Array.isArray(response?.messages)) throw new Error("Invalid history page");
     const names = s?.session_id ? (s.toolNames ??= getToolNames(s.session_id)) : null;
-    const transcript = projection(names);
+    const transcript = projection(names, {fidelity});
     if (mode === "live") {
       const base = response.next_before ?? 0;
       let groupCount = 0;
@@ -521,7 +522,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const connection = catalog;
     const response = await readStored(s);
     if (!active(s) || catalog !== connection) return;
-    Object.assign(s, setPage(s, response, "stored"), {mode: "stored", newest: response.next_cursor, cursors: [], older: null,
+    const fidelity = hasFeature(connection, "session_history_fidelity");
+    Object.assign(s, setPage(s, response, "stored", undefined, {fidelity}), {mode: "stored", newest: response.next_cursor, cursors: [], older: null,
       note: s.row.in_use ? "Owned by another process. This is a stored snapshot, not a live feed." :
         action(s) ? "Stored history. Resume to work here." : "Stored snapshot. This connection is read-only."});
     let anchor = null;
@@ -531,7 +533,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         try {
           const olderResp = await readStored(s, saved.cursors.at(-1));
           if (!active(s) || catalog !== connection) return;
-          const olderPage = setPage(s, olderResp, "stored", undefined, {hasNewer: true});
+          const olderPage = setPage(s, olderResp, "stored", undefined, {hasNewer: true, fidelity});
           s.cursors = [...saved.cursors];
           s.older = olderPage.transcript;
           s.next = olderPage.next;
@@ -626,7 +628,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     catch { return; }
     if (!currentRecord() || s.turn !== "idle" || !Array.isArray(page?.messages)) return;
     if (!s.older) {
-      const livePage = setPage(s, page, "live");
+      const livePage = setPage(s, page, "live", undefined, {fidelity: hasFeature(target, "session_history_fidelity")});
       livePage.transcript.settleStaticTools("Done");
       Object.assign(s, livePage, {newest: livePage.next});
       paint();
@@ -695,7 +697,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (receiver === feed.receive) receiver = undefined;
       throw new Error("Invalid interaction");
     }
-    const livePage = setPage(s, page, "live");
+    const fidelity = hasFeature(target, "session_history_fidelity");
+    const livePage = setPage(s, page, "live", undefined, {fidelity});
     Object.assign(s, livePage, {turn: page.status.state, mode: "live", newest: livePage.next,
       older: null, cursors: [], note: "", interrupted: false, reclaiming: false, probing: false, takenOver: false, backgroundWork: 0,
       reclaimable: kind === "reader" ? Boolean(resident(s) && s.reclaimable) : false});
@@ -725,7 +728,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
             session_id: id, before: savedBefore, history_validator: saved.validator,
           });
           if (active(s) && link === target && s.live) {
-            const olderPage = setPage(s, olderResp, "live", savedBefore, {hasNewer: true});
+            const olderPage = setPage(s, olderResp, "live", savedBefore, {hasNewer: true, fidelity});
             s.cursors = [...saved.cursors];
             s.older = olderPage.transcript;
             s.next = olderPage.next;
@@ -989,7 +992,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     }
     if (!active(s) || (s.mode === "live" && (!s.live || link !== target))) return;
     const connection = catalog;
-    const page = setPage(s, response, s.mode, cursor, {hasNewer: true});
+    const page = setPage(s, response, s.mode, cursor, {
+      hasNewer: true,
+      fidelity: hasFeature(s.mode === "stored" ? connection : target, "session_history_fidelity"),
+    });
     if (s.toolNames?.size) s.transcript?.resolveToolNames(s.toolNames);
     s.cursors.push(cursor); // Keep cursors, not previous pages.
     s.older = page.transcript;

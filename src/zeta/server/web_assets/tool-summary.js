@@ -216,7 +216,8 @@ export function renderToolSummary(summary, row) {
 }
 
 export function renderToolArgs(argsBox, row, {hasEarlier = false, canLoadEarlier = false, onLoadEarlier = null} = {}) {
-  const missingOnEarlier = row.args === undefined && hasEarlier && typeof onLoadEarlier === "function";
+  const missingOnEarlier = row.args === undefined && !row.argsUnavailable && hasEarlier &&
+    typeof onLoadEarlier === "function";
   if (missingOnEarlier) {
     if (argsBox.dataset.mode !== "earlier") {
       const note = el("p", "tool-earlier-note");
@@ -243,7 +244,7 @@ export function renderToolArgs(argsBox, row, {hasEarlier = false, canLoadEarlier
   pre.textContent = row.args || "Not available";
 }
 
-export function renderToolCard(details, row, opts = {}) {
+export function renderPlainToolCard(details, row, opts = {}) {
   if (details.dataset.mode !== "plain") {
     const summary = el("summary");
     const body = el("div", "tool-body");

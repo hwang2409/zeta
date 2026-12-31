@@ -1,5 +1,5 @@
 import {renderMarkdown} from "./markdown.js";
-import {renderToolCard} from "./tool-summary.js";
+import {renderToolCard} from "./diff.js";
 
 export const $ = (id) => document.getElementById(id);
 export const phoneMedia = "(max-width: 44rem), (max-height: 30rem)";
@@ -88,8 +88,10 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier
     }
     for (const [key, row] of model?.entries ?? []) {
       const previous = nodes.get(key);
-      if (previous?.row === row && previous?.canCopy === canCopyDraft &&
-          previous?.hasEarlier === hasEarlier && previous?.canLoadEarlier === canLoadEarlier) continue;
+      // Only tool cards read the earlier-page state; other rows must not re-render when it toggles.
+      const earlierChanged = row.kind === "tool" &&
+        (previous?.hasEarlier !== hasEarlier || previous?.canLoadEarlier !== canLoadEarlier);
+      if (previous?.row === row && previous?.canCopy === canCopyDraft && !earlierChanged) continue;
       const li = previous?.li ?? entry(row);
       render(li, row, {canCopy: canCopyDraft, onCopyToDraft, hasEarlier, canLoadEarlier, onLoadEarlier});
       if (!previous) list.append(li);

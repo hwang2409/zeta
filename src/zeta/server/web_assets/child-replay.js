@@ -1,7 +1,7 @@
 import {projection} from "./replay.js";
 import {$} from "./transcript.js";
 import {renderMarkdown} from "./markdown.js";
-import {renderToolCard} from "./tool-summary.js";
+import {renderToolCard, sameDiff} from "./diff.js";
 
 export const childFeatures = ["child_runs", "child_run_events", "child_run_history", "child_recovery"];
 export const isTerminal = (status) => status === "completed" || status === "failed" || status === "canceled";
@@ -58,9 +58,9 @@ function markFollowups(model, hasEarlier) {
   }
 }
 
-export function childPage(page, runId, {hasNewer = false, terminal = false} = {}) {
+export function childPage(page, runId, {hasNewer = false, terminal = false, fidelity = false} = {}) {
   if (!Array.isArray(page?.messages)) throw new Error("Invalid child history");
-  const model = projection();
+  const model = projection(null, {fidelity});
   for (const row of page.messages) {
     if (own(row, runId)) {
       model.message({...row, agent_instance_id: undefined});
@@ -76,7 +76,7 @@ export function childPage(page, runId, {hasNewer = false, terminal = false} = {}
 
 // Each sequenced frame advances the cursor, including ignored descendant events.
 // Only this child's tool cards reflect pending approvals; the root panel owns decisions.
-export function childReplay(sessionId, runId, changed, invalidated, lifecycle, onActivity) {
+export function childReplay(sessionId, runId, changed, invalidated, lifecycle, onActivity, {fidelity = false} = {}) {
   let stream, seq, model;
   let queued = [];
   let bytes = 0;
@@ -184,7 +184,7 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
     hasPendingApprovals() { return pendingApprovals.size > 0; },
     hasUncommittedAssistant() { return Boolean(lastLiveAssistant); },
     syncHistory(page) {
-      const fresh = childPage(page, runId);
+      const fresh = childPage(page, runId, {fidelity});
       const liveTools = [];
       for (const row of model?.entries.values() ?? []) {
         if (row.kind === "tool" && (row.state === "Running" || row.state === "Waiting for approval")) liveTools.push(row);
@@ -199,9 +199,14 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
           fresh.model.entries.set(key, {
             ...live,
             args: existing?.args || live.args,
-            summary: existing?.summary || live.summary,
+            summary: live.summary || existing?.summary,
             text: (live.text?.length ?? 0) >= (existing?.text?.length ?? 0) ? live.text : existing.text,
             state: existing?.state === "Waiting for approval" ? "Waiting for approval" : live.state,
+            ...(fidelity ? {
+              rawArgs: live.rawArgs ?? existing?.rawArgs,
+              argumentsTruncated: live.argumentsTruncated || existing?.argumentsTruncated || false,
+              diff: live.diff ?? existing?.diff ?? null,
+            } : {}),
           });
         }
       }
@@ -257,7 +262,8 @@ function sameRow(a, b) {
   if (a === b) return true;
   if (!a || !b || a.kind !== b.kind) return false;
   if (a.kind === "tool") {
-    return a.name === b.name && a.state === b.state && a.args === b.args && a.summary === b.summary && a.text === b.text;
+    return a.name === b.name && a.state === b.state && a.args === b.args && a.summary === b.summary &&
+      a.text === b.text && sameDiff(a.diff, b.diff);
   }
   return a.text === b.text && Boolean(a.midStream) === Boolean(b.midStream) && Boolean(a.followup) === Boolean(b.followup);
 }

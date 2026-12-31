@@ -23,6 +23,7 @@ _ASSETS = {
     "/web/children.css": ("children.css", "text/css"),
     "/web/workspace.js": ("workspace.js", "text/javascript"),
     "/web/replay.js": ("replay.js", "text/javascript"),
+    "/web/diff.js": ("diff.js", "text/javascript"),
     "/web/transcript.js": ("transcript.js", "text/javascript"),
     "/web/markdown.js": ("markdown.js", "text/javascript"),
     "/web/tool-summary.js": ("tool-summary.js", "text/javascript"),

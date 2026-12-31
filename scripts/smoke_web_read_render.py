@@ -161,6 +161,22 @@ def check_read_render(browser, base: str, tokens: dict, home: Path) -> None:
         assert cap_result["plain"] == "true" and cap_result["strongCount"] == 0, f"M4 cap failed: {cap_result!r}"
         assert cap_result["len"] == cap_result["expectedLen"], f"M4 cap truncated text: {cap_result!r}"
 
+        # Under the length cap, many lines still render as markdown, and the tail keeps inline formatting.
+        long_result = page.evaluate("""async () => {
+          const {renderMarkdown} = await import('/web/markdown.js');
+          const host = document.createElement('div');
+          const prose = Array.from({length: 600}, (_, i) => `line ${i} **b${i}**`).join('\\n\\n');
+          renderMarkdown(host, `${prose}\\n\\nlast \\`tail_code\\``);
+          return {
+            plain: host.dataset.plain ?? null,
+            strongCount: host.querySelectorAll('strong').length,
+            tailCode: host.querySelector('p:last-child > code')?.textContent ?? null,
+          };
+        }""")
+        assert long_result == {"plain": None, "strongCount": 600, "tailCode": "tail_code"}, (
+            f"M4 long message lost markdown: {long_result!r}"
+        )
+
         # Step 2 (M5): Collapsed tool cards show one-line argument summaries (bash, read, agent).
         bash_card = page.locator("#entries details.tool").nth(0)
         expect(bash_card.locator("summary strong")).to_have_text("bash")
@@ -217,6 +233,7 @@ def check_read_render(browser, base: str, tokens: dict, home: Path) -> None:
               {type: 'tool_use', tool_call: {id: 'c_bash', name: 'bash', arguments: {command: 'echo child-summary'}}},
             ],
           });
+          model.event({event: 'approval_request', request_id: 'r_noargs', tool_call: {id: 'c_noargs', name: 'bash'}});
           renderChild(model, '', true, {hasEarlier: true, canLoadEarlier: true});
           await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
           const orphanBtn = entriesEl.querySelector('details.tool button.tool-earlier-link');
@@ -227,6 +244,8 @@ def check_read_render(browser, base: str, tokens: dict, home: Path) -> None:
             childImgCount: entriesEl.querySelectorAll('img').length,
             childSummary: entriesEl.querySelectorAll('details.tool summary code.tool-summary')[1]?.textContent ?? null,
             orphanNote: entriesEl.querySelector('details.tool .tool-earlier-note')?.textContent ?? null,
+            noArgsNote: entriesEl.querySelectorAll('details.tool .tool-earlier-note').length,
+            noArgsText: [...entriesEl.querySelectorAll('details.tool')].at(-1)?.querySelector('pre')?.textContent ?? null,
             loadedEarlier,
           };
         }""")
@@ -236,6 +255,8 @@ def check_read_render(browser, base: str, tokens: dict, home: Path) -> None:
             "childImgCount": 0,
             "childSummary": "echo child-summary",
             "orphanNote": "Arguments are on an earlier page. Load earlier messages",
+            "noArgsNote": 1,
+            "noArgsText": "Not available",
             "loadedEarlier": 1,
         }, f"child pane read-render mismatch: {child_check!r}"
 

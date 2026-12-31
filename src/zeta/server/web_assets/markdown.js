@@ -2,9 +2,7 @@
 // Never uses innerHTML or HTML pass-through; all raw HTML tags stay literal text.
 
 export const MAX_MARKDOWN_LENGTH = 16000;
-export const MAX_MARKDOWN_LINES = 400;
 const MAX_DEPTH = 4;
-const MAX_BLOCKS = 400;
 const MAX_INLINE_STEPS = 8000;
 
 const ASCII_ESCAPABLE = new Set("\\`*_{}[]()#+-.!~|<>\"'");
@@ -362,20 +360,11 @@ function startsBlock(lines, index) {
   );
 }
 
-function parseBlocks(lines, parent, {depth = 0, budget = {blocks: 0, steps: 0}} = {}) {
+// MAX_MARKDOWN_LENGTH bounds the whole message; MAX_INLINE_STEPS bounds each block's inline
+// parse, so a long message keeps inline formatting to its end.
+function parseBlocks(lines, parent, {depth = 0} = {}) {
   let i = 0;
   while (i < lines.length) {
-    if (++budget.blocks > MAX_BLOCKS) {
-      const rest = lines.slice(i).join("\n");
-      if (rest) {
-        const p = document.createElement("p");
-        p.className = "entry-plain";
-        p.textContent = rest;
-        parent.append(p);
-      }
-      return;
-    }
-
     const line = lines[i];
     if (!line.trim()) {
       i++;
@@ -415,7 +404,7 @@ function parseBlocks(lines, parent, {depth = 0, budget = {blocks: 0, steps: 0}} 
       const level = headingMatch[1].length;
       const heading = document.createElement(`h${level}`);
       const content = (headingMatch[2] || "").replace(/[ \t]+#+$/, "").trim();
-      appendInline(heading, content, {depth: depth + 1, budget});
+      appendInline(heading, content, {depth: depth + 1});
       parent.append(heading);
       i++;
       continue;
@@ -439,7 +428,7 @@ function parseBlocks(lines, parent, {depth = 0, budget = {blocks: 0, steps: 0}} 
       }
       const bq = document.createElement("blockquote");
       if (depth + 1 < MAX_DEPTH) {
-        parseBlocks(quoteLines, bq, {depth: depth + 1, budget});
+        parseBlocks(quoteLines, bq, {depth: depth + 1});
       } else {
         const p = document.createElement("p");
         p.textContent = quoteLines.join("\n");
@@ -465,7 +454,7 @@ function parseBlocks(lines, parent, {depth = 0, budget = {blocks: 0, steps: 0}} 
       const headTr = document.createElement("tr");
       for (const cell of headerCells) {
         const th = document.createElement("th");
-        appendInline(th, cell, {depth: depth + 1, budget});
+        appendInline(th, cell, {depth: depth + 1});
         headTr.append(th);
       }
       thead.append(headTr);
@@ -476,7 +465,7 @@ function parseBlocks(lines, parent, {depth = 0, budget = {blocks: 0, steps: 0}} 
           const tr = document.createElement("tr");
           for (let col = 0; col < headerCells.length; col++) {
             const td = document.createElement("td");
-            appendInline(td, cells[col] ?? "", {depth: depth + 1, budget});
+            appendInline(td, cells[col] ?? "", {depth: depth + 1});
             tr.append(td);
           }
           tbody.append(tr);
@@ -516,9 +505,9 @@ function parseBlocks(lines, parent, {depth = 0, budget = {blocks: 0, steps: 0}} 
         const li = document.createElement("li");
         const hasNestedBlock = itemLines.length > 1 && itemLines.some((_, idx) => idx > 0 && startsBlock(itemLines, idx));
         if (hasNestedBlock && depth + 1 < MAX_DEPTH) {
-          parseBlocks(itemLines, li, {depth: depth + 1, budget});
+          parseBlocks(itemLines, li, {depth: depth + 1});
         } else {
-          appendInline(li, itemLines.join("\n"), {depth: depth + 1, budget});
+          appendInline(li, itemLines.join("\n"), {depth: depth + 1});
         }
         listEl.append(li);
       }
@@ -534,20 +523,19 @@ function parseBlocks(lines, parent, {depth = 0, budget = {blocks: 0, steps: 0}} 
       i++;
     }
     const p = document.createElement("p");
-    appendInline(p, paraLines.join("\n"), {depth: depth + 1, budget});
+    appendInline(p, paraLines.join("\n"), {depth: depth + 1});
     parent.append(p);
   }
 }
 
-export function renderMarkdown(container, text, {maxLength = MAX_MARKDOWN_LENGTH, maxLines = MAX_MARKDOWN_LINES} = {}) {
+export function renderMarkdown(container, text, {maxLength = MAX_MARKDOWN_LENGTH} = {}) {
   if (typeof text !== "string" || !text) {
     delete container.dataset.plain;
     container.replaceChildren();
     return;
   }
   const normalized = text.replace(/\r\n?/g, "\n");
-  const lines = normalized.split("\n");
-  if (normalized.length > maxLength || lines.length > maxLines) {
+  if (normalized.length > maxLength) {
     container.dataset.plain = "true";
     const p = document.createElement("p");
     p.className = "entry-plain";
@@ -557,6 +545,6 @@ export function renderMarkdown(container, text, {maxLength = MAX_MARKDOWN_LENGTH
   }
   delete container.dataset.plain;
   const fragment = document.createDocumentFragment();
-  parseBlocks(lines, fragment);
+  parseBlocks(normalized.split("\n"), fragment);
   container.replaceChildren(fragment);
 }
