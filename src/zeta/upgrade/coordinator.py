@@ -35,6 +35,7 @@ from ._provenance import Build, birth_of
 
 UPGRADE_LOCK = ".upgrade.lock"
 JOURNAL = "coordinator.json"
+APPLY_LOG = "apply.log"
 DRAIN_SECONDS = 600.0
 # The parked hosts' wait for an outcome: drain, backup, and migration together.
 OUTCOME_SECONDS = 2400.0
@@ -106,6 +107,7 @@ class Journal:
     backup: str | None = None
     error: str | None = None
     reopened: list[int] = field(default_factory=list)
+    parked: list[int] = field(default_factory=list)  # hosts that closed and wait to relaunch
     backups_before: list[str] = field(default_factory=list)
     updated: float = 0.0
 
@@ -168,10 +170,19 @@ def _epoch(home: Path) -> int:
 
 
 def _backups(home: Path) -> set[str]:
+    """Published backups only: a killed worker can leave its `.epoch-*.tmp` staging copy."""
     try:
-        return set(os.listdir(home.with_name(home.name + ".backups")))
+        return {name for name in os.listdir(home.with_name(home.name + ".backups")) if name.startswith("epoch-")}
     except FileNotFoundError:
         return set()
+
+
+def _new_backup(home: Path, journal: Journal) -> str | None:
+    """The backup this attempt published, also when its coordinator stopped before recording it."""
+    if journal.backup is not None or journal.state == "draining":
+        return journal.backup
+    new = sorted(_backups(home) - set(journal.backups_before))
+    return str(home.with_name(home.name + ".backups") / new[-1]) if new else None
 
 
 def _home_bytes(home: Path) -> int:
@@ -233,7 +244,7 @@ def plan(home: Path, *, install: Install | None = None, fetch: bool = True) -> P
 
 
 def _plan(home: Path, install: Install, *, notes: tuple[str, ...] = (), locked: bool = False) -> Plan:
-    blockers = []
+    blockers, notes = [], list(notes)
     if not locked and _running(home):
         blockers.append("an upgrade is already running")
     try:
@@ -278,13 +289,50 @@ def _plan(home: Path, install: Install, *, notes: tuple[str, ...] = (), locked: 
         blockers.append("the hosts run different builds; restart them first")
     if not hosts and _writers_busy(home):
         blockers.append("a zeta process that cannot drain holds this home (headless, resident, or older build)")
+    if (lock := _launch.install_lock(install.checkout)) is not None:
+        holders = _holders(lock)
+        if holders is None:
+            notes.append("cannot list the processes that run this install; apply checks it after the drain")
+        elif others := sorted(holders - {host.pid for host in hosts} - {os.getpid()}):
+            pids = ", ".join(map(str, others))
+            blockers.append(f"pid {pids} runs this install but cannot drain (headless, resident, relay, or "
+                            "older build); stop it first")
     size = _home_bytes(home)
     stat = os.statvfs(home.parent)
     free = stat.f_bavail * stat.f_frsize
     if free < _FREE_FLOOR + (0 if sys.platform == "darwin" else size):
         blockers.append(f"not enough disk: a backup must leave {_FREE_FLOOR >> 30} GiB free")
     return Plan(str(home), str(install.checkout), from_sha, to_sha, from_epoch, to_epoch, changed, hosts, size,
-                free, tuple(blockers), notes)
+                free, tuple(blockers), tuple(notes))
+
+
+def _holders(path: Path) -> set[int] | None:
+    """Processes with `path` open (the install lock every console launch holds); None: cannot tell."""
+    try:
+        target = path.stat()
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    if sys.platform == "linux":
+        found = set()
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            with suppress(OSError):
+                for fd in os.listdir(f"/proc/{pid}/fd"):
+                    with suppress(OSError):
+                        info = os.stat(f"/proc/{pid}/fd/{fd}")
+                        if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+                            found.add(int(pid))
+                            break
+        return found
+    try:
+        done = subprocess.run(["lsof", "-t", "--", str(path)], capture_output=True, text=True, timeout=20,
+                              check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode not in (0, 1) or (done.returncode == 1 and done.stdout.strip()):
+        return None
+    return {int(line) for line in done.stdout.split() if line.isdigit()}
 
 
 def _writers_busy(home: Path) -> bool:
@@ -395,7 +443,7 @@ def _commit_or_recover(home, install, journal, attempt, parked, say) -> None:
     try:
         journal.backup = str(_commit(home, install, journal))
     except (UpgradeError, InstallError, OSError, subprocess.SubprocessError) as exc:
-        _failed_commit(home, install, journal, attempt, parked, str(exc), before, say)
+        _failed_commit(home, install, journal, attempt, parked, str(exc), say)
         return
     journal.state = "done"
     _step(home, journal, say, "relaunching hosts")
@@ -427,6 +475,9 @@ def _drain(home: Path, attempt: lifecycle.Attempt, hosts: tuple[Host, ...], timi
             break
         time.sleep(0.2)
     # Abort: let every host that already finished reach its waiter, so the receipt names it.
+    # Read once more: a host may have finished just inside its deadline, after the last read.
+    # One that finishes later still reopens on the old build from the abort receipt.
+    finished, parked, declined = _evidence(home, attempt.attempt_id)
     settle = time.monotonic() + timing.settle
     while any(key not in parked for key in finished) and time.monotonic() < settle:
         time.sleep(0.2)
@@ -516,12 +567,10 @@ def _commit(home: Path, install: Install, journal: Journal) -> Path:
     return Path(done.stdout.strip())
 
 
-def _failed_commit(home, install, journal, attempt, parked, reason, before, say) -> None:
-    new = sorted(_backups(home) - before)
-    if new:
-        journal.backup = str(home.with_name(home.name + ".backups") / new[-1])
+def _failed_commit(home, install, journal, attempt, parked, reason, say) -> None:
+    journal.backup = _new_backup(home, journal)
     try:
-        unchanged = not new and _epoch(home) == journal.from_epoch
+        unchanged = journal.backup is None and _epoch(home) == journal.from_epoch
     except lifecycle._INVALID:
         unchanged = False
     if unchanged:
@@ -556,7 +605,9 @@ def _abort(home, install, journal, attempt, parked, reason, say) -> None:
 
 
 def _publish(home, attempt, outcome, parked, journal) -> None:
-    if attempt is None or not parked:
+    # An abort receipt goes out even with no parked host: a host whose finish landed
+    # after the last read waits for it, and reopens on the old build from it.
+    if attempt is None or (outcome == "done" and not parked):
         return
     try:
         lifecycle.publish_outcome(home=home, attempt=attempt, outcome=outcome, parked=parked)
@@ -569,7 +620,12 @@ def _finish(home: Path, journal: Journal, parked, say, timing: Timing) -> None:
     with suppress(*lifecycle._INVALID), _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
         _receipt.remove(records, watch.request_name(journal.attempt_id))
     sha = journal.to_sha if journal.state == "done" else journal.from_sha
-    waiting = {handoff.pid for handoff in parked} if journal.state in _TERMINAL else set()
+    waiting = set()
+    if journal.state in _TERMINAL:
+        waiting = {handoff.pid for handoff in parked}
+        with suppress(*lifecycle._INVALID):
+            waiting |= {pid for pid, _ in _evidence(home, journal.attempt_id)[0]}
+    journal.parked = sorted(waiting)
     deadline = time.monotonic() + timing.reopen
     while waiting and time.monotonic() < deadline:
         for host in _hosts(home):
@@ -592,8 +648,11 @@ def _settle(home: Path, install: Install, say) -> None:
         head, epoch = install.head(), _epoch(home)
     except (InstallError, *lifecycle._INVALID) as exc:
         raise UpgradeError(f"cannot check the earlier attempt: {exc}") from None
-    changed = journal.state != "draining" and bool(_backups(home) - set(journal.backups_before))
-    if head == journal.to_sha and epoch == journal.to_epoch and journal.state != "draining":
+    journal.backup = _new_backup(home, journal)
+    changed = journal.backup is not None
+    # Done needs the target's storage transaction, which publishes the backup last before
+    # its advance: a code-only target with no backup may still miss its tool reinstall.
+    if head == journal.to_sha and epoch == journal.to_epoch and changed:
         journal.state, journal.error = "done", "confirmed after its coordinator stopped"
         _publish(home, attempt, "done", parked, journal)
     elif head == journal.from_sha and epoch == journal.from_epoch and (
@@ -621,9 +680,12 @@ def status(home: Path) -> dict:
     state = journal.state
     if state not in _TERMINAL and state != "recovery_required" and not running:
         state = "interrupted"
+    journal.backup = _new_backup(home, journal)
     view = {key: getattr(journal, key) for key in (
         "attempt_id", "step", "from_sha", "to_sha", "from_epoch", "to_epoch", "backup", "error", "hosts",
-        "reopened", "updated")}
+        "reopened", "parked", "updated")}
+    log = home / "run" / "upgrade" / APPLY_LOG
+    view["log"] = str(log) if log.is_file() else None
     return {"state": state, "running": running, "attempt": view, "steps": _steps(home, journal, state)}
 
 
@@ -645,18 +707,41 @@ def _steps(home: Path, journal: Journal, state: str) -> list[str]:
         steps += ["run `zeta upgrade apply` to verify the restored state and clear this fence",
                   "then resume:", *resume]
         return steps
-    if state in _TERMINAL and roots and len(journal.reopened) < len(journal.hosts):
-        return ["some hosts did not reopen; resume them:", *resume]
+    # Only a host that closed for this attempt can be missing; one that never closed still runs.
+    missing = [(host["surface"], root) for host in journal.hosts
+               if host["pid"] in journal.parked and host["pid"] not in journal.reopened for root in host["roots"]]
+    if state in _TERMINAL and missing:
+        return ["some hosts did not reopen; resume them:",
+                *(f"zeta --resume {root}" if surface == "tui" else f"resume {root} from your serve client"
+                  for surface, root in missing)]
     return []
 
 
+# Detaches the coordinator from the host that asked: that host drains, parks, and execs,
+# so it could never reap the coordinator. This short-lived parent exits at once instead.
+_DETACH = "import subprocess, sys; subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, start_new_session=True)"
+
+
 def spawn_apply(home: Path, target: str) -> None:
-    """Start a detached coordinator for a reviewed plan; it outlives the host that asked."""
-    subprocess.Popen(
-        [sys.executable, "-m", "zeta.cli.upgrade.command", "apply", "--target", target],
-        env={**os.environ, "ZETA_HOME": str(home)}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
-    )
+    """Start a detached coordinator for a reviewed plan; it outlives the host that asked.
+
+    Its output goes to `run/upgrade/apply.log`, which `status` names. Worker thread only.
+    """
+    home = _canonical(home)
+    with _receipt.home_dir(home) as (fd, _), _receipt.records(fd, create=True) as records:
+        log = os.open(APPLY_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                      dir_fd=records)
+    try:
+        subprocess.run(
+            [sys.executable, "-I", "-S", "-c", _DETACH,
+             sys.executable, "-m", "zeta.cli.upgrade.command", "apply", "--target", target],
+            env={**os.environ, "ZETA_HOME": str(home)}, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            close_fds=True, timeout=60, check=True,
+        )
+    except subprocess.SubprocessError as exc:
+        raise UpgradeError(f"could not start the upgrade coordinator: {exc}") from None
+    finally:
+        os.close(log)
 
 
 def render(value: dict) -> str:

@@ -472,7 +472,8 @@ class ZetaServer:
         )
         if (await self.refresh_home_settings())["settings_malformed"]:
             raise SessionError("settings.toml is malformed")
-        await serve_startup(self.home, lambda session_id: reopen_root(self, session_id))
+        if not self._borrowed:  # a TUI's observer: the TUI host owns this process's upgrade part
+            await serve_startup(self.home, lambda session_id: reopen_root(self, session_id))
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(
@@ -502,7 +503,8 @@ class ZetaServer:
                 await self.close()
                 raise
         self._idle_drain = asyncio.create_task(_drain_released_leases())
-        self._upgrade_watch = asyncio.create_task(watch_upgrades(self))
+        if not self._borrowed:
+            self._upgrade_watch = asyncio.create_task(watch_upgrades(self))
         if self._foreground_event_publisher is not None:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
             self._foreground_task = asyncio.create_task(self._publish_foreground_events())

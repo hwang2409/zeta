@@ -21269,6 +21269,22 @@
                     },
                     "type": "array"
                   },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "parked": {
+                    "items": {
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  },
                   "reopened": {
                     "items": {
                       "type": "integer"
@@ -21296,6 +21312,8 @@
                   "from_epoch",
                   "from_sha",
                   "hosts",
+                  "log",
+                  "parked",
                   "reopened",
                   "step",
                   "to_epoch",

@@ -28,6 +28,11 @@ def directory(parent, name, *, create=False):
     fd = os.open(name, _DIR, dir_fd=parent)
     try:
         info = os.fstat(fd)
+        if create and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) != 0o700:
+            # `run/` may come from a `mkdir(parents=True)` under the umask (the observer's
+            # `run/remote`); the writer that may create it may also make it owner-only.
+            os.fchmod(fd, 0o700)
+            info = os.fstat(fd)
         if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFDIR | 0o700 or not _acl_has_no_grants(fd):
             raise ValueError("unsafe upgrade directory")
         if create:

@@ -252,6 +252,8 @@ _APPEND_PUBLICATION = {
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "append"),
     ("core/store/_log.py", "_write_bytes", "append"),
     ("tui/stderr_capture.py", "_open_capture", "append"),
+    # the detached upgrade coordinator's own output, under run/upgrade (outside backups)
+    ("upgrade/coordinator.py", "spawn_apply", "append"),
 }
 
 # p07 owns remote project publication. It is authoritative, not a derived or

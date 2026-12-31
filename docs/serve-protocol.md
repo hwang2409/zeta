@@ -4689,7 +4689,9 @@ and whether it is `idle`, the backup size against `free_bytes` and the 20 GiB
 `free_floor_bytes`, and `blockers` (non-empty means `upgrade_apply` refuses).
 `upgrade_status` takes `{}` and returns the current or last attempt with its
 `state` (`none`, `draining`, `committing`, `done`, `aborted`,
-`recovery_required`, or `interrupted`), `running`, and recovery `steps`.
+`recovery_required`, or `interrupted`), `running`, and recovery `steps`. The
+attempt names its `backup`, the `parked` host PIDs that closed for it and the
+`reopened` ones that came back, and the detached coordinator's `log` file.
 
 `upgrade_apply` takes `{"target": "<40-hex sha>"}`, the `to_sha` of a plan the
 user reviewed. It replies `{"state":"started"}` once a detached coordinator

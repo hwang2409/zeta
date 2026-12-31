@@ -114,4 +114,5 @@ async def watch(
                 published = None  # republish: the drain changed nothing, but say so again
             await asyncio.sleep(POLL_SECONDS)
     finally:
-        _withdraw(home)
+        # Off the loop (unlink + directory fsync); a second cancel still lets the thread finish.
+        await asyncio.shield(asyncio.to_thread(_withdraw, home))

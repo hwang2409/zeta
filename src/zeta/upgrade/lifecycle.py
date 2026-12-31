@@ -330,8 +330,9 @@ def publish_parked(
     return parked
 
 
-def _validate_holders(attempt: Attempt, hosts: tuple[FinishProof, ...]) -> None:
-    if (not hosts or any(host.handoff.attempt_id != attempt.attempt_id for host in hosts)
+def _validate_holders(attempt: Attempt, outcome: Outcome, hosts: tuple[FinishProof, ...]) -> None:
+    # An abort may release no one: every host was still busy and reopened by itself.
+    if ((not hosts and outcome != "aborted") or any(host.handoff.attempt_id != attempt.attempt_id for host in hosts)
             or len({host.handoff.generation for host in hosts}) != len(hosts)
             or len({(host.handoff.pid, host.handoff.birth) for host in hosts}) != len(hosts)):
         raise ValueError("invalid receipt holders")
@@ -359,7 +360,7 @@ def publish_outcome(*, home: Path, attempt: Attempt, outcome: Outcome, parked: t
         if _receipt.epoch(fd) != _outcome_epoch(attempt, outcome):
             raise ValueError("wrong terminal storage epoch")
         hosts = tuple(_read_finish(records, attempt, handoff) for handoff in parked)
-        _validate_holders(attempt, hosts)
+        _validate_holders(attempt, outcome, hosts)
         for handoff in parked:
             if _decode_parked(**_receipt.read(records, f"{handoff.key}.parked.json")) != ParkedProof(handoff):
                 raise ValueError("wrong parked holder")
@@ -403,10 +404,17 @@ def _terminal_outcome(home: Path, handoff: Handoff) -> tuple[Attempt, Outcome, F
             if _decode_parked(**entry["parked"]) != ParkedProof(proof.handoff):
                 raise ValueError("parked proof does not match finish proof")
             hosts.append(proof)
-        _validate_holders(attempt, tuple(hosts))
+        _validate_holders(attempt, outcome, tuple(hosts))
         for host in hosts:
             if host.handoff == handoff:
                 return attempt, outcome, host
+        if outcome == "aborted":
+            # Finished after the coordinator's last read: an abort changed nothing, so this
+            # holder reopens its own proven roots on the old build, like a named one.
+            host = _read_finish(records, attempt, handoff)
+            if _decode_parked(**_receipt.read(records, f"{handoff.key}.parked.json")) != ParkedProof(handoff):
+                raise ValueError("wrong parked holder")
+            return attempt, outcome, host
     raise ValueError("receipt did not prove this holder")
 
 

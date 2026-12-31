@@ -45,8 +45,10 @@ def render_status(value: dict) -> str:
         lines.append(f"  backup  {attempt['backup']}")
     if attempt["error"]:
         lines.append(f"  reason  {attempt['error']}")
-    if attempt["hosts"]:
-        lines.append(f"  reopened {len(attempt['reopened'])} of {len(attempt['hosts'])} hosts")
+    if attempt["parked"]:
+        lines.append(f"  reopened {len(attempt['reopened'])} of {len(attempt['parked'])} closed hosts")
+    if attempt["log"]:
+        lines.append(f"  log     {attempt['log']}")
     if value["steps"]:
         lines += ["  next", *(f"    {step}" for step in value["steps"])]
     return "\n".join(lines)

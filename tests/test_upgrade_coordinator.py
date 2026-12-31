@@ -11,6 +11,8 @@ import asyncio
 import os
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -401,3 +403,156 @@ async def test_tui_slash_upgrade_renders_status_and_refuses_an_unconfirmed_apply
     assert "upgrade unavailable" in rendered or "upgrade unchanged" in rendered
     assert backend.calls == []
     assert coordinator.status(home)["state"] == "none"
+
+
+KILLED_WHILE_STAGING = '''
+import os
+from pathlib import Path
+home = Path(__import__('sys').argv[__import__('sys').argv.index('--home') + 1])
+sibling = home.with_name(home.name + '.backups')
+sibling.mkdir(mode=0o700, exist_ok=True)
+(sibling / '.epoch-18-0123456789abcdef0123456789abcdef.tmp').mkdir(mode=0o700)
+os._exit(137)  # killed by the coordinator's timeout: the staging copy stays
+'''
+
+
+def test_a_killed_worker_staging_copy_is_not_named_as_the_backup(world):
+    home, repo = world
+    journal = coordinator.apply(home, install=FixtureInstall(repo.root, setup=KILLED_WHILE_STAGING),
+                                target=repo.target, timing=FAST)
+    assert journal.backup is None, "a partial staging copy must never be the restore source"
+    assert journal.state == "aborted" and repo.head() == repo.old and epoch(home) == OLD_EPOCH
+
+
+@dataclass(frozen=True)
+class CrashAfterBackupInstall(FixtureInstall):
+    def worker(self, home, *, expected_epoch, target_epoch):
+        subprocess.run(super().worker(home, expected_epoch=expected_epoch, target_epoch=target_epoch),
+                       capture_output=True, check=False, timeout=hang_guard(60))
+        raise _Crash  # the coordinator dies after the backup was published, before recording it
+
+
+def test_a_crash_after_the_backup_names_it_in_status_and_settle(world):
+    home, repo = world
+    with pytest.raises(_Crash):
+        coordinator.apply(home, install=CrashAfterBackupInstall(repo.root, setup=FAIL_AFTER_BACKUP),
+                          target=repo.target, timing=FAST)
+    (backup,) = backups(home)
+    status = coordinator.status(home)
+    assert status["attempt"]["backup"] == str(backup)
+    assert any(f"{backup}/home" in step for step in status["steps"]), status["steps"]
+    with pytest.raises(coordinator.UpgradeError, match="needs recovery"):
+        coordinator.apply(home, install=FixtureInstall(repo.root), target=repo.target, timing=FAST)
+    assert coordinator._read_journal(home).backup == str(backup)
+
+
+@dataclass(frozen=True)
+class CrashBeforeReinstallInstall(FixtureInstall):
+    def dependencies_changed(self, old, target):
+        return True
+
+    def tool_problem(self):
+        return None
+
+    def reinstall_tool(self):
+        raise _Crash  # the coordinator dies after the fast-forward, before the tool reinstall
+
+
+def test_a_code_only_crash_before_the_tool_reinstall_is_a_recovery(world, tmp_path):
+    home, _ = world
+    repo = Repo(tmp_path.resolve() / "code-only", target_epoch=OLD_EPOCH)
+    with pytest.raises(_Crash):
+        coordinator.apply(home, install=CrashBeforeReinstallInstall(repo.root), target=repo.target, timing=FAST)
+    assert repo.head() == repo.target and epoch(home) == OLD_EPOCH  # looks like the target, but no tool
+    with pytest.raises(coordinator.UpgradeError, match="needs recovery"):
+        coordinator.apply(home, install=FixtureInstall(repo.root), target=repo.target, timing=FAST)
+    status = coordinator.status(home)
+    assert status["state"] == "recovery_required"
+    assert any("uv tool install" in step for step in status["steps"])
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_finishes_after_the_last_read_reopens_on_the_old_build(world, monkeypatch):
+    home, repo = world
+    host = Host(home, repo, monkeypatch)
+    aborted = threading.Event()
+
+    async def finish_then_park_late(request):
+        # Finish inside the deadline, but park only once the coordinator has given up on this host.
+        handoff = life.Handoff(request.attempt.attempt_id, "serve", *life.process_identity(), uuid4().hex)
+        proof = await life.prove_finish(home=home, attempt=request.attempt, handoff=handoff,
+                                        roots=host.inventory(), deadline=request.drain_deadline)
+        await asyncio.to_thread(life.publish_finish, home=home, proof=proof)
+        assert await asyncio.to_thread(aborted.wait, hang_guard(60))
+        await asyncio.to_thread(life.publish_parked, home=home, attempt=request.attempt, handoff=handoff,
+                                clean_teardown=True, writers_released=True)
+        host.handoffs.append(handoff)
+        return True
+
+    # test-contract: seam this host's drain is split around the coordinator's abort.
+    monkeypatch.setattr(host, "drain", finish_then_park_late)
+    # test-contract: seam the host sees the request at once instead of on its next second.
+    monkeypatch.setattr(watch, "POLL_SECONDS", 0.01)
+    quick = coordinator.Timing(drain=1.0, outcome=hang_guard(30), reopen=0.2, settle=0.0)
+
+    def say(step):
+        if step.startswith("aborted"):
+            aborted.set()
+
+    _, journal = await run_with_host(host, lambda: coordinator.apply(
+        home, install=FixtureInstall(repo.root), target=repo.target, say=say, timing=quick))
+    assert journal.state == "aborted" and "still busy" in journal.error
+    (handoff,) = host.handoffs
+    # The parked waiter's read: the abort receipt releases it on the old build with its own proof.
+    _, outcome, proof = life._terminal_outcome(home, handoff)
+    assert outcome == "aborted" and proof.handoff == handoff
+    (claim,) = host.relaunch(host.old, handoff)
+    assert claim.root == host.root
+    assert journal.parked == [os.getpid()]
+
+
+def test_plan_names_a_process_that_runs_the_install_but_cannot_drain(world, monkeypatch):
+    home, repo = world
+    lock = _launch.install_lock(repo.root)
+    holder = subprocess.Popen([sys.executable, "-c", f"import sys; f = open({str(lock)!r}, 'a'); print(1, flush=True); sys.stdin.read()"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "1"
+        host = Host(home, repo, monkeypatch)
+
+        async def plan_with_host():
+            seen, _ = await run_with_host(host, lambda: None, before=lambda: coordinator.plan(
+                home, install=FixtureInstall(repo.root)))
+            return seen
+
+        plan = asyncio.run(plan_with_host())
+        assert [item.pid for item in plan.hosts] == [os.getpid()]
+        assert any(f"pid {holder.pid} runs this install" in item for item in plan.blockers), plan.blockers
+    finally:
+        holder.stdin.close()
+        holder.wait(hang_guard(10))
+
+
+@pytest.mark.asyncio
+async def test_status_counts_only_hosts_that_closed(world, monkeypatch):
+    home, repo = world
+    host = Host(home, repo, monkeypatch, drains=False)
+    slow = coordinator.Timing(drain=hang_guard(60), outcome=hang_guard(60), reopen=0.2, settle=0.2)
+    _, journal = await run_with_host(host, lambda: coordinator.apply(
+        home, install=FixtureInstall(repo.root), target=repo.target, timing=slow))
+    assert journal.state == "aborted" and journal.parked == []
+    assert coordinator.status(home)["steps"] == [], "a host that never closed still runs; nothing to resume"
+
+
+def test_spawned_apply_writes_its_output_to_the_upgrade_log(world):
+    home, _ = world
+    coordinator.spawn_apply(home, "f" * 40)  # this worktree is no upgradable install: apply refuses
+    log = home / "run" / "upgrade" / coordinator.APPLY_LOG
+    text = ""
+    with open(log, encoding="utf-8") as stream:
+        deadline = time.monotonic() + hang_guard(60)
+        while "zeta upgrade: " not in text and time.monotonic() < deadline:
+            text += stream.read()
+            time.sleep(0)
+    assert "zeta upgrade: the plan changed" in text, text
+    assert log.stat().st_mode & 0o777 == 0o600
