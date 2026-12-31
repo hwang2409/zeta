@@ -743,7 +743,6 @@ async def test_board_work_stays_out_of_the_session_and_never_holds_it_in_use(
     advance = _maintenance.advance_board
     apply = _projection._apply
 
-    # test-contract: seam signal each finished batch.
     def observe_advance(path, identity):
         outcome = advance(path, identity)
         if outcome is True:
@@ -752,7 +751,6 @@ async def test_board_work_stays_out_of_the_session_and_never_holds_it_in_use(
             done.set()
         return outcome
 
-    # test-contract: seam park one batch inside its pinned directory until the store has closed.
     def gated_apply(path, fd):
         if held:
             entered.set()
@@ -760,7 +758,9 @@ async def test_board_work_stays_out_of_the_session_and_never_holds_it_in_use(
                 raise TimeoutError('parked board batch was not released')
         return apply(path, fd)
 
+    # test-contract: seam signal each finished batch.
     monkeypatch.setattr(_maintenance, 'advance_board', observe_advance)
+    # test-contract: seam park one batch inside its pinned directory until the store has closed.
     monkeypatch.setattr(_projection, '_apply', gated_apply)
     manager = SessionManager(tmp_path)
     idle = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
