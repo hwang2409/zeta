@@ -12,20 +12,20 @@ under a settled one is re-homed by recovery, so it still counts. What only trans
 record (a completion notice, an accepted finish report) is not checked: a counted child
 is unfinished by compact state, and recovery may still settle it.
 
-Every scan has one work budget, charged one unit for each root's metadata and each
-child file it reads (marker, lifecycle, state), and one byte budget charged at every
-read, with a per-file byte limit. It stops at once when ``cancelled`` turns true, before
-any read. A scan that runs out returns the rows it finished with ``complete`` false (no
-rows when it ran out while listing roots, as it cannot know which are newest); it never
-returns a partly counted row.
+Roots come newest first from ``session_metadata.recency.newest_roots``, which reads a root's
+metadata only when the scan reaches it. Every scan has one work budget, charged one unit
+for each root's metadata and each child file it reads (marker, lifecycle, state), and one
+byte budget charged at every read, with a per-file byte limit. It stops at once when
+``cancelled`` turns true, before any read. A scan that runs out returns the rows it
+finished with ``complete`` false; it never returns a partly counted row.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -48,9 +48,9 @@ from .session_files import (
     child_directory,
     read_session_file,
     session_directory,
-    session_root,
 )
 from .session_metadata import SessionMetadata
+from .session_metadata.recency import newest_roots
 
 logger = logging.getLogger(__name__)
 
@@ -141,25 +141,22 @@ def resume_candidates(
             raise ScanCancelled
 
     budget = _Budget(check)
-    try:
-        roots = _roots(manager.sessions_dir, budget)
-    except _BudgetSpent:
-        return ResumeScan((), complete=False)
     candidates: list[ResumeCandidate] = []
-    for metadata in roots:
-        check()
-        if len(candidates) == RESUME_CANDIDATE_LIMIT:
-            break
-        if metadata.session_id == exclude or not visible(metadata):
-            continue
+    with closing(_roots(manager.sessions_dir, budget)) as roots:
         try:
-            found = _unfinished_children(manager.sessions_dir, metadata.session_id, budget)
+            for metadata in roots:
+                check()
+                if metadata.session_id == exclude or not visible(metadata):
+                    continue
+                found = _unfinished_children(manager.sessions_dir, metadata.session_id, budget)
+                if found:
+                    candidates.append(ResumeCandidate(
+                        metadata.session_id, metadata.name, metadata.updated_at, len(found), _latest(found),
+                    ))
+                    if len(candidates) == RESUME_CANDIDATE_LIMIT:
+                        break
         except _BudgetSpent:
             return ResumeScan(tuple(candidates), complete=False)
-        if found:
-            candidates.append(ResumeCandidate(
-                metadata.session_id, metadata.name, metadata.updated_at, len(found), _latest(found),
-            ))
     return ResumeScan(tuple(candidates), complete=True)
 
 
@@ -186,29 +183,22 @@ class _Budget:
         return data
 
 
-def _roots(sessions_dir: Path, budget: _Budget) -> list[SessionMetadata]:
-    """Every readable root's metadata, newest first, read through the budget."""
-    roots: list[SessionMetadata] = []
-    with ExitStack() as scope:
+def _roots(sessions_dir: Path, budget: _Budget) -> Iterator[SessionMetadata]:
+    """Readable roots newest first; only the metadata reached is read and charged."""
+
+    def read(root_fd: int, name: str) -> SessionMetadata | None:
+        budget.unit()
         try:
-            root_fd = scope.enter_context(session_root(sessions_dir))
-        except FileNotFoundError:
-            return []
-        for name in os.listdir(root_fd):
-            budget.unit()
-            if name.startswith("."):
-                continue  # private staging and coordination are not session entries
-            try:
-                with child_directory(root_fd, name) as directory_fd:
-                    value = load_session_json(budget.read(directory_fd, "meta.json"))
-                if not isinstance(value, dict):
-                    continue
-                metadata = SessionMetadata.from_dict(value, path=sessions_dir / name / "meta.json")
-            except (OSError, SessionError, TypeError, ValueError):
-                continue  # unreadable or not a session: never a row
-            if metadata.session_id == name:
-                roots.append(metadata)
-    return sorted(roots, key=lambda item: item.updated_at, reverse=True)
+            with child_directory(root_fd, name) as directory_fd:
+                value = load_session_json(budget.read(directory_fd, "meta.json"))
+            if not isinstance(value, dict):
+                return None
+            metadata = SessionMetadata.from_dict(value, path=sessions_dir / name / "meta.json")
+        except (OSError, SessionError, TypeError, ValueError):
+            return None  # unreadable or not a session: never a row
+        return metadata if metadata.session_id == name else None
+
+    return newest_roots(sessions_dir, read)
 
 
 # (started_at or None for a child not started yet, description)
