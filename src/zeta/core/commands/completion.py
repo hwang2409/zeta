@@ -151,7 +151,16 @@ _zeta() {
                     esac
                     ;;
                 inbox)
-                    _arguments '--project=[project name or ID]:project:'
+                    case ${original_words[command_index+1]} in
+                        maintain)
+                            case ${original_words[command_index+2]} in
+                                preview) _arguments '--project=[project name or ID]:project:' '--offset=[first row of the page]:row:' ;;
+                                apply) _arguments '--project=[project name or ID]:project:' '--action=[retirement action]:action:(retire-exact discard-info)' '--reason=[why the rows are retired]:text:' '--retired-session=[gone session every row is addressed to]:session:' '*:ID=TOKEN:' ;;
+                                *) _arguments '1:step:(preview apply)' ;;
+                            esac
+                            ;;
+                        *) _arguments '--project=[project name or ID]:project:' '1:action:(maintain)' ;;
+                    esac
                     ;;
                 otel)
                     case ${original_words[command_index+1]} in
@@ -321,7 +330,13 @@ def bash_script() -> str:
             fi
             ;;
         inbox)
-            COMPREPLY=( $(compgen -W "--project" -- "$cur") )
+            if [[ "$verb" != maintain ]]; then
+                COMPREPLY=( $(compgen -W "maintain --project" -- "$cur") )
+            elif (( COMP_CWORD <= command_index + 2 )); then
+                COMPREPLY=( $(compgen -W "preview apply" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "--project --offset --action --reason --retired-session retire-exact discard-info" -- "$cur") )
+            fi
             ;;
         otel)
             if (( COMP_CWORD <= command_index + 1 )); then

@@ -401,7 +401,9 @@ class ResidentRows:
 
     def __init__(self, entries: Iterable[ConversationEntry] = ()) -> None:
         self.rows: list[RowRef] = []
-        self._registration_count: int | None = 0
+        # Registration rows among the physical refs, active branch or not.
+        # Every ref list owner (append, truncate_to, warm, clone) keeps it.
+        self._registration_count = 0
         self._rows_by_id: dict[str, RowRef] = {}
         self._branch_refs: list[RowRef] = []
         self._unresolved_notices: dict[str, NotificationEvidence] = {}
@@ -522,7 +524,7 @@ class ResidentRows:
             row_facts(entry, message_json),
         )
         self.rows.append(row)
-        if row.type == _REGISTRATION_ROW and self._registration_count is not None:
+        if row.type == _REGISTRATION_ROW:
             self._registration_count += 1
         self._rows_by_id[row.id] = row
         self._store_payload(row, entry)
@@ -549,7 +551,7 @@ class ResidentRows:
         removed = self.rows[length:]
         del self.rows[length:]
         for row in removed:
-            if row.type == _REGISTRATION_ROW and self._registration_count is not None:
+            if row.type == _REGISTRATION_ROW:
                 self._registration_count -= 1
             self._drop_payload(row.seq)
         self._rows_by_id = {row.id: row for row in self.rows}
@@ -567,9 +569,6 @@ class ResidentRows:
         payload_entries: Iterable[ConversationEntry],
     ) -> ResidentRows:
         rows = cls()
-        # A warm sidecar is not physical ingestion. Do not use it to prove
-        # registration absence, even after appending validated rows to it.
-        rows._registration_count = None
         for raw in raw_rows:
             seq, entry_id, parent_id, lane, entry_type, offset, length, facts = raw
             rows.rows.append(
@@ -584,6 +583,9 @@ class ResidentRows:
                     facts=decode_row_facts(facts),
                 )
             )
+        # The snapshot carries every physical row (count and prefix digest
+        # checked against the log stat), so its types count like an ingest.
+        rows._registration_count = sum(row.type == _REGISTRATION_ROW for row in rows.rows)
         rows._rows_by_id = {row.id: row for row in rows.rows}
         rows._rebuild_branch()
         for entry in payload_entries:

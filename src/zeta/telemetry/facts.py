@@ -21,7 +21,7 @@ ChildRefusalClass = Literal[
     "invalid_prompt", "invalid_description", "model_policy", "plan_mode",
     "invalid_max_turns", "directory_prepare", "invalid_background",
     "nesting_limit", "external_harness_selection", "backend_resolution",
-    "held_backend", "mcp_setup",
+    "held_backend", "mcp_setup", "model_unavailable",
 ]
 
 

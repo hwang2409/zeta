@@ -333,6 +333,16 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless '
         '`role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature)'
     ),
+    FeatureDescriptor.MODEL_AVAILABILITY_V1: (
+        '`set_settings`, `new_session`, `child_run_spawn`, `send`, `send_images`, and `steer` refuse a model '
+        'the serving account cannot use '
+        'with `-32005` `model_unavailable` and bounded typed data; see '
+        '[model availability](#model-availability-model_availability_v1-feature)'
+    ),
+    FeatureDescriptor.MODEL_SUCCESSOR_V1: (
+        'adds the `model_successor` event: a configured default model no account can serve runs on its '
+        'successor; see [model successor](#model-successor-model_successor_v1-feature)'
+    ),
     FeatureDescriptor.OPERATOR_NOTIFICATION_V1: (
         'adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval '
         'waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature)'
@@ -426,7 +436,7 @@ def _error_data(item: ErrorDescriptor) -> dict[str, object]:
             ErrorDescriptor.FLEET_OPERATION_CONFLICT,
             ErrorDescriptor.FLEET_SPOOL_FULL,
         }
-        or item is ErrorDescriptor.SECRET_DETECTED
+        or item in {ErrorDescriptor.SECRET_DETECTED, ErrorDescriptor.MODEL_UNAVAILABLE}
     ):
         schema["additionalProperties"] = False
     fields = ERROR_DATA_FIELDS.get(item.name, ({}, {}))

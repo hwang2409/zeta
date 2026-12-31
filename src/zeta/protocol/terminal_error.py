@@ -46,12 +46,22 @@ def catalog_terminal_error(subreason: object) -> TerminalError:
 
 
 def catalog_error_from_message(message: object) -> TerminalError | None:
-    # The generated message survives the existing ErrorInfo serialization shape.
+    # The generated message survives the existing ErrorInfo serialization shape. A
+    # local admission refusal puts it on the first line and its account detail after.
+    first = message.split("\n", 1)[0] if isinstance(message, str) else message
     for reason in (None, CATALOG_REASON):
         error = catalog_terminal_error(reason)
-        if message == error["message"]:
+        if first == error["message"]:
             return error
     return None
+
+
+def catalog_error_detail(message: str) -> str | None:
+    """The account detail line after a catalog error's first line, if any."""
+    if catalog_error_from_message(message) is None:
+        return None
+    detail = message.partition("\n")[2].strip()
+    return detail.replace("\n", " ") or None
 
 
 def safe_provider_code(value: object) -> str:

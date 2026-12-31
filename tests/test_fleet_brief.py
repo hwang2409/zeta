@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 from contextlib import ExitStack, aclosing, asynccontextmanager
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -110,10 +111,13 @@ async def _seed_children(store: ConversationStore) -> tuple[str, str]:
 def _seed_attention(store: ConversationStore, project_id: str | None) -> None:
     attention = AttentionStore(store.session_dir, writer_epoch=WRITER_EPOCH)
     for title, kind in (("pick one", "decision"), ("fyi a", "answer"), ("fyi b", "decided")):
-        attention.request(
+        record = attention.request(
             session_id=store.session_id, project_id=project_id, entry_id=None,
             entry_seq=None, title=title, why=title, kind=kind,
         )
+        if not record.requires_action:
+            # Keep the FYIs open (historical records): new FYIs are auto-acknowledged.
+            attention.replace(replace(record, status="open", resolved_at=None))
 
 
 @pytest.mark.asyncio
@@ -377,7 +381,7 @@ def _check_counts(home: Path, sessions: dict) -> None:
         items = open_decisions(home, sid)
         own = [item for item in items if not item.other_project]
         broken = sum(isinstance(item.record, Broken) for item in own)
-        fyi = sum(item.is_fyi for item in own)
+        fyi = sum(item.is_fyi and item.record.status == "open" for item in own)
         expected = (len(own) - broken - fyi, fyi, broken, len(items) - len(own))
         assert open_attention_counts(home, sid) == expected, name
     assert open_attention_counts(home, sessions["own"].metadata.session_id) == (2, 4, 1, 1)
@@ -429,7 +433,6 @@ def test_attention_counts_reuse_unchanged_queues_with_closed_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import os
-    from dataclasses import replace
 
     from zeta import attention_records
     from zeta.attention_decisions import open_attention_counts

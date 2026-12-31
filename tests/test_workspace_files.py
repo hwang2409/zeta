@@ -20,6 +20,7 @@ from tests.support.processes import read_pid_file, wait_pid_exited
 from zeta.agent.receipt import receipt_tool_result
 from zeta.core.abort import AbortSignal
 from zeta.core.approval import ApprovalPolicy
+from zeta.core.process.shell import ToolProcess
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     MessageOrigin,
@@ -409,6 +410,31 @@ async def test_search_oversized_record_and_output_cap(tmp_path):
     assert huge["structuredContent"]["stopped"] == "ripgrep emitted an oversized record"
     assert wide["structuredContent"]["stopped"] == "output cap"
     assert len(wide["content"][0]["text"]) <= 256
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
+async def test_capped_search_stops_without_grace_and_leaves_no_process_group(tmp_path, monkeypatch):
+    for index in range(25):
+        (tmp_path / f"f{index}.py").write_text("def foo():\n    return 1\n" * 40)
+    stops: list[tuple[int, float]] = []
+    original_stop = ToolProcess.stop
+
+    async def record_stop(self, grace):
+        stops.append((self.pid, grace))
+        await original_stop(self, grace)
+
+    monkeypatch.setattr(ToolProcess, "stop", record_stop)
+    async with registry_at(tmp_path) as registry:
+        result = await registry.execute(ToolCall("capped", "search", {"pattern": "foo", "max": 5}))
+    assert not result["isError"], result
+    assert result["structuredContent"] == {"match_count": 5, "stopped": "match cap"}
+    assert len(stops) == 1
+    pid, grace = stops[0]
+    assert grace == 0, f"capped search waited {grace}s stop grace"
+    with pytest.raises((ProcessLookupError, PermissionError)):
+        os.killpg(pid, 0)
 
 
 @pytest.mark.platform

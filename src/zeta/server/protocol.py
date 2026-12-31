@@ -302,6 +302,9 @@ class ErrorDescriptor(Enum):
     FLEET_REMOTE_ROOT = (
         -32602, "fleet_remote_root", "the fleet root is on another machine; read it through that machine's serve",
     )
+    MODEL_UNAVAILABLE = (
+        -32005, "model_unavailable", "the serving account's current model list does not include the requested model",
+    )
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -447,6 +450,8 @@ class FeatureDescriptor(StrEnum):
     )
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
+    MODEL_AVAILABILITY_V1 = "model_availability_v1"
+    MODEL_SUCCESSOR_V1 = "model_successor_v1"
     OPERATOR_NOTIFICATION_V1 = "operator_notification_v1"
     ATTENTION_CARD_V1 = "attention_card_v1", ("state_read_v1",)
     RESUME_CANDIDATES_V1 = "resume_candidates_v1"
@@ -608,6 +613,7 @@ class EventDescriptor(StrEnum):
     CHILD_MESSAGE_DELIVERED = "child_message_delivered"
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
+    MODEL_SUCCESSOR = "model_successor", _EventRoute(("model_successor_v1",))
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"

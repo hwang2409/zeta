@@ -1784,6 +1784,16 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"document looks like it contains a secret","data":{"code":"secret_detected"}}}\n',
     ),
     (
+        ErrorDescriptor.MODEL_UNAVAILABLE,
+        "codex:work1 cannot use gpt-x",
+        {
+            "reason": "model_not_in_accessible_catalog", "model": "gpt-x", "account": "codex:work1",
+            "available_models": ["gpt-a"], "available_count": 1, "available_on": [],
+            "checked_at": "2026-12-30T09:14:00Z",
+        },
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"codex:work1 cannot use gpt-x","data":{"code":"model_unavailable","reason":"model_not_in_accessible_catalog","model":"gpt-x","account":"codex:work1","available_models":["gpt-a"],"available_count":1,"available_on":[],"checked_at":"2026-12-30T09:14:00Z"}}}\n',
+    ),
+    (
         ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CONFLICT,
         "child spawn operation request differs",
         None,
@@ -2073,6 +2083,9 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.EVICTION_VIEW_ZLIB,
         StorageFeature.REPLY_CAUSE,
         StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.MODEL_LISTING,
+        StorageFeature.INBOX_RETIREMENT,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
@@ -2088,7 +2101,9 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert "fleet_send_v1" in storage_gated_off(27)
     assert "fleet_send_v1" in storage_gated_off(28)
     assert "fleet_send_v1" in storage_gated_off(29)
-    assert "fleet_send_v1" not in storage_gated_off(30)
+    assert "fleet_send_v1" in storage_gated_off(30)
+    assert "fleet_send_v1" in storage_gated_off(32)
+    assert "fleet_send_v1" not in storage_gated_off(33)
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS,
@@ -2098,6 +2113,9 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.REPLY_CAUSE,
         StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.MODEL_LISTING,
+        StorageFeature.INBOX_RETIREMENT,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1",
@@ -2111,6 +2129,9 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.REPLY_CAUSE,
         StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.MODEL_LISTING,
+        StorageFeature.INBOX_RETIREMENT,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == [
         "fleet_send_v1", "resident_budget_ceiling_v1",
@@ -2120,7 +2141,8 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_26.features == (
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
-        StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.INBOX_RETIREMENT,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["fleet_send_v1"]
     upgrade_27 = storage_upgrade(27)
@@ -2128,24 +2150,39 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_27.features == (
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.INBOX_RETIREMENT,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["fleet_send_v1"]
     # the attention default changes no negotiated feature: attention_card_v1 reports null below it
     upgrade_28 = storage_upgrade(28)
-    assert upgrade_28 is not None
-    assert upgrade_28.features == (
-        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.ATTENTION_DEFAULT,
+    assert upgrade_28 is not None and upgrade_28.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.INBOX_RETIREMENT,
     )
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["fleet_send_v1"]
-    # a home at 29 upgrades to fleet delivery (epoch 30) and child notice disposition (epoch 31).
+    # catalog_login_id and model_listing change no serve method or field.
     upgrade_29 = storage_upgrade(29)
-    assert upgrade_29 is not None
-    assert upgrade_29.features == (StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY)
+    assert upgrade_29 is not None and upgrade_29.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.INBOX_RETIREMENT,
+    )
     assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == ["fleet_send_v1"]
-    # child notice disposition (epoch 31) changes stored notification rows only, no serve method or field.
+    # inbox retirement changes no negotiated feature: maintenance is a CLI command
     upgrade_30 = storage_upgrade(30)
-    assert upgrade_30 is not None
-    assert upgrade_30.features == (StorageFeature.CHILD_NOTICE_DISPOSITION,)
-    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == []
-    assert storage_upgrade(31) is None
+    assert upgrade_30 is not None and upgrade_30.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.INBOX_RETIREMENT,
+    )
+    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == ["fleet_send_v1"]
+    # a home at 32 upgrades to fleet delivery (epoch 33) and child notice disposition (epoch 34).
+    upgrade_32 = storage_upgrade(32)
+    assert upgrade_32 is not None
+    assert upgrade_32.features == (StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY)
+    assert storage_upgrade_signal(upgrade_32)["unavailable_features"] == ["fleet_send_v1"]
+    # child notice disposition (epoch 34) changes stored notification rows only, no serve method or field.
+    upgrade_33 = storage_upgrade(33)
+    assert upgrade_33 is not None
+    assert upgrade_33.features == (StorageFeature.CHILD_NOTICE_DISPOSITION,)
+    assert storage_upgrade_signal(upgrade_33)["unavailable_features"] == []
+    assert storage_upgrade(34) is None

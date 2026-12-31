@@ -73,6 +73,8 @@ def test_read_provider_cause_accepts_only_the_closed_shape() -> None:
     pytest.param(ErrorInfo("server_error", "x", status_code=503, provider_error=True),
                  {"code": "provider_error"}, id="turn-5xx"),
     pytest.param(ErrorInfo("model_not_found", "x", provider_error=True), {"code": "provider_error"}, id="model"),
+    # the runtime's local listing refusal (feature/model-registry) is no provider response but still a provider cause
+    pytest.param(ErrorInfo("model_not_found", "x"), {"code": "provider_error"}, id="local-model-refusal"),
     pytest.param(ErrorInfo("subscription_limit", "x", provider_error=True), {"code": "usage_limit"}, id="limit"),
     pytest.param(ErrorInfo("harness_error", "x"), None, id="harness"),
 ])
@@ -196,7 +198,7 @@ async def test_old_relay_and_old_host_never_see_the_field(tmp_path: Path) -> Non
                         reply_cause=ProviderCause("logged_out"))
         assert wire_request(wire)["reply_cause"] == LOGGED_OUT, "the relay stores it for a later join"
         await await_or_fail(imported.wait(), what="old host import")
-        record = (await await_or_fail(asyncio.to_thread(host_inbox.read, host_pid), what="host inbox"))["new"][0]
+        record = (await await_or_fail(asyncio.to_thread(host_inbox.snapshot, host_pid), what="host inbox"))["new"][0]
         assert "reply_cause" not in record
     finally:
         await node.aclose()
@@ -242,7 +244,7 @@ async def test_import_binds_the_cause_to_the_resident_reply_id(tmp_path: Path) -
             assert inbox.publish_relay_information(
                 _relay_record(pid, sid), recipient_project=pid, recipient_session=sid,
             ) == "duplicate"
-            return inbox.read(pid)["new"]
+            return inbox.snapshot(pid)["new"]
         finally:
             registry._storage_lease.close()
 
@@ -264,7 +266,7 @@ async def test_inbox_message_carries_a_streamed_cause(tmp_path: Path) -> None:
         await node.send(host_address, "reply", "t", "b", AID, message_id=REPLY_ID,
                         reply_cause=ProviderCause("usage_limit", "2027-07-01T12:00:01Z"))
         await await_or_fail(imported.wait(), what="host import")
-        record = (await await_or_fail(asyncio.to_thread(host_inbox.read, host_pid), what="host inbox"))["new"][0]
+        record = (await await_or_fail(asyncio.to_thread(host_inbox.snapshot, host_pid), what="host inbox"))["new"][0]
         assert record["reply_cause"] == {"code": "usage_limit", "resets_at": "2027-07-01T12:00:01Z"}
     finally:
         await node.aclose()

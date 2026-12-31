@@ -150,7 +150,7 @@ _RAW_DELETION = {
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     # A finished child's dead tmux sockets in its private /private/tmp/zt-<uid>/<h10> dir; not stored data.
-    ("tools/_shared/sandbox.py", "release", "unlink"),
+    ("tools/_shared/write_scope.py", "release", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),

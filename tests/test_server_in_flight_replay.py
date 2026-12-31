@@ -423,14 +423,14 @@ def test_tool_output_parts_are_capped_per_tool_not_across_the_reply() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("warm", (False, True), ids=("cold", "warm-cache"))
+@pytest.mark.parametrize("cache", ("cold", "same-generation", "append"))
 async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
-    tmp_path: Path, monkeypatch, warm: bool,
+    tmp_path: Path, monkeypatch, cache: str,
 ) -> None:
     """Forced order: more deltas than a replay scope can hold arrive while the
     join reads history. They are in the in-flight frames, so the join must not
     hold them and run out of room (-32009)."""
-    if warm:
+    if cache != "cold":
         # test-contract: seam make real stores eligible without a 32 mib test transcript
         monkeypatch.setattr(history, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
         # test-contract: seam make real stores eligible without a 32 mib test transcript
@@ -448,8 +448,11 @@ async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
         await await_or_fail(backend.held[0].wait(), what="mid-reply")
         reader2, writer2 = await _reattach(server, session_id, writer)
 
-        if warm:
+        if cache != "cold":
             _, first_stream = await _join(reader2, writer2, session_id)
+        if cache == "append":
+            store = server.controllers.attached().runtime.opened.store
+            store.append_message(Message(MessageRole.ASSISTANT, [TextContent("durable history")]))
 
         connections = server.connections
         original_read = connections.read_replay_history
@@ -457,7 +460,7 @@ async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
         proceed = asyncio.Event()
 
         async def held_read(*args, **kwargs):
-            if warm:
+            if cache != "cold":
                 def unexpected_projection(*args, **kwargs):
                     pytest.fail("warm join rebuilt its history projection")
 
@@ -467,7 +470,7 @@ async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
                     result = await original_read(*args, **kwargs)
             reading.set()
             await await_or_fail(proceed.wait(), what="held history read")
-            return result if warm else await original_read(*args, **kwargs)
+            return result if cache != "cold" else await original_read(*args, **kwargs)
 
         connections.read_replay_history = held_read
         last = _published(server, "assistant_delta", deltas[-1].text)
@@ -488,7 +491,7 @@ async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
                 join.cancel()
         assert "result" in response, response
         stream_id = response["result"]["replay"]["stream_id"]
-        if warm:
+        if cache != "cold":
             assert stream_id != first_stream
         view = ClientView(response["result"]["messages"])
         backend.gates[1].set()
@@ -496,7 +499,8 @@ async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
             stream_id,
             await frames_until_event(reader2, "agent_end"),
         )
-        assert view.committed == ["start " + "".join(d.text for d in deltas) + "end"]
+        expected = ["durable history"] if cache == "append" else []
+        assert view.committed == [*expected, "start " + "".join(d.text for d in deltas) + "end"]
     finally:
         backend.open_all()
         await _close(server, writer2, writer)

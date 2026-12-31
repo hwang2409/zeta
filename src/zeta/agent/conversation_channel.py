@@ -31,6 +31,7 @@ from ..core.child_questions import reply_prefix
 from ..core.delivery_tool_policy import public_notification_fields
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._child_runs import child_run_segments
+from ..core.store._delivery_fold import is_ordinary_child_update
 from ..core.store._step_delivery import TerminalTargetSealedError
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StreamEvent, StreamEventType
@@ -699,7 +700,7 @@ class ConversationChannel:
             child_instance_id, lambda _s: NotificationInput("child_idle", data)
         )
         entry = result.entries[0] if result.entries else None
-        if entry is not None and result.affected and not priority:
+        if entry is not None and result.affected and is_ordinary_child_update(entry.data):
             # A display-only notice is never staged; its producer shows it.
             self.publish_client_frame(entry)
         return entry

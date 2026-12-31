@@ -12,6 +12,7 @@ import pytest
 import pytest_asyncio
 
 from tests.support.fake_relay import ORIGIN, FakeRelay
+from tests.support.owned import await_or_fail
 from tests.test_project_inbox import _projects
 from zeta.project_inbox import InboxError, ProjectInbox
 from zeta.relay.bridge import (
@@ -130,7 +131,7 @@ class _Harness:
         return await self.bridge.send(self.address, "info", "relay delivery", "hello")
 
     async def records(self):
-        return (await asyncio.wait_for(asyncio.to_thread(self.inbox.read, self.project), 10))["new"]
+        return (await await_or_fail(asyncio.to_thread(self.inbox.snapshot, self.project), what="inbox snapshot"))["new"]
 
 
 @pytest_asyncio.fixture
@@ -289,6 +290,31 @@ async def _reconnect(h):
         h.wire.fake.close_stream()
     await h.clock.pending(30)
     assert h.bridge.status()["state"] == "reconnecting"
+
+
+async def _heartbeat_resets_backoff(h):
+    await h.clock.pending(30)  # Keep renewal parked; only reconnect sleeps remain.
+    sleeps, clock_sleep = asyncio.Queue(), h.bridge._sleep
+
+    async def sleep(seconds):
+        sleeps.put_nowait(seconds)
+        await clock_sleep(seconds)
+
+    async def next_delay():
+        return await await_or_fail(sleeps.get(), what="the next reconnect sleep")
+
+    h.bridge._sleep = sleep
+    for _ in range(4):  # Each reopen proves healthy with a heartbeat, then drops.
+        h.wire.fake.heartbeat()
+        h.wire.fake.inject_frame(b"event: unexpected\n\n")
+        assert await next_delay() == 1, "a healthy reopen must reset the reconnect backoff"
+        await h.clock.release(1)
+        await h.wire.next("stream")
+    for delay in (2, 4, 8, 16, 30, 30):  # Accept then drop before a heartbeat: no storm.
+        h.wire.fake.close_stream()
+        assert await next_delay() == delay
+        await h.clock.release(delay)
+        await h.wire.next("stream")
 
 
 async def _lost_ack(h):
@@ -507,6 +533,7 @@ def test_lease_transitions(steps):
     pytest.param(_lease_and_busy_inbox, (), id="lease-and-wake"),
     pytest.param(_conflict, (), id="conflict"),
     pytest.param(_reconnect, (), id="backoff"),
+    pytest.param(_heartbeat_resets_backoff, (), id="heartbeat-resets-backoff"),
     pytest.param(_lost_ack, (), id="ack-replay"),
     pytest.param(_notice_after_recovery, (), id="notices-reset"),
     pytest.param(_not_enrolled, (), id="not-enrolled"),

@@ -564,6 +564,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
+    StreamEventType.MODEL_SUCCESSOR,
 })
 STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
@@ -579,6 +580,7 @@ STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.CHILD_MESSAGE_DELIVERED,
     StreamEventType.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN,
+    StreamEventType.MODEL_SUCCESSOR,
     StreamEventType.TOOL_EXECUTION_START,
     StreamEventType.TOOL_EXECUTION_UPDATE,
     StreamEventType.TOOL_EXECUTION_END,
@@ -657,6 +659,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.TOOL_EXECUTION_END: EventRow.ECHO,
     StreamEventType.ACCOUNT_LIMIT: EventRow.NOTICE,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
+    StreamEventType.MODEL_SUCCESSOR: EventRow.NOTICE,
     StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
 }
@@ -1055,6 +1058,15 @@ def render_event(
         return Text(
             "account state unknown · rechecking before provider call · use /accounts if it fails",
             style=theme.WARNING,
+        )
+    if event.type is StreamEventType.MODEL_SUCCESSOR:
+        data = event.data
+        return Text(
+            f"model {data.get('configured_model')} is not served by any {data.get('provider')} account; "
+            f"using {data.get('successor_model')} ({data.get('account')})",
+            style=theme.DIM,
+            overflow="ellipsis",
+            no_wrap=True,
         )
     if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call:
         message_render = render_agent_tool_message(event, True, identity_index)

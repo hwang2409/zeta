@@ -9495,6 +9495,7 @@ async def test_serve_slash_decisions_lists_and_resolves_attention_kinds(
             why="an answer",
             kind="answer",
         )
+        await asyncio.to_thread(store.replace, replace(answer, status="open", resolved_at=None))
         broken_path = store.directory / "junk.json"
         broken_path.write_bytes(b"must not be read")
 
