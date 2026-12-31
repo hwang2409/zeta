@@ -287,15 +287,21 @@ class _FullLoadValidator:
             self._inline_path[-1] if self._inline_path else None
         ) and (self._warm_branch_set is None or entry.id in self._warm_branch_set):
             self._inline_path.append(entry.id)
-            if self._inline_semantic_error is None:
-                try:
+            on_branch = True
+        else:
+            on_branch = False
+        if self._inline_semantic_error is None:
+            try:
+                if on_branch:
                     self.state._apply_to_working_fold(
                         entry,
                         self._inline_approvals,
                         validated_payload if isinstance(validated_payload, Message) else None,
                     )
-                except ConversationIntegrityError as exc:
-                    self._inline_semantic_error = (row, exc)
+                else:
+                    self.state._delivery_fold.apply_off_branch(entry)
+            except ConversationIntegrityError as exc:
+                self._inline_semantic_error = (row, exc)
         # One encode of the message serves its identity digest and its line.
         message_json = (
             encode_json(entry.data["message"]) if entry.type == "message" else None
@@ -354,9 +360,14 @@ class _FullLoadValidator:
         row: _PhysicalRow,
         approvals: _ApprovalValidationOverlay,
         message: Message | None = None,
+        *,
+        on_branch: bool,
     ) -> None:
         try:
-            self.state._apply_to_working_fold(entry, approvals, message)
+            if on_branch:
+                self.state._apply_to_working_fold(entry, approvals, message)
+            else:
+                self.state._delivery_fold.apply_off_branch(entry)
         except ConversationIntegrityError as exc:
             raise self._error(
                 row,
@@ -385,18 +396,21 @@ class _FullLoadValidator:
         self.state._reset_incremental_validation_state()
         self.state._entry_ids = entry_ids
         approvals = _ApprovalValidationOverlay()
+        branch_ids = {ref.id for ref in branch}
+        relevant = (ref for ref in self.state._resident_rows.rows if ref.id in branch_ids
+                    or ref.type in {"notification", "notification_ack", "notification_tui_presented"})
         if isinstance(self.source, TranscriptObservation):
-            for ref in reversed(branch):
+            for ref in relevant:
                 number = ref.seq + 1
                 self._apply_semantic_entry(
                     self.source.entries[number], self.rows_by_id[ref.id], approvals,
-                    self.source.messages.get(number),
+                    self.source.messages.get(number), on_branch=ref.id in branch_ids,
                 )
             return
-        for entry in self.state._resident_rows.stream_loaded_entries(
-            reversed(branch), self.source.fd
-        ):
-            self._apply_semantic_entry(entry, self.rows_by_id[entry.id], approvals)
+        for entry in self.state._resident_rows.stream_loaded_entries(relevant, self.source.fd):
+            self._apply_semantic_entry(
+                entry, self.rows_by_id[entry.id], approvals, on_branch=entry.id in branch_ids,
+            )
 
     @staticmethod
     def _semantic_reason(error: ConversationIntegrityError) -> str:
@@ -1085,7 +1099,8 @@ class ConversationLogMixin:
                             str(facts["prefix_digest"])
                         )
                         for entry in payloads:
-                            self._delivery_fold.apply(entry)
+                            if entry.type == "message":
+                                self._delivery_fold.apply(entry)
                         self._task_notification_ids = set()
                         self._sent_message_receipts = []
                         # Warm snapshots exclude delivery rows and delivery metadata.

@@ -485,17 +485,17 @@ async def test_approval_settlement_source_mirror(source_projection, tmp_path, mo
     def settle():
         if branch == 'abort_race':
             if decision is not None:
-                read = store.approval_state
+                read = store.approval_state_fresh
 
                 async def resolve_between_read_and_abort(request_id):
                     snapshot = await read(request_id)
                     assert snapshot is not None and snapshot[1] is None
                     assert policy.resolve(call.id, decision)
-                    monkeypatch.setattr(store, 'approval_state', read)
+                    monkeypatch.setattr(store, 'approval_state_fresh', read)
                     return snapshot
 
                 # test-contract: seam force a committed resolution after the waiter's unresolved read.
-                monkeypatch.setattr(store, 'approval_state', resolve_between_read_and_abort)
+                monkeypatch.setattr(store, 'approval_state_fresh', resolve_between_read_and_abort)
             abort.abort()
         else:
             assert policy.resolve(call.id, decision)

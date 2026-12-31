@@ -37,6 +37,7 @@ class NotificationKind(StrEnum):
     PROJECT_INBOX = 'project_inbox'
     TASK_EXITED = 'task_exited'
     WATCH_RESULT = 'watch_result'
+    FLEET_MESSAGE = 'fleet_message'
     OTHER = 'other'
 
 

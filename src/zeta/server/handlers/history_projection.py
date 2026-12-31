@@ -406,8 +406,14 @@ def history_projection(
             notifications[entry.id] = entry.data
             if entry.id in settling:
                 entry = replace(entry, data={**entry.data, "_settled": True})
-        elif (notification := notifications.get(shown_at.get(entry.id))) is not None:
-            entry = replace(entry, data={**entry.data, "_notification": notification})
+        elif (notification_id := shown_at.get(entry.id)) is not None:
+            notification = notifications.get(notification_id)
+            if notification is None and (
+                fleet := store.fleet_notification_dependency(notification_id, entry.seq)
+            ) is not None:
+                notification = fleet.data
+            if notification is not None:
+                entry = replace(entry, data={**entry.data, "_notification": notification})
         if entry.type == "child_run_started":
             if child_runs:
                 started = child_run_lifecycle.started_entry(store, entry, runs)
@@ -573,7 +579,9 @@ def _transcript_recovery_history_row(entry: object) -> dict[str, object]:
 def _notification_row(notification_id: str, stored: Mapping[str, Any]) -> dict[str, object]:
     data = project_notification_data(stored)
     kind = data.get("kind", "agent_completion")
-    if kind == "task_exited":
+    if kind == "fleet_message":
+        text = data["fleet"]["text"]
+    elif kind == "task_exited":
         code = data.get("exit_code")
         timeout = data.get("background_phase") == "task_timeout"
         status = "timed out" if timeout else "exited"

@@ -2,8 +2,9 @@
 
 The fold answers every hot delivery read (active notifications, presentations,
 pending prompts, receipts, tool results, the terminal transition) in O(1) off
-one resident object, instead of the O(n) branch scans used before. It is branch-scoped: a branch switch or rewind rebuilds it from the
-selected branch, exactly where the store rebuilt the old per-field indexes.
+one resident object. On branch switch or rewind the fold replays the selected
+branch plus the fleet admission and settlement rows from all branches in
+physical order. Other input and staged model requests remain branch-local.
 
 Immutable after install
 -----------------------
@@ -26,11 +27,13 @@ from typing import TYPE_CHECKING
 
 from ...protocol.types import Message, MessageOrigin, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
+from ..child_notice import board_only
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import PolicyError, PolicyRevision
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
     CHILD_IDLE_NOTIFICATION_KIND,
+    FLEET_NOTIFICATION_KIND,
 )
 
 if TYPE_CHECKING:
@@ -110,8 +113,14 @@ class StagedNotificationBatches:
         return StagedNotificationBatches(tuple(remaining.values()))
 
 
+@dataclass(frozen=True, slots=True)
+class FleetNotificationReceipt:
+    row_id: str
+    fingerprint: bytes
+
+
 class DeliveryFold:
-    """Resident notification/prompt/receipt relations for one active branch."""
+    """Resident delivery: branch-local prompts/notifications and root-owned fleet sends."""
 
     __slots__ = (
         "_delivery_policy",
@@ -127,6 +136,8 @@ class DeliveryFold:
         "child_questions",
         "completed_inbox_message_ids",
         "completions_by_child",
+        "fleet_notification_ids",
+        "fleet_notifications",
         "last_digest_at",
         "last_digested_update_by_child",
         "last_message",
@@ -134,6 +145,7 @@ class DeliveryFold:
         "last_turn_end",
         "latest_update_by_child",
         "notification_ids",
+        "off_branch_fleet_acks",
         "open_tool_calls",
         "presented",
         "prompt_ids",
@@ -159,6 +171,9 @@ class DeliveryFold:
         self.agent_call_ids: set[str] = set()
         self.agent_receipts: list[tuple[str, str]] = []
         self.notification_ids: set[str] = set()
+        self.fleet_notifications: dict[str, FleetNotificationReceipt] = {}
+        self.fleet_notification_ids: set[str] = set()
+        self.off_branch_fleet_acks: set[str] = set()
         self.active_notifications: dict[str, ConversationEntry] = {}
         self.recoveries_by_id: dict[str, ConversationEntry] = {}
         self.staged_watch_inputs: dict[str, StagedWatchInput] = {}
@@ -220,6 +235,9 @@ class DeliveryFold:
         new.agent_call_ids = set(self.agent_call_ids)
         new.agent_receipts = list(self.agent_receipts)
         new.notification_ids = set(self.notification_ids)
+        new.fleet_notifications = dict(self.fleet_notifications)
+        new.fleet_notification_ids = set(self.fleet_notification_ids)
+        new.off_branch_fleet_acks = set(self.off_branch_fleet_acks)
         new.active_notifications = dict(self.active_notifications)
         new.recoveries_by_id = dict(self.recoveries_by_id)
         new.staged_watch_inputs = dict(self.staged_watch_inputs)
@@ -246,6 +264,27 @@ class DeliveryFold:
         new._validated_message = None
         new._delivery_policy = self._delivery_policy
         return new
+
+    def undelivered(self, notification_id: str) -> bool:
+        """True when a staged copy on this lineage is not delivered input.
+
+        A fleet send is root-owned: a sibling ACK retires it, but does not make
+        this branch's abandoned stage into history.
+        """
+        return notification_id in self.active_notifications or notification_id in self.off_branch_fleet_acks
+
+    def apply_off_branch(self, entry: ConversationEntry) -> None:
+        """Only fleet delivery follows physical order instead of branch ancestry."""
+        if entry.type == "notification":
+            if entry.data.get("kind") == FLEET_NOTIFICATION_KIND:
+                self.apply(entry)
+        elif (
+            entry.type in {"notification_ack", "notification_tui_presented"}
+            and entry.data.get("notification_id") in self.fleet_notification_ids
+        ):
+            self.apply(entry)
+            if entry.type == "notification_ack":
+                self.off_branch_fleet_acks.add(entry.data["notification_id"])
 
     def apply(
         self,
@@ -449,6 +488,16 @@ class DeliveryFold:
         kind = entry.data.get("kind")
         if kind == "watch_result":
             self.watch_results.setdefault(entry.data["result_id"], entry)
+        if kind == FLEET_NOTIFICATION_KIND:
+            from ...fleet.provenance import fleet_notification_fingerprint
+
+            event_id = entry.data["event_id"]
+            if event_id in self.fleet_notifications:
+                raise ConversationIntegrityError("duplicate fleet notification event")
+            self.fleet_notification_ids.add(entry.id)
+            self.fleet_notifications[event_id] = FleetNotificationReceipt(
+                entry.id, fleet_notification_fingerprint(entry.data),
+            )
         if kind == "child_question":
             self.question_cards[handle, entry.data["question_id"]] = entry
         elif kind == "child_question_withdrawn":
@@ -458,13 +507,21 @@ class DeliveryFold:
         elif type(handle) is str and handle and type(child_path) is str and child_path:
             self.agent_receipts.append((handle, child_path))
         self.notification_ids.add(entry.id)
-        self.active_notifications[entry.id] = entry
+        if not board_only(entry.data):
+            self.active_notifications[entry.id] = entry
         if (
             entry.data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
             == AGENT_COMPLETION_NOTIFICATION_KIND
             and type(child_id := entry.data.get("child_instance_id")) is str
         ):
-            self.completions_by_child.setdefault(child_id, entry)
+            previous = self.completions_by_child.setdefault(child_id, entry)
+            if (
+                previous.data.get("display_only") is True
+                and previous.id not in self.active_notifications
+                and entry.data.get("display_only") is not True
+                and not (board_only(previous.data) and not board_only(entry.data))
+            ):
+                self.completions_by_child[child_id] = entry
         # The last explicit finish report per child, for agent_status: a
         # resumed child that completed twice shows its latest report.
         if (
@@ -474,7 +531,7 @@ class DeliveryFold:
             self.report_status_by_child[handle] = report_status
         if kind == "child_idle" and type(handle) is str:
             self.latest_update_by_child[handle] = entry.data["text"]
-            if is_ordinary_child_update(entry.data):
+            if is_ordinary_child_update(entry.data) and not board_only(entry.data):
                 self.active_ordinary_updates[entry.id] = entry
 
     @staticmethod

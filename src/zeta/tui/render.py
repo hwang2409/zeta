@@ -103,6 +103,7 @@ from .cards.tool import (
     TOOL_CARD_REGISTRY,
     code_label,
     is_image_read,
+    lane_label,
     mcp_discover_label,
     read_content,
     read_header,
@@ -166,6 +167,34 @@ def _generated_image_label(structured: object) -> str | None:
     if isinstance(source, str) and source:
         return f"edited {size} {image_format} {_strip_terminal_controls(source)} -> {path}"
     return f"generated {size} {image_format} -> {path}"
+
+
+def _inbox_summary(call: ToolCall, structured: object) -> str | None:
+    """One line for a paged inbox list/sent result from its structured payload."""
+
+    if not isinstance(structured, dict):
+        return None
+    action = call.arguments.get("action")
+    if action not in {"list", "sent"}:
+        return None
+    messages = structured.get("messages")
+    total = structured.get("total")
+    offset = structured.get("offset")
+    next_offset = structured.get("next_offset")
+    if not isinstance(messages, list) or type(total) is not int or type(offset) is not int:
+        return None
+    parts = [f"inbox {action}"]
+    status = structured.get("status")
+    if action == "list" and isinstance(status, str) and status:
+        parts.append(_strip_terminal_controls(status))
+    cursor = f"offset {offset}"
+    if type(next_offset) is int:
+        cursor += f", next {next_offset}"
+    parts.append(f"{len(messages)}/{total} ({cursor})")
+    invalid = structured.get("invalid")
+    if isinstance(invalid, list) and invalid:
+        parts.append(f"{len(invalid)} invalid")
+    return " · ".join(parts)
 
 
 def _receipt_arguments(
@@ -706,6 +735,22 @@ def _project_notification(
         # the same startup notice a local session prints
         text = event.data.get("text")
         return Text(text, style=theme.DIM) if isinstance(text, str) else None
+    if kind == "fleet_message":
+        from ..fleet.provenance import FleetExternalMessage, InvalidFleetSend
+
+        try:
+            message = FleetExternalMessage.from_wire(event.data.get("fleet"))
+        except InvalidFleetSend:
+            return Text("fleet message unavailable", style=theme.ERROR)
+        source = f"fleet · {message.ingress.value} · external, information only"
+        if message.on_behalf_of is not None:
+            source += f" · claimed on behalf of {message.on_behalf_of.label}"
+        card = Text(source, style=theme.NOTICE)
+        body = _NOTIFICATION_SGR_RE.sub("", _strip_terminal_controls(message.text))
+        # Indent every line so the external body cannot look like a new card.
+        for line in body.split("\n"):
+            card.append(f"\n  {line}", style=theme.DIM)
+        return card
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):
@@ -886,24 +931,12 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
     elif name == "mcp_discover" and (label := mcp_discover_label(call, result.structured_content)) is not None:
         line = f"mcp_discover · {label}"
     elif (name == "generate_image" and (label := _generated_image_label(result.structured_content))) or (
-        name == "lane" and (label := _lane_label(call.arguments, result.structured_content))
-    ):
+        name == "lane" and (label := lane_label(call.arguments, result.structured_content))
+    ) or (name == "inbox" and (label := _inbox_summary(call, result.structured_content))):
         line = label
     else:
         return _tool_receipt(event, scan)
     return Text(f"⏺ {line}", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
-
-
-def _lane_label(arguments: dict, structured: object) -> str | None:
-    if not isinstance(structured, dict):
-        return None
-    if isinstance(lanes := structured.get("lanes"), list):
-        return f"lane list · {len(lanes)} lanes"
-    lane = structured.get("lane")
-    if not isinstance(lane, dict):
-        return None
-    name = _strip_terminal_controls(str(lane.get("name", "")))
-    return f"lane {arguments.get('action', '')} · {name} · {lane.get('status')}"
 
 
 def fold_tool_result(

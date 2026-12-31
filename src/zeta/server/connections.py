@@ -34,6 +34,7 @@ from .protocol import (
     FrameWriteCancelled,
     ProtocolError,
     _Frame,
+    validate_hello_role,
 )
 from .read_catalog import ReadCatalog
 from .session_controllers import SessionController, SessionUse
@@ -292,19 +293,7 @@ class ConnectionRegistry(ReplayOutput):
         *,
         multi_mode: bool = False,
     ) -> str:
-        if requested_role not in {"controller", "observer"}:
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS,
-                "role must be 'controller' or 'observer'",
-            )
-        role = str(requested_role)
-        if role == "observer" and (
-            protocol_version == "1.0" or "serve_observers" not in features
-        ):
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS,
-                "observer requires protocol 1.1 and serve_observers",
-            )
+        role = validate_hello_role(requested_role, protocol_version, features)
         try:
             if role == "observer" and not multi_mode and len(self._observers) >= MAX_OBSERVERS:
                 raise RuntimeError("observer limit reached")

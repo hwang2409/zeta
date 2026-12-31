@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
 from ..core.commands.completion import completion_script
+from ..core.gc_policy import freeze_heap_at_exit
 from ..core.session import SessionError, account_home, env_home
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR
 from ..remote.update import add_remote_parser, run_remote_update
@@ -361,6 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     accounts_parser.add_argument("--profile")
     accounts_parser.add_argument("--paste", action="store_true")
     from .decisions import add_subcommand as _add_decisions_subcommand
+    from .fleet import add_subcommand as _add_fleet_subcommand
     from .inbox import add_subcommand as _add_inbox_subcommand
     from .project import add_subcommand as _add_project_subcommand
     from .session import add_subcommand as _add_session_subcommand
@@ -370,6 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_project_subcommand(commands)
     _add_inbox_subcommand(commands)
     _add_decisions_subcommand(commands)
+    _add_fleet_subcommand(commands)
     _add_usage_subcommand(commands)
 
     otel = commands.add_parser("otel", help="OpenTelemetry tools")
@@ -1374,22 +1377,10 @@ def _main(
     if args.command == "otel" and args.otel_action == "reclaim":
         from ..telemetry.receiver.reclaim import run_reclaim
         return run_reclaim(env_home())
-    if args.command == "session":
-        from .session import run as _run_session
+    if args.command in {"session", "usage", "project", "inbox", "fleet"}:
+        from importlib import import_module
 
-        return _run_session(args)
-    if args.command == "usage":
-        from .usage import run as _run_usage
-
-        return _run_usage(args)
-    if args.command == "project":
-        from .project import run as _run_project
-
-        return _run_project(args)
-    if args.command == "inbox":
-        from .inbox import run as _run_inbox
-
-        return _run_inbox(args)
+        return import_module(f".{args.command}", __package__).run(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
         from .process_name import ensure_darwin_process_name_after_admission
@@ -1502,6 +1493,7 @@ def _raise_open_file_limit() -> None:
 def main(
     argv: list[str] | None = None, *, name_process: Callable[[], None] | None = None,
 ) -> int:
+    freeze_heap_at_exit()
     _raise_open_file_limit()
     return _run_console(lambda: _main(argv, name_process=name_process))
 

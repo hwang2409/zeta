@@ -272,7 +272,11 @@ async def test_reconciles_question_before_replay(tmp_path, monkeypatch, observe,
             assert not _cards(store), "restart must settle the ancestor card before replay"
             if mode == "withdraw-restart":
                 assert not loop.backend.calls
-                assert any(row.data.get("kind") == "child_question_withdrawn" for row in store.agent_notifications())
+                assert not store.agent_notifications(), "a root withdrawal is board-only, never pending"
+                assert any(
+                    row.data.get("kind") == "child_question_withdrawn" and row.data.get("child_disposition") == "board_only"
+                    for row in store.agent_notifications(pending_only=False)
+                )
                 return
             await await_or_fail(loop._background_owner.wait(), what="replay accepted answer")
             assert len(loop.backend.calls) == 1

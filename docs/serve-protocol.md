@@ -634,6 +634,9 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
 | `watch` | `1.2` | `watch_v1` | `controller_write` | no |
 | `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
+| `fleet.list` | `1.0` | `fleet_read_v1` | `read` | no |
+| `fleet.brief` | `1.0` | `fleet_read_v1` | `read` | no |
+| `fleet.send` | `1.1` | `fleet_send_v1` | `fleet_write` | no |
 | `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
 | `role_open` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `state_roles` | `1.2` | `durable_roles_v1` | `read` | no |
@@ -867,7 +870,10 @@ when a user prompt or steer ended the wait. Each event has `kind` (`task_exit`,
 `child_stall`, or `not_running`), `task_id` or `handle`, and, except for
 `not_running`, the notification row's `seq`; task events add `exit_code`, child
 events add `status` and `question_id` when present. It carries no notification
-text: the model still gets each notification once, after the `code` call.
+text. In the root session it does not return `board_only` idle updates, notes,
+or recovering holds (see `child_disposition`); it returns a `board_only`
+completion, which does not reach the model again. Every other event reaches the
+model once, after the `code` call.
 
 The `agent_send` tool's `structured_content` is
 `{"child_instance_id":"...","prompt_id":"..."}`. `prompt_id` is the id of the
@@ -3512,7 +3518,7 @@ never rewritten or assigned a guessed model. Approval requests carry the same ch
 On protocol 1.0 and 1.1, `sub_agent_receipt` carries notifications except
 `child_suspended`, which has its own event for clients with `child_recovery`.
 On protocol 1.2, `sub_agent_receipt` carries completions and unknown future
-kinds. `task_exit_notification`, `project_inbox_notification`, `child_question`,
+kinds. `fleet_message`, `task_exit_notification`, `project_inbox_notification`, `child_question`,
 `child_question_withdrawn`, `child_idle`, `child_hold`, `child_stall`, `child_suspended`, and
 `child_recovered` have dedicated event names. Suspension and recovery events
 require `child_recovery`. On protocol 1.2, `project_inbox_health` carries
@@ -3521,11 +3527,32 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 
+`fleet_message` carries the accepted `event_id` and `operation_id`, and a
+`fleet` envelope with `origin: "fleet"`, `author: "external"`,
+`authority: "information"`, `from` (either `fleet_controller` or `local_tui`),
+and `text`. An optional `on_behalf_of: {label}` is an unverified claim, not a
+principal or delegation. History preserves the same envelope under
+`notification`. A fleet delivery is not a `user_message` or an approval.
+
 Completion, `child_idle`, `child_question`, `child_hold`, and `child_stall`
 notices delivered to a live ancestor after the direct lead ends include optional
 `orphaned_from` (the ended direct lead's handle, 1–512 characters) in live events
 and `session_history`. A completion mirrored to root for display before a
 terminal reroute may lack the field on that display-only row.
+
+Child notices can carry two closed typed fields, live and in `session_history`.
+`child_category` is set by the producer and is one of: on `child_idle`,
+`idle`, `note`, `decision`, `blocker`, `scheduler_stall`, or
+`repository_stall`; on `agent_completion`, `completed`, `canceled`, `failed`,
+`blocked`, or `lost`; on `child_hold`, `recovering_hold` or
+`unrecovering_hold`. A row without it is a legacy row and keeps its old
+delivery. `child_disposition` has one value, `board_only`, and only on a root
+row whose category is `completed`, `canceled`, `idle`, `note`, or
+`recovering_hold`. A `board_only` row never wakes or enters the root model; it
+updates the child board. Clients still get its frame exactly once, live when it
+is committed and from `session_history` on replay. Every other category
+(failed, blocked, lost, decision, blocker, stalls, unrecovering hold) and every
+question keeps its delivery and wake.
 
 A `child_idle` `data.text` that starts with
 `child <child_instance_id> notes (no reply needed; it keeps working): ` is a
@@ -5296,6 +5323,10 @@ Error descriptors are:
 | `home_instruction_not_applicable` | `-32005` | `home_instruction_not_applicable` | session prompt recipe is not eligible for home instruction refresh |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
 | `secret_detected` | `-32602` | `secret_detected` | document looks like it contains a secret |
+| `fleet_target_offline` | `-32005` | `fleet_target_offline` | exact fleet activation is offline or unavailable |
+| `fleet_operation_conflict` | `-32005` | `fleet_operation_conflict` | fleet send operation already has a different target or payload |
+| `fleet_spool_full` | `-32005` | `fleet_spool_full` | fleet send spool capacity reached |
+| `fleet_remote_root` | `-32602` | `fleet_remote_root` | the fleet root is on another machine; read it through that machine's serve |
 | `model_unavailable` | `-32005` | `model_unavailable` | the serving account's current model list does not include the requested model |
 <!-- /generated:errors -->
 
@@ -5390,6 +5421,7 @@ Event routing is:
 | `child_stall` | none | `read` | session | no | none | none |
 | `task_exit_notification` | none | `read` | session | no | none | none |
 | `watch_result` | `watch_v1` | `read` | session | no | none | none |
+| `fleet_message` | none | `read` | session | no | none | none |
 | `project_inbox_notification` | none | `read` | session | no | none | none |
 | `project_inbox_health` | none | `read` | session | no | none | none |
 | `child_question` | none | `read` | session | no | none | none |
@@ -6242,6 +6274,7 @@ The shared slash registry has this order and surface availability:
 | `relay-authority` | yes | show, set, or clear trusted relay assignment senders: `/relay-authority [set <address>...|clear]` |
 | `resident-budget` | yes | show or enable the resident assignment budget: `/resident-budget [enable [no-assignment-ceiling] [no-token-ceiling]]` |
 | `resident-health` | yes | inspect resident session health: `/resident-health <full-session-id>` |
+| `fleet` | yes | list active fleet roots: /fleet [list [cursor]]; send in TUI: /fleet send <session-id>[@<activation-id>] <text> |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
 | `brief` | yes | show this session's children, their progress, and open attention; no model call |
@@ -6445,6 +6478,8 @@ negotiate a feature sees the behavior from before the feature existed.
 | `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 | `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
+| `fleet_read_v1` | none | none | enables read-only `fleet.list`, `fleet.brief`, `/fleet [list [cursor]]`, and sessionless `role: "fleet_controller"` hello over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature) |
+| `fleet_send_v1` | none | none | protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless `role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature) |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 | `durable_roles_v1` | none | none | protocol 1.2: enables [durable roles](#durable-roles-durable_roles_v1-feature): `role_open`, `state_roles`, the Unix-only `role_release` takeover, and managed lanes: `state_lanes` and `lane_mutate` |
 <!-- /generated:features -->
@@ -6916,6 +6951,50 @@ controllers may call `resident_health` without attaching to the resident session
   terminal `outcome_unknown` reconciliation is deferred until the next resident
   start, which reconciles once before admitting new assignments and publishes a
   fresh snapshot with the new process PID.
+
+## fleet presence (`fleet_read_v1` feature)
+
+Writable top-level root sessions automatically join fleet presence from shared startup and resume once their runtime and `SessionExecutionLease` are active, regardless of frontend (`tui`, `serve`, `headless`) or project enrollment. Child runs, replay/observer stores, read-only stores, and recovery leases never join.
+
+- **Method:** `fleet.list` (capability `fleet_read_v1`, `Resolve.NONE`, `Access.READ`). Only implemented fleet methods are advertised in `capabilities.requests`.
+- **Params:** optional `limit` (`1..200`, default `50`), `cursor` (keyset cursor or `null`), `project_id` (exact filter or `null`), and `role` (exact filter or `null`).
+- **Result:** `{ "machine_id", "hostname", "items", "next_cursor" }`. `machine_id` is the stable per-home private random ID (`$ZETA_HOME/.machine-id`); `hostname` is display-only. Items are ordered by `(machine_id, session_id)` and include `project_id`, `role` (`"root"` when unset), `surface`, `name`, `cwd`, `activation_id`, `execution_epoch`, `activated_at`, and exact `address` (`{machine_id, session_id, activation_id, execution_epoch}`). Every listed root is verified against `.session-incarnation` and a read-only kernel lifetime proof for its exact execution epoch. Presence probes never acquire the writer lock. A page examines at most `max(limit, 50)` index entries; stale or filtered entries can yield a short or empty page with a non-null cursor. Continue until `next_cursor` is null.
+- **Sessionless `fleet_controller` handshake:** Protocol 1.1+ clients over a controller-privileged local transport (private Unix socket or loopback TCP with the controller bearer token; observer credentials fail with `-32602` `"credential permits observer role only"`) may send `hello` with `role: "fleet_controller"` and `features: ["fleet_read_v1"]` (plus optionally `"ping"`). The connection takes no controller slot, acquires or attaches no session (passing `session_id` or `mcp_bindings` fails with `-32602`), and is limited to negotiated fleet methods plus `ping`; all other methods fail with `-32601`. An existing client can hold this separate connection alongside its unchanged resident controller.
+- **Shared slash command:** `/fleet [list [cursor]]` renders one bounded page of the same verified active-root list in both TUI and serve, including a copyable next command when more candidates remain (even on an empty page) (`slash_run` requires `fleet_read_v1`; runs while busy).
+- **Method:** `fleet.brief` (capability `fleet_read_v1`, `Resolve.NONE`, `Access.READ`): one root's status as data, read from the root's child board and each run's lifecycle record, with no model call, no transcript read, and no child store open.
+  - **Params (closed):** `root` (required): the exact `address` from `fleet.list` (`{machine_id, session_id, activation_id, execution_epoch}`); optional `limit` (`1..32`, default `32`) and `cursor` (the previous page's `next_cursor`, or `null`). The brief reads the root's stored state for any address of that root; `stale_address` in the result says whether the address is still the live activation.
+  - **Admission:** sessionless `role: "fleet_controller"` connections read any root of this home. Every other connection that negotiated `fleet_read_v1` (controllers, multi-controller and `shared_session_interaction` participants, and observers) reads only roots that serve's session visibility rule shows it: an out-of-scope root fails with `-32602` `session_out_of_scope`, the same as other reads by id. A missing root fails with `session_not_found`.
+  - **Other machine:** a `root.machine_id` that is not this home's `machine_id` fails with `-32602` `fleet_remote_root`; serve never reads another machine. Ask that machine's serve.
+  - **Result:** `{ "machine_id", "root", "current_address", "stale_address", "board_status", "incomplete", "watermark", "attention", "children", "next_cursor" }`. `root` echoes the requested address. `current_address` is the root's live activation address as `fleet.list` verifies it (same presence record and lease probe; read only), or `null` when no process runs the root. `stale_address` is true when `current_address` is `null` or its `activation_id` or `execution_epoch` differs from `root`: take `current_address` (or a new `fleet.list`) before a `fleet.send`. A `fleet.brief` page waits at most 0.1 s for another reader of the same board and advances the board a short step; on contention it returns `board_status: "partial"` at once, so read again. `board_status` is `current`, `partial`, or `unavailable`; only `current` lists every run with complete board facts, and `incomplete` is true whenever the page is not current or any run carries an `incomplete` field. A `partial` or `unavailable` page has no children: read again from the first page. `watermark` (`{sequence, row_id}` or `null`) is the root history position the board reached. `attention` holds the root's open project attention counts (`action`, `fyi`, `broken`, `elsewhere`).
+  - **Children** (ordered by `child_instance_id`, every depth): `child_instance_id`, `depth` (1 = direct child of the root), `state`, `live`, `report_status`, `recovery_unknown` (a live run whose execution lease no process holds), `agent_type`, `description`, `last_progress_at`, `finished_at`, `detail_kind` (`update`, `reason`, `result`, `step`, or `null`) and one-line `detail`, `questions` (`[{question_id, pending}]`; `pending` `null` means unconfirmed) and `questions_truncated`, `hold` (`{kind, active, until, automatic_recovery}` or `null`), `issue` (`blocked`, `blocker`, `decision`, `stall`, `scheduler_stall`, `repository_stall`, or `null`), `ci` (newest PR observation `{repository, pr_number, expected_head, observed_head, state, checks}` or `null` for no evidence yet; `state` is `superseded`, `unknown`, `failed`, `pending`, or `passed`; `checks` counts checks by state), and `incomplete` (subset of `lifecycle`, `questions`, `hold`, `ci`). Text fields are one line, at most 160 characters.
+  - **Paging:** `next_cursor` is bound to the root and to one board snapshot. When the board moves between pages, the next page returns `board_status: "partial"` with no children; restart from the first page.
+- **Shared slash command:** `/brief` (TUI and serve `slash_run`) renders the same merge as text: every run under the viewed session including nested runs under leads, with question, hold, issue, CI, and per-run incomplete lines, and a `board · partial (incomplete)` or `board · unavailable (incomplete)` line whenever the board is not current.
+
+## fleet send (`fleet_send_v1` feature)
+
+Addressed external sends enqueue into a target root's private durable spool (`$ZETA_HOME/fleet-spool-v1/<session_id>/spool.sqlite3`) without acquiring a serve controller slot or writing directly into another process's transcript. The target root's resident receiver drains its own spool and delivers each message as an external, information-only `fleet_message` notification.
+
+- **Capability & storage gate:** `fleet_send_v1` (protocol 1.1+, gated on storage feature `fleet_delivery`). On a home below that epoch, `hello` omits `fleet_send_v1` from `capabilities.features` and lists `"fleet_send_v1"` in `storage_upgrade.unavailable_features`.
+- **Neenmachine / front-door socket mode:** Over the local private Unix socket (`$ZETA_HOME/run/serve.sock`, mode `0600`) — or over loopback TCP (`127.0.0.1:<port>`) / WebSocket using the controller bearer token (with cross-host front doors forwarding loopback TCP over authenticated SSH) — the client opens a **separate** sessionless connection alongside its unchanged resident `controller` connection on the same socket:
+  ```json
+  {"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol_version":"1.2","role":"fleet_controller","features":["fleet_read_v1","fleet_send_v1","ping"]}}
+  ```
+  The `fleet_controller` connection takes no controller slot (coexists with a legacy controller or 16 multi-controllers), acquires or attaches no session (`session_id` and `mcp_bindings` in `hello` fail with `-32602`), and runs with `Resolve.NONE` (never `owned()`, `send`, or `steer`).
+- **Allowed access:** `fleet.send` uses `Access.FLEET_WRITE` (`fleet_write`) and `Resolve.NONE`.
+  - Allowed: `role: "fleet_controller"` connections admitted on a controller-privileged transport that negotiated `fleet_send_v1`.
+  - Rejected: observer credentials requesting `role: "fleet_controller"` fail at `hello` with `-32602` (`"credential permits observer role only"`); `role: "observer"` connections never advertise `fleet.send` and receive `-32008` (`data: {"code": "observer_read_only", "method": "fleet.send", "reason": "observer_read_only"}`); `role: "controller"` connections (legacy controllers, multi-controllers, `shared_session_interaction` participants, and relay-scoped sessions) never advertise `fleet.send` and receive `-32601` (`"method requires role 'fleet_controller': fleet.send"`); `role: "fleet_controller"` without negotiated `fleet_send_v1` receives `-32601`.
+- **Request shape (`fleet.send`, closed params object):**
+  - `target` (required, closed object): exact `address` from `fleet.list` — `{"machine_id": "<32-hex>", "session_id": "<full-session-id>", "activation_id": "<32-hex>", "execution_epoch": "<32-hex>"}`.
+  - `operation_id` (required): caller idempotency key matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, scoped to `(home, target.session_id)`.
+  - `text` (required): non-whitespace UTF-8 string, at most `8192` UTF-8 bytes, no NUL byte.
+  - `on_behalf_of` (optional or `null`, closed object): `{"label": "<printable non-whitespace UTF-8, <= 192 bytes>"}` — self-reported attribution only; grants neither identity nor delegation.
+  - Asserted sender/authority keys (`from`, `author`, `authority`, `origin`, etc.) or extra keys in `target`/`on_behalf_of` are rejected with `-32602` (`data: {"code": "invalid_params"}`).
+- **Provenance & response shape:** The server unconditionally stamps `origin: "fleet"`, `author: "external"`, `authority: "information"`, and `from: "fleet_controller"` (local TUI `/fleet send` stamps `from: "local_tui"`). On acceptance, `fleet.send` returns a durable acceptance receipt (not a delivery or read receipt):
+  ```json
+  {"state":"accepted","target":{"machine_id":"...","session_id":"...","activation_id":"...","execution_epoch":"..."},"operation_id":"...","event_id":"fleet:..."}
+  ```
+- **Idempotency & errors:** Exact retries of an already-accepted `(operation_id, target, text, on_behalf_of, ingress)` return the stored acceptance receipt even after the target goes offline or restarts. Reusing `operation_id` with a different target/activation/text/attribution/ingress returns `-32005` (`data: {"code": "fleet_operation_conflict"}`). A new `operation_id` targeting an offline root, dropped lease, mismatched incarnation, or wrong `machine_id`/`activation_id`/`execution_epoch` returns `-32005` (`data: {"code": "fleet_target_offline"}`). Spool capacity exhaustion returns `-32005` (`data: {"code": "fleet_spool_full"}`). Malformed params return `-32602`; unexpected storage failures return `-32000`.
+- **Local TUI `/fleet send`:** In the local TUI, `/fleet send <session-id>[@<activation-id>] <text>` resolves the exact verified active local root and calls the same domain `accept_fleet_send(..., ingress="local_tui")` API (gated on `fleet_delivery`). Serve `slash_run` keeps `/fleet [list [cursor]]` read-only and refuses `/fleet send`.
 
 ## read-only observers
 

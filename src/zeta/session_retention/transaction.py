@@ -610,9 +610,13 @@ class _QuarantineTransaction:
         os.unlink(name, dir_fd=directory_fd)
 
     def _move_to_trash(self, token: CoordinatorToken, session_id: str, txn_fd: int, sessions_fd: int) -> None:
+        from ..fleet_board import discard_board
+
         token.require_active()
         self._mark_changed()
         os.rename(session_id, _TREE_NAME, src_dir_fd=sessions_fd, dst_dir_fd=txn_fd)
+        # The root's board is a home-level derived cache, never part of the trash tree.
+        discard_board(self.home / "sessions", session_id)
 
     def _read_arm(self) -> dict | None:
         home_fd = _open_home(self.home)

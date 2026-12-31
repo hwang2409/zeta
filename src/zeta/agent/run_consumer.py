@@ -585,6 +585,7 @@ async def consume_run(
                             description=str(metadata["description"]),
                             text=text,
                             prefix=child_stalled_prefix(stalled_id),
+                            category="scheduler_stall",
                         )
 
                     stalled_result = await flow.publish_stalled(
@@ -598,6 +599,7 @@ async def consume_run(
                             child_session_path=child_path,
                             description=str(metadata["description"]),
                             text=text,
+                            category="idle",
                             priority=False,
                         )
                         ordinary_idle_presented = True

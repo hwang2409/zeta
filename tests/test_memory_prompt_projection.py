@@ -658,3 +658,107 @@ def test_format_two_projection_is_fixture_only(tmp_path: Path) -> None:
         "changelog.md",
         "decisions.md",
     }
+
+
+def _count_blob_decodes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    from zeta.memory import entry_history
+
+    calls = [0]
+    decode = entry_history.state_from_bytes
+
+    def counted(payload: bytes):
+        calls[0] += 1
+        return decode(payload)
+
+    # test-contract: seam count blob decodes on the memory read path
+    monkeypatch.setattr(entry_history, "state_from_bytes", counted)
+    return calls
+
+
+def test_unchanged_memory_blob_decodes_once_across_projections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _home, _workspace, registry, project_id = _entry_project(tmp_path)
+    _add(
+        registry,
+        project_id,
+        (
+            AddOperation("state", "memo state", _source(1)),
+            AddOperation("decisions", "memo decision", _source(2)),
+        ),
+    )
+    calls = _count_blob_decodes(monkeypatch)
+
+    first = registry.project_context_projection(project_id)
+    second = registry.project_context_projection(project_id)
+    stored = registry._entry_memory_state(project_id)
+
+    assert calls[0] == 1, f"an unchanged blob was decoded {calls[0]} times"
+    assert first == second
+    assert len(stored.state.entries) == 2
+
+    stored.state.entries.clear()
+    assert len(registry._entry_memory_state(project_id).state.entries) == 2
+    assert registry.project_context_projection(project_id) == first
+
+    changed = _add(
+        registry, project_id, (AddOperation("state", "memo change", _source(3)),)
+    )
+    calls[0] = 0
+    third = registry.project_context_projection(project_id)
+    assert changed.digest != stored.digest
+    assert calls[0] == 1
+    assert third != first
+    assert "memo change" in str(third)
+
+
+def test_memoized_memory_read_matches_a_fresh_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import re
+
+    from zeta.memory import entry_history, safety
+    from zeta.memory.entry_store import state_from_bytes
+    from zeta.memory.entry_views import redact_entry_state
+
+    _home, _workspace, registry, project_id = _entry_project(tmp_path)
+    added = _add(
+        registry,
+        project_id,
+        tuple(
+            AddOperation(
+                ("state", "decisions", "reference")[index % 3],
+                f"entry {index} gateway sentinel-memo-{index % 2}",
+                _source(index + 1),
+            )
+            for index in range(12)
+        ),
+    )
+    first_id = next(iter(added.state.entries))
+    resolved = registry._compare_and_swap_entries(
+        project_id,
+        expected_digest=added.digest,
+        operations=(ResolveOperation(first_id, _source(20)),),
+        reconciliation_key=_key("resolve"),
+        now="2026-10-08T12:00:00Z",
+    )
+    pattern = re.compile(r"\bsentinel-memo-1\b")
+    # test-contract: seam simulate a widened detector so redaction changes entries
+    monkeypatch.setattr(safety, "_TOKEN_PATTERNS", (*safety._TOKEN_PATTERNS, pattern))
+    blob = registry.root / project_id / "memory-versions" / "blobs" / resolved.digest
+    fresh = state_from_bytes(blob.read_bytes())
+    fresh_redacted = redact_entry_state(fresh)
+    assert fresh_redacted != fresh
+
+    for _ in range(2):
+        redacted = registry._entry_memory_state(project_id)
+        assert redacted.state == fresh_redacted
+        assert (redacted.digest, redacted.version) == (resolved.digest, resolved.version)
+        projection = registry.project_context_projection(project_id)
+        with monkeypatch.context() as cold:
+            # test-contract: seam force the uncached path as the parity oracle
+            cold.setattr(entry_history, "_BLOB_STATES", entry_history._BlobStateMemo())
+            assert registry.project_context_projection(project_id) == projection
+    with registry._project_lock(project_id, "memory", exclusive=False) as project_fd:
+        stored = registry._stored_entry_snapshot_locked(project_fd)
+    assert stored.state == fresh

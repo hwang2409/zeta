@@ -792,6 +792,11 @@ class BackgroundTaskRegistry:
         if self._closed:
             raise RuntimeError("background task registry is closed")
 
+    @property
+    def directory_released(self) -> bool:
+        """Whether the directory fallback still owns any archive or fd."""
+        return self._archive is None and self._directory_fd is None
+
     def release_directory(self) -> None:
         """Release storage after shutdown or before activation on setup failure."""
         if self._archive is not None:

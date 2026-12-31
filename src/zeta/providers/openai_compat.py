@@ -285,12 +285,11 @@ class OpenAICompatBackend(CompletionBackend):
                 "POST", self.url, json=payload, timeout=self._timeout, follow_redirects=False,
                 headers={"Authorization": f"Bearer {key}"} if key is not None else None,
             )
-            entered = False
+            response: httpx.Response | None = None
             primary = None
             try:
                 with private_http_io():
                     response = await context.__aenter__()
-                entered = True
                 if not response.is_success:
                     # Status and Retry-After suffice. Never read the untrusted error body.
                     raise response_error(
@@ -314,7 +313,7 @@ class OpenAICompatBackend(CompletionBackend):
                 primary = exc
             finally:
                 primary = await cleanup_transport(
-                    stream_context=context, entered=entered, client=client, owns_client=False,
+                    stream_context=context, response=response, client=client, owns_client=False,
                     primary_exception=primary, http_error_type=OpenAICompatError, provider=self.provider,
                     lease=self._lease,
                 )

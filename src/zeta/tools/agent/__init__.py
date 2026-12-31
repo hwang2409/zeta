@@ -284,12 +284,14 @@ def _agent_output_page(
     offset: int,
     limit: int | None,
     max_bytes: int,
+    full_size: int | None = None,
 ) -> dict[str, object] | None:
     total = len(output)
+    full_bytes = len(output.encode("utf-8")) if full_size is None else full_size
     requested_end = total if limit is None else min(total, offset + limit)
 
     def build(candidate: str, candidate_end: int) -> dict[str, object]:
-        block = text_block(candidate, full_size=len(output.encode("utf-8")))
+        block = text_block(candidate, full_size=full_bytes)
         block["full_size_chars"] = total
         block["truncated"] = candidate_end < total
         if candidate_end < total:
@@ -307,7 +309,7 @@ def _agent_output_page(
         }
 
     low = offset
-    high = requested_end
+    high = min(requested_end, offset + max_bytes)
     while low < high:
         middle = (low + high + 1) // 2
         result = build(output[offset:middle], middle)
@@ -984,7 +986,7 @@ async def _agent_output(
     try:
         from .subtree import read_output_result
 
-        child_path, identity, output, cacheable, result = await asyncio.to_thread(
+        child_path, identity, output, full_bytes, cacheable, result = await asyncio.to_thread(
             read_output_result,
             registry.session_store,
             requested_handle=handle,
@@ -997,7 +999,7 @@ async def _agent_output(
         if previous is not None:
             registry._agent_output_cache_chars -= len(previous[1])
         if cacheable and len(output) <= _AGENT_OUTPUT_CACHE_MAX_CHARS:
-            registry._agent_output_cache[child_path] = (identity, output)
+            registry._agent_output_cache[child_path] = (identity, output, full_bytes)
             registry._agent_output_cache_chars += len(output)
             registry._agent_output_cache.move_to_end(child_path)
             while (

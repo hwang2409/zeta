@@ -393,6 +393,7 @@ class AgentNotificationMixin:
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
+        fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
@@ -466,6 +467,7 @@ class AgentNotificationMixin:
                 delivery_scope=delivery_scope,
                 watch_scope=watch_scope,
                 before_dispatch=before_dispatch,
+                fleet_only=fleet_only,
             )
             try:
                 try:
@@ -686,6 +688,7 @@ class AgentNotificationMixin:
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
+        fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         if (
             not self._notification_turn_scheduled
@@ -704,4 +707,5 @@ class AgentNotificationMixin:
             host_instruction=host_instruction,
             task_deadline=task_deadline,
             before_dispatch=before_dispatch,
+            fleet_only=fleet_only,
         )

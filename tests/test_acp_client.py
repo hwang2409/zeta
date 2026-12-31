@@ -380,6 +380,31 @@ async def test_close_kills_an_agent_that_ignores_eof(agent, monkeypatch):
     assert not (fake.cwd / "external-process.lock").exists()
 
 
+async def test_acp_close_keeps_record_when_group_stop_is_unconfirmed(agent, monkeypatch):
+    fake = agent("oversize")
+    process = await _started_past_eof(fake)
+    original_stop = process.stop
+    record = fake.cwd / "external-process.lock"
+    before = record.read_bytes()
+
+    async def reap_but_lose_group_evidence(grace):
+        await original_stop(grace)
+        return False
+
+    # test-contract: seam the leader is reaped, but ownership cannot exclude a live writer.
+    monkeypatch.setattr(process, "stop", reap_but_lose_group_evidence)
+    try:
+        outcomes = await await_or_fail(
+            asyncio.gather(fake.session.close(), fake.session.close(), return_exceptions=True),
+            what="join external close",
+        )
+        assert record.exists(), "a close without stop proof must preserve the launch record"
+        assert record.read_bytes() == before
+        assert all(isinstance(error, processes.ExternalTreeUnproven) for error in outcomes)
+    finally:
+        await await_or_fail(original_stop(0), what="reap external leader")
+
+
 async def test_cancelled_close_still_kills_the_agent(agent, monkeypatch):
     fake = agent("oversize")
     process = await _started_past_eof(fake)

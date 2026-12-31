@@ -129,6 +129,9 @@ class HistoryIndex:
         # finishes after a newer append cannot leave stale facts available.
         self._generation = 0
         self._status_projection: tuple[int, int, tuple[object, ...]] | None = None
+        # The stored prefix digest the projection describes. Another writer
+        # (a board read's catch-up) can advance the sidecar past it.
+        self._status_boundary: object = None
         self._warm_active_ids: tuple[str, ...] | None = None
 
     @property
@@ -279,6 +282,8 @@ class HistoryIndex:
             except (HistoryIndexError, OSError, sqlite3.Error):
                 return None
             try:
+                # Project headers from the same snapshot whose payload digest we check.
+                connection.execute("BEGIN")
                 facts = history_status.stored_facts(connection)
                 expected = {
                     "st_dev": stat.st_dev,
@@ -339,15 +344,6 @@ class HistoryIndex:
                     digest = hashlib.sha256(digest + encoded_line).digest()
                 if digest != expected_digest:
                     return None
-                rows = connection.execute(
-                    "SELECT e.seq,e.id,e.parent_id,e.lane,e.type,w.byte_offset,"
-                    "w.byte_length,w.facts FROM entries e JOIN warm_rows w USING(seq) "
-                    "ORDER BY e.seq"
-                ).fetchall()
-                if len(rows) != facts.get("last_seq") or any(
-                    row[4] not in {"message", "compaction"} for row in rows
-                ):
-                    return None
                 unsupported_message = connection.execute(
                     "SELECT 1 FROM entries WHERE type='message' AND ("
                     "COALESCE(json_array_length(json_extract(data,'$.message.content')),0) != 1 "
@@ -357,7 +353,21 @@ class HistoryIndex:
                 ).fetchone()
                 if unsupported_message is not None:
                     return None
-                # Only active-branch rows reach the delivery fold, as on a cold open.
+                # Project the compaction row_facts fields from digest-checked data.
+                # Keep facts for future forks without hydrating inactive marker views.
+                rows = connection.execute(
+                    "SELECT e.seq,e.id,e.parent_id,e.lane,e.type,w.byte_offset,w.byte_length,"
+                    "CASE WHEN e.type='compaction' THEN json_remove(json_array("
+                    "e.data->'$.source_seq_start',e.data->'$.source_seq_end',"
+                    "e.data->'$.replaces',e.data->'$.kind',e.data->'$.view_base'),"
+                    "CASE WHEN json_type(e.data,'$.view_base') IS NULL THEN '$[4]' ELSE '$[5]' END) "
+                    "ELSE w.facts END FROM entries e JOIN warm_rows w USING(seq) ORDER BY e.seq"
+                ).fetchall()
+                if len(rows) != facts.get("last_seq") or any(
+                    row[4] not in {"message", "compaction"} for row in rows
+                ):
+                    return None
+                # Restore the active marker payloads and recent active messages as before.
                 payload_rows = connection.execute(
                     "SELECT seq,id,parent_id,lane,type,data FROM entries "
                     "WHERE tui_group IS NOT NULL AND (type='compaction' OR seq>?) "
@@ -386,7 +396,13 @@ class HistoryIndex:
         return self._status_projection
 
     def invalidate_status_projection(self) -> None:
-        self._status_projection = None
+        self._hold_status(None, None)
+
+    def _hold_status(
+        self, projection: tuple[int, int, tuple[object, ...]] | None, facts: object
+    ) -> None:
+        self._status_projection = projection
+        self._status_boundary = None if facts is None else history_status.facts(facts).get("prefix_digest")
 
     def _set_meta(
         self,
@@ -554,8 +570,8 @@ class HistoryIndex:
                 self._set_meta(
                     connection, source_facts, total=group, tui_total=tui_group
                 )
-                self._status_projection = history_status.write(
-                    connection, active_entries
+                self._hold_status(
+                    history_status.write(connection, active_entries), source_facts
                 )
                 connection.execute(
                     "INSERT INTO meta(key,value) VALUES('startup_projection',?) "
@@ -784,8 +800,14 @@ class HistoryIndex:
         self._set_meta(
             connection, facts, total=total, tui_total=tui_total
         )
-        self._status_projection = history_status.update(
-            connection, self._status_projection, entries
+        # Fold the held projection only over the boundary it describes;
+        # rows another writer indexed are reloaded from the sidecar.
+        held = stored.get("prefix_digest") == self._status_boundary
+        self._hold_status(
+            history_status.update(
+                connection, self._status_projection if held else None, entries
+            ),
+            facts,
         )
 
     def catch_up_validated(
@@ -812,7 +834,7 @@ class HistoryIndex:
                 if all(
                     stored.get(key) == value for key, value in expected.items()
                 ) and stored.get("schema_version") == self.SCHEMA_VERSION:
-                    self._status_projection = history_status.load(connection)
+                    self._hold_status(history_status.load(connection), stored)
                 else:
                     suffix_start = self._suffix_start(stored, expected, validated_rows)
                     if suffix_start is None:
@@ -868,7 +890,7 @@ class HistoryIndex:
                     and stored.get("schema_version") == self.SCHEMA_VERSION
                     and warm_count == len(refs)
                 ):
-                    self._status_projection = history_status.load(connection)
+                    self._hold_status(history_status.load(connection), stored)
                     self._available = True
                     return
             finally:
