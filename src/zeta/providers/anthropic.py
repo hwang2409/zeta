@@ -711,12 +711,16 @@ class AnthropicBackend(CompletionBackend):
             if remember_access is not None and authorization.startswith("Bearer "):
                 remember_access(authorization.removeprefix("Bearer "))
             gzip_body = self._gzips_request(body)
+            # Off the event loop: image-heavy bodies take ~20 ms per MB (zlib releases the GIL).
+            compressed = (
+                await asyncio.to_thread(gzip.compress, body, REQUEST_GZIP_LEVEL, mtime=0) if gzip_body else b""
+            )
             while True:
                 stream_context = client.stream(
                     "POST",
                     self.base_url,
                     headers={**headers, "content-encoding": "gzip"} if gzip_body else headers,
-                    content=gzip.compress(body, REQUEST_GZIP_LEVEL, mtime=0) if gzip_body else body,
+                    content=compressed if gzip_body else body,
                 )
                 response = await stream_context.__aenter__()
                 entered = True
