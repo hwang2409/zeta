@@ -50,8 +50,20 @@ print(repr(time.monotonic()), flush=True)
 
 @pytest.mark.platform
 def test_waiter_gets_a_short_held_lock_soon_after_another_process_releases_it(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from zeta.locking.poll import LOCK_POLL_CAP_SECONDS, LOCK_POLL_FIRST_SECONDS
+
+    # Record the waiter's sleeps instead of timing it: wall time after the
+    # release depends on runner load, but the retry schedule does not.
+    sleeps: list[float] = []
+    real_sleep = time.sleep
+
+    def recording_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        real_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", recording_sleep)
     path = tmp_path / ".lock"
     path.write_bytes(b"")
     holder = subprocess.Popen(
@@ -69,15 +81,18 @@ def test_waiter_gets_a_short_held_lock_soon_after_another_process_releases_it(
         ProjectLockingMixin._acquire_lock_with_timeout(
             fd, fcntl.LOCK_EX, timeout_seconds=5.0
         )
-        acquired = time.monotonic()
-        released = float(holder.stdout.readline())
+        holder.stdout.readline()
         fcntl.flock(fd, fcntl.LOCK_UN)
-        # monotonic is one system-wide clock on Linux and macOS, so the two
-        # processes' readings compare directly
-        waited_after_release = acquired - released
-        assert waited_after_release < 0.03, (
-            f"waiter took {waited_after_release * 1e3:.1f} ms after a ~5 ms holder released"
-        )
+        # The waiter really contended (the holder had the lock), and it retried
+        # on the backoff schedule: 1 ms, doubling, capped at 50 ms. So after any
+        # release it tries again within one step of that schedule, however long
+        # the holder took on a loaded runner; a fixed poll interval fails here.
+        assert sleeps, "the waiter never had to wait for the holder"
+        want = [
+            min(LOCK_POLL_FIRST_SECONDS * 2**step, LOCK_POLL_CAP_SECONDS)
+            for step in range(len(sleeps))
+        ]
+        assert sleeps == pytest.approx(want)
     finally:
         os.close(fd)
         holder.kill()
