@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .core.session import SessionLoopThreadLockError, read_session_metadata_locked
+from .core.session import (
+    SessionLoopThreadLockError,
+    read_session_metadata,
+    read_session_metadata_locked,
+)
 from .core.session_files import SessionError
 from .project_registry import ProjectRegistry
 from .storage_format import (
@@ -71,7 +75,15 @@ def decorate(
     record: dict[str, Any],
     delegations: set[tuple[str, str]],
     sessions_root: Path,
+    *,
+    snapshot: bool = False,
 ) -> dict[str, Any]:
+    """Project authority onto one record.
+
+    A ``snapshot`` read takes no session metadata lock, so inspection creates no
+    lock file; metadata is published whole, and this projection grants no runtime
+    admission.
+    """
     if record.get("origin") == "relay":
         enabled = False
         recipient = record.get("to_session")
@@ -86,7 +98,10 @@ def decorate(
             and type(sender_address) is str
         ):
             try:
-                metadata = read_session_metadata_locked(sessions_root, recipient)
+                metadata = (
+                    read_session_metadata(sessions_root, recipient)
+                    if snapshot else read_session_metadata_locked(sessions_root, recipient)
+                )
             except SessionLoopThreadLockError:
                 raise
             except (SessionError, OSError):

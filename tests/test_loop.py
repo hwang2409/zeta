@@ -705,9 +705,7 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
             block["text"]
             for message in payload["messages"]
             for block in message["content"]
-            if block.get("text", "").startswith(
-                HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
-            )
+            if block.get("text", "").startswith(expected_prefix)
         )
         assert payload["messages"][-1]["role"] == "user"
         assert all(
@@ -721,9 +719,7 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
             part["text"]
             for item in payload["input"]
             for part in item.get("content", [])
-            if part.get("text", "").startswith(
-                HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
-            )
+            if part.get("text", "").startswith(expected_prefix)
         )
         assert payload["input"][-1]["role"] == "user"
         assert HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER not in payload["instructions"]

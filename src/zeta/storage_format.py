@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 30
+WRITER_EPOCH: Final = 32
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -75,6 +75,7 @@ class StorageFeature(StrEnum):
     ATTENTION_DEFAULT = "attention_default"
     CATALOG_LOGIN_ID = "catalog_login_id"
     MODEL_LISTING = "model_listing"
+    INBOX_RETIREMENT = "inbox_retirement"  # operator-retired inbox rows kept as a replay fence
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -115,6 +116,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MODEL_LISTING: 30,  # accounts/<p>/<n>/models.json
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
+    StorageFeature.INBOX_RETIREMENT: 32,  # 31 is claimed by open PRs #2728 and #2733
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -467,6 +469,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         {"bug_report", "change_request", "question", "info", "reply"}
     ),
     "inbox.schema_version": frozenset({1}),
+    "inbox.disposition": frozenset({"undeliverable", "discarded"}),
     "provider_cause.code": frozenset({"logged_out", "usage_limit", "provider_error"}),
     "memory.format": frozenset({1, 2}),
     "project.repo_agents": frozenset({"include", "ignore"}),

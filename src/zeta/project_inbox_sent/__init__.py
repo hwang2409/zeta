@@ -237,6 +237,39 @@ class SentMessageTracker:
                 (record,), self._deleted_ids, _storage_lease=_storage_lease
             )
 
+    def settle_retired(
+        self,
+        message_id: str,
+        project_id: str,
+        *,
+        _storage_lease: WriterLease | None = None,
+    ) -> SentLedgerOutcome[None]:
+        """Settle an existing record whose recipient row the operator retired.
+
+        The record becomes published and no longer awaited, so it is neither
+        republished nor polled. It is not reported to the sender as done, and no
+        record is created for an id this ledger does not track.
+        """
+        message_id = _id(message_id)
+        with self._lock:
+            self._refresh()
+            if isinstance(self._state, _Broken):
+                return self._outcome(None)
+            existing = next((r for r in self._records if r["id"] == message_id), None)
+            if existing is None or existing["target_project"] != project_id:
+                return self._outcome(None)
+            unsettled = "done" not in existing["reported"]
+            if unsettled:
+                existing["reported"].append("done")
+                self._pending.discard(message_id)
+            if self._at_epoch and (
+                existing.get("publication") != "published" or "envelope" in existing
+            ):
+                return self._mark_published(existing, _storage_lease=_storage_lease)
+            if unsettled:
+                return self._persist((existing,), (), _storage_lease=_storage_lease)
+            return self._outcome(None)
+
     def record_intent(
         self,
         envelope: dict[str, Any],
