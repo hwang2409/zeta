@@ -37,8 +37,9 @@ from ..user import mark_band, mark_bands
 from .root_history_source import shown_entry_id
 from .streaming_text import StreamingText
 from .transcript_finder import TranscriptFinderMixin
-from .transcript_fold import TranscriptFoldMixin
-from .transcript_virtual import TranscriptVirtualMixin
+from .transcript_fold import PaintedFoldRow, TranscriptFoldMixin
+from .transcript_virtual import PaintProjection, TranscriptVirtualMixin
+from .transcript_window import TranscriptWindow
 from .transcript_search import (
     HighlightCache,
     SearchMatch,
@@ -193,9 +194,7 @@ class TranscriptWidget(
         self._child_tail_task: asyncio.Task[None] | None = None
         self._final_tail_tasks: set[asyncio.Task[None]] = set()
         self._render_cache: dict[int, tuple[int, int, str]] = {}
-        self._parsed_cache: OrderedDict[int, list[list[tuple[str, str]]]] = (
-            OrderedDict()
-        )
+        self._parsed_cache: OrderedDict[int, PaintProjection] = OrderedDict()
         self._revision = 0
         self._next_key = 0
         self._history_entry_id: str | None = None
@@ -229,12 +228,10 @@ class TranscriptWidget(
         self._unit_locations_cache: dict[int, tuple[str, list[str], list[int]]] = {}
         self._unit_search_cache: dict[int, dict[int, tuple[int, str]]] = {}
         self._unit_search_widths: OrderedDict[int, None] = OrderedDict()
-        self._prefix_lines = 0
         self._max_lines = max_lines
         self._line_limit_marker: str | None = None
         self._cache_palette = theme.active_palette()
-        self._lazy_viewport = False
-        self._mouse_coordinate_base = 0
+        self._painted_fold_rows: dict[int, PaintedFoldRow] = {}
         self._virtual_start: tuple[int, int] | None = None
         self._virtual_locations: list[tuple[_TranscriptUnit | None, int]] = []
         self._virtual_width = 0
@@ -1023,7 +1020,7 @@ class TranscriptWidget(
                 self._parsed_cache.clear()
                 return
             location = self._locations(self._content_width)[line : line + 1]
-            parsed[line] = mark_bands(updated, location, self._user_unit_set)[0]
+            parsed[0][line] = mark_bands(updated, location, self._user_unit_set)[0]
 
     def next_search_match(self) -> bool:
         matches = self._search_matches()
@@ -1068,11 +1065,6 @@ class TranscriptWidget(
             tail = self._virtual_tail_start(self._content_width, self._viewport_height)
             return target[1], target[0], (target[0], 0) <= tail
         self._materialize_for_interaction()
-        if self._locations_revision != self._revision:
-            self.create_content(self._content_width, self._viewport_height)
-        if self._locations_revision != self._revision:
-            self._line_locations = self._locations(self._content_width)
-            self._locations_revision = self._revision
         user_units = self._user_unit_set
         seen: set[_TranscriptUnit] = set()
         targets: list[tuple[int, _TranscriptUnit]] = []
@@ -1223,31 +1215,10 @@ class TranscriptWidget(
         self._unit_lines_cache[unit.key] = (rendered, lines)
         return lines
 
-    def _finish_assembled_lines(
-        self, lines: list[list[tuple[str, str]]]
-    ) -> list[list[tuple[str, str]]]:
-        while lines and not lines[-1]:
-            lines.pop()
-        while lines and not "".join(fragment[1] for fragment in lines[0]):
-            lines.pop(0)
-        return self._limit_lines(
-            lines or [[]],
-            first_line=lambda line: "".join(fragment[1] for fragment in line),
-            marker=lambda marker_text: [(theme.DIM, marker_text)],
-        )
-
-    def _assembled_lines(self, width: int) -> list[list[tuple[str, str]]]:
-        """Concatenate per-unit fragment lines; mirrors ``_base_render`` trimming."""
-
-        lines: list[list[tuple[str, str]]] = []
-        for unit in self._units:
-            if unit is None:
-                lines.append([])
-            else:
-                lines.extend(self._unit_parsed_lines(unit, width))
-        return self._finish_assembled_lines(lines)
-
     def _parsed_lines(self, width: int) -> list[list[tuple[str, str]]]:
+        return self._parsed_projection(width)[0]
+
+    def _parsed_projection(self, width: int) -> PaintProjection:
         cached = self._parsed_cache.get(width)
         if cached is not None:
             self._parsed_cache.move_to_end(width)
@@ -1255,14 +1226,14 @@ class TranscriptWidget(
         if self._search_active and self._search_query:
             # Search highlights restyle matched lines across the whole render.
             lines = ansi_lines(self.render(width)) or [[]]
-            lines = mark_bands(lines, self._locations(width), self._user_unit_set)
+            projection = mark_bands(lines, self._locations(width), self._user_unit_set), []
         else:
-            lines = self._assembled_lines(width)
-        self._parsed_cache[width] = lines
+            projection = self._assembled_projection(width)
+        self._parsed_cache[width] = projection
         self._parsed_cache.move_to_end(width)
         while len(self._parsed_cache) > 3:
             self._parsed_cache.popitem(last=False)
-        return lines
+        return projection
 
     def _locations(self, width: int) -> list[tuple[_TranscriptUnit | None, int]]:
         cached = self._locations_cache.get(width)
@@ -1335,8 +1306,7 @@ class TranscriptWidget(
         )
         return [(unit, text_offset) for _, unit, text_offset in raw_lines]
 
-    def _materialize_for_interaction(self) -> bool:
-        was_lazy = self._lazy_viewport
+    def _materialize_for_interaction(self) -> None:
         lines = self._parsed_lines(self._content_width)
         locations = self._locations(self._content_width)
         if self._follow_tail:
@@ -1349,8 +1319,6 @@ class TranscriptWidget(
                 self._scroll_offset = index
         self._line_locations = locations
         self._locations_revision = self._revision
-        self._lazy_viewport = False
-        return was_lazy
 
     def create_content(self, width: int, height: int | None) -> UIContent:
         palette = theme.active_palette()
@@ -1389,12 +1357,26 @@ class TranscriptWidget(
             )
             and width not in self._parsed_cache
         )
-        self._lazy_viewport = lazy_tail
-        lines = (
-            self._tail_lines(width, self._viewport_height)
-            if lazy_tail
-            else self._parsed_lines(width)
-        )
+        if lazy_tail:
+            tail_projection = self._tail_lines(width, self._viewport_height)
+        elif (
+            self._follow_tail
+            and self._max_lines is None
+            and not self._search_active
+            and self._anchor is None
+            and self.has_active_agent
+        ):
+            # Active cards change on every background flush. Do not format
+            # off-screen settled cards or resolve source offsets until the
+            # user scrolls; anything unproven gets the full projection.
+            tail_projection = self._tail_lines(width, height, settled_only=True)
+        else:
+            tail_projection = None
+        lazy_tail = tail_projection is not None
+        if tail_projection is None:
+            lines, paint_rows = self._parsed_projection(width)
+        else:
+            lines, paint_rows = tail_projection
         # Location data is only needed after an interaction leaves follow-tail.
         # Building it for the first frame would eagerly render all history.
         need_locations = (
@@ -1437,13 +1419,17 @@ class TranscriptWidget(
         else:
             self._line_locations = []
         prefix_lines = max(0, self._viewport_height - len(lines))
-        self._prefix_lines = prefix_lines
         visible_lines = [[] for _ in range(prefix_lines)] + lines
         cursor_y = (
             len(visible_lines) - 1
             if lazy_tail
             else min(prefix_lines + self._scroll_offset, len(visible_lines) - 1)
         )
+        start = self._scroll_offset
+        self._snapshot_fold_rows(
+            width, start + prefix_lines, paint_rows[start : start + height]
+        )
+
         def get_line(index: int) -> list[tuple[str, str]]:
             return visible_lines[index]
 
@@ -1463,9 +1449,8 @@ class TranscriptWidget(
 
         if mouse_event.event_type is MouseEventType.MOUSE_UP:
             # No button check: X10/urxvt encodings report a release as an
-            # unknown button. (0, 0) is also prompt-toolkit's fallback for a
-            # click on an empty row, so it cannot name a unit.
-            if mouse_event.position != Point(0, 0) and self._click_fold(mouse_event.position):
+            # unknown button. Reject releases that bypassed TranscriptWindow.
+            if TranscriptWindow.is_mapped_release() and self._click_fold(mouse_event.position):
                 return None
             return NotImplemented
         if self.on_mouse_scroll is not None and mouse_event.event_type in (
@@ -1480,11 +1465,10 @@ class TranscriptWidget(
             return None
         return NotImplemented
 
-    def window(self, *, height: AnyDimension | None = None) -> Window:
-        return Window(
+    def window(self, *, height: AnyDimension | None = None) -> TranscriptWindow:
+        return TranscriptWindow(
             self,
             height=height or Dimension(weight=1, min=1),
-            wrap_lines=False,
             get_vertical_scroll=self.vertical_scroll,
         )
 
