@@ -120,7 +120,7 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     pick_btn.click()
     expect(pick_li.locator("#inbox-compose")).to_be_visible()
     # M3 + W-card: decision card shows title ask, options (default marked), recommendation, why literally.
-    expect(page.locator("#inbox-compose-title")).to_have_text("Reply to Pick a route")
+    expect(page.locator("#inbox-compose-title")).to_have_text("Pick a route")
     question = page.locator("#inbox-question")
     expect(question).to_be_visible()
     order = question.evaluate(
@@ -158,6 +158,8 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     fyi_meta = rows.locator("> li .meta").first.inner_text()
     assert "FYI" in fyi_meta and "answer" not in fyi_meta and not _HEX32.search(fyi_meta), fyi_meta
     page.get_by_role("button", name="Review actions: Read this FYI").click()
+    expect(page.locator("#inbox-compose-title")).to_have_text("Read this FYI")
+    expect(page.locator("#inbox-question .entry-label").first).to_have_text("Details")
     expect(page.locator("#inbox-write-status")).to_have_text("")
     expect(page.locator("#inbox-correlation")).to_contain_text("closes this FYI when delivered")
     expect(page.get_by_role("button", name="Dismiss", exact=True)).to_be_visible()
@@ -181,6 +183,17 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     expect(rows.get_by_text("Read this FYI", exact=True)).to_be_visible()
     expect(rows.get_by_text("Closed by message", exact=False)).to_have_count(1)
     assert not _HEX32.search(rows.inner_text()), f"raw id in done rows: {rows.inner_text()!r}"
+    # m5: Done items get a read view with title, kind, status, and body (no reply text).
+    done_view_btn = page.get_by_role("button", name="View: Pick a route")
+    done_view_btn.click()
+    done_detail = page.locator("#inbox-detail")
+    expect(done_detail).to_be_visible()
+    expect(done_detail.locator(".question-why")).to_have_text(_WHY)
+    expect(done_detail.locator("h4")).to_have_text("Pick a route")
+    expect(done_detail.locator(".meta")).to_contain_text("Decision")
+    expect(done_detail.locator(".question-reply")).to_have_count(0)
+    done_detail.get_by_role("button", name="Close", exact=True).click()
+    expect(done_detail).to_be_hidden()
     assert [call for method, call in writes if method == "slash_run"] == [
         {"session_id": root, "text": f"/decisions batch {json.dumps([{'id': ids[0], 'reply': reply_text}], separators=(',', ':'))}"},
         {"session_id": root, "text": f"/decisions dismiss {ids[1]}"},
@@ -589,6 +602,11 @@ def check_background_work(browser):
                     poll_page.route_web_socket("**/web/socket", route_bg_poll)
                     login(poll_page, base, tokens)
                     poll_page.get_by_role("button", name="Background owner", exact=True).click()
+                    # A new tab never owned the session: it reads, and taking it back is an explicit choice.
+                    expect(poll_page.locator("#acquire")).to_have_text("Join live work", timeout=15000)
+                    poll_page.locator("#acquire").click()
+                    expect(poll_page.locator("#acquire")).to_have_text("Reclaim session", timeout=15000)
+                    poll_page.locator("#acquire").click()
                     expect(poll_page.locator("#access")).to_have_text("Live · owner", timeout=15000)
                     expect(poll_page.locator("#session-status")).to_have_text(
                         "Ready · 1 background task running", timeout=10000

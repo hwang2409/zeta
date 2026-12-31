@@ -10,6 +10,42 @@ export const workFeatures = ["session_replay_seq", "in_flight_replay", "session_
 const joinMethod = "session_history_and_subscribe";
 const sharedMethod = "session_interaction_join";
 const resident = (s) => s.row.resident === true;
+const ownedKey = "zeta.web.owned";
+const maxOwned = 64;
+// The session ids this tab owned on one server instance (ids only, never a token). sessionStorage keeps
+// them across a reload of the same tab; another tab or a link opened elsewhere starts empty.
+function ownedStore() {
+  const ids = new Set();
+  let instance;
+  const save = () => {
+    try {
+      if (!instance || !ids.size) sessionStorage.removeItem(ownedKey);
+      else sessionStorage.setItem(ownedKey, JSON.stringify({instance, ids: [...ids]}));
+    } catch { /* Storage is optional; ownership then lasts for this page only. */ }
+  };
+  return {
+    has: (id) => ids.has(id),
+    add(id) {
+      if (!id || ids.has(id)) return;
+      ids.add(id);
+      while (ids.size > maxOwned) ids.delete(ids.values().next().value);
+      save();
+    },
+    delete(id) { if (ids.delete(id)) save(); },
+    attach(next) {
+      if (!next || next === instance) return;
+      instance = next;
+      ids.clear();
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(ownedKey) ?? "null");
+        if (saved?.instance === next && Array.isArray(saved.ids)) {
+          for (const id of saved.ids.slice(-maxOwned)) if (typeof id === "string" && /^[0-9a-f]{32}$/.test(id)) ids.add(id);
+        }
+      } catch { /* A damaged entry reads as no owned sessions. */ }
+      save();
+    },
+  };
+}
 const stored = (s) => s.row.in_scope === true && !resident(s);
 const endsHistoryGroup = (row) => Boolean(row && (
   row.role === "user" || row.role === "assistant" || row.role === "tool" ||
@@ -36,7 +72,7 @@ const failed = (error) => {
   }[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
 };
 
-export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged, projectChanged) {
+export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged, projectChanged, navChanged) {
   const view = transcriptView(() => saveReading(selected), (text) => {
     const s = selected;
     if (!s?.session_id || !controller()) return;
@@ -49,8 +85,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   const delivery = deliveries(paint);
   const readingPositions = new Map();
   const sessionToolNames = new Map();
-  const ownedSessions = new Set();
-  let ownedInstance;
+  const owned = ownedStore();
   const maxSavedPositions = 32;
   const phoneQuery = window.matchMedia?.(phoneMedia);
   const isPhoneLayout = () => Boolean(phoneQuery?.matches);
@@ -83,9 +118,11 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     if (!id) return;
     readingPositions.delete(id);
     sessionToolNames.delete(id);
+    owned.delete(id);
   }
   let catalog;
   let selected;
+  let inCatalog = false;
   let link;
   let receiver;
   let busy = false;
@@ -104,9 +141,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   const cancelReclaim = () => {
     clearTimeout(reclaimTimer);
     reclaimTimer = undefined;
-    if (selected?.reclaiming || selected?.probing) {
+    if (selected?.reclaiming) {
       selected.reclaiming = false;
-      selected.probing = false;
       notifyLink();
     }
   };
@@ -194,9 +230,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       return;
     }
     const count = fulfilled.reduce((sum, r) => sum + (Array.isArray(r.value?.items) ? r.value.items.length : 0), 0);
-    s.unloadWork = count;
     const inboxOpen = Boolean($("project-inbox")?.open);
     const capped = count > 0 && bgPolls >= bgMaxPolls;
+    s.unloadWork = capped ? 0 : count;
     if (s.turn === "idle" && (!fromTimer || inboxOpen)) {
       const nextCount = capped ? 0 : count;
       if (s.backgroundWork !== nextCount) {
@@ -217,7 +253,6 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     s.live = false;
     s.interrupted = false;
     s.reclaiming = false;
-    s.probing = false;
     s.reclaimable = false;
     s.authority = null;
     s.takenOver = true;
@@ -226,9 +261,16 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     delivery.turnEnded(s.session_id);
     s.note = "Another tab or device now controls this session.";
   }
+  // The one rule for an automatic exact-id reclaim on select (click, reload, deep link, Back/Forward):
+  // only a resident session this tab owned. Any other resident session opens as a reader, and action()
+  // offers the explicit Join live work or Reclaim session choice.
+  function mayReclaim(row) {
+    return Boolean(row?.resident === true && row.session_id && owned.has(row.session_id) &&
+      controller() && canReplay(catalog) && reclaimable(catalog));
+  }
   function action(s) {
     if (!controller() || !s || !canReplay(catalog) || !reclaimable(catalog) || s.authority) return null;
-    if (s.reclaiming || s.probing) return null;
+    if (s.reclaiming) return null;
     if (s.reclaimable && resident(s) && !s.interrupted) return ["Reclaim session", "reclaim"];
     if (resident(s) && !s.interrupted && has(catalog, sharedMethod, "shared_session_interaction")) return ["Join live work", "participant"];
     if ((s.interrupted || (stored(s) && s.row.in_use === false)) && has(catalog, "resume")) return ["Resume session", "owner"];
@@ -240,6 +282,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     if (selected !== root || link !== source || !root.authority) return;
     if (joinSeq !== seen && root.live) return;
     await lock(root, () => join(root, source, root.authority, true, {restore: false}));
+  }, (panel) => {
+    if (selected?.session_id && !inCatalog) navChanged?.({session: selected.session_id, panel});
   });
   function paint(reset = false, anchor = null) {
     $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
@@ -307,7 +351,6 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       s.live ? ({owner: "Live · owner", participant: "Live · participant"}[s.authority] ?? "Live · read-only") :
       s.interrupted ? "Interrupted" :
       s.reclaiming ? "Reconnecting…" :
-      s.probing ? "Opening…" :
       s.mode === "stored" ? "Stored · read-only" : "No live access";
     $("acquire").hidden = !next;
     setActionDisabled($("acquire"), busy);
@@ -317,7 +360,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const bg = !running && s.backgroundWork > 0 ?
       ` · ${s.backgroundWork} ${s.backgroundWork === 1 ? "background task" : "background tasks"} running` : "";
     const approvalHint = !controller() ? "" : isPhoneLayout() ? "tap Approvals to review" : "review in Pending approvals above";
-    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting${approvalHint ? ` · ${approvalHint}` : ""}` : ""}` : "");
+    const stateText = running ? (s.turn === "tool" ? "Tool running" : "Turn running") : (s.stopped ? "Turn stopped." : "Ready");
+    $("session-status").textContent = s.note || (s.live ? `${stateText}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting${approvalHint ? ` · ${approvalHint}` : ""}` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
     if (s.older) $("transcript").dataset.browsingHistory = "true";
@@ -346,15 +390,16 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const canCopy = Boolean(value && controller() && !value.pending);
     view.update(s.older ?? s.transcript, emptyText, reset, anchor, {canCopy, hasEarlier: hasOlder, canLoadEarlier: canOlder});
   }
-  function initialize(row, note, {focus = true, reclaiming = false, probing = false} = {}) {
+  function initialize(row, note, {focus = true, reclaiming = false} = {}) {
     saveReading(selected);
     cancelReclaim();
     close();
     generation++;
     receiver = undefined;
+    inCatalog = false;
     selected = {
       row, ...row, note, cursors: [], eventRevision: 0,
-      reclaiming, probing, reclaimable: false, takenOver: false, unloadWork: 0,
+      reclaiming, reclaimable: false, takenOver: false, unloadWork: 0,
     };
     view.show(selected);
     catalogChanged();
@@ -485,11 +530,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   }
   async function read(s, {restore = true, tryReclaim = false} = {}) {
     if (resident(s) && canReplay(catalog)) {
-      if (tryReclaim && controller() && reclaimable(catalog) && s.session_id) {
-        const wasOwner = ownedSessions.has(s.session_id);
-        s.reclaiming = wasOwner;
-        s.probing = !wasOwner;
-        s.note = wasOwner ? "Reconnecting to your session…" : "Loading transcript…";
+      if (tryReclaim) {
+        s.reclaiming = true;
+        s.note = "Reconnecting to your session…";
         paint();
         try {
           await connect(s, "owner", null, {id: s.session_id, instance: catalog.instance}, {restore});
@@ -499,7 +542,6 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           if (!active(s) || !catalog) return;
           if (!ownerConnected(error)) {
             s.reclaiming = false;
-            s.probing = false;
             throw error;
           }
           try {
@@ -507,7 +549,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
             return;
           } catch (readerError) {
             close();
-            if (active(s)) { s.reclaiming = false; s.probing = false; }
+            if (active(s)) s.reclaiming = false;
             throw readerError;
           }
         }
@@ -649,22 +691,23 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       s.eventRevision = (s.eventRevision ?? 0) + 1;
       if (!frame.agent_instance_id && !frame.data?.agent_instance_id && !frame.delegated) {
         if (["agent_start", "turn_start"].includes(frame.event)) {
-          s.turn = "running"; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
+          s.turn = "running"; s.stopped = false; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
         }
         if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event)) {
           s.turn = "idle";
+          if (frame.event === "turn_aborted" || frame.data?.reason === "aborted") s.stopped = true;
           if (installed && s.transcript?.hasUnreconciledTools) void reconcileSettledTools(s, target, {final: true});
           if (installed && s.authority === "owner") void checkBackgroundWork(s, target);
         }
         if (frame.event === "tool_start") {
-          s.turn = "tool"; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
+          s.turn = "tool"; s.stopped = false; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
         }
         if (frame.event === "tool_end") {
           if (s.turn === "tool") s.turn = "running";
           if (installed && s.authority === "owner") void checkBackgroundWork(s, target);
         }
         if (frame.event === "user_message" && frame.mode === "send") {
-          s.turn = "running"; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
+          s.turn = "running"; s.stopped = false; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
         }
         delivery.event(id, frame, {owner: s.authority === "owner"});
         if (installed && ["agent_end", "served_turn_end"].includes(frame.event)) {
@@ -700,7 +743,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const fidelity = hasFeature(target, "session_history_fidelity");
     const livePage = setPage(s, page, "live", undefined, {fidelity});
     Object.assign(s, livePage, {turn: page.status.state, mode: "live", newest: livePage.next,
-      older: null, cursors: [], note: "", interrupted: false, reclaiming: false, probing: false, takenOver: false, backgroundWork: 0,
+      older: null, cursors: [], note: "", stopped: false, interrupted: false, reclaiming: false, takenOver: false, backgroundWork: 0,
       reclaimable: kind === "reader" ? Boolean(resident(s) && s.reclaimable) : false});
     feed.install(page);
     if (invalid) {
@@ -715,7 +758,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     s.approvals = s.pendingApprovals.size;
     s.approvalsTruncated = page.status.pending_approvals_truncated === true;
     s.authority = kind === "reader" ? null : kind;
-    if (s.authority === "owner" && id) ownedSessions.add(id);
+    if (s.authority === "owner" && id) owned.add(id);
     if (s.turn === "idle") s.transcript.settleStaticTools("Done");
     if (!active(s) || link !== target) return;
     let anchor = null;
@@ -804,8 +847,11 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       Object.assign(s, result.session);
       s.row = {...s.row, ...result.session, resident: true};
       s.authority = "owner";
-      if (s.session_id) ownedSessions.add(s.session_id);
-      view.show(s);
+      if (s.session_id) owned.add(s.session_id);
+      view.show(s, {keepHidden: inCatalog});
+      if (method === "new_session" && s.session_id && !inCatalog) {
+        navChanged?.({session: s.session_id, panel: null});
+      }
       catalogChanged(true);
     }
     await join(s, target, kind, true, {restore});
@@ -842,7 +888,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   }
   function lost(s, target, kind) {
     if (!active(s) || target !== link) return;
-    if ((s.reclaiming || s.probing) && !s.interrupted && !s.authority) return;
+    if (s.reclaiming && !s.interrupted && !s.authority) return;
     close();
     s.live = false;
     s.unloadWork = 0;
@@ -1050,11 +1096,24 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const s = selected;
     void lock(s, () => s.authority && link ? join(s, link, s.authority, true, {restore: false}) : read(s, {restore: false}));
   };
-  $("back-sessions").onclick = () => {
+  function showCatalog({fromHistory = false} = {}) {
     saveReading(selected);
-    approvals.closePanel?.(null);
+    approvals.closePanel?.(null, {fromHistory: true});
+    inCatalog = true;
     view.catalog();
-  };
+    if (!fromHistory) navChanged?.({session: null, panel: null});
+  }
+  function revealSelected() {
+    if (!selected?.session_id) return false;
+    const wasHidden = inCatalog || !$("transcript-scroll").offsetHeight;
+    inCatalog = false;
+    view.show(selected, {reveal: true});
+    const saved = wasHidden ? readingPositions.get(selected.session_id) : null;
+    paint(false, saved && !saved.follow ? saved.anchor : null);
+    $("session-title").focus();
+    return true;
+  }
+  $("back-sessions").onclick = () => showCatalog();
   $("head-toggle")?.addEventListener("click", () => {
     const transcript = $("transcript");
     const nextOpen = transcript.dataset.headOpen !== "true";
@@ -1092,7 +1151,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     s.note = "";
     const priorTurn = s.turn;
     const startRevision = s.eventRevision;
-    if (method === "send") { s.turn = "running"; s.backgroundWork = 0; cancelBackgroundCheck(); }
+    if (method === "send") { s.turn = "running"; s.stopped = false; s.backgroundWork = 0; cancelBackgroundCheck(); }
     const source = link;
     void delivery.submit(targetDelivery(), s.draft, method).then(async (accepted) => {
       if (!accepted && active(s) && s.eventRevision === startRevision && method === "send" && !s.draft?.pending) {
@@ -1146,12 +1205,15 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (active(s) && link === source) {
         if (result?.aborted) {
           s.turn = "idle";
+          s.stopped = true;
+          s.note = "";
           s.transcript?.settleTurn(true);
           delivery.turnEnded(s.session_id);
           void reconcileSettledTools(s, source);
           if (s.authority === "owner") void checkBackgroundWork(s, source);
+        } else {
+          s.note = "No running turn to stop.";
         }
-        s.note = result?.aborted ? "Turn stopped." : "No running turn to stop.";
       }
     } catch {
       if (active(s) && link === source) s.note = "Stop was not confirmed. Check the live turn state.";
@@ -1166,17 +1228,22 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     }
   };
   window.addEventListener("beforeunload", (event) => {
-    if (selected?.live && selected.authority === "owner" && (selected.unloadWork > 0 || selected.backgroundWork > 0)) {
+    if (selected?.live && selected.authority === "owner" && selected.unloadWork > 0) {
       event.preventDefault();
       event.returnValue = "";
     }
   });
   return {
     get id() { return selected?.session_id; },
+    get viewingSession() { return Boolean(selected?.session_id && !inCatalog); },
     get busy() { return busy; },
+    async settled() { while (busy && lockDone) await lockDone; },
+    showCatalog,
+    revealSelected,
+    openApprovals(opts) { return Boolean(approvals.openPanel?.(opts)); },
+    closeApprovals(focusTarget = null, opts) { approvals.closePanel?.(focusTarget, opts); },
     attach(state) {
-      if (state?.instance && ownedInstance && state.instance !== ownedInstance) ownedSessions.clear();
-      if (state?.instance) ownedInstance = state.instance;
+      owned.attach(state?.instance);
       catalog = state;
       paint();
     },
@@ -1192,7 +1259,6 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (selected) {
         selected.interrupted ||= selected.authority === "owner";
         selected.reclaiming = false;
-        selected.probing = false;
         selected.live = false;
         selected.authority = null;
         selected.unloadWork = 0;
@@ -1203,9 +1269,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     syncRows(rows, {presentIds = null} = {}) {
       if (!catalog || busy || !Array.isArray(rows)) return;
       for (const row of rows) {
-        if (row?.session_id && row.resident !== true && readingPositions.get(row.session_id)?.mode === "live") {
-          readingPositions.delete(row.session_id);
-        }
+        if (!row?.session_id || row.resident === true) continue;
+        owned.delete(row.session_id);
+        if (readingPositions.get(row.session_id)?.mode === "live") readingPositions.delete(row.session_id);
       }
       if (presentIds) {
         for (const id of [...readingPositions.keys()]) {
@@ -1233,26 +1299,32 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         if (row.project_id !== undefined) selected.project_id = row.project_id;
       };
       // A scheduled owner reclaim keeps the selection; a reader reload here would drop ownership.
-      if (selected.reclaiming || selected.probing || (selected.takenOver && fresh.resident === true) ||
+      if (selected.reclaiming || (selected.takenOver && fresh.resident === true) ||
           (selected.authority && selected.live && fresh.resident === true)) {
         applyRow(fresh);
-        view.show(selected);
+        view.show(selected, {keepHidden: inCatalog});
         paint();
         return;
       }
       if (changed || (!selected.live && !selected.interrupted && !selected.reclaimable && selected.mode !== "stored")) {
+        const wasCatalog = inCatalog;
         const s = initialize(fresh, "Loading transcript…", {focus: false});
+        if (wasCatalog) {
+          inCatalog = true;
+          view.catalog();
+        }
         void lock(s, () => read(s));
       } else {
         applyRow(fresh);
-        view.show(selected);
+        view.show(selected, {keepHidden: inCatalog});
         paint();
       }
     },
-    select(row) {
+    select(row, {fromHistory = false} = {}) {
       if (!catalog || busy) return;
       if (row.session_id === selected?.session_id && selected.authority && selected.live && row.resident === true) {
-        const wasHidden = !$("transcript-scroll").offsetHeight;
+        const wasHidden = inCatalog || !$("transcript-scroll").offsetHeight;
+        inCatalog = false;
         selected.row = row;
         selected.name = row.name;
         if (row.first_message_preview !== undefined) selected.first_message_preview = row.first_message_preview;
@@ -1265,15 +1337,13 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         view.show(selected, {reveal: true});
         const saved = wasHidden ? readingPositions.get(selected.session_id) : null;
         paint(false, saved && !saved.follow ? saved.anchor : null);
+        if (!fromHistory && row.session_id) navChanged?.({session: row.session_id, panel: null});
         $("session-title").focus();
         return;
       }
-      const tryReclaim = Boolean(row.resident === true && row.session_id && controller() && canReplay(catalog) && reclaimable(catalog));
-      const wasOwner = tryReclaim && ownedSessions.has(row.session_id);
-      const s = initialize(row, wasOwner ? "Reconnecting to your session…" : "Loading transcript…", {
-        reclaiming: wasOwner,
-        probing: tryReclaim && !wasOwner,
-      });
+      const tryReclaim = mayReclaim(row);
+      const s = initialize(row, tryReclaim ? "Reconnecting to your session…" : "Loading transcript…", {reclaiming: tryReclaim});
+      if (!fromHistory && row.session_id) navChanged?.({session: row.session_id, panel: null});
       void lock(s, () => read(s, {tryReclaim}));
     },
   };

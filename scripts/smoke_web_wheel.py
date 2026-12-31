@@ -326,6 +326,17 @@ def offline_model():
             thread.join(timeout=5)
 
 
+def take_explicitly(page):
+    """A tab that never owned a resident session reads it; Join live work, then Reclaim session takes it."""
+    from playwright.sync_api import expect
+
+    acquire = page.locator("#acquire")
+    expect(acquire).to_have_text("Join live work", timeout=15000)
+    acquire.click()
+    expect(acquire).to_have_text("Reclaim session", timeout=15000)
+    acquire.click()
+
+
 def check_replay(browser, base, tokens, release, artifacts):
     from playwright.sync_api import expect
 
@@ -718,7 +729,7 @@ def check_ux_regressions(browser, base, tokens, release):
             expect(tab2.locator("#acquire")).to_have_text("Join live work", timeout=15000)
             expect(tab2.locator("#access")).to_have_text("Live · read-only", timeout=15000)
             expect(tab2.locator("#session-status")).to_have_text("Ready", timeout=15000)
-            assert tab2_hellos.count(root) == 1, f"expected one exact-id reclaim probe on selection, got {tab2_hellos!r}"
+            assert root not in tab2_hellos, f"a tab that never owned the session must not reclaim it: {tab2_hellos!r}"
 
         # Observer-role connection must never try exact-id reclaim on a resident row.
         with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as obs_ctx:
@@ -2056,6 +2067,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
         page = connect(ctx)
         page.get_by_role("button", name="Live split tool fixture", exact=True).click()
+        take_explicitly(page)
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.locator("#entries details.tool")).to_have_count(1, timeout=15000)
         expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash", timeout=15000)
@@ -2113,9 +2125,13 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.get_by_role("button", name="Partial group fixture").click()
-        expect(page.locator("#access")).to_have_text(re.compile(r"^(Live · owner|Stored · read-only)$"), timeout=15000)
+        expect(page.locator("#access")).to_have_text(
+            re.compile(r"^(Live · owner|Live · read-only|Stored · read-only)$"), timeout=15000,
+        )
         if page.locator("#access").inner_text() == "Stored · read-only":
             page.get_by_role("button", name="Resume session").click()
+        elif page.locator("#access").inner_text() == "Live · read-only":
+            take_explicitly(page)
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
         target_text = "pg user 050"
@@ -2129,9 +2145,13 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
         shift_live["on"] = True
         page.get_by_role("button", name="Partial group fixture").click()
-        expect(page.locator("#access")).to_have_text(re.compile(r"^(Live · owner|Stored · read-only)$"), timeout=15000)
+        expect(page.locator("#access")).to_have_text(
+            re.compile(r"^(Live · owner|Live · read-only|Stored · read-only)$"), timeout=15000,
+        )
         if page.locator("#access").inner_text() == "Stored · read-only":
             page.get_by_role("button", name="Resume session").click()
+        elif page.locator("#access").inner_text() == "Live · read-only":
+            take_explicitly(page)
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         # "Live · owner" can show before the rejoin draws the entries: wait for the restore, then assert.
         expect_top(page, target_text, "B4: stable anchor not kept after shifted rejoin")
@@ -2618,6 +2638,8 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
         tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.locator(f'.session-select[data-session="{root_id}"]').click()
+        # A new context never owned the resident session: it reads, and takes it explicitly.
+        take_explicitly(page)
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.get_by_text("Diff live fixture complete", exact=True)).to_be_visible(timeout=15000)
         expect(page.locator("#entries details.tool.tool-diff")).to_have_count(0)
@@ -2968,6 +2990,8 @@ def check_browser(
         steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
         steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
         check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
+        nav_inbox = runpy.run_path(str(Path(__file__).with_name("smoke_web_nav_inbox.py")))
+        nav_inbox["check_nav_and_m1"](browser, base, tokens, release)
 
 
 def main(artifacts: Path) -> None:

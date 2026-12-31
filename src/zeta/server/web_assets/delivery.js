@@ -1,13 +1,5 @@
 // Page-memory drafts and delivery records are independent of pane and transport.
-const contentText = (content) => {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.map((block) => {
-    if (typeof block === "string") return block;
-    if (block?.type === "text" && typeof block.text === "string") return block.text;
-    return "";
-  }).filter(Boolean).join("\n");
-};
+import {contentText} from "./replay.js";
 
 export function deliveries(refresh) {
   const drafts = new Map();
@@ -113,7 +105,7 @@ export function deliveries(refresh) {
       if (!id || !text) return false;
       const value = drafts.get(id) ?? draft(id);
       if (!value || value.pending) return false;
-      value.text = text;
+      value.text = value.text ? `${value.text}\n\n${text}` : text;
       value.revision++;
       value.notice = "Dropped steer copied to draft.";
       refresh();

@@ -146,13 +146,15 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier
     } else if (follow) bottom();
   }
   return {
-    show(session, {reveal = false} = {}) {
-      layout.classList.toggle("in-session", Boolean(session));
+    show(session, {reveal = false, keepHidden = false} = {}) {
+      if (!keepHidden) layout.classList.toggle("in-session", Boolean(session));
       if (!session) { shownSession = null; return; }
       if (shownSession !== session) {
         shownSession = session;
-        delete layout.dataset.panel;
-        layout.dataset.pane = "transcript";
+        if (!keepHidden) {
+          delete layout.dataset.panel;
+          layout.dataset.pane = "transcript";
+        }
         delete $("transcript").dataset.headOpen;
         $("head-toggle")?.setAttribute("aria-expanded", "false");
         $("open-approvals")?.setAttribute("aria-expanded", "false");
@@ -169,6 +171,7 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier
       delete layout.dataset.panel;
       $("open-approvals")?.setAttribute("aria-expanded", "false");
       $("open-inbox")?.setAttribute("aria-expanded", "false");
+      layout.classList.remove("in-session");
       layout.dataset.pane = "catalog";
       (document.querySelector('.session-select[aria-current="true"]') ?? $("catalog")).focus();
     },

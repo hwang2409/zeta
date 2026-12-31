@@ -8,9 +8,62 @@ const $ = (id) => document.getElementById(id);
 const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
+const sessionIdPattern = /^[a-f0-9]{32}$/;
+const validPanels = new Set(["approvals", "children", "inbox"]);
 let current;
-const inbox = inboxView();
-const children = childrenView();
+
+function normalizeRoute(route) {
+  const session = typeof route?.session === "string" && sessionIdPattern.test(route.session) ? route.session : null;
+  const rawChild = typeof route?.child === "string" ? route.child : "";
+  const child = session && rawChild ? rawChild : null;
+  const rawPanel = typeof route?.panel === "string" ? route.panel : "";
+  const panel = validPanels.has(rawPanel) ? rawPanel : (child ? "children" : null);
+  const validPanel = (panel === "approvals" || panel === "children") && !session ? null : panel;
+  return {session, panel: validPanel, child: validPanel === "children" ? child : null};
+}
+
+function parseHash(hash) {
+  const raw = typeof hash === "string" && hash.startsWith("#") ? hash.slice(1) : "";
+  if (!raw) return {session: null, panel: null, child: null};
+  const params = new URLSearchParams(raw);
+  return normalizeRoute({session: params.get("session"), panel: params.get("panel"), child: params.get("child")});
+}
+
+function buildHash(route) {
+  const params = new URLSearchParams();
+  if (route.session) params.set("session", route.session);
+  if (route.panel) params.set("panel", route.panel);
+  if (route.session && route.panel === "children" && route.child) params.set("child", route.child);
+  const text = params.toString();
+  return text ? `#${text}` : "";
+}
+
+let navState = parseHash(location.hash);
+let pendingRoute = (navState.session || navState.panel) ? {...navState} : null;
+let suppressHistory = false;
+let routeSeq = 0;
+
+function pushNav(next, {replace = false} = {}) {
+  const normalized = normalizeRoute(next);
+  if (suppressHistory) {
+    navState = normalized;
+    return;
+  }
+  if (normalized.session === navState.session &&
+      normalized.panel === navState.panel &&
+      normalized.child === navState.child) return;
+  navState = normalized;
+  routeSeq++; // A user navigation supersedes a pending history route.
+  const url = location.pathname + location.search + buildHash(normalized);
+  history[replace ? "replaceState" : "pushState"]({zetaNav: true, ...normalized}, "", url);
+}
+
+const inbox = inboxView((panel) => {
+  pushNav({session: work.viewingSession ? work.id : null, panel, child: null});
+});
+const children = childrenView((panel, child, options) => {
+  pushNav({session: work.viewingSession ? work.id : null, panel, child}, options);
+});
 const work = workspace((reload) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
@@ -19,7 +72,88 @@ const work = workspace((reload) => {
 }, (reclaiming) => {
   if (!current?.connected) return;
   setConnection(reclaiming ? "Session reconnecting…" : "Connected", reclaiming ? "pending" : "online");
-}, inbox.access, children.update, inbox.setProject);
+}, inbox.access, children.update, inbox.setProject, (route) => {
+  pushNav(route);
+});
+
+async function findSessionRow(state, sessionId) {
+  // Always read fresh rows: a cached row can carry a stale resident flag into select.
+  let offset = 0;
+  for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
+    if (state !== current || !state.connected) return null;
+    try {
+      const page = await state.rpc.call("list_sessions", {offset, limit: 50});
+      if (state !== current || !Array.isArray(page?.sessions)) return null;
+      const row = page.sessions.find((candidate) => candidate?.session_id === sessionId);
+      if (row) return row;
+      if (page.next_offset === null || !Number.isSafeInteger(page.next_offset) || page.next_offset <= offset) break;
+      offset = page.next_offset;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function applyPanel(route) {
+  const closeOthers = (keep) => {
+    if (keep !== "children") children.close(false, {fromHistory: true});
+    if (keep !== "approvals") work.closeApprovals(null, {fromHistory: true});
+    if (keep !== "inbox") inbox.closePanel(false, {fromHistory: true, closeDetails: true});
+  };
+  closeOthers(route.panel);
+  const opened = route.panel === "approvals" ? work.openApprovals({fromHistory: true}) :
+    route.panel === "inbox" ? inbox.openPanel({fromHistory: true}) :
+    route.panel === "children" ? children.open({fromHistory: true, childId: route.child}) : false;
+  return opened ? route : {...route, panel: null, child: null};
+}
+
+// Applies a route from a deep link or Back/Forward. Returns the route shown, or null when none was.
+async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
+  const route = normalizeRoute(rawRoute);
+  const seq = ++routeSeq;
+  if (!current?.connected) {
+    pendingRoute = route;
+    navState = route;
+    return null;
+  }
+  navState = route;
+  const state = current;
+  const stale = () => seq !== routeSeq || current !== state || !state.connected;
+  let row = null;
+  if (route.session && work.id !== route.session) {
+    row = await findSessionRow(state, route.session);
+    if (stale()) return null;
+    if (!row) {
+      $("list-status").textContent = "Session from link was not found on this server.";
+      if (replaceOnMissing) pushNav({session: null, panel: null, child: null}, {replace: true});
+      return null;
+    }
+  }
+  // A running session operation ignores select; keep this route pending until it settles, so the URL
+  // and the view never disagree for longer than that operation.
+  while (work.busy && work.id !== route.session) {
+    await work.settled();
+    if (stale()) return null;
+  }
+  suppressHistory = true;
+  let shown;
+  try {
+    if (!route.session) {
+      work.showCatalog({fromHistory: true});
+    } else if (work.id === route.session) {
+      work.revealSelected();
+    } else {
+      children.close(false, {fromHistory: true});
+      work.select(row, {fromHistory: true});
+    }
+    shown = applyPanel(route);
+  } finally {
+    suppressHistory = false;
+  }
+  if (shown.panel !== route.panel) pushNav(shown, {replace: true});
+  return shown;
+}
 
 function node(tag, content, className) {
   const element = document.createElement(tag);
@@ -37,7 +171,7 @@ function sessionRow(row) {
   select.title = title;
   select.dataset.session = row.session_id;
   select.setAttribute("aria-current", String(row.session_id === work.id));
-  select.onclick = () => { if (!work.busy) children.close(); work.select(row); };
+  select.onclick = () => { if (!work.busy) children.close(false, {fromHistory: true}); work.select(row); };
   head.append(select);
   const holding = row.resident === true ? "Resident here" :
     row.in_use === true ? "Other process" : row.in_use === false ? "Stored" : "Ownership unknown";
@@ -351,12 +485,26 @@ async function negotiate(state, role, restoring = false) {
     $("catalog-filters").hidden = false;
     await loadSessions(state, [0]);
     if (!restoring && state === current) {
-      if (document.activeElement === $("disconnect") ||
-          document.activeElement === $("masthead-disconnect") ||
-          document.activeElement === document.body) {
+      let openedDeepLink = false;
+      if (pendingRoute) {
+        const target = pendingRoute;
+        pendingRoute = null;
+        const shown = await applyRoute(target, {replaceOnMissing: true});
+        if (shown && state === current && (shown.session || shown.panel)) {
+          // The link is the first entry of this tab: put the catalog under it, so Back stays in the app.
+          const base = location.pathname + location.search;
+          history.replaceState({zetaNav: true, session: null, panel: null, child: null}, "", base);
+          history.pushState({zetaNav: true, ...shown}, "", base + buildHash(shown));
+          openedDeepLink = Boolean(shown.session);
+        }
+      }
+      if (!openedDeepLink && state === current &&
+          (document.activeElement === $("disconnect") ||
+           document.activeElement === $("masthead-disconnect") ||
+           document.activeElement === document.body)) {
         ($("rows").querySelector(".session-select") ?? $("catalog-title")).focus();
       }
-      if (role === "controller" && requests.includes("list_projects")) {
+      if (state === current && role === "controller" && requests.includes("list_projects")) {
         loadProjects(state);
       }
     }
@@ -395,6 +543,11 @@ $("previous").addEventListener("click", () => {
 });
 $("next").addEventListener("click", () => {
   if (current && current.next !== null) loadSessions(current, [...current.offsets, current.next], {scrollTop: true});
+});
+history.replaceState({zetaNav: true, ...navState}, "", location.pathname + location.search + buildHash(navState));
+window.addEventListener("popstate", (event) => {
+  const route = event.state?.zetaNav ? event.state : parseHash(location.hash);
+  void applyRoute(route);
 });
 window.addEventListener("pagehide", () => {
   $("token").value = "";
