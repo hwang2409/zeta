@@ -678,15 +678,9 @@ class ProjectInbox:
                 "invalid": invalid,
             }
         logical_buckets(result)
-        if session_id is not None:
-            session_id = _id(session_id, "session id")
-            for status in ("new", "claimed", "done"):
-                result[status] = [
-                    record
-                    for record in result[status]
-                    if record.get("to_session") in {None, session_id}
-                ]
-        result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
+        from .project_inbox_view import visible_in_order
+
+        visible_in_order(result, session_id)
         delegations = self._delegations(target.project_id)
         for status in ("new", "claimed", "done"):
             result[status] = [
