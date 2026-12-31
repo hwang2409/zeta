@@ -338,7 +338,7 @@ async def test_notification_wake_restart_matrix(tmp_path, monkeypatch, cut):
             with monkeypatch.context() as patches:
                 if cut == "after-event":
                     # test-contract: seam stop after publication, before MCP or provider work.
-                    patches.setattr(loop, "_ensure_mcp_servers", gate)
+                    patches.setattr(loop, "ensure_mcp_servers_for_dispatch", gate)
                 else:
                     # test-contract: seam stop before submission or after the durable result.
                     patches.setattr(ConversationStore, "stage_delivery_request", held_stage)
@@ -496,7 +496,7 @@ async def test_notification_during_mcp_is_claimed_by_next_wake(tmp_path, monkeyp
         events = []
         with monkeypatch.context() as patches:
             # test-contract: seam commit a new notification at the actual MCP setup boundary.
-            patches.setattr(loop, "_ensure_mcp_servers", setup)
+            patches.setattr(loop, "ensure_mcp_servers_for_dispatch", setup)
             await await_or_fail(_collect_notification_wake(loop, events), what="first wake with MCP setup")
         assert [e.data["items"][0]["correlation_key"] for e in _claim_events(events)] == ["first"]
         (pending,) = store.agent_notifications()

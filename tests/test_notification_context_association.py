@@ -461,7 +461,7 @@ async def test_epoch_16_to_17_keeps_v1_receipts_and_reads_v2(tmp_path):
 
 
 @pytest.mark.parametrize("backward", [True, False])
-async def test_observer_requires_current_index(tmp_path, backward):
+async def test_observer_refills_a_missing_index_of_a_closed_session(tmp_path, backward):
     store = await _new_store(tmp_path, epoch=17)
     params = {"before": None} if backward else {}
     try:
@@ -481,11 +481,8 @@ async def test_observer_requires_current_index(tmp_path, backward):
             await asyncio.to_thread(observer.close)
     assert await query() == expected
     (root / "history-index.sqlite3").unlink()
-    with pytest.raises(ProtocolError) as exc:
-        await query()
-    assert exc.value.descriptor is ErrorDescriptor.STATE_READ_UNAVAILABLE
-    assert exc.value.data == UNAVAILABLE["data"]
-    assert not (root / "history-index.sqlite3").exists()
+    assert await query() == expected
+    assert (root / "history-index.sqlite3").exists()
 
 
 async def test_serve_late_publication_and_required_pages(tmp_path, monkeypatch):

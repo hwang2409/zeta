@@ -671,6 +671,9 @@ class ResidentRows:
     def branch_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._branch_refs)
 
+    def branch_tip_id(self) -> str | None:
+        return self._branch_refs[-1].id if self._branch_refs else None
+
     def recall_range_refs(self, seq_start: int, seq_end: int) -> tuple[RowRef, ...] | None:
         """Select without reading payloads; None requires a full-scan recall."""
         refs = self.branch_refs()
