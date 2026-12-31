@@ -87,13 +87,14 @@ async def lanes(tmp_path, monkeypatch):
 
     await asyncio.to_thread(adopt)
     spawned: dict[str, str] = {}
-    gate = {"block": None, "own": False}
+    gate = {"block": None, "own": False, "admitted": asyncio.Event()}
 
     async def spawn_child(loop, *, operation_id, **kwargs):
         # Same operation ID, same run: a replay re-binds the run it already started.
         if operation_id not in spawned:
             spawned[operation_id] = f"{loop.store.session_id}:{len(spawned) + 1}"
             spawn_child.requests.append(kwargs)
+            gate["admitted"].set()
         if gate["block"] is not None:
             # The spawn owns its operation while it runs, as `IdempotentSpawnSession` does.
             reservation = SimpleNamespace(source_root=loop.store.session_id, operation_id=operation_id)
@@ -222,11 +223,7 @@ async def test_restart_between_spawn_and_confirm_rebinds_the_same_lead(lanes):
     async with AsyncExitStack() as stack:
         crashed = LaneSupervisor(_RootLoop(env), env.project, ROLE)
         crashed.start()
-        for _ in range(1000):
-            if env.spawned:
-                break
-            await await_or_fail(asyncio.sleep(0.01), what="spawn admitted")
-        assert env.spawned, "the supervisor never spawned"
+        await await_or_fail(env.gate["admitted"].wait(), what="spawn admitted")
         # The host dies after the spawn was admitted and before ConfirmLead.
         await crashed.close()
         _, lane = await asyncio.to_thread(_lane, env)
@@ -247,11 +244,7 @@ async def test_a_hold_between_spawn_and_confirm_never_lets_retry_start_a_second_
         supervisor = LaneSupervisor(loop, env.project, ROLE)
         stack.push_async_callback(supervisor.close)
         supervisor.start()
-        for _ in range(1000):
-            if env.spawned:
-                break
-            await await_or_fail(asyncio.sleep(0.01), what="spawn admitted")
-        assert env.spawned, "the supervisor never spawned"
+        await await_or_fail(env.gate["admitted"].wait(), what="spawn admitted")
         _, lane = await asyncio.to_thread(_lane, env)
         assert lane.lead.run_id is None
         # A person holds the lane while its spawn runs, then asks for a retry.
@@ -562,6 +555,7 @@ async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lan
     parked: dict[str, asyncio.Event] = {}
     first = f"{env.root}:1"
     recovering = {"lead": False}
+    running = asyncio.Event()
 
     async def consume(consume_child, child, prompt, **kwargs):
         if child.agent_instance_id == first and recovering["lead"]:
@@ -576,6 +570,7 @@ async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lan
                 "explicitFinishReport": report,
             }
         parked.setdefault(child.agent_instance_id, asyncio.Event())
+        running.set()
         await await_or_fail(parked[child.agent_instance_id].wait(), what="lead parked until the host closes")
 
     # test-contract: seam park leads; only the provider turn is scripted.
@@ -584,38 +579,34 @@ async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lan
     recovered.model, recovered.provider = MODEL, "codex"
     monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda *a, **kw: (recovered, None))
 
-    async def lane_until(what, predicate, ticks=500):
-        for _ in range(ticks):
+    async def lane_until(supervisor, what, predicate, rescans=200):
+        for _ in range(rescans):
+            supervisor.settled.clear()
             _, lane = await asyncio.to_thread(_lane, env)
             if predicate(lane):
                 return lane
-            await await_or_fail(asyncio.sleep(0.02), what=what)
+            await await_or_fail(supervisor.settled.wait(), what=what)
         raise AssertionError(f"{what}: lane is {lane}")
 
     async with AsyncExitStack() as stack:
-        args = build_parser().parse_args(["--resume", env.root, "--provider", "codex", "--yolo"])
+        args = build_parser().parse_args(["--resume", env.root, "--provider", "codex"])
         app = await asyncio.to_thread(create_app, args)
         owner = await stack.enter_async_context(owned_app(app))
         await await_or_fail(app.loop.activate(), what="activate root A")
-        await lane_until("root A starts the lead", lambda lane: lane.lead is not None and lane.lead.run_id == first)
-        for _ in range(500):
-            if first in parked:
-                break
-            await await_or_fail(asyncio.sleep(0.02), what="the lead runs")
-        assert first in parked, "root A's lead never ran"
+        await await_or_fail(running.wait(), what="root A's lead runs")
+        await lane_until(app.loop._lane_supervisor, "root A binds its lead", lambda lane: lane.lead.run_id == first)
         await owner.close()
     parked.pop(first).set()  # the closed host suspended the lead; recovery runs it next
     recovering["lead"] = True
     async with AsyncExitStack() as stack:
-        # No person approves in this test: the recovered lead's finish runs unattended.
-        args = build_parser().parse_args(["--role", ROLE, "--new", "--provider", "codex", "--yolo"])
+        args = build_parser().parse_args(["--role", ROLE, "--new", "--provider", "codex"])
         app = await asyncio.to_thread(create_app, args)
         await stack.enter_async_context(owned_app(app))
         successor = app.loop.store.session_id
         assert successor != env.root
         await await_or_fail(app.loop.activate(), what="activate root B")
         lane = await lane_until(
-            "root B folds the lead and starts ZETA-2",
+            app.loop._lane_supervisor, "root B folds the lead and starts ZETA-2",
             lambda lane: lane.queue[:1] == ("ZETA-2",) and lane.lead is not None and lane.lead.run_id is not None,
         )
         assert lane.lead.reservation.source_root == successor and lane.lead.run_id == f"{successor}:1"
