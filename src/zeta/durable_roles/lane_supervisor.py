@@ -279,7 +279,9 @@ class LaneSupervisor:
     async def _commit(self, record: RoleRecord, lane: LaneState, command: LaneCommand, text: str | None = None) -> bool:
         try:
             await asyncio.to_thread(
-                commit_lane, self._loop.project_registry, self._project_id, record, lane.lane_id, command, retries=0,
+                commit_lane, self._loop.project_registry, self._project_id, record, lane.lane_id, command,
+                # A started lead's handle must land even when a hold committed while it started.
+                retries=1 if isinstance(command, ConfirmLead) else 0,
             )
         except RoleConflict:
             return False

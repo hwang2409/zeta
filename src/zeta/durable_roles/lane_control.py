@@ -26,6 +26,7 @@ from ..core.store._child_runs import child_run_segments
 from . import RoleConflict, RoleError, RoleRecord, mutate_lane, read_roles
 from .digest_publish import LaneDigestUnavailable, refresh_lane_digest
 from .lane_commands import (
+    ConfirmLead,
     CreateLane,
     EditQueue,
     LaneCommand,
@@ -288,6 +289,8 @@ def _still_valid(lane: LaneState | None, command: LaneCommand) -> bool:
         return lane.queue[:1] == (command.ticket,) and current == command.reservation
     if isinstance(command, (RetryLead, SetLeadHold)):
         return current == command.reservation
+    if isinstance(command, ConfirmLead):
+        return current == command.binding.reservation
     return False
 
 

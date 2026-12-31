@@ -307,8 +307,11 @@ async def test_a_root_that_cannot_open_is_a_hello_notice(role_home):
     async with AsyncExitStack() as stack:
         server = await _serve(stack, env)
         await _until_hosted(server, env.root)
-        while not server.role_hosting.notices():
+        for _ in range(200):
+            if server.role_hosting.notices():
+                break
             await _ticks(server, 1)
+        assert server.role_hosting.notices(), "the failed open never became a notice"
         client = await connect_replay(server, "unix")
         stack.push_async_callback(client.close)
         hello = await negotiate(client, extra=FEATURES, protocol_version="1.2")
@@ -385,14 +388,19 @@ async def test_a_paused_tick_opens_nothing_and_resume_reuses_the_one_worker(role
     fence.pause()
     reopen.start()
     try:
-        while reopen.ticks < 5:
+        for _ in range(5):
+            if reopen.ticks >= 5:
+                break
             reopen.ticked.clear()
             await await_or_fail(reopen.ticked.wait(), what="paused tick")
+        assert reopen.ticks >= 5
         # A host that drains for an upgrade keeps its role: the paused tick never opened it.
         assert target.admitted == [] and not target.started.is_set()
         worker = reopen._task
         fence.resume()
-        while not target.admitted:
+        for _ in range(200):
+            if target.admitted:
+                break
             reopen.ticked.clear()
             await await_or_fail(reopen.ticked.wait(), what="resumed tick")
         assert reopen._task is worker and target.admitted == [env.root]

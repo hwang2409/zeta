@@ -21,8 +21,14 @@ from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail, owned_app
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountId
+from zeta.agent import run_consumer
+from zeta.agent.runner import spawn_child as real_spawn_child
 from zeta.cli.main import build_parser
-from zeta.core.child_spawn_operation import ChildSpawnOperation, ChildSpawnOperationIdentity, ParentGeneration
+from zeta.core.child_spawn_operation import (
+    ChildSpawnOperation,
+    ChildSpawnOperationIdentity,
+    ParentGeneration,
+)
 from zeta.core.session import SessionManager
 from zeta.durable_roles import LaneConflict, RoleConflict, claim_role, host, read_roles
 from zeta.durable_roles.lane_commands import EditQueue, ReserveLead, SkipTicket
@@ -33,7 +39,13 @@ from zeta.durable_roles.lane_control import (
 )
 from zeta.durable_roles.lane_supervisor import LaneSupervisor, lead_task
 from zeta.durable_roles.recovery import RoleHost
-from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
+from zeta.protocol.types import (
+    StreamEvent,
+    StreamEventType,
+    ToolCall,
+    ToolResult,
+)
+from zeta.tools.finish import submit_report
 from zeta.tui.bootstrap import create_app
 from zeta.tui.render import tool_summary
 from zeta.worktrees import Repo
@@ -75,7 +87,7 @@ async def lanes(tmp_path, monkeypatch):
 
     await asyncio.to_thread(adopt)
     spawned: dict[str, str] = {}
-    gate = {"block": None}
+    gate = {"block": None, "own": False}
 
     async def spawn_child(loop, *, operation_id, **kwargs):
         # Same operation ID, same run: a replay re-binds the run it already started.
@@ -83,17 +95,25 @@ async def lanes(tmp_path, monkeypatch):
             spawned[operation_id] = f"{loop.store.session_id}:{len(spawned) + 1}"
             spawn_child.requests.append(kwargs)
         if gate["block"] is not None:
-            await await_or_fail(gate["block"].wait(), what="crash point")
+            # The spawn owns its operation while it runs, as `IdempotentSpawnSession` does.
+            reservation = SimpleNamespace(source_root=loop.store.session_id, operation_id=operation_id)
+            owned = await asyncio.to_thread(_hold_spawn, env, reservation) if gate["own"] else None
+            try:
+                await await_or_fail(gate["block"].wait(), what="crash point")
+            finally:
+                if owned is not None:
+                    await asyncio.to_thread(owned.close)
         return SimpleNamespace(run_id=spawned[operation_id])
 
     spawn_child.requests = []
     # test-contract: seam the child runtime; the lane CAS, document and digest are real.
     monkeypatch.setattr("zeta.agent.runner.spawn_child", spawn_child)
     worktree = await asyncio.to_thread(_worktree, tmp_path, "lead")
-    return SimpleNamespace(
+    env = SimpleNamespace(
         registry=registry, project=project, root=root, sessions=manager.sessions_dir, spawned=spawned, manager=manager,
         spawn=spawn_child, gate=gate, worktree=worktree, tmp_path=tmp_path,
     )
+    return env
 
 
 class _RootLoop:
@@ -202,8 +222,11 @@ async def test_restart_between_spawn_and_confirm_rebinds_the_same_lead(lanes):
     async with AsyncExitStack() as stack:
         crashed = LaneSupervisor(_RootLoop(env), env.project, ROLE)
         crashed.start()
-        while not env.spawned:
-            await await_or_fail(asyncio.sleep(0), what="spawn admitted")
+        for _ in range(1000):
+            if env.spawned:
+                break
+            await await_or_fail(asyncio.sleep(0.01), what="spawn admitted")
+        assert env.spawned, "the supervisor never spawned"
         # The host dies after the spawn was admitted and before ConfirmLead.
         await crashed.close()
         _, lane = await asyncio.to_thread(_lane, env)
@@ -212,6 +235,41 @@ async def test_restart_between_spawn_and_confirm_rebinds_the_same_lead(lanes):
         await _supervise(stack, env, _RootLoop(env))
         _, lane = await asyncio.to_thread(_lane, env)
     assert lane.lead.run_id == f"{env.root}:1"
+    assert len(env.spawned) == 1 and len(env.spawn.requests) == 1, "never a second lead"
+
+
+async def test_a_hold_between_spawn_and_confirm_never_lets_retry_start_a_second_lead(lanes):
+    env = lanes
+    await asyncio.to_thread(_create, env, ["ZETA-1"])
+    env.gate["block"], env.gate["own"] = asyncio.Event(), True
+    loop = _RootLoop(env)
+    async with AsyncExitStack() as stack:
+        supervisor = LaneSupervisor(loop, env.project, ROLE)
+        stack.push_async_callback(supervisor.close)
+        supervisor.start()
+        for _ in range(1000):
+            if env.spawned:
+                break
+            await await_or_fail(asyncio.sleep(0.01), what="spawn admitted")
+        assert env.spawned, "the supervisor never spawned"
+        _, lane = await asyncio.to_thread(_lane, env)
+        assert lane.lead.run_id is None
+        # A person holds the lane while its spawn runs, then asks for a retry.
+        await asyncio.to_thread(
+            run_lane_command, env.registry, env.sessions, env.project, action="hold", lane_id=lane.lane_id,
+        )
+        with pytest.raises(LaneCommandError, match="has not settled"):
+            await asyncio.to_thread(
+                run_lane_command, env.registry, env.sessions, env.project, action="retry", lane_id=lane.lane_id,
+            )
+        env.gate["block"].set()
+        await await_or_fail(supervisor.settled.wait(), what="late spawn result binds while held")
+        _, lane = await asyncio.to_thread(_lane, env)
+        assert (lane.lead.run_id, lane.lead.hold_reason.value) == (f"{env.root}:1", "manual")
+        with pytest.raises(LaneCommandError, match="has not stopped"):
+            await asyncio.to_thread(
+                run_lane_command, env.registry, env.sessions, env.project, action="retry", lane_id=lane.lane_id,
+            )
     assert len(env.spawned) == 1 and len(env.spawn.requests) == 1, "never a second lead"
 
 
@@ -333,7 +391,9 @@ async def test_an_outside_commit_is_seen_by_the_document_scan(lanes):
             run_lane_command, env.registry, env.sessions, env.project, action="queue", lane_id=lane.lane_id,
             args={"tickets": ["ZETA-7"]},
         )
-        while not env.spawned:
+        for _ in range(100):
+            if env.spawned:
+                break
             await await_or_fail(supervisor.settled.wait(), what="scan sees the outside commit")
             supervisor.settled.clear()
     assert list(env.spawned.values()) == [f"{env.root}:1"], (env.spawned, loop.notices)
@@ -472,3 +532,94 @@ async def test_tui_lane_command_lists_and_steers_through_the_role_root(lanes, mo
         queued = await app.slash_lane(f"queue {lane_id} ZETA-5")
         assert " · ZETA-5" in queued
         assert await app.slash_lane("skip nothere") == "lane nothere: no such lane"
+
+
+async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lanes, monkeypatch):
+    """Root A starts the lead; `zeta --role --new` moves the role to B; the lead finishes on A's store."""
+    env = lanes
+    home = env.registry.root.parent
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(env.tmp_path)
+    account = AccountId("codex", "fixture")
+    await asyncio.to_thread(build_account_home, home, [account], defaults=[account], available=[account])
+    (home / "settings.toml").write_text("[agents]\nexplicit_finish = true\n")
+    (home / "agents").mkdir(exist_ok=True)
+    (home / "agents" / "lead.md").write_text(
+        "---\nname: lead\ndescription: lane lead\naccepts_follow_ups: true\nexplicit_finish: true\n---\nCarry the ticket.\n"
+    )
+
+    def backend(*_args, **_kwargs):
+        fake = FakeBackend([])
+        fake.model, fake.provider = MODEL, "codex"
+        return fake, MODEL
+
+    # test-contract: seam no network provider; the open, role switch, spawn, recovery and lane CAS are real.
+    monkeypatch.setattr("zeta.tui.app.build_backend", backend)
+    monkeypatch.setattr("zeta.durable_roles.lane_supervisor.ROLE_DOC_SCAN_INTERVAL", 0.02)
+    # test-contract: seam undo the fixture's spawn stand-in: this test starts real leads.
+    monkeypatch.setattr("zeta.agent.runner.spawn_child", real_spawn_child)
+    await asyncio.to_thread(_create, env, ["ZETA-1", "ZETA-2"])
+    parked: dict[str, asyncio.Event] = {}
+    first = f"{env.root}:1"
+    recovering = {"lead": False}
+
+    async def consume(consume_child, child, prompt, **kwargs):
+        if child.agent_instance_id == first and recovering["lead"]:
+            # The recovered lead calls finish with status done: its durable report, then the explicit-finish result.
+            report = {"status": "done", "summary": "ZETA-1 complete"}
+            refusal = await await_or_fail(submit_report(child, report), what="lead reports done")
+            assert refusal is None, refusal
+            kwargs["finish_lifecycle"]("completed", "done: ZETA-1 complete")
+            return {
+                "content": [{"type": "text", "text": "done: ZETA-1 complete"}], "isError": False,
+                "structuredContent": {"turns_used": kwargs["child_turns"](), "child_session_path": kwargs["child_path"]},
+                "explicitFinishReport": report,
+            }
+        parked.setdefault(child.agent_instance_id, asyncio.Event())
+        await await_or_fail(parked[child.agent_instance_id].wait(), what="lead parked until the host closes")
+
+    # test-contract: seam park leads; only the provider turn is scripted.
+    monkeypatch.setattr(run_consumer, "consume_run", consume)
+    recovered = FakeBackend([])
+    recovered.model, recovered.provider = MODEL, "codex"
+    monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda *a, **kw: (recovered, None))
+
+    async def lane_until(what, predicate, ticks=500):
+        for _ in range(ticks):
+            _, lane = await asyncio.to_thread(_lane, env)
+            if predicate(lane):
+                return lane
+            await await_or_fail(asyncio.sleep(0.02), what=what)
+        raise AssertionError(f"{what}: lane is {lane}")
+
+    async with AsyncExitStack() as stack:
+        args = build_parser().parse_args(["--resume", env.root, "--provider", "codex", "--yolo"])
+        app = await asyncio.to_thread(create_app, args)
+        owner = await stack.enter_async_context(owned_app(app))
+        await await_or_fail(app.loop.activate(), what="activate root A")
+        await lane_until("root A starts the lead", lambda lane: lane.lead is not None and lane.lead.run_id == first)
+        for _ in range(500):
+            if first in parked:
+                break
+            await await_or_fail(asyncio.sleep(0.02), what="the lead runs")
+        assert first in parked, "root A's lead never ran"
+        await owner.close()
+    parked.pop(first).set()  # the closed host suspended the lead; recovery runs it next
+    recovering["lead"] = True
+    async with AsyncExitStack() as stack:
+        # No person approves in this test: the recovered lead's finish runs unattended.
+        args = build_parser().parse_args(["--role", ROLE, "--new", "--provider", "codex", "--yolo"])
+        app = await asyncio.to_thread(create_app, args)
+        await stack.enter_async_context(owned_app(app))
+        successor = app.loop.store.session_id
+        assert successor != env.root
+        await await_or_fail(app.loop.activate(), what="activate root B")
+        lane = await lane_until(
+            "root B folds the lead and starts ZETA-2",
+            lambda lane: lane.queue[:1] == ("ZETA-2",) and lane.lead is not None and lane.lead.run_id is not None,
+        )
+        assert lane.lead.reservation.source_root == successor and lane.lead.run_id == f"{successor}:1"
+        # Exactly once: one new attempt, one lead on B.
+        assert (lane.last_attempt, list(app.loop.store.agent_children())) == (2, [f"{successor}:1"])
+        for event in parked.values():
+            event.set()
