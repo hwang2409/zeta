@@ -205,10 +205,10 @@ def test_exhausted_accounts_status_reports_unknown_not_invalid_login(
     )
     real_read = account_files.read_session_file
 
-    def read_file(directory_fd: int, name: str) -> bytes:
+    def read_file(directory_fd: int, name: str, *, limit: int | None = None) -> bytes:
         if name == "oauth.json":
             return _exhausted()
-        return real_read(directory_fd, name)
+        return real_read(directory_fd, name, limit=limit)
 
     monkeypatch.setattr(account_files, "read_session_file", read_file)
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))

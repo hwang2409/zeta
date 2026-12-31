@@ -363,6 +363,25 @@ class HistoryPageStoreMixin:
             )
         )
 
+    async def approval_state_fresh(
+        self, request_id: str
+    ) -> tuple[ToolCall, str | None] | None:
+        """``approval_state`` for a hot poll: the resident projection after a
+        non-blocking log sync, with no thread hop and no sqlite connection.
+
+        ``_decide_approval`` uses the index only when its facts equal this
+        store's resident facts, so both describe the same log and give the same
+        answer. Rebalancing evicts payloads, never row refs; an evicted approval
+        payload is decoded again from the log. If that decode fails (the log
+        was replaced), this falls back to the index read.
+        """
+        if not self._closed:
+            self._sync_log_without_waiting()
+        try:
+            return self.approval_state_now(request_id)
+        except (StaleHistorySnapshot, OSError):
+            return await self.approval_state(request_id)
+
     async def approval_resolution(self, request_id: str) -> Mapping[str, str] | None:
         if not self._closed:
             self._sync_log_without_waiting()

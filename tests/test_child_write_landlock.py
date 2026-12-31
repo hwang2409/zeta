@@ -19,7 +19,7 @@ from tests.support.child_sandbox import Layout, git, make_checkout, make_layout
 from tests.test_child_write_sandbox import EPERM, LINUX, code, enforced, run, stderr
 from zeta.config.settings import Settings
 from zeta.core.process.os_sandbox import landlock_abi, landlock_unavailable
-from zeta.tools._shared.sandbox import child_write_scope, production_temp_roots
+from zeta.tools._shared.write_scope import child_write_scope, production_temp_roots
 
 pytestmark = [
     pytest.mark.platform,
