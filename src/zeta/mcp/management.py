@@ -462,7 +462,8 @@ class MCPManagementService:
                 self._ensure_open()
                 try:
                     handle = (
-                        os.fdopen(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o666), "r+")
+                        # held across this call; _release_locks closes it
+                        open(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o666), "r+")  # noqa: SIM115
                         if write or project_root is None
                         else lock_path.open("r")
                     )
