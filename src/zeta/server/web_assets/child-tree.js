@@ -56,6 +56,12 @@ export function childTree({select, expand}) {
     }
   }
   function render() {
+    // A branch opened because its run was running stays open when the run finishes.
+    for (const level of levels.values()) {
+      for (const row of level.rows.values()) {
+        if (!overrides.has(row.run_id) && hasNested(row) && defaultOpen(row)) overrides.set(row.run_id, true);
+      }
+    }
     const {approvals} = meta;
     const key = JSON.stringify([selected, filter, [...overrides], [...levels].map(([parent, level]) => [
       parent, level.status, Boolean(level.partial), sorted(level).map((r) => [
