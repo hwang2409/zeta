@@ -116,8 +116,8 @@ def test_receiver_io_failure_after_acquisition_is_not_contention(tmp_path: Path,
     def fail(*args) -> str:
         raise BlockingIOError("injected receiver I/O failure")
 
-    # test-contract: seam inject a transient I/O failure after receiver lock acquisition,
-    # before the write guard arms (an unclean exit after it arms is the guard's stop)
+    # an unclean exit after the write guard arms is the guard's stop, so fail before it arms
+    # test-contract: seam inject a transient I/O failure after receiver lock acquisition
     monkeypatch.setattr(process, "_home_id", fail)
     with socket.create_server(("127.0.0.1", 0)) as listener:
         assert process.run_receiver(tmp_path, listener=listener) == 1
