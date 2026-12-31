@@ -22,6 +22,7 @@ AgentMeta = AgentPreset
 
 _CLAUDE_TOOL_NAMES = {
     "Read": "read",
+    "Grep": "search",
     "Edit": "edit",
     "Write": "write",
     "Bash": "bash",

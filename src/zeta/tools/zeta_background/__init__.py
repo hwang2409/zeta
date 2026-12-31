@@ -7,19 +7,19 @@ from typing import Any, TypedDict
 from ...core.approval import ApprovedCwdExecution
 from ...core.delivery_tool_policy import current_policy_bounds
 from ...protocol.types import StructuredToolResult
+from .._results import _error_result
+from .._shared.background_task_types import UNSET_LIMIT
+from .._shared.process_output import COMPLETION_GUIDANCE, OutputBudgetError
 from .._shared.shell_cwd import bind_shell_cwd_async
 from ..code import output_budget
 from ..registry import ToolExecutionContext, ToolRegistry, _success_result, text_block
-
-_COMPLETION_GUIDANCE = (
-    "Completion wakes you automatically. Do other work or end your turn; "
-    "do not poll or sleep to wait."
-)
 
 
 class BackgroundArguments(TypedDict, total=False):
     command: str
     cwd: str | None
+    timeout: float
+    max_output: int
 
 
 def _result(content: str, structured: dict[str, Any]) -> StructuredToolResult:
@@ -53,9 +53,11 @@ async def _run_background(
         cwd_fd=cwd_fd,
         environment=environment,
         policy_bounds=current_policy_bounds(registry.delivery_policy),
+        timeout=arguments.get("timeout", UNSET_LIMIT),
+        max_output=arguments.get("max_output", UNSET_LIMIT),
     )
     return _result(
-        f"started background task {task_id} (pid {pid})\n{_COMPLETION_GUIDANCE}",
+        f"started background task {task_id} (pid {pid})\n{COMPLETION_GUIDANCE}",
         {"task_id": task_id, "pid": pid, "running": True},
     )
 
@@ -66,46 +68,14 @@ async def _task_output(
     *,
     execution_context: ToolExecutionContext | None = None,
 ) -> StructuredToolResult:
-    task_id = arguments["task_id"]
-    since = arguments.get("since")
-    budget = output_limit = output_budget(registry, execution_context)
-    for _ in range(8):
-        result = await registry.background_tasks.output(
-            task_id,
-            since,
-            max_chars=output_limit,
+    budget = output_budget(registry, execution_context)
+    try:
+        page = await registry.background_tasks.output_page(
+            arguments["task_id"], arguments.get("since"), text_budget=budget,
         )
-        output = result["output"]
-        note = result.get("note")
-        metadata = (
-            f"task_id: {result['task_id']}\n"
-            f"cursor: {result['cursor']}\n"
-            f"running: {result['running']}\n"
-            f"exit_code: {result['exit_code']}\n"
-        )
-        more = ""
-        if result["has_more"]:
-            more = (
-                "\n"
-                "has_more: true\n"
-                f"next_cursor: {result['cursor']}\n"
-                f"total_bytes: {result['total_bytes']}\n"
-                f"remaining_bytes: {result['remaining_bytes']}\n"
-                f"output_location: {result['output_location']}\n"
-                f"retrieve with task_output (since={result['cursor']}); do not use read"
-            )
-        content = metadata + (output if output else (note or "")) + more
-        if result["running"] and not output and not result["has_more"]:
-            result["no_new_output"] = True
-            content = f"{content.rstrip()}\nNo new output. {_COMPLETION_GUIDANCE}"
-        overflow = len(content) - budget
-        if overflow <= 0:
-            break
-        next_limit = max(0, output_limit - overflow)
-        if next_limit == output_limit:
-            break
-        output_limit = next_limit
-    return _result(content, result)
+    except OutputBudgetError as exc:
+        return _error_result(str(exc)[:budget])
+    return _result(page.content, page.result)
 
 
 async def _task_input(
@@ -158,12 +128,27 @@ def register(registry: ToolRegistry) -> None:
         binding="shared",
         approval_subject="command",
         description=(
-            f"Start a shell command as a session-scoped background task. {_COMPLETION_GUIDANCE}"
+            f"Start a shell command as a session-scoped background task. {COMPLETION_GUIDANCE}"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "command": {"type": "string", "minLength": 1},
+                "timeout": {
+                    "type": "number", "exclusiveMinimum": 0, "maximum": 3600,
+                    "description": (
+                        "Seconds from spawn to start stopping the owned process group. "
+                        "Omit for no deadline. Cleanup may take longer and cannot reach "
+                        "descendants in another process session."
+                    ),
+                },
+                "max_output": {
+                    "type": "integer", "minimum": 4, "maximum": 1048576,
+                    "description": (
+                        "Raw merged stdout/stderr bytes consumed per task_output page, "
+                        "not a capture or disk limit. Lower result limits still apply."
+                    ),
+                },
                 "cwd": {
                     "description": (
                         "Working directory override. Relative paths resolve from the "
@@ -180,8 +165,8 @@ def register(registry: ToolRegistry) -> None:
         _task_output,
         binding="shared",
         description=(
-            "Read background task status and available output at the since cursor. "
-            f"{_COMPLETION_GUIDANCE} If has_more is true, use the returned cursor "
+            "Read background task status and available output at the raw-byte since cursor. "
+            f"{COMPLETION_GUIDANCE} If has_more is true and the cursor advanced, use the returned cursor "
             "to retrieve remaining pages with task_output, not read, even when "
             "the output location is task-output://<task-id>."
         ),

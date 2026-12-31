@@ -661,7 +661,7 @@ def test_receiver_cli_refuses_to_start_with_telemetry_off(tmp_path, monkeypatch,
 
     monkeypatch.setattr(process.socket, "create_server", listen)  # use a free port if the guard is missing
     # test-contract: seam stop just after listen() so a broken receiver command cannot hang the test
-    monkeypatch.setattr(process, "_serve", lambda *args: 0)
+    monkeypatch.setattr(process, "_serve", lambda *args: (0, True, None))
 
     assert main(["otel", "receiver"]) != 0, "receiver started with telemetry off"
     assert not (tmp_path / "telemetry").exists()
@@ -789,8 +789,13 @@ def test_only_the_auto_started_receiver_idle_exits(tmp_path, monkeypatch, argume
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
     create_server = socket.create_server
     monkeypatch.setattr(process.socket, "create_server", lambda address: create_server(("127.0.0.1", 0)))  # not the fixed port
+
+    def serve(listener, directory, home_id, idle_seconds):
+        served.append(idle_seconds)
+        return 0, True, None  # clean stop, no signal
+
     # test-contract: seam _serve takes the idle timeout the CLI chose; a manual receiver can only be shown not to expire
-    monkeypatch.setattr(process, "_serve", lambda listener, directory, home_id, idle_seconds: served.append(idle_seconds) or 0)
+    monkeypatch.setattr(process, "_serve", serve)
 
     assert main(["otel", "receiver", *arguments]) == 0
     clock = _Clock()

@@ -88,14 +88,14 @@ GENERAL_PRESET = AgentPreset(
 EXPLORE_PRESET = AgentPreset(
     name="explore",
     tool_names=frozenset(
-        {"agent_output", "agent_status", "fetch", "read", "skill", "websearch"}
+        {"agent_output", "agent_status", "fetch", "read", "search", "skill", "websearch"}
     ),
     preamble=(
         "You are an explore sub-agent. Use read-only tools to search and inspect. "
         "Summarize the useful findings and return them to the parent."
     ),
     selection_guidance=(
-        "read-only agent_output, agent_status, fetch, read, skill, and websearch tools"
+        "read-only agent_output, agent_status, fetch, read, search, skill, and websearch tools"
     ),
 )
 PLAN_PRESET = AgentPreset(
@@ -106,6 +106,7 @@ PLAN_PRESET = AgentPreset(
             "agent_status",
             "fetch",
             "read",
+            "search",
             "skill",
             "todo",
             "websearch",
@@ -116,8 +117,8 @@ PLAN_PRESET = AgentPreset(
         "create or update a concise todo plan. Return the plan to the parent."
     ),
     selection_guidance=(
-        "read-only agent_output, agent_status, fetch, read, skill, todo, and "
-        "websearch tools"
+        "read-only agent_output, agent_status, fetch, read, search, skill, todo, "
+        "and websearch tools"
     ),
 )
 

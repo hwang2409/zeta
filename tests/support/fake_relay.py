@@ -17,6 +17,7 @@ _ID = re.compile(r"[0-9a-f]{32}")
 _SLUG = re.compile(r"(?=.{1,32}$)[a-z0-9]+(?:-[a-z0-9]+)*")
 _PROJECT = re.compile(r"(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,128}")
 _NAME = re.compile(r"[a-zA-Z0-9_-]{1,32}")
+REPLY_CAUSE = "relay_reply_cause_v1"
 
 
 def _timestamp(seconds: float) -> str:
@@ -49,6 +50,7 @@ class _Join:
     lease: float
     issued: int = 0
     stream: _Stream | None = None
+    capabilities: frozenset[str] = frozenset()
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -94,10 +96,18 @@ class FakeRelay:
     `heartbeat` or `close_stream` for a keepalive or EOF. Pass `address=` to
     target one recipient, or omit it to affect all streams. `revoke` takes a
     machine ID; `issue_token` returns a fresh five-minute enrollment token.
+    `capabilities` is what joins may negotiate (an empty set models an older
+    relay that echoes none). Like the relay service, `reply_cause` is stored
+    for every recipient, is part of a message's identity, needs the sender's
+    join to hold the capability for a new id, and streams only to joins that
+    hold it.
     """
 
-    def __init__(self, clock: Callable[[], float] = lambda: 0) -> None:
+    def __init__(
+        self, clock: Callable[[], float] = lambda: 0, *, capabilities: frozenset[str] = frozenset({REPLY_CAUSE}),
+    ) -> None:
         self.clock = clock
+        self.capabilities = capabilities
         self.transport = httpx.MockTransport(self.handle)
         self.stream_opened = asyncio.Event()
         self._paused = False
@@ -173,11 +183,21 @@ class FakeRelay:
             self._end_join(old)
         elif len(live) >= 20:
             return _error(409, "join_limit")
-        join = _Join(secrets.token_hex(16), machine, address, session, secrets.token_urlsafe(32), self.clock() + 90)
+        offered = data.get("capabilities", [])
+        if not isinstance(offered, list) or offered != sorted(set(offered)) or not all(isinstance(c, str) for c in offered):
+            return _error(422, "invalid_request")
+        accepted = self.capabilities & frozenset(offered)
+        join = _Join(
+            secrets.token_hex(16), machine, address, session, secrets.token_urlsafe(32), self.clock() + 90,
+            capabilities=accepted,
+        )
         self._joins[join.bearer] = join
-        return httpx.Response(201, json={
+        response = {
             "join_id": join.id, "address": address, "bearer": join.bearer, "lease_expires_at": _timestamp(join.lease),
-        })
+        }
+        if self.capabilities:
+            response["capabilities"] = sorted(accepted)
+        return httpx.Response(201, json=response)
 
     def _end_join(self, join: _Join) -> None:
         join.lease = self.clock()
@@ -202,14 +222,22 @@ class FakeRelay:
         if not _matches(data.get("id"), _ID) or not all(isinstance(data.get(k), str) for k in ("to", "kind", "title", "body")):
             return _error(422, "invalid_request")
         request = {field: data.get(field) for field in ("id", "to", "kind", "title", "body", "in_reply_to")}
+        cause = data.get("reply_cause")
+        if "reply_cause" in data and REPLY_CAUSE in self.capabilities:
+            if not isinstance(cause, dict) or request["kind"] != "reply" or request["in_reply_to"] is None:
+                return _error(422, "invalid_request")
+            request["reply_cause"] = cause
         message_id = request["id"]
         now = self.clock()
         sender = (join.address, join.session_id)
         old = self._messages.get(message_id)
+        # Retries compare stored identity before any capability check.
         if old is not None and now < old.expires:
             if old.sender != sender or old.request != request:
                 return _error(409, "id_conflict")
             return httpx.Response(200, json={"id": message_id, "expires_at": _timestamp(old.expires)})
+        if "reply_cause" in request and REPLY_CAUSE not in join.capabilities:
+            return _error(409, "capability_unavailable")
         recipient = next((j for j in self._joins.values() if j.address == request["to"] and self._live(j)), None)
         if recipient is None:
             return _error(409, "recipient_not_joined")
@@ -256,7 +284,10 @@ class FakeRelay:
                 else:
                     cursor = message.cursor
                     join.issued = max(join.issued, cursor)
-                    data = json.dumps(message.data, ensure_ascii=False)
+                    payload = message.data
+                    if REPLY_CAUSE not in join.capabilities:
+                        payload = {k: v for k, v in payload.items() if k != "reply_cause"}
+                    data = json.dumps(payload, ensure_ascii=False)
                     yield f"id: {cursor}\nevent: message\ndata: {data}\n\n".encode()
         finally:
             if join.stream is stream:

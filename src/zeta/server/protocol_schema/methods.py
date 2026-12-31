@@ -785,6 +785,23 @@ _SESSION = {
         _object(_SESSION_ID, {"include_unavailable": BOOLEAN}),
         _object({"commands": _array(_object({"name": STRING, "description": STRING, "kind": STRING})), "notices": STRINGS}),
     ),
+    "attention_form": (
+        {"oneOf": [
+            _params({**_SESSION_ID, "operation": {"const": "detail"}, "id": STRING}),
+            _params({**_SESSION_ID, "operation": {"const": "submit"}, "id": STRING,
+                     "action": {"const": "accept"}, "content": OBJECT}),
+            _params({**_SESSION_ID, "operation": {"const": "submit"}, "id": STRING,
+                     "action": {"enum": ["decline", "cancel"]}}),
+        ]},
+        {"oneOf": [
+            _params({"state": {"const": "claimed"}}),
+            _params({"form": _object({
+                "id": STRING, "kind": {"const": "server_form"}, "server": STRING,
+                "tool": STRING, "tool_call_id": STRING, "expires_at": {"type": "number"},
+                "message": STRING, "requested_schema": OBJECT, "warning": STRING,
+            }, {"code_parent_id": STRING})}),
+        ]},
+    ),
     "slash_run": (_object({**_SESSION_ID, "text": STRING}), _object({"kind": STRING})),
     # the resource variant (account_list_idle_v1) needs no session and wraps the rows
     "account_list": (
@@ -988,7 +1005,10 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             {"kind": _enum(*sorted(KINDS)), "title": _TEXT, "body": STRING, "delivery_id": STRING},
             {"to_session": STRING, "in_reply_to": STRING},
         )}),
-        "result": _data({"message_id": STRING, "pending": BOOLEAN}),
+        "result": _data(
+            {"message_id": STRING, "pending": BOOLEAN},
+            {"close_status": _enum("pending", "failed")},
+        ),
     },
     "project_init": {
         "params": _params({"directory": _TEXT}, {"name": _nullable(STRING)}),
@@ -1004,6 +1024,13 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "kind": STRING, "text": STRING, "remaining_seconds": INTEGER, "owner_pid": INTEGER,
             "owner_start_nonce": True,
         }))}),
+    },
+    "resume_candidates": {
+        "params": _params(),
+        "result": _object({"sessions": _array(_object({
+            "session_id": STRING, "name": STRING, "updated_at": STRING,
+            "unfinished_children": INTEGER, "latest_child": STRING,
+        }, closed=True)), "complete": BOOLEAN}, closed=True),
     },
     "session_compact": {
         "params": _params({"session_id": STRING}),

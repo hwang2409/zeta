@@ -22,7 +22,7 @@ from tests.support.sockets import short_socket_path
 from zeta.session_incarnation import SessionOwner, create_incarnation, current_owner
 from zeta.telemetry.capture_client import BytesBodyRef, CaptureFacts
 from zeta.telemetry.health import CapacityState, CapacityWarning
-from zeta.telemetry.receiver import content, reader, store
+from zeta.telemetry.receiver import content, facts, reader, store
 from zeta.telemetry.receiver.app import create_app
 from zeta.telemetry.receiver.capacity import (
     CAP_BYTES,
@@ -1196,6 +1196,61 @@ def test_reclaim_quantities_at_receiver(tmp_path, deny_checkpoint):
             assert reclaim['terminal_kind'] == 'success'
             assert detail['after'] == measured_after[0] < before
             assert detail['reclaimed_pages'] == page_counts[0] - page_counts[1] > 0
+
+
+def test_reclaim_does_not_evict_its_own_facts_to_make_progress(tmp_path: Path) -> None:
+    from zeta.telemetry.owner import HomeOwner
+
+    home = tmp_path / 'home'
+    path = database_path(home)
+    path.parent.mkdir(parents=True, mode=0o700)
+    initialized = store.Writer(path)
+    initialized.start()
+    initialized.close()
+    path.with_name('home-id').write_text(HOME_ID + '\n')
+
+    writer = store.Writer(path, max_bytes=1 << 20)
+    spool = path.with_name('capture-stage-pinned.enc')
+    with os.fdopen(os.open(spool, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as f:
+        f.truncate(2 << 20)  # Simulate a live spool without writing its payload.
+
+    with closing(store._connect(path)) as db:
+        # No writer thread or sampler races this bounded sequence of real SQLite turns.
+        writer._connection = db
+        writer._incremental = db.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
+        assert writer._incremental
+        writer._volume.bind_writer_thread()
+        facts.startup(db, home, store.SCHEMA_VERSION)
+        writer._fact_capacity = writer.capacity.snapshot()
+        writer.capacity.sample('reclaim')
+        assert writer.capacity.snapshot().capacity_state == CapacityState.REFUSING
+
+        for _ in range(8):
+            writer._maintain_capacity()
+            if not writer._reclaim_should_continue():
+                break
+        assert not writer._reclaim_should_continue(), 'own checkpoint facts kept the writer in immediate reclaim'
+        assert writer.capacity.snapshot().capacity_state == CapacityState.RECLAIM_STALLED
+
+        def triggers() -> list[str]:
+            operations = list(reader.iter_operations(home, HomeOwner(HOME_ID)))
+            assert operations and all(row['operation_kind'] == 'reclaim' for row in operations)
+            return [r['scalar']['trigger'] for row in operations for r in row['records']
+                    if r['record_kind'] == 'decision']
+
+        observed = triggers()
+        assert {'capacity_refused', 'reclaim', 'checkpoint'} <= set(observed)
+        writer.capacity.sample('timer')
+        writer._maintain_capacity()
+        assert writer.capacity.snapshot().capacity_state == CapacityState.RECLAIM_STALLED
+        assert triggers()[:len(observed)] == observed
+
+        spool.unlink()
+        writer.capacity.sample('timer')
+        writer._maintain_capacity()
+        writer._maintain_capacity()  # Publish the resume fact.
+        assert writer.capacity.snapshot().capacity_state == CapacityState.AVAILABLE
+        assert 'resume' in triggers()
 
 
 def test_reclaim_records_the_newest_deleted_content_and_spares_receipt_only_series(tmp_path):
