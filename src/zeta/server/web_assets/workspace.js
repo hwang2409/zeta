@@ -247,6 +247,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       live: Boolean(s?.live),
       writable: actionable,
       readOnly: Boolean(s?.live && !s.authority),
+      observer: catalog?.role === "observer",
       disconnected: Boolean(s?.interrupted && !s?.live),
       pending: showPending ? s.pendingApprovals : null,
       truncated: showPending && s.approvalsTruncated,
@@ -284,8 +285,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     setActionDisabled($("reload-history"), busy);
     const bg = !running && s.backgroundWork > 0 ?
       ` · ${s.backgroundWork} ${s.backgroundWork === 1 ? "background task" : "background tasks"} running` : "";
-    const approvalHint = isPhoneLayout() ? "tap Approvals to review" : "review in Pending approvals above";
-    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · ${approvalHint}` : ""}` : "");
+    const approvalHint = !controller() ? "" : isPhoneLayout() ? "tap Approvals to review" : "review in Pending approvals above";
+    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting${approvalHint ? ` · ${approvalHint}` : ""}` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
     if (s.older) $("transcript").dataset.browsingHistory = "true";
@@ -1010,7 +1011,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   });
   $("new-session").onclick = () => {
     if ($("new-session").getAttribute("aria-disabled") === "true" || busy || !catalog) return;
-    acquire(initialize({name: "New session"}, "Opening a new session…"), "owner", "new_session");
+    acquire(initialize({name: "New session"}, "Opening a new session…"), "owner", "new_session", {focusComposer: true});
   };
   $("acquire").onclick = () => {
     if ($("acquire").getAttribute("aria-disabled") === "true") return;
@@ -1103,7 +1104,12 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (active(s) && link === source) s.note = "Stop was not confirmed. Check the live turn state.";
     } finally {
       s.stopping = false;
-      if (active(s)) paint();
+      if (active(s)) {
+        paint();
+        if (!$("composer").hidden && !$("draft").disabled) {
+          $("draft").focus();
+        }
+      }
     }
   };
   return {

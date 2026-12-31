@@ -109,6 +109,16 @@ export function inboxView() {
   const isReadOnly = () => Boolean(connection && has(connection, "state_projects", "state_read_v1") &&
     !connection.requests.includes("state_inbox_detail"));
 
+  function resetFeedbackPosition() {
+    const fb = $("inbox-feedback");
+    if (fb && fb.parentElement !== panel) notice.after(fb);
+  }
+
+  function clearFeedback() {
+    resetFeedbackPosition();
+    $("inbox-feedback").textContent = "";
+  }
+
   function hideDetail() {
     detail.hidden = true;
     detail.replaceChildren();
@@ -125,9 +135,9 @@ export function inboxView() {
       return "";
     }
     if (!row) return "No attention item selected.";
-    if (!has(owner.link, "slash_run")) return "Serve did not negotiate decisions commands.";
+    if (!has(owner.link, "slash_run")) return "This server cannot record replies or dismissals here.";
     if (owner.project !== row.project_id && row.requires_action !== true) return "Open an owner session in this project to act on this FYI.";
-    if (!owner.idle) return "Wait for this session to become idle to use a decisions command.";
+    if (!owner.idle) return "Wait for this session to become idle to reply or dismiss, or use Send correlated message.";
     if (owner.backgroundWork > 0) return "Background work is running; you can reply when it ends, or use Send correlated message.";
     return "";
   }
@@ -244,7 +254,7 @@ export function inboxView() {
     draft = nextDraft;
     form.reset();
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = false;
-    $("inbox-feedback").textContent = "";
+    clearFeedback();
     $("inbox-message-fields").hidden = Boolean(row);
     $("inbox-title").required = !row;
     $("inbox-kind").value = row ? "reply" : "info";
@@ -367,6 +377,7 @@ export function inboxView() {
     if (!append && !focusRow) {
       hideDetail();
       if (rows.contains(form)) clearDraft();
+      resetFeedbackPosition();
       rows.replaceChildren();
       cursor = undefined;
       pagesLoaded = 1;
@@ -407,6 +418,7 @@ export function inboxView() {
         }
         hideDetail();
         if (rows.contains(form)) clearDraft();
+        resetFeedbackPosition();
         rows.replaceChildren(...collected);
         cursor = nextCursor;
         pagesLoaded = fetchedPages;
@@ -415,16 +427,22 @@ export function inboxView() {
       notice.textContent = rows.children.length ? `${rows.children.length} shown${cursor ? " · more available" : ""}` : "No items in this view.";
       if (focusRow) {
         const items = [...rows.children];
-        const target = (focusRow.nextId && items.find((el) => el.dataset.itemId === focusRow.nextId)) ||
-          (focusRow.prevId && items.find((el) => el.dataset.itemId === focusRow.prevId)) ||
-          items[Math.min(Math.max(0, focusRow.index ?? 0), items.length - 1)];
+        const nextTarget = focusRow.nextId && items.find((el) => el.dataset.itemId === focusRow.nextId);
+        const prevTarget = !nextTarget && focusRow.prevId && items.find((el) => el.dataset.itemId === focusRow.prevId);
+        const target = nextTarget || prevTarget || items[Math.min(Math.max(0, focusRow.index ?? 0), items.length - 1)];
+        const fb = $("inbox-feedback");
+        if (target && fb.textContent) {
+          if (prevTarget) target.append(fb);
+          else target.prepend(fb);
+        }
         const targetButton = target?.querySelector("button");
         if (targetButton) {
           targetButton.focus();
-          target.scrollIntoView({block: "nearest"});
+          targetButton.scrollIntoView({block: "nearest"});
         } else {
           $("inbox-compose-toggle").focus();
         }
+        if (fb.textContent) fb.scrollIntoView({block: "nearest"});
       }
     } catch {
       if (connection === link && epoch === listEpoch) notice.textContent = "Could not load this view. Refresh to try again.";
@@ -517,9 +535,13 @@ export function inboxView() {
       const focusRow = entry.position ?? null;
       const keepPages = pagesLoaded;
       notice.textContent = feedback;
+      resetFeedbackPosition();
       $("inbox-feedback").textContent = feedback;
       clearDraft();
-      if (!focusRow) $("inbox-compose-toggle").focus();
+      if (!focusRow) {
+        $("inbox-compose-toggle").focus();
+        $("inbox-feedback").scrollIntoView({block: "nearest"});
+      }
       void load({pages: keepPages, focusRow});
     } catch (error) {
       if (draft !== entry) return;
@@ -572,7 +594,7 @@ export function inboxView() {
     projects.value = preferredProject;
     canAutoSelect = false;
     clearDraft();
-    $("inbox-feedback").textContent = "";
+    clearFeedback();
     void load();
     return true;
   }
@@ -623,10 +645,10 @@ export function inboxView() {
   $("inbox-compose-toggle").onclick = () => compose();
   projects.onchange = () => {
     canAutoSelect = false;
-    clearDraft(); $("inbox-feedback").textContent = ""; void load();
+    clearDraft(); clearFeedback(); void load();
   };
   filter.onchange = () => {
-    clearDraft(); $("inbox-feedback").textContent = ""; void load();
+    clearDraft(); clearFeedback(); void load();
   };
   $("inbox-cancel").onclick = cancelDraft;
   form.onkeydown = (event) => {
@@ -653,7 +675,7 @@ export function inboxView() {
       pagesLoaded = 1;
       canAutoSelect = Boolean(preferredProject);
       clearDraft();
-      $("inbox-feedback").textContent = "";
+      clearFeedback();
       void load();
       if (panel.open && !panel.hidden) void loadProjects();
     },
