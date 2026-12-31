@@ -25,6 +25,7 @@ from ..loop_errors import (
     start_prompt_during_activation,
 )
 from ..render import display_state
+from .upgrade_host import start_watch as start_upgrade_watch
 
 
 class PromptRuntimeMixin:
@@ -205,6 +206,8 @@ class PromptRuntimeMixin:
                     return self._run_result
                 await activation_task
                 await tui_startup()
+                if getattr(self, "_upgrade_watch", None) is None:
+                    self._upgrade_watch = start_upgrade_watch(self, self._zeta_home or env_home())
                 startup_task = asyncio.create_task(self._prepare_prompt(resume_ui=resume_ui))
                 try:
                     if prompt_task is not None:

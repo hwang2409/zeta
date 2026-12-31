@@ -76,11 +76,16 @@ def read(parent, name, *, limit=_LIMIT):
     return json.loads(raw, object_pairs_hook=_pairs)
 
 
-def publish(parent, name, value):
-    """The coordinator/holder owns this name exclusively. Never replace conflicting evidence."""
+def _encode(value):
     payload = json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
     if len(payload) > _LIMIT:
         raise ValueError("oversized upgrade record")
+    return payload
+
+
+def publish(parent, name, value):
+    """The coordinator/holder owns this name exclusively. Never replace conflicting evidence."""
+    payload = _encode(value)
     try:
         existing = read(parent, name)
     except FileNotFoundError:
@@ -90,6 +95,21 @@ def publish(parent, name, value):
             raise ValueError("conflicting upgrade record")
         os.fsync(parent)  # retry after an uncertain directory fsync
         return
+    _write(parent, name, payload)
+
+
+def replace(parent, name, value):
+    """Atomically replace a mutable state record (journal, presence) that one owner writes."""
+    _write(parent, name, _encode(value))
+
+
+def remove(parent, name):
+    with suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=parent)
+        os.fsync(parent)
+
+
+def _write(parent, name, payload):
     temp = f".{secrets.token_hex(16)}.tmp"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
     try:

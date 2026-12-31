@@ -16,8 +16,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from ...session_incarnation import current_owner
-from ...upgrade import hooks, host, lifecycle
+from ...upgrade import drain, hooks, host, lifecycle, watch
 
 
 class _TUIFence:
@@ -25,6 +24,14 @@ class _TUIFence:
         self._app = app
         self._home = home
         self._parked_leads = parked_leads
+        self._incarnations: dict[str, str | None] = {}
+
+    async def refresh(self) -> None:
+        self._incarnations = await asyncio.to_thread(
+            drain.incarnations, self._home, (self._app.loop.store.session_id,))
+
+    def session_ids(self) -> tuple[str, ...]:
+        return (self._app.loop.store.session_id,)
 
     def close_admission(self) -> None:
         hooks.close_admission()
@@ -57,12 +64,12 @@ class _TUIFence:
             or (memory is not None and not _joined(memory._worker_task))
         ):
             return None
-        store = loop.store
-        owner = current_owner(self._home, store.session_id)
-        if owner is None:
+        session_id = loop.store.session_id
+        incarnation = self._incarnations.get(session_id)
+        if incarnation is None:
             return None
-        kind = "parked_recoverable" if store.session_id in self._parked_leads else "finished"
-        root = lifecycle.Root(store.session_id, owner.source_incarnation_id)
+        kind = "parked_recoverable" if session_id in self._parked_leads else "finished"
+        root = lifecycle.Root(session_id, incarnation)
         # committed and children_terminal are the positive idle checks above
         return (lifecycle.RootDrain(root, hooks.admission_closed(), True, True, (), kind),)
 
@@ -85,3 +92,24 @@ async def drain_tui(
         close=controller.request_restart, drain_deadline=drain_deadline, park_deadline=park_deadline,
         recoverable=recoverable,
     )
+
+
+def start_watch(app: Any, home: Path) -> asyncio.Task[None] | None:
+    """After startup on the main runtime: take part in upgrades of `home` until close."""
+    controller = app._fork_controller
+    if controller is None or controller.main is not app or app.ephemeral_root is not None:
+        return None
+    home = home.resolve()
+    notice = app._handle_background_notice
+
+    async def drain(request: watch.Request) -> bool:
+        target = request.attempt.target_build.sha[:12]
+        notice(f"upgrade to {target} requested: this session reopens there once its work finishes")
+        drained = await drain_tui(app, home=home, attempt=request.attempt, drain_deadline=request.drain_deadline,
+                                  park_deadline=request.park_deadline)
+        if not drained:
+            notice("upgrade skipped: this session still had work, input, or an open fork")
+        return drained
+
+    return asyncio.create_task(
+        watch.watch(home=home, surface="tui", fence=_TUIFence(app, home, frozenset()), drain_host=drain))

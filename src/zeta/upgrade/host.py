@@ -103,11 +103,18 @@ class _Startup:
                 raise lifecycle.RecoveryRequired(f"upgrade recovery required for session {claim.root.session_id}")
 
         await reopen.reopen_roots(home=home, surface="tui", activate=activate)
-        hooks.reopen_admission()
+        _restored()
 
     async def reopen_serve(self, home: Path, reopen_root: hooks.ReopenRoot) -> None:
         async def activate(claim: lifecycle.ReopenClaim) -> None:
             await reopen_root(claim.root.session_id)
 
         await reopen.reopen_roots(home=home, surface="serve", activate=activate)
-        hooks.reopen_admission()
+        _restored()
+
+
+def _restored() -> None:
+    # Disarm first: a later open in this process (a discussion fork resumes its
+    # own id through the same TUI path) is ordinary startup, not a claimed root.
+    hooks._startup = None
+    hooks.reopen_admission()

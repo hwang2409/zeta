@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import stat
 import sys
 import time
@@ -82,15 +83,27 @@ def exec_waiter(*, home: Path, handoff: Handoff, command: tuple[str, ...], deadl
     (not its resolved target). `deadline` is the monotonic outcome-wait deadline,
     not the earlier drain deadline. Preserve cwd, tty, and the process identity.
     """
-    if (not handoff.is_current() or not command or not os.path.isabs(command[0])
+    if (not handoff.is_current() or not command or (program := _program(command[0])) is None
             or not math.isfinite(deadline) or time.monotonic() >= deadline):
         raise RecoveryRequired("cannot enter upgrade waiter")
+    command = (program, *command[1:])
     package_root = str(Path(__file__).parents[2])
     with _handoff_pipe(handoff) as fd:
         os.execve(sys.executable, (
             sys.executable, "-I", "-S", "-B", "-c", _ENTRY,
             package_root, str(home), str(deadline), *command,
         ), {**os.environ, _INHERITED: fd})
+
+
+def _program(argv0: str) -> str | None:
+    # A console launch keeps argv[0] as the shell passed it. The cwd is preserved
+    # through both execs, so a relative path resolves the same way now.
+    if os.path.isabs(argv0):
+        return argv0
+    if os.sep in argv0:
+        return os.path.abspath(argv0)
+    found = shutil.which(argv0)
+    return None if found is None else os.path.abspath(found)
 
 
 def _finish(home: Path, handoff: Handoff) -> lifecycle.FinishProof:
@@ -120,16 +133,8 @@ def _wait(home: Path, handoff: Handoff, command: tuple[str, ...], deadline: floa
         if time.monotonic() >= deadline:
             break
         with _handoff_pipe(handoff) as fd:
-            os.execve(command[0], command, _relaunch_env(fd))
+            os.execve(command[0], command, {**os.environ, _INHERITED: fd})
     raise RecoveryRequired("upgrade outcome wait expired")
-
-
-def _relaunch_env(fd: str) -> dict[str, str]:
-    # The installed command takes no -B: launch verification requires the
-    # interpreter not to write or redirect bytecode, since a cached .pyc in the
-    # package is unverified source. Leave the rest of the environment unchanged.
-    env = {key: value for key, value in os.environ.items() if key != "PYTHONPYCACHEPREFIX"}
-    return {**env, "PYTHONDONTWRITEBYTECODE": "1", _INHERITED: fd}
 
 
 def _main() -> NoReturn:

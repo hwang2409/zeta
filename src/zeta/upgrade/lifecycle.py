@@ -154,7 +154,8 @@ class FinishProof:
     roots: tuple[RootProof, ...]
 
     def __post_init__(self):
-        if (self.handoff.attempt_id != self.attempt.attempt_id or not self.roots
+        # No roots is a host (a serve with nothing resident) that proved it holds no work.
+        if (self.handoff.attempt_id != self.attempt.attempt_id
                 or len({item.root.session_id for item in self.roots}) != len(self.roots)):
             raise ValueError("invalid finish proof")
 
@@ -211,7 +212,7 @@ async def prove_finish(
     throughout, including across retries. A negative result publishes nothing.
     """
     try:
-        if (not math.isfinite(deadline) or time.monotonic() >= deadline or not roots
+        if (not math.isfinite(deadline) or time.monotonic() >= deadline
                 or handoff.attempt_id != attempt.attempt_id or not handoff.is_current()
                 or _actual_build() != attempt.old_build or identify_home(home) != attempt.home
                 or len({item.root.session_id for item in roots}) != len(roots)
