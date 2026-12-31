@@ -333,33 +333,36 @@ async def test_requester_disconnect_never_cancels_the_close(role_home, tmp_path,
         assert not await asyncio.to_thread(_lease_owned, home, root)
 
 
-def test_resume_line_counts_blocked_watches():
+async def test_resume_line_counts_blocked_watches():
     assert resume_line("abcdef12", 2, 1, 3) == "resumed on abcdef1, 2 children re-attached, 1 watches re-armed, 3 blocked"
     assert resume_line(None, 0, 1) == "resumed on unknown, 0 children re-attached, 1 watches re-armed"
 
 
-def test_drained_root_and_restart_marker_set_resume_pending(tmp_path, monkeypatch):
-    from zeta.core.session_execution import RESTARTED_SESSION_ENV
+async def test_drained_root_and_restart_marker_set_resume_pending(tmp_path, monkeypatch):
+    def check():
+        from zeta.core.session_execution import RESTARTED_SESSION_ENV
 
-    root = "1" * 32
-    directory = tmp_path / root
-    directory.mkdir(mode=0o700)
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        lease = SessionExecutionLease.acquire(fd, session_id=root, owner=OwnerHint("serve"))
-        lease.mark_resume_pending()
-        lease.close()
-        # An unclean end also leaves the lease non-empty; the re-exec marker is still consumed.
-        monkeypatch.setenv(RESTARTED_SESSION_ENV, root)
-        lease = SessionExecutionLease.acquire(fd, session_id=root, owner=OwnerHint("tui"))
-        assert RESTARTED_SESSION_ENV not in os.environ
-        assert lease.claim_resume_notice(children=0, watches=0)
-        lease.close()
-        lease = SessionExecutionLease.acquire(fd, session_id=root, owner=OwnerHint("tui"))
-        assert not lease.claim_resume_notice(children=0, watches=0)
-        lease.close()
-    finally:
-        os.close(fd)
+        root = "1" * 32
+        directory = tmp_path / root
+        directory.mkdir(mode=0o700)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            lease = SessionExecutionLease.acquire(fd, session_id=root, owner=OwnerHint("serve"))
+            lease.mark_resume_pending()
+            lease.close()
+            # An unclean end also leaves the lease non-empty; the re-exec marker is still consumed.
+            monkeypatch.setenv(RESTARTED_SESSION_ENV, root)
+            lease = SessionExecutionLease.acquire(fd, session_id=root, owner=OwnerHint("tui"))
+            assert RESTARTED_SESSION_ENV not in os.environ
+            assert lease.claim_resume_notice(children=0, watches=0)
+            lease.close()
+            lease = SessionExecutionLease.acquire(fd, session_id=root, owner=OwnerHint("tui"))
+            assert not lease.claim_resume_notice(children=0, watches=0)
+            lease.close()
+        finally:
+            os.close(fd)
+
+    await asyncio.to_thread(check)
 
 
 async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, monkeypatch):

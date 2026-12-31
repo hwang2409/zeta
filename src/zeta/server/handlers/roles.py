@@ -39,7 +39,7 @@ def role_protocol_error(exc: Exception):
             "role_id": exc.role_id, "current_root": exc.current_root,
         })
     if isinstance(exc, RoleConflict):
-        return ProtocolError(ErrorDescriptor.ROLE_CONFLICT, ErrorDescriptor.ROLE_CONFLICT.meaning)
+        return ProtocolError(ErrorDescriptor.ROLE_CONFLICT, str(exc))
     return ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc))
 
 
@@ -158,7 +158,8 @@ async def role_release(client, request_id, params, controller):
         controllers.require_lifecycle_idle(record)
     except ProtocolError:
         raise ProtocolError(ErrorDescriptor.ROLE_BUSY, "role is attached to a serve client", busy) from None
-    close = controllers.retire(record, settlement_timeout=RELEASE_WAIT)
+    # Settlement keeps the ordinary close's bounded cancel; publishers stay unbounded.
+    close = controllers.retire(record)
     # Never wait_for: a timed-out or disconnected requester must not cancel the close.
     done, _ = await asyncio.wait({close}, timeout=RELEASE_WAIT)
     if not done:
