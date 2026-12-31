@@ -69,7 +69,7 @@ class _UnixSocketListener:
     ) -> _UnixSocketListener:
         await asyncio.to_thread(prepare_socket_directory, path.parent)
         # async-blocking: one local lock-file open at serve startup, moved unchanged from server.py
-        lock_fd = os.open(
+        lock_fd = open_created(
             f"{path}.lock",
             os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
             0o600,
