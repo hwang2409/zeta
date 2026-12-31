@@ -3794,7 +3794,14 @@ the same handle as in `child_run_list`; the existing `child_started`,
 for `reason`. It returns `{data: {accepted: true, run_id, state}}`, with
 `state: "cancelling"` when cancellation is admitted. A terminal run is unchanged
 and returns `"completed"`, `"failed"`, or `"canceled"`. No revision is required
-for either command.
+for either command. On a home at storage epoch 30 or later, a canceled run
+records why: its `ChildRun` row carries optional `cancel_reason` (one of
+`user_cancelled`, `superseded`, `no_longer_needed`, `blocked`, `wrong_scope`,
+`other`, `unspecified`, `parent_cancelled`, `session_abort`, `session_shutdown`,
+`caller_aborted`, `setup_failed`); the first recorded reason wins. A canceled
+run's own worktree is always kept, and its `worktree` object adds the observed
+`head` (commit SHA) and `dirty` (boolean) so its work can be recovered. Older
+rows omit these fields.
 
 Unknown fields or invalid input (including an unknown preset or invalid `cwd`)
 return `-32602` with `data.code: "invalid_params"`. Other command errors include

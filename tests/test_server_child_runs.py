@@ -596,7 +596,7 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
         )
         try:
             owner = ChildRunTransitionOwner(child, "agent-call", background=True)
-            assert await owner.cancel()
+            assert await owner.cancel("unspecified")
         finally:
             await asyncio.to_thread(child.close)
         listed = await client.request("after-cancel", "child_run_list", {"session_id": session_id})

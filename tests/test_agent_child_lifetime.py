@@ -193,9 +193,9 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
 
                     monkeypatch.setattr(owner, "cancel_and_wait", cancel_after_exit)
                 if point == "success":
-                    assert await asyncio.wait_for(child_run_owner.cancel_child_run(loop, run_id), 10) == "cancelling"
+                    assert await asyncio.wait_for(child_run_owner.cancel_child_run(loop, run_id, "user_cancelled"), 10) == "cancelling"
                 else:
-                    task = asyncio.create_task(child_run_owner.cancel_child_run(loop, run_id))
+                    task = asyncio.create_task(child_run_owner.cancel_child_run(loop, run_id, "user_cancelled"))
                     tasks.append(task)
                     await await_or_fail(entered.wait(), what=point)
                     task.cancel()
@@ -266,7 +266,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
             assert child_store.directory_fd == -1
             if not closed:
                 for _ in range(2):
-                    assert await asyncio.wait_for(child_run_owner.cancel_child_run(loop, run_id), 10) == "canceled"
+                    assert await asyncio.wait_for(child_run_owner.cancel_child_run(loop, run_id, "user_cancelled"), 10) == "canceled"
         finally:
             finish_model.set()
             release.set()

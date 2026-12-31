@@ -151,7 +151,7 @@ async def child_run_cancel(client, request_id, params, controller):
     if params.get("reason", "user_cancelled") != "user_cancelled":
         raise invalid_resource_params()
     try:
-        state = await cancel_child_run(loop, run_id)
+        state = await cancel_child_run(loop, run_id, "user_cancelled")
     except ChildControlError as exc:
         raise _owner_error(exc.code) from None
     return {"data": {"accepted": True, "run_id": run_id, "state": state}}

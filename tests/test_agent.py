@@ -3570,7 +3570,7 @@ async def test_foreground_cancel_cancels_owned_background_descendant_only(
         "content": "tool execution canceled",
     }
     assert not sibling_task.done()
-    loop._background_owner.cancel("root:sibling")
+    loop._background_owner.cancel("root:sibling", "unspecified")
     await await_or_fail(
         asyncio.gather(sibling_task, return_exceptions=True),
         what="sibling task cleanup",
@@ -6068,7 +6068,7 @@ async def test_background_child_end_moves_unwatched_grandchild_marker_to_root(
         )
         if ending == "canceled":
             outcome = await await_or_fail(
-                loop._background_owner.cancel_and_wait(f"{store.session_id}:1"),
+                loop._background_owner.cancel_and_wait(f"{store.session_id}:1", "unspecified"),
                 what="child cancel",
             )
             assert outcome.status == "confirmed"
@@ -11440,7 +11440,7 @@ async def test_pending_store_lock_rejects_event_loop_thread(tmp_path: Path) -> N
         store.pending_prompt_queue.close_if_empty,
         store.pending_prompt_queue.close,
         lambda: store.pending_prompt_queue.accept_explicit_finish(report),
-        store.pending_prompt_queue.cancel_explicit_child,
+        lambda: store.pending_prompt_queue.cancel_explicit_child("unspecified"),
         store.pending_prompt_queue.explicit_finish_report,
         store.pending_prompt_queue.idle_nudge_eligible,
         store.pending_prompt_queue.terminal_transition,
@@ -19354,7 +19354,7 @@ async def test_cancel_or_accepted_finish_racing_reminder_admission(
     )
     await await_or_fail(admission_reached.wait(), what="idle nudge admission")
     if terminal_action == "cancel":
-        assert await loop._child_run_owner.cancel() is True
+        assert await loop._child_run_owner.cancel("unspecified") is True
         accepted_report = None
     else:
         result = await registry.execute(
@@ -19377,7 +19377,7 @@ async def test_cancel_or_accepted_finish_racing_reminder_admission(
     )
     assert prompts == ["work"]
     assert run_consumer_module._IMMEDIATE_FINISH_REMINDER not in prompts
-    assert await loop._child_run_owner.cancel() is False
+    assert await loop._child_run_owner.cancel("unspecified") is False
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await await_or_fail(run, what="join canceled child")
@@ -21112,7 +21112,7 @@ async def test_agent_cancel_returns_within_bound_when_cleanup_is_stuck(
 
     owner.register("root:1", cancel, watcher)
 
-    assert await asyncio.wait_for(owner.cancel_and_wait("root:1"), timeout=10)
+    assert await asyncio.wait_for(owner.cancel_and_wait("root:1", "unspecified"), timeout=10)
 
     release.set()
     await asyncio.wait_for(owner.wait(), timeout=10)
@@ -21322,9 +21322,9 @@ async def test_concurrent_agent_cancel_waiters_share_failed_confirmation(
         return CancellationRequest(asyncio.create_task(fail_confirmation()), watcher)
 
     owner.register("root:1", cancel, watcher)
-    first = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    first = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
-    second = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    second = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
 
     assert first.done() is False
@@ -21366,13 +21366,13 @@ async def test_agent_cancel_retry_after_waiter_cancellation_reuses_confirmation(
         return CancellationRequest(asyncio.create_task(reject_confirmation()), watcher)
 
     owner.register("root:1", cancel, watcher)
-    first = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    first = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first
 
-    retry = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    retry = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
     assert retry.done() is False
     assert attempts == 1
@@ -21399,7 +21399,7 @@ async def test_agent_cancel_propagates_caller_cancellation(tmp_path: Path) -> No
         return watcher
 
     owner.register("root:1", cancel, watcher)
-    cancellation = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    cancellation = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
     cancellation.cancel()
 
@@ -25268,7 +25268,7 @@ async def test_child_run_owner_cancels_setup_before_runtime_attaches(tmp_path: P
                 await await_or_fail(release_setup.wait(), what="release child setup")
                 runtime_attached.set()
             except asyncio.CancelledError:
-                assert await owner.cancel()
+                assert await owner.cancel("unspecified")
                 raise
             finally:
                 tree.unregister(handle)

@@ -83,7 +83,7 @@ async def _publish_background_start(
             ConversationRow("message", {"message": receipt.to_dict()}),
         )))
     except (Exception, asyncio.CancelledError):
-        loop._background_owner.cancel(child_id)
+        loop._background_owner.cancel(child_id, "setup_failed")
         raise
     loop._publish_background_event(StreamEvent(
         StreamEventType.TOOL_EXECUTION_START, tool_call=call,

@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 29
+WRITER_EPOCH: Final = 30
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -73,6 +73,7 @@ class StorageFeature(StrEnum):
     EVICTION_VIEW_ZLIB = "eviction_view_zlib"
     REPLY_CAUSE = "reply_cause"  # resident reply_intent rows and relay inbox records
     ATTENTION_DEFAULT = "attention_default"
+    CHILD_CANCEL_REASON = "child_cancel_reason"  # cancel reason and retained-worktree handoff
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -111,6 +112,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.REPLY_CAUSE: 28,
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
+    StorageFeature.CHILD_CANCEL_REASON: 30,  # terminal_transition cancel reason, lifecycle cancel_reason, worktree head/dirty
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -164,6 +166,17 @@ def storage_upgrade(home_epoch: int) -> StorageUpgrade | None:
 # reserved for the approval reconnect grace (not emitted yet). `server_restarted`
 # is written by restart recovery at or above APPROVAL_RESTART_REASON's epoch.
 # This is the one owner; _incremental_validation and the registry import it.
+# Why a child run was canceled. The parent picks one of CHILD_CANCEL_TOOL_REASONS
+# with agent_cancel (omitted: unspecified); serve clients send user_cancelled; the
+# harness names its own cause. This is the one owner of the closed set.
+CHILD_CANCEL_TOOL_REASONS: Final[frozenset[str]] = frozenset(
+    {"superseded", "no_longer_needed", "blocked", "wrong_scope", "other", "unspecified"}
+)
+CHILD_CANCEL_REASONS: Final[frozenset[str]] = CHILD_CANCEL_TOOL_REASONS | frozenset(
+    {"user_cancelled", "parent_cancelled", "session_abort", "session_shutdown", "caller_aborted", "setup_failed"}
+)
+
+
 APPROVAL_RESOLUTION_REASONS: Final[frozenset[str]] = frozenset(
     {"controller_disconnected", "turn_canceled", "child_cleanup", "grace_expired", "server_restarted"}
 )
@@ -292,7 +305,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     }),
     "zeta.child_run_spawn_operation_v1": frozenset({"version", "records"}),
     "zeta.child_run_spawn_operation_v1.worktree": frozenset({"name", "path", "branch", "base", "base_sha"}),
-    "agent_lifecycle.worktree": frozenset({"name", "path", "branch", "base", "base_sha", "state"}),
+    "agent_lifecycle.worktree": frozenset({"name", "path", "branch", "base", "base_sha", "state", "head", "dirty"}),
     "zeta.session_tree_budget_window_event_v1": frozenset({
         "transition", "event_id", "window_id", "session_tree_budget_window", "metric", "threshold_percent",
         "source_session_id", "source_kind", "previous_window_id", "skipped_windows",
@@ -344,6 +357,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "eviction_view_item": frozenset({"seq", "message"}),
     'todo_item': frozenset({'content', 'status'}),
     'response_action': frozenset({'action'}),
+    'response_action_reason': frozenset({'action', 'reason'}),
     'response_action_report': frozenset({'action', 'report'}),
     'response_report': frozenset({'head_sha', 'status', 'summary', 'verdict'}),
     'child_idle_notification': frozenset({'ask_parent_question_id', 'child_instance_id', 'child_session_path', 'description', 'display_only', 'kind', 'origin', 'status', 'text', "harness"}),
@@ -425,6 +439,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "child_lifecycle.retry_state": frozenset({"retrying", "stopped"}),
     "child_resume.account_pins": frozenset({"pending", "selected"}),
     "approval.resolution_reason": APPROVAL_RESOLUTION_REASONS,
+    "child_cancel.reason": CHILD_CANCEL_REASONS,
     "attention.kind": frozenset({"decision", "answer", "decided", "deferred"}),
     "attention.unverified_via": frozenset({"inbox", "relay"}),
     "account.provider": frozenset({"anthropic", "codex", "google", "openai"}),

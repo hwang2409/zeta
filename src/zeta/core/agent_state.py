@@ -27,6 +27,7 @@ from ..storage_format import (
     feature_enabled,
     mapping_mutations,
     reject_unknown_keys,
+    require_closed_variant,
 )
 from .agent_progress import (
     live_agent_lifecycle,
@@ -136,6 +137,12 @@ def _validate_worktree(lifecycle: dict[str, Any]) -> None:
             raise ValueError("invalid child worktree base_sha")
     if "state" in worktree:
         _validate_worktree_text(worktree["state"], "state", 512)
+    if "head" in worktree:
+        head = worktree["head"]
+        if type(head) is not str or len(head) not in (40, 64) or any(ch not in "0123456789abcdef" for ch in head):
+            raise ValueError("invalid child worktree head")
+    if "dirty" in worktree and type(worktree["dirty"]) is not bool:
+        raise ValueError("invalid child worktree dirty")
 
 
 def _clear_terminal_suspension(lifecycle: dict[str, Any], replacement_step: str | None) -> None:
@@ -222,6 +229,10 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
         raise ValueError("invalid child metadata elapsed")
     if "final_result" in lifecycle and type(lifecycle["final_result"]) is not str:
         raise ValueError("invalid child final_result")
+    if "cancel_reason" in lifecycle:
+        if state != "canceled":
+            raise ValueError("cancel reason outside a canceled child")
+        require_closed_variant("child_cancel.reason", lifecycle["cancel_reason"])
     if "terminal_error" in lifecycle and (
         state != "failed" or read_terminal_error(lifecycle["terminal_error"]) is None
     ):
@@ -653,6 +664,10 @@ class AgentStateMixin:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.TOOL_TIMING)
 
     @property
+    def child_cancel_reason_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_CANCEL_REASON)
+
+    @property
     def eviction_view_zlib_enabled(self) -> bool:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.EVICTION_VIEW_ZLIB)
 
@@ -778,11 +793,15 @@ class AgentStateMixin:
                 self._agent_parent = None
             self._write_session_state(self.bash_cwd, self._todo_items)
 
-    def mark_agent_canceled(self, parent_tool_call_id: str, *, current_step: str | None = None) -> None:
-        """Persist a child cancellation and its terminal lifecycle."""
+    def mark_agent_canceled(
+        self, parent_tool_call_id: str, *, reason: str | None, current_step: str | None = None,
+    ) -> None:
+        """Persist a child cancellation, its reason (None: not recorded), and its terminal lifecycle."""
 
         if not parent_tool_call_id:
             raise ValueError("parent tool call id must be nonempty")
+        if reason is not None:
+            require_closed_variant("child_cancel.reason", reason)
         with self._append_lock():
             self._load()
             self._load_session_state_with_live_lifecycle()
@@ -802,6 +821,8 @@ class AgentStateMixin:
                 self._agent_lifecycle["state"] = "canceled"
                 self._agent_lifecycle["finished_at"] = _now()
                 self._agent_lifecycle["final_result"] = "tool execution canceled"
+                if reason is not None and self.child_cancel_reason_enabled:
+                    self._agent_lifecycle["cancel_reason"] = reason
                 self._agent_lifecycle["elapsed"] = _lifecycle_elapsed(
                     self._agent_lifecycle
                 )
@@ -966,16 +987,26 @@ class AgentStateMixin:
             publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
             post_child_progress(self, lifecycle)
 
-    def record_agent_worktree_state(self, state: str) -> None:
-        """Durably record what became of the child's own worktree (`removed` or `kept: <reason>`)."""
+    def record_agent_worktree_state(
+        self, state: str, *, head: str | None = None, dirty: bool | None = None,
+    ) -> None:
+        """Durably record what became of the child's own worktree (`removed` or `kept: <reason>`).
+
+        A canceled child's kept worktree also records its observed HEAD and dirty state.
+        """
         if not state:
             raise ValueError("agent worktree state must be nonempty")
+        snapshot = {
+            **({"head": head} if head is not None else {}),
+            **({"dirty": dirty} if dirty is not None else {}),
+        } if self.child_cancel_reason_enabled else {}
         with self._append_lock():
             self._load_session_state_with_live_lifecycle()
             lifecycle = self._agent_lifecycle
             if lifecycle is None or type(lifecycle.get("worktree")) is not dict:
                 return
-            lifecycle["worktree"] = {**lifecycle["worktree"], "state": state}
+            lifecycle["worktree"] = {**lifecycle["worktree"], "state": state, **snapshot}
+            _validate_worktree(lifecycle)
             self._write_agent_lifecycle()
             publish_live_agent_lifecycle(self.agent_lifecycle_path, lifecycle)
 

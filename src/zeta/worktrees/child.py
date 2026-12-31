@@ -11,6 +11,7 @@ import asyncio
 import functools
 import logging
 import os
+import subprocess
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -378,15 +379,79 @@ def release(record: dict[str, str], owner: str, busy_cwds: Iterable[str]) -> tup
     return "removed", f"worktree {path} removed (clean; branch {record['branch']} stays)."
 
 
+@dataclass(frozen=True)
+class RetainedWorktree:
+    """A canceled child's kept worktree as observed after its tools closed."""
+
+    state: str
+    line: str
+    head: str | None = None
+    dirty: bool | None = None
+
+
+_INSPECT_TIMEOUT_SECONDS = 5.0
+
+
+def _read_only_git(path: Path, *args: str) -> str:
+    # Never take optional index locks or run fsmonitor hooks in a tree we only report on.
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    proc = subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", *args], cwd=path, capture_output=True, text=True,
+        timeout=_INSPECT_TIMEOUT_SECONDS, check=False, env=env,
+    )
+    if proc.returncode:
+        raise Refused(f"git {args[0]} failed")
+    return proc.stdout
+
+
+def retain_canceled(record: dict[str, str], owner: str) -> RetainedWorktree:
+    """Keep a canceled child's worktree, clean or not, and read where its work is. Blocks on git.
+
+    Read-only: nothing in the tree, its index, or its branch changes.
+    """
+    path = Path(record["path"])
+    try:
+        repo = Repo(path.parents[1])
+        receipt = repo.read_receipt(record["name"])
+        if receipt is None or receipt.get("owner") != owner or Path(receipt.get("path", "")) != path:
+            raise Refused("not owned by this child")
+        if not path.is_dir():
+            return RetainedWorktree("kept: canceled; missing", f"worktree {path} is missing.")
+        head = _read_only_git(path, "rev-parse", "--verify", "HEAD").strip()
+        dirty = bool(_read_only_git(path, "status", "--porcelain", "--untracked-files=normal"))
+    except (Refused, OSError, subprocess.SubprocessError, ValueError) as error:
+        reason = str(error).removeprefix("refusing: ") or type(error).__name__
+        return RetainedWorktree(
+            f"kept: canceled; unavailable: {reason}"[:512], f"worktree {path} kept (canceled); state unavailable: {reason}.",
+        )
+    if len(head) not in (40, 64) or any(ch not in "0123456789abcdef" for ch in head):
+        return RetainedWorktree("kept: canceled; unavailable: no HEAD", f"worktree {path} kept (canceled); no HEAD.")
+    shown = "dirty" if dirty else "clean"
+    return RetainedWorktree(
+        "kept: canceled", f"worktree {path} kept (canceled): HEAD {head[:12]}, {shown}; branch {record['branch']}.",
+        head, dirty,
+    )
+
+
 async def release_finished_worktree(background_owner: Any, child_store: Any, child_instance_id: str) -> str | None:
-    """At the child's terminal transition, after its tools are closed, release its worktree once; returns the report line."""
-    record = read_record(child_store.agent_lifecycle())
+    """At the child's terminal transition, after its tools are closed, release its worktree once; returns the report line.
+
+    A canceled child's worktree is always kept, with its HEAD and dirty state, so its work can be recovered.
+    """
+    lifecycle = child_store.agent_lifecycle()
+    record = read_record(lifecycle)
     if record is None or "state" in record:
         return None
-    busy = background_owner.running_cwds(child_instance_id)
-    state, line = await await_joined_offload(release, record, child_instance_id, busy)
+    head: str | None = None
+    dirty: bool | None = None
+    if (lifecycle or {}).get("state") == "canceled":
+        retained = await await_joined_offload(retain_canceled, record, child_instance_id)
+        state, line, head, dirty = retained.state, retained.line, retained.head, retained.dirty
+    else:
+        busy = background_owner.running_cwds(child_instance_id)
+        state, line = await await_joined_offload(release, record, child_instance_id, busy)
     try:
-        await child_store._commit_storage_command(_RecordWorktreeStateCommand(state=state))
+        await child_store._commit_storage_command(_RecordWorktreeStateCommand(state=state, head=head, dirty=dirty))
     except Exception:
         # The report line still reaches the parent; a failed record write must not block the terminal receipt.
         logger.exception("could not record the worktree state of child %s", child_instance_id)

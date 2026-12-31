@@ -2513,7 +2513,7 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         await asyncio.wait_for(parent_tool_end_written.wait(), 10)
         assert server.controllers.attached().runtime.loop is not None
         assert server.controllers.attached().runtime.loop._background_owner.cancel(
-            approval["agent_instance_id"]
+            approval["agent_instance_id"], "unspecified"
         )
         # test-contract: seam no public completion hook exists for child cancellation
         background_wait = asyncio.create_task(
@@ -2865,7 +2865,7 @@ async def test_delegated_approval_history_and_live_end_keep_durable_identity(
         else:
             assert server.controllers.attached().runtime.loop is not None
             assert server.controllers.attached().runtime.loop._background_owner.cancel(
-                live_request["agent_instance_id"]
+                live_request["agent_instance_id"], "unspecified"
             )
             await asyncio.wait_for(server.controllers.attached().runtime.loop._background_owner.wait(), 10)
             frames = await _request(reader, writer, 4, "status")

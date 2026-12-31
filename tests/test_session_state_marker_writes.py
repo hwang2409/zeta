@@ -260,7 +260,7 @@ async def test_cancel_reaches_child_ended_when_live_progress_lands_before_its_in
 
         # test-contract: seam a live progress write between the durable cancel and its install.
         child._before_committed_install = turn_end_rests_child
-        await asyncio.wait_for(child.mark_agent_canceled_async("call-1", current_step="canceled"), 10)
+        await asyncio.wait_for(child.mark_agent_canceled_async("call-1", reason="unspecified", current_step="canceled"), 10)
         del child._before_committed_install
         # conversation_channel.publish_completion publishes from this resident snapshot.
         publish_child_ended("parent:1", 1, child.agent_lifecycle())
@@ -290,7 +290,7 @@ async def test_progress_writes_after_a_terminal_install_leave_the_lifecycle_fina
             model="offline", handle="parent:1", started_at="2026-12-07T00:00:00+00:00",
             depth=1, agent_type="general", description="child",
         )
-        await asyncio.wait_for(child.mark_agent_canceled_async("call-1", current_step="canceled"), 10)
+        await asyncio.wait_for(child.mark_agent_canceled_async("call-1", reason="unspecified", current_step="canceled"), 10)
         terminal = child.agent_lifecycle()
         # The turn ends after the cancel returns (_abort_runtime, run_consumer._transition_idle), then late progress.
         child.update_agent_lifecycle(state="idle", current_step="idle, waiting for follow-up", idle_since="2026-12-07T00:00:01+00:00")

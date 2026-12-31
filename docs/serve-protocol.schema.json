@@ -77,6 +77,22 @@
         "agent_type": {
           "type": "string"
         },
+        "cancel_reason": {
+          "enum": [
+            "blocked",
+            "caller_aborted",
+            "no_longer_needed",
+            "other",
+            "parent_cancelled",
+            "session_abort",
+            "session_shutdown",
+            "setup_failed",
+            "superseded",
+            "unspecified",
+            "user_cancelled",
+            "wrong_scope"
+          ]
+        },
         "current_step": {
           "type": "string"
         },
@@ -201,6 +217,12 @@
           "type": "string"
         },
         "branch": {
+          "type": "string"
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "head": {
           "type": "string"
         },
         "path": {

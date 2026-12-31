@@ -502,7 +502,9 @@ def _project_agent_status(
     if state == "failed" and (error := read_terminal_error(lifecycle.get("terminal_error"))) is not None:
         item["terminal_error"] = dict(error)
     if (worktree := read_worktree_record(lifecycle)) is not None:
-        item["worktree"] = f"{worktree['path']}: {worktree.get('state', 'in use')}"
+        item["worktree"] = f"{worktree['path']}: {worktree.get('state', 'in use')}" + _worktree_snapshot_text(worktree)
+    if state == "canceled" and type(reason := lifecycle.get("cancel_reason")) is str:
+        item["cancel_reason"] = reason
     if state == "idle":
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
@@ -668,6 +670,8 @@ def _status_response(
                 ),
                 "reason_field": (
                     f"; reason: {child['reason']}" if child.get("reason") else ""
+                ) + (
+                    f"; cancel_reason: {child['cancel_reason']}" if child.get("cancel_reason") else ""
                 ),
             }
         )
@@ -1398,3 +1402,12 @@ def register(registry: ToolRegistry) -> None:
         requires_approval=False,
         parallel_safe=True,
     )
+
+
+def _worktree_snapshot_text(worktree: dict) -> str:
+    """The observed HEAD and dirty state a canceled child's kept worktree recorded."""
+    head = worktree.get("head")
+    dirty = worktree.get("dirty")
+    if type(head) is not str:
+        return ""
+    return f" (HEAD {head[:12]}" + (", dirty)" if dirty is True else ", clean)" if dirty is False else ")")
