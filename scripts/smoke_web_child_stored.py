@@ -71,9 +71,12 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
             page.locator(f'.session-select[data-session="{sid}"]').click()
             page.get_by_role("button", name="Child agents").click()
             tree = page.locator("#child-tree")
-            # every depth comes from the stored listing, with the failed child's status
-            for name in ("Stored first child", "Stored nested child", "Stored broken child"):
+            # finished branches start collapsed; opening one reads its nested runs
+            for name in ("Stored first child", "Stored broken child"):
                 expect(tree.get_by_role("button", name=name, exact=True)).to_be_visible(timeout=15000)
+            expect(tree.get_by_role("button", name="Stored nested child", exact=True)).to_have_count(0)
+            tree.get_by_role("button", name="Nested runs under Stored first child").click()
+            expect(tree.get_by_role("button", name="Stored nested child", exact=True)).to_be_visible(timeout=15000)
             nested = tree.get_by_role("button", name="Stored nested child", exact=True)
             assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))"), tree.inner_text()
             expect(tree.locator(".child-row", has=page.get_by_role("button", name="Stored broken child", exact=True))
