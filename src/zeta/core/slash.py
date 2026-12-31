@@ -1410,14 +1410,11 @@ def _register_builtins(
             reason=native,
         )
     )
-    registry.register(
-        safe(
-            "send",
-            delegate("slash_send"),
-            "send a follow-up to a run: /send <id> <message>",
-            reason=native,
-        )
-    )
+    registry.register(safe(
+        "usage", delegate("slash_usage"), "retained token usage: /usage [fleet] [--since 7d] [--by session|model|project]",
+        serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="usage_read_v1"),
+        reason="awaits its bounded read on the slash lock's off-loop reader"))
+    registry.register(safe("send", delegate("slash_send"), "send a follow-up to a run: /send <id> <message>", reason=native))
     if include_tui_only:
         registry.register(
             safe("remote", delegate("slash_remote"), "attach to a remote session", reason=native)

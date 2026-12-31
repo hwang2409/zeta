@@ -126,7 +126,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
-        resident_health_v1:resident_health resume_candidates_v1:resume_candidates
+        resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -310,6 +310,7 @@ _OWNER_FAILURE_CASES = {
         "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
     ),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
+    "usage_query": ("zeta.server.handlers.usage.query_usage", {"by": "model"}),
 }
 
 
@@ -344,7 +345,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
-            controllers=SimpleNamespace(require_current=lambda *_args: None),
+            controllers=SimpleNamespace(require_current=lambda *_args: None, resident=lambda _session_id: None),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
             manager=manager, read_scope=lambda: ReadScope("test-project"),
@@ -646,6 +647,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "resident-health",
         "retention",
         "status",
+        "usage",
         "vim",
     }
     assert all(
@@ -2020,6 +2022,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
         StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
         StorageFeature.CATALOG_LOGIN_ID,
         StorageFeature.MODEL_LISTING,
     )
@@ -2036,7 +2039,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
-        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "openai_account_import_v1", "resident_budget_ceiling_v1",
@@ -2045,25 +2048,33 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_25 is not None
     assert upgrade_25.features == (
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
-        StorageFeature.REPLY_CAUSE, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1"]
     upgrade_26 = storage_upgrade(26)
     assert upgrade_26 is not None and upgrade_26.features == (
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
-        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == []
     upgrade_27 = storage_upgrade(27)
     assert upgrade_27 is not None and upgrade_27.features == (
-        StorageFeature.REPLY_CAUSE, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == []
-    # catalog_login_id and model_listing change no serve method or field.
+    # the attention default changes no negotiated feature: attention_card_v1 reports null below it
     upgrade_28 = storage_upgrade(28)
     assert upgrade_28 is not None and upgrade_28.features == (
-        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == []
-    assert storage_upgrade(29) is None
+    # catalog_login_id and model_listing change no serve method or field.
+    upgrade_29 = storage_upgrade(29)
+    assert upgrade_29 is not None and upgrade_29.features == (
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+    )
+    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == []
+    assert storage_upgrade(30) is None

@@ -23,6 +23,9 @@
         },
         "tool_call": {
           "$ref": "#/$defs/ToolCall"
+        },
+        "warning": {
+          "type": "string"
         }
       },
       "required": [
@@ -11690,6 +11693,12 @@
       "implies": [],
       "requires": []
     },
+    "attention_card_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "attention_form_v1": {
       "implies": [],
       "requires": []
@@ -12062,6 +12071,10 @@
       "requires": [
         "approval_reconnect"
       ]
+    },
+    "usage_read_v1": {
+      "implies": [],
+      "requires": []
     },
     "user_message_delivery_id": {
       "implies": [],
@@ -21424,6 +21437,364 @@
           "next_cursor",
           "spans",
           "trace"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
+    "usage_query": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "usage_read_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "by": {
+            "enum": [
+              "session",
+              "model",
+              "project"
+            ]
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "session_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(:[1-9][0-9]{0,17}){0,16}$",
+            "type": "string"
+          },
+          "since": {
+            "anyOf": [
+              {
+                "pattern": "^(all|[1-9][0-9]{0,4}[mhdw])$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "account_attribution": {
+            "const": "unavailable"
+          },
+          "as_of": {
+            "type": "string"
+          },
+          "by": {
+            "enum": [
+              "session",
+              "model",
+              "project"
+            ]
+          },
+          "coverage": {
+            "properties": {
+              "capped_logs": {
+                "type": "integer"
+              },
+              "directory_gaps": {
+                "type": "integer"
+              },
+              "inherited_rows": {
+                "type": "integer"
+              },
+              "metadata_gaps": {
+                "type": "integer"
+              },
+              "partial": {
+                "type": "boolean"
+              },
+              "readable_logs": {
+                "type": "integer"
+              },
+              "undated": {
+                "type": "integer"
+              },
+              "unknown_model": {
+                "type": "integer"
+              },
+              "unknown_project": {
+                "type": "integer"
+              },
+              "unreadable_logs": {
+                "type": "integer"
+              },
+              "unverified_origin_rows": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "capped_logs",
+              "directory_gaps",
+              "inherited_rows",
+              "metadata_gaps",
+              "partial",
+              "readable_logs",
+              "undated",
+              "unknown_model",
+              "unknown_project",
+              "unreadable_logs",
+              "unverified_origin_rows"
+            ],
+            "type": "object"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rows": {
+            "items": {
+              "properties": {
+                "cache_creation_input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "cache_read_input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "key": {
+                  "type": "object"
+                },
+                "missing_input": {
+                  "type": "integer"
+                },
+                "missing_output": {
+                  "type": "integer"
+                },
+                "observed_input_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "output_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reasoning_output_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "requests": {
+                  "type": "integer"
+                },
+                "total_tokens": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+                "input_tokens",
+                "key",
+                "missing_input",
+                "missing_output",
+                "observed_input_tokens",
+                "output_tokens",
+                "reasoning_output_tokens",
+                "requests",
+                "total_tokens"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "enum": [
+              "session",
+              "project"
+            ]
+          },
+          "since": {
+            "type": "string"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total": {
+            "properties": {
+              "cache_creation_input_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "cache_read_input_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "input_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "missing_input": {
+                "type": "integer"
+              },
+              "missing_output": {
+                "type": "integer"
+              },
+              "observed_input_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "output_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reasoning_output_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "requests": {
+                "type": "integer"
+              },
+              "total_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "cache_creation_input_tokens",
+              "cache_read_input_tokens",
+              "input_tokens",
+              "missing_input",
+              "missing_output",
+              "observed_input_tokens",
+              "output_tokens",
+              "reasoning_output_tokens",
+              "requests",
+              "total_tokens"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "account_attribution",
+          "as_of",
+          "by",
+          "coverage",
+          "next_cursor",
+          "rows",
+          "scope",
+          "since",
+          "start",
+          "total"
         ],
         "type": "object"
       },

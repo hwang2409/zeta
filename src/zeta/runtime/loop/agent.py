@@ -1211,6 +1211,9 @@ class AgentLoop(
                 source = provider_error_source or provider_error
                 if isinstance(source, (BudgetRefusal, BudgetCapacityRefusal)):
                     self._dispatch_progress.reset()
+                    if (isinstance(source, BudgetRefusal) and source.reason == "exhausted"
+                            and not notification_turn and not self.agent_background and system_message is None):
+                        provider_error = replace(provider_error, message=source.operator_message(), provider_error=False)
                     self._persist_partial_with_cancelled_tools(
                         partial_blocks, assistant_message, failure=provider_error,
                     )

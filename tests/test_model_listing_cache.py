@@ -117,7 +117,7 @@ from zeta.oauth import OAuthTokens
 from zeta.storage_format import advance
 
 home = Path(sys.argv[1])
-advance(home, expected_epoch=0, target_epoch=28)
+advance(home, expected_epoch=0, target_epoch=29)
 named_account_credentials(home, "codex", "work1").save(OAuthTokens("a", "r", 9_999_999_999))
 store = AccountStore(home)
 with store._home() as home_fd:
@@ -133,14 +133,14 @@ print(json.dumps([
 
 
 def test_models_json_not_written_below_epoch(tmp_path: Path) -> None:
-    # A separate process owns the epoch-28 writer (main's epoch before this port), as for the
+    # A separate process owns the epoch-29 writer (main's epoch before this port), as for the
     # catalog login id gate; a hand-built route stands in for one the home cannot publish yet.
     result = subprocess.run(
         (sys.executable, "-c", _OLD_EPOCH_WRITE, str(tmp_path)),
         capture_output=True, text=True, timeout=hang_guard(60), cwd=Path(__file__).parents[1], check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == [True, False, True], "epoch 28 has no route and writes no model listing file"
+    assert json.loads(result.stdout) == [True, False, True], "epoch 29 has no route and writes no model listing file"
     assert not listing_file(tmp_path).exists()
     assert not (tmp_path / "account-locks" / "codex" / "work1" / "models.lock").exists()
 

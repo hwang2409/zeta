@@ -136,7 +136,7 @@ from zeta.oauth import OAuthTokens
 from zeta.storage_format import advance
 
 home = Path(sys.argv[1])
-advance(home, expected_epoch=0, target_epoch=28)
+advance(home, expected_epoch=0, target_epoch=29)
 named_account_credentials(home, "codex", "work1").save(OAuthTokens("old-access", "old-refresh", 9_999_999_999))
 store = AccountStore(home)
 print(json.dumps([store.catalog_route(AccountId("codex", "work1")), store.publish_catalog_route(AccountId("codex", "work1"))]))
@@ -144,7 +144,7 @@ print(json.dumps([store.catalog_route(AccountId("codex", "work1")), store.publis
 
 
 def test_old_epoch_writes_no_id_then_lazy_publication_tags_without_reading_credentials(tmp_path: Path) -> None:
-    # A separate process owns the epoch-28 writer, so this process can advance the idle home.
+    # A separate process owns the epoch-29 writer, so this process can advance the idle home.
     result = subprocess.run(
         (sys.executable, "-c", _OLD_EPOCH_LOGIN, str(tmp_path)),
         capture_output=True, text=True, timeout=hang_guard(60), cwd=Path(__file__).parents[1], check=False,
@@ -152,7 +152,7 @@ def test_old_epoch_writes_no_id_then_lazy_publication_tags_without_reading_crede
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [None, None], "an old-epoch home has no login identity"
     assert "catalog_login_ids" not in registry(tmp_path), "an old-epoch home must not get the new field"
-    advance(tmp_path, expected_epoch=28, target_epoch=29)
+    advance(tmp_path, expected_epoch=29, target_epoch=30)
     account_files = home_snapshot(tmp_path / "accounts")
     store = AccountStore(tmp_path)
     assert store.catalog_route(ACCOUNT) is None, "an untagged login stays unknown until published"
