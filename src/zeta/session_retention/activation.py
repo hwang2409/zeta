@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import os
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,7 +32,10 @@ from . import (
     same_retention_result,
 )
 from .handshake import ensure_handshake_files, planner_active, planner_request_pending
+from .index_prune import Cursor, prune_idle_indexes
 from .record_format import validate_retention_arm
+
+_log = logging.getLogger(__name__)
 
 
 class Published:
@@ -286,6 +291,8 @@ class RetentionActivationOwner:
         # one planner per process keeps the armed preview and its attempted roots across episodes
         self._planner: Any = None
         self._last_published: object = _UNSEEDED
+        # where a yielded index prune resumes; None starts the next prune from the first dir
+        self._prune_cursor: Cursor | None = None
 
     def set_publish(self, publish: Callable[[Any], Any] | None) -> None:
         self._publish = publish
@@ -348,13 +355,19 @@ class RetentionActivationOwner:
             if not self._activation_enabled or not self._session_available:
                 return projections, None
             days = self._days()
-            # an idle home (days 0, nothing to disarm) is left untouched: no probe, no lock
+            # an idle home (days 0, nothing to disarm) gets only the index prune: no planner
             disarm = days == 0 and self._disable is not None and self._home is not None and any(
                 (self._home / name).is_file()
                 for name in ("retention-arm.json", "retention-state.json")
             )
             if days == 0 and not disarm:
-                return projections, None
+                # the index prune is a cache step: it runs without a planner
+                if self._home is None:
+                    return projections, None
+                if planner_request_pending(self._home):
+                    return projections, Yielded("user")
+                with planner_active(self._home):
+                    return projections, self._prune_indexes()
             if self._last_published is _UNSEEDED and self._home is not None:
                 try:
                     history = read_retention_history(self._home)
@@ -376,6 +389,9 @@ class RetentionActivationOwner:
                 # close inside the block: planner-active must not be free while
                 # the planner still holds a session lock, or a user open fails.
                 try:
+                    # before the passes: a yielded prune resumes without a new retention walk
+                    if self._home is not None and (pruned := self._prune_indexes()) is not None:
+                        return projections, pruned
                     days = self._days()
                     if days == 0:
                         if self._disable is not None:
@@ -384,12 +400,7 @@ class RetentionActivationOwner:
                         while not self._stop.is_set():
                             if self._home is not None and planner_request_pending(self._home):
                                 return projections, Yielded("user")
-                            projection = self._run_pass(
-                                planner, days,
-                                lambda: "stop" if self._stop.is_set() else (
-                                    "user" if self._home is not None and planner_request_pending(self._home) else None
-                                ),
-                            )
+                            projection = self._run_pass(planner, days, self._yield_reason)
                             if isinstance(projection, Yielded):
                                 return projections, projection
                             projections.append(projection)
@@ -406,6 +417,33 @@ class RetentionActivationOwner:
             if planner is not None:
                 planner.close()
         return projections, failure
+
+    def _yield_reason(self) -> Literal["user", "stop"] | None:
+        if self._stop.is_set():
+            return "stop"
+        if self._home is not None and planner_request_pending(self._home):
+            return "user"
+        return None
+
+    def _prune_indexes(self) -> Yielded | None:
+        """Run or resume the idle-index prune; None when it finished. Never raises."""
+        assert self._home is not None
+        try:
+            result = prune_idle_indexes(
+                self._home, now_ns=time.time_ns(), cursor=self._prune_cursor,
+                yield_check=self._yield_reason,
+            )
+        except Exception:  # noqa: BLE001 - a cache step must not fail the retention episode
+            _log.debug("history index prune failed", exc_info=True)
+            self._prune_cursor = None
+            return None
+        _log.debug(
+            "history index prune: removed=%d bytes=%d in_use=%d in_use_bytes=%d errors=%d yielded=%s",
+            result.removed, result.bytes, result.in_use, result.in_use_bytes, result.errors,
+            result.yielded,
+        )
+        self._prune_cursor = result.cursor if result.yielded else None
+        return Yielded(result.yielded) if result.yielded else None
 
     async def _run(self) -> None:
         try:
