@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ...cli.devices import devices_action
 from ...core.session import env_home
-from ...server.handlers.devices import WebDevicesError
+from ...web_devices import WebDevicesError
 from .. import overlay, theme
 from .usage_panel import UsagePanelMixin
 

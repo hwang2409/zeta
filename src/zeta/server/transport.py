@@ -35,7 +35,7 @@ from .._unix_permissions import prepare_socket_directory
 from ..core.thread_call import run_owned_thread_call
 from ..locking import open_created, socket_lock
 from ..runtime.offload import await_joined_offload
-from .handlers.devices import WebDevices, WebDevicesError
+from ..web_devices import WebDevices, WebDevicesError
 from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 
 if TYPE_CHECKING:

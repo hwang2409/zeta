@@ -27,9 +27,9 @@ from zeta.cli.main import main
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
-from zeta.server.handlers.devices import MAX_DEVICES, WebDevices, WebDevicesError
 from zeta.skills import SkillCatalog
 from zeta.storage_format import advance
+from zeta.web_devices import MAX_DEVICES, WebDevices, WebDevicesError
 
 FEATURES = ["web_devices_v1"]
 

@@ -10,7 +10,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from ..server.handlers.devices import WebDevices, WebDevicesError
+from ..web_devices import WebDevices, WebDevicesError
 
 
 def add_subcommand(serve_parser: argparse.ArgumentParser) -> None:

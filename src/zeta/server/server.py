@@ -33,6 +33,7 @@ from ..storage_format import (
 )
 from ..telemetry import Telemetry, TelemetryError
 from ..upgrade.hooks import serve_startup
+from ..web_devices import WebDevices
 from . import (
     accounts,
     login,
@@ -49,7 +50,7 @@ from .attention_forms import (
 from .connections import Admission, ConnectionRegistry
 from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
-from .handlers.devices import WebDevices, pairing_hello
+from .handlers.devices import pairing_hello
 from .handlers.hello import HelloNegotiation, hello_reply, negotiate_hello
 from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request

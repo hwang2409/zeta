@@ -17,7 +17,6 @@ from zeta.core.slash import create_slash_registry
 from zeta.mcp.forms import SessionForms
 from zeta.project_registry import ProjectRegistry
 from zeta.runtime.loop.idle_compaction import IdleCompaction
-from zeta.server.handlers.devices import WebDevices
 from zeta.server.handlers.projects import ProjectRequests
 from zeta.server.handlers.registry import RESOLVE, Resolve
 from zeta.server.handlers.resources import FAMILIES
@@ -36,6 +35,7 @@ from zeta.server.protocol import (
 from zeta.server.resource_protocol import collect_families
 from zeta.server.session_visibility import ReadScope
 from zeta.skills import SkillCatalog
+from zeta.web_devices import WebDevices
 
 ROOT = Path(__file__).parents[1]
 PROTOCOL_DOC = ROOT / "docs" / "serve-protocol.md"
@@ -314,10 +314,10 @@ _OWNER_FAILURE_CASES = {
     ),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
     "usage_query": ("zeta.server.handlers.usage.query_usage", {"by": "model"}),
-    "device_pair_complete": ("zeta.server.handlers.devices.WebDevices.pair_complete", {"label": "phone"}),
-    "device_pair_start": ("zeta.server.handlers.devices.WebDevices.pair_start", {}),
-    "device_list": ("zeta.server.handlers.devices.WebDevices.devices", {}),
-    "device_revoke": ("zeta.server.handlers.devices.WebDevices.revoke", {"all": True}),
+    "device_pair_complete": ("zeta.web_devices.WebDevices.pair_complete", {"label": "phone"}),
+    "device_pair_start": ("zeta.web_devices.WebDevices.pair_start", {}),
+    "device_list": ("zeta.web_devices.WebDevices.devices", {}),
+    "device_revoke": ("zeta.web_devices.WebDevices.revoke", {"all": True}),
 }
 
 
