@@ -313,7 +313,7 @@ def _settle_recovered_child(
             else "canceled"
         )
         show = loop._background_owner.show_recovered_receipt
-        for store in (parent, notification_store) if notification_store is not parent else (parent,):
+        for store in (parent,) if notification_store is parent else (parent, notification_store):
             for withdrawn in store.close_child_questions(
                 child_instance_id, reason=reason, root=store is notification_store,
             ):
