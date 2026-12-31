@@ -652,8 +652,15 @@ async def mount_mcp_servers(
     bindings: dict[str, dict[str, str]] | None = None,
     binding_configs: dict[str, MCPServerConfig] | None = None,
     telemetry: Telemetry | None = None,
+    wait_seconds: float | None = None,
 ) -> MCPMount:
-    """Connect configured servers and register each discovered tool."""
+    """Connect configured servers and register each discovered tool.
+
+    With ``wait_seconds``, return once every server settled or the wait ended,
+    whichever is first. A server still starting stays owned by its actor (same
+    setup timeout and failure handling) and publishes its tools through the
+    mount's schema refresh when it mounts; ``MCPMount.close`` stops it.
+    """
 
     enabled_configs = {
         name: (
@@ -699,8 +706,12 @@ async def mount_mcp_servers(
         actor.start()
         actors.append(actor)
     mount._notice_skipped(tuple(skipped), notice_sink)
+    started = [actor.request_start(notice_sink) for actor in actors]
     try:
-        await asyncio.gather(*(actor.wait_started(notice_sink) for actor in actors))
+        if started:
+            done, _ = await asyncio.wait(started, timeout=wait_seconds)
+            for future in done:
+                future.result()
     except BaseException:
         await mount.close()
         raise

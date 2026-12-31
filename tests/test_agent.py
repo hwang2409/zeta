@@ -6748,9 +6748,10 @@ async def test_restricted_child_cannot_use_mounted_mcp_write_tool(
     mount_calls = 0
 
     async def mount_write_tool(
-        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None
+        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None,
+        wait_seconds=None,
     ) -> MCPMount:
-        del config, notice_sink, home, telemetry
+        del config, notice_sink, home, telemetry, wait_seconds
         nonlocal mount_calls
         mount_calls += 1
 

@@ -37,6 +37,12 @@ from ...model_input import ModelInputEnvelope
 logger = logging.getLogger(__name__)
 
 MCP_REFRESH_TURN_WAIT_SECONDS = 1.0
+# How long the first request of a session waits for MCP servers to start,
+# counted from the mount start. Healthy stdio and HTTP servers mount in tens
+# of milliseconds and warm npx/uvx launchers in under a second, so they make
+# the first request as before; a slow or hung server (setup timeout 10 s)
+# keeps starting in the background and adds its tools when it mounts.
+MCP_FIRST_TURN_MOUNT_WAIT_SECONDS = 1.0
 
 
 class MCPCommandOutput(str):
@@ -99,6 +105,7 @@ class MCPSession:
                 self.tool_registry, config, notice_sink=self._mcp_notice_sink,
                 home=self._mcp_home_hint,
                 telemetry=self.telemetry,
+                wait_seconds=MCP_FIRST_TURN_MOUNT_WAIT_SECONDS,
                 **(
                     {
                         "bindings": self._mcp_bindings,
