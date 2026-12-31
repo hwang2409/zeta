@@ -3,6 +3,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 from websockets.asyncio.client import connect
 
@@ -38,8 +39,11 @@ def seed_detail(home):
         session_id=own_id, project_id=project_id, entry_id=None, entry_seq=None, title="Pick a cache",
         why=WHY, options=["redis", "memcached"], recommendation="redis",
     )
-    long = store.request(session_id=own_id, project_id=project_id, entry_id=None, entry_seq=None,
-                         title="Long", why=LONG_WHY)
+    # New requests cap why at MAX_WHY_CHARS; a longer why exists only in a record an older writer stored.
+    long = replace(store.request(session_id=own_id, project_id=project_id, entry_id=None, entry_seq=None,
+                                 title="Long", why="Short until rewritten as an old-writer record."),
+                   why=LONG_WHY)
+    (home / "sessions" / own_id / "attention" / f"{long.id}.json").write_bytes(attention_records.encode_record(long))
     foreign = attention_records.AttentionStore(home / "sessions" / other_id, writer_epoch=WRITER_EPOCH).request(
         session_id=other_id, project_id=ids["entries"], entry_id=None, entry_seq=None,
         title="Other project", why="private to another project",

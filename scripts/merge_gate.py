@@ -18,8 +18,9 @@ nothing takes over a live holder.
 
 Optimistic macOS (ZETA-639): no PR waits for macOS. A 30-day audit found every
 PR and main macOS red to be a test timing flake or a test-environment bug, none a
-macOS-only product bug. The `macos` label still runs macOS on the PR as advisory
-signal, and the gate never reads it except for the red-main hold below. Main
+macOS-only product bug. PR macOS runs only when someone adds the `macos` label
+(a push starts none) or the red-main hold below asks for it, as advisory signal;
+the gate never reads it except for that hold. Main
 runs the full macOS suite after each merge: `verify` settles it, names the
 suspects of a red, and `repair-macos` reverts a confirmed red range.
 
@@ -99,7 +100,9 @@ red macOS names every PR in its range (from the last commit with its own macOS
 result, exclusive) in `suspects`, and until a later main commit has green macOS
 `run` refuses PRs that change a test file the red job failed, unless the PR head
 is green on macOS itself (one read of its `pytest (macos-latest)` check with no
-wait, so only a labeled PR can pass). Every other check is the commit's own
+wait). With no macOS result on that head the gate starts one run (it removes and
+re-adds the `macos` label, once per head, recorded in macos-request-<head>.json)
+and refuses: re-run once it is green. Every other check is the commit's own
 result, unless its workflow (`CI`, or `CI py3.12` for `pytest (ubuntu-latest)`) never ran jobs
 on the commit: no run 20 min after it landed, or every run ended
 startup_failure, completed with no jobs, or sat queued with no jobs over 20 min.
@@ -368,6 +371,13 @@ class State:
     def drop_outcome(self, pr: int) -> None:
         self.path(f"outcome-{pr}.json").unlink(missing_ok=True)
 
+    def macos_request(self, head: str) -> dict | None:
+        """The gate's one labeled macOS run request for head (request_macos), if it made one."""
+        return self._read(f"macos-request-{head}.json", lambda data: isinstance(data, dict) and data.get("head") == head)
+
+    def write_macos_request(self, pr: int, head: str) -> None:
+        self._write(f"macos-request-{head}.json", {"pr": pr, "head": head, "at": time.time()})
+
     def next_train(self) -> int:
         """The number of a new gate train; call under state.lock."""
         counter = self.path("train-counter")
@@ -380,8 +390,8 @@ class State:
 
     def prune(self) -> None:
         """Drop old green and red receipts with their verifier lock (a live verifier keeps its receipt), old
-        train outcomes, and old settled repair-macos intents."""
-        for path in self.root.glob("outcome-*.json"):
+        train outcomes and macOS requests, and old settled repair-macos intents."""
+        for path in [*self.root.glob("outcome-*.json"), *self.root.glob("macos-request-*.json")]:
             if time.time() - path.stat().st_mtime > RECEIPT_KEEP_SECONDS:
                 path.unlink(missing_ok=True)
         for red, intent in self.repairs().items():
@@ -956,11 +966,30 @@ def macos_red_tests(gate: Gate) -> tuple[str, set[str]] | None:
     return named, tests
 
 
-def macos_hold(gate: Gate, head: str, red: tuple[str, set[str]] | None | bool = True) -> None:
-    """Refuse a PR head that changes a test file red main macOS fails, until a later main commit is green on macOS.
-    The fix path passes: head's own macOS check (the label route) green right now, one read with no wait; pending,
-    missing, or red stays held. red: macos_red_tests when the caller read it once for several PRs; True reads it
-    here."""
+def request_macos(gate: Gate, pr: int) -> str:
+    """Start one macOS run on PR pr's current head by removing and re-adding the `macos` label (only a `labeled`
+    event runs ci-macos-label.yml), at most once per head: the state record keeps a re-run from asking again. The
+    current head, not the held one: merge_solo holds the reviewed head after its own main merge moved the PR. Never
+    waits. Returns what the refusal tells the caller."""
+    head = gate.read_pr(pr)["head"]["sha"]
+    again = f"re-run after `{MACOS_CHECK}` is green on head {head[:12]}"
+    if gate.state.macos_request(head):
+        return f"macOS was already requested on head {head[:12]}; {again}"
+    status, _ = gate.api(f"issues/{pr}/labels/{MACOS_LABEL}", "DELETE")
+    if status not in (200, 404):
+        raise GateExit(REFUSED, f"could not remove the `{MACOS_LABEL}` label of #{pr}: HTTP {status}")
+    status, _ = gate.api(f"issues/{pr}/labels", "POST", (f"labels[]={MACOS_LABEL}",))
+    if status != 200:
+        raise GateExit(REFUSED, f"could not add the `{MACOS_LABEL}` label to #{pr}: HTTP {status}")
+    gate.state.write_macos_request(pr, head)
+    return f"started macOS on head {head[:12]} (re-added the `{MACOS_LABEL}` label of #{pr}); {again}"
+
+
+def macos_hold(gate: Gate, pr: int, head: str, red: tuple[str, set[str]] | None | bool = True) -> None:
+    """Refuse PR pr's head when it changes a test file red main macOS fails, until a later main commit is green on
+    macOS. The fix path passes: head's own macOS check green right now, one read with no wait. With no macOS result
+    on head the gate starts one (request_macos) and refuses; pending or red stays held. red: macos_red_tests when
+    the caller read it once for several PRs; True reads it here."""
     red = macos_red_tests(gate) if red is True else red
     if red is None:
         return
@@ -970,11 +999,19 @@ def macos_hold(gate: Gate, head: str, red: tuple[str, set[str]] | None | bool = 
     held = sorted(tests & set(files.split())) if not code else sorted(tests)
     if not held:
         return
-    if outcome(gate.check_runs(head).get(MACOS_CHECK)) != "success":
-        raise GateExit(
-            REFUSED, f"{named} fails {', '.join(held)}, which this PR changes; merge after main macOS is green, "
-            f"or add the `{MACOS_LABEL}` label and re-run once macOS is green on head {head[:12]}",
-        )
+    runs = gate.check_runs(head)
+    mac = outcome(runs.get(MACOS_CHECK))
+    # the aggregate check appears only after the shards finish: running shards are a pending run, not a missing one
+    if mac == "missing" and any(name.startswith(MACOS_SHARD_PREFIX) and outcome(run) == "pending"
+                                for name, run in runs.items()):
+        mac = "pending"
+    if mac != "success":
+        why = (request_macos(gate, pr) if mac == "missing"
+               else f"macOS is pending on head {head[:12]}; re-run once it is green" if mac == "pending"
+               else f"macOS is {mac} on head {head[:12]}; remove and re-add the `{MACOS_LABEL}` label for a fresh "
+                    "run, then re-run once it is green")
+        raise GateExit(REFUSED, f"{named} fails {', '.join(held)}, which this PR changes; merge after main macOS is "
+                                f"green, or {why}")
     say(f"{named} fails {', '.join(held)}; admitted: macOS green on {head[:12]}")
 
 
@@ -1279,7 +1316,7 @@ def merge_solo(gate: Gate, expected: str | None) -> None:
     if gate.entry.get("red_main_fix", {}).get("priority") == "macos-revert":
         gate.times.update(macos_revert(gate, head))  # no wait: latest main macOS and the exact tree, then merge
     else:
-        macos_hold(gate, reviewed)  # the gate's own main merge adds no PR change: macOS of the reviewed head
+        macos_hold(gate, gate.pr, reviewed)  # the gate's own main merge adds no PR change: macOS of the reviewed head
     verify_and_merge(gate, head)
 
 
@@ -1304,7 +1341,7 @@ def not_ready(gate: Gate, entry: dict, required: list[str], red: tuple[str, set[
         runs = gate.check_runs(entry["head"])
         if classify({name: outcome(runs.get(name)) for name in required}) != "done":
             return "required checks not green on its head"
-        macos_hold(gate, entry["head"], red)
+        macos_hold(gate, entry["pr"], entry["head"], red)
     except GateExit as error:
         if error.code != REFUSED:
             raise
@@ -1478,7 +1515,7 @@ def merge_train(gate: Gate, branch: str, head: str, members: list[dict]) -> dict
         red = macos_red_tests(gate)
         for member in members:
             try:
-                macos_hold(gate, member["head"], red)
+                macos_hold(gate, member["pr"], member["head"], red)
             except GateExit as error:
                 raise Dropped(member["pr"], error.code, str(error)) if error.code == REFUSED else error
             pr = gate.read_pr(member["pr"])
@@ -1866,7 +1903,7 @@ def run(gate: Gate) -> int:
     fix = None
     if not merged_sha(pr):
         if not gate.args.macos_revert:  # only the admitted exact generated revert passes the macOS file hold
-            macos_hold(gate, pr["head"]["sha"])
+            macos_hold(gate, gate.pr, pr["head"]["sha"])
         flag, admit = (("--macos-revert", macos_revert) if gate.args.macos_revert
                        else ("--red-main-fix", red_main_fix) if gate.args.red_main_fix else (None, None))
         try:
