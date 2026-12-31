@@ -36,6 +36,7 @@ from ...core.process.os_sandbox import (
     landlock_abi,
     landlock_rights,
     landlock_unavailable,
+    path_beneath,
     process_is_sandboxed,
 )
 from ...runtime.execution import ToolExecutionContext
@@ -737,7 +738,7 @@ class _Entry:
     def covers(self, path: str) -> bool:
         if self.literal or path == self.path:
             return path == self.path
-        return self.path == "/" or path.startswith(self.path + "/")
+        return path_beneath(path, self.path)
 
 
 def _governing(path: str, entries: Iterable[_Entry]) -> _Entry | None:
@@ -1205,7 +1206,7 @@ def _linux_residuals(fixed: Sequence[_Entry], temp_roots: Sequence[str]) -> tupl
         if container is None:
             kept.append(entry)
             continue
-        if not entry.label or any(entry.path.startswith(path + "/") for path in reported):
+        if not entry.label or any(path_beneath(entry.path, path) for path in reported):
             continue
         reported.append(entry.path)
         if container.path in temp:
@@ -1255,7 +1256,7 @@ def _landlock_grants(entries: Sequence[_Entry]) -> tuple[tuple[str, ...], list[s
             if root.label == "write extra":
                 missing.append(f"linux: missing root {root.path} not granted")
             continue
-        inside = [path for path in protected if path.startswith(root.path + "/")]
+        inside = [path for path in protected if path_beneath(path, root.path)]
         if inside:
             _expand(root.path, inside, protected, grants)
         else:
@@ -1272,7 +1273,7 @@ def _expand(directory: str, inside: Sequence[str], protected: set[str], grants: 
 
     toward: dict[str, list[str]] = {}
     for path in inside:
-        toward.setdefault(path[len(directory) + 1:].split("/", 1)[0], []).append(path)
+        toward.setdefault(os.path.relpath(path, directory).split("/", 1)[0], []).append(path)
     try:
         with os.scandir(directory) as listing:
             children = list(listing)

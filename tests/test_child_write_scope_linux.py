@@ -107,6 +107,7 @@ def test_a_root_that_holds_a_protected_entry_is_expanded_to_any_depth(layout: La
     (home / "a" / "x").mkdir()
     (home / "a" / "b" / "y").write_text("")
     (home / "notes.txt").write_text("")
+    (home / ".ssh" / "known_hosts").write_text("")
     built = scope(layout, home, zeta_file=str(checkout / "src" / "zeta" / "__init__.py"))
     granted = grants(built)
     for path in (home / "a" / "x", home / "a" / "b" / "y", home / "notes.txt", layout.zeta_home / "scratch"):
@@ -116,6 +117,7 @@ def test_a_root_that_holds_a_protected_entry_is_expanded_to_any_depth(layout: La
     assert built.allows_write(home / "a" / "x" / "f") and built.allows_write(home / "a" / "b" / "y")
     assert not built.allows_write(checkout / "f") and not built.allows_write(home / "a" / "new")
     assert not built.allows_write(home / ".ssh" / "id") and not built.allows_write(home / ".gitconfig")
+    assert not built.allows_write(home / ".ssh" / "known_hosts") and str(checkout / "src") not in granted
     assert built.reason is None
 
 
@@ -192,3 +194,18 @@ def test_a_cwd_too_wide_to_expand_is_unavailable(layout: Layout) -> None:
     built = scope(layout, home)
     assert (built.state, built.reason) == ("unavailable", "cwd too wide")
     assert built.tmux_dir is None
+
+
+def test_a_root_cwd_never_grants_the_whole_filesystem(layout: Layout) -> None:
+    """cwd = / must expand around protected trees rather than granting / whole."""
+    built = scope(layout, Path("/"))
+    if built.state == "on":
+        assert built.reason is None
+        assert built.landlock is not None and "/" not in built.landlock.grants
+    else:
+        assert (built.state, built.reason) == ("unavailable", "cwd too wide")
+        assert built.landlock is None
+    assert not built.allows_write(layout.zeta_home / "sessions" / "x")
+    assert not built.allows_write(layout.home / ".ssh" / "id")
+    assert not built.allows_write(layout.checkout / "x")
+    assert os_sandbox.LandlockSandbox(("/",), 0).allows(str(layout.zeta_home / "sessions" / "x"))

@@ -99,6 +99,12 @@ def landlock_rights(abi: int) -> int:
     )
 
 
+def path_beneath(path: str, root: str) -> bool:
+    """Whether ``path`` is strictly inside ``root`` (both normalized absolute paths)."""
+
+    return path != root and (root == "/" or path.startswith(root + "/"))
+
+
 @dataclass(frozen=True, slots=True)
 class LandlockSandbox:
     """Write grants for one child (Linux): a path beneath a grant is writable, nothing else is."""
@@ -112,7 +118,7 @@ class LandlockSandbox:
         return tuple(argv), [self.rights, self.rights & _FILE_RIGHTS, list(self.grants)]
 
     def allows(self, real_path: str) -> bool:
-        return any(real_path == grant or real_path.startswith(grant + "/") for grant in self.grants)
+        return any(real_path == grant or path_beneath(real_path, grant) for grant in self.grants)
 
 
 OsSandbox = SeatbeltSandbox | LandlockSandbox
