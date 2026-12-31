@@ -6134,6 +6134,54 @@
       "data_code": null,
       "meaning": "invalid delivery_tool_policy"
     },
+    "device_cannot_pair": {
+      "code": -32001,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "device_cannot_pair"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "device_cannot_pair",
+      "meaning": "a device-authenticated connection cannot mint pairing codes"
+    },
+    "device_limit": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "device_limit"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "device_limit",
+      "meaning": "32 devices are already paired"
+    },
+    "device_not_found": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "device_not_found"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "device_not_found",
+      "meaning": "no paired device has this id"
+    },
     "frame_too_large": {
       "code": -32007,
       "data": {
@@ -7011,6 +7059,22 @@
       },
       "data_code": null,
       "meaning": "operation is blocked by active turn, tool, or background-agent work"
+    },
+    "pairing_code_consumed": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "pairing_code_consumed"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "pairing_code_consumed",
+      "meaning": "the pairing code was already used or expired"
     },
     "parse_error": {
       "code": -32700,
@@ -8088,6 +8152,38 @@
       },
       "data_code": "unattached_idle_timeout",
       "meaning": "the connection never claimed a session, role, or subscription and was idle past the deadline"
+    },
+    "unauthorized": {
+      "code": -32001,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "unauthorized"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "unauthorized",
+      "meaning": "the method is not allowed for this connection's role"
+    },
+    "web_devices_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "web_devices_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "web_devices_unavailable",
+      "meaning": "the home is below the web-devices storage epoch, or its devices file is refused"
     }
   },
   "events": {
@@ -12094,6 +12190,10 @@
       "implies": [],
       "requires": []
     },
+    "web_devices_v1": {
+      "implies": [],
+      "requires": []
+    },
     "zeta_updated": {
       "implies": [],
       "requires": []
@@ -14109,6 +14209,162 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "device_list": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "web_devices_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "devices": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "created_at": {
+                  "type": "string"
+                },
+                "current": {
+                  "type": "boolean"
+                },
+                "device_id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "last_seen_at": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "created_at",
+                "current",
+                "device_id",
+                "label",
+                "last_seen_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "devices"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "device_pair_complete": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "web_devices_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "device_token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "device_token"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "device_pair_start": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "web_devices_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "device_revoke": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "web_devices_v1",
+      "params": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "device_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "device_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "all": {
+                "const": true
+              }
+            },
+            "required": [
+              "all"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "revoked": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
     },
     "fork_message": {
       "access": "session_mutation",

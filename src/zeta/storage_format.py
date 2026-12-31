@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 30
+WRITER_EPOCH: Final = 32
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -75,6 +75,7 @@ class StorageFeature(StrEnum):
     ATTENTION_DEFAULT = "attention_default"
     CATALOG_LOGIN_ID = "catalog_login_id"
     MODEL_LISTING = "model_listing"
+    WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -122,6 +123,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     # referencing WRITER_EPOCH here); recheck main+1 at the final merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
+    StorageFeature.WEB_DEVICES: 32,  # dev epoch on feature/account-autopilot; main+1 at the port
 }
 
 

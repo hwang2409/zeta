@@ -35,6 +35,7 @@ from zeta.server.protocol import (
 from zeta.server.resource_protocol import collect_families
 from zeta.server.session_visibility import ReadScope
 from zeta.skills import SkillCatalog
+from zeta.web_devices import WebDevices
 
 ROOT = Path(__file__).parents[1]
 PROTOCOL_DOC = ROOT / "docs" / "serve-protocol.md"
@@ -95,6 +96,7 @@ _EXPECTED_OWNERSHIP = {
         project_init_v1:project_init openai_account_import_v1:account_import_key login_callback_submit_v1:login_complete
         session_tree_budget_set_v1:session_tree_budget_set
         session_compact_v1:session_compact
+        web_devices_v1:device_pair_start web_devices_v1:device_revoke
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -127,6 +129,7 @@ _EXPECTED_OWNERSHIP = {
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
+        web_devices_v1:device_pair_complete web_devices_v1:device_list
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -311,6 +314,10 @@ _OWNER_FAILURE_CASES = {
     ),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
     "usage_query": ("zeta.server.handlers.usage.query_usage", {"by": "model"}),
+    "device_pair_complete": ("zeta.web_devices.WebDevices.pair_complete", {"label": "phone"}),
+    "device_pair_start": ("zeta.web_devices.WebDevices.pair_start", {}),
+    "device_list": ("zeta.web_devices.WebDevices.devices", {}),
+    "device_revoke": ("zeta.web_devices.WebDevices.revoke", {"all": True}),
 }
 
 
@@ -336,6 +343,8 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
         role="controller",
+        # web_devices_v1: a pairing connection reaches device_pair_complete; the others ignore the role
+        max_role="pairing", device_id=None, pairing_code="0" * 64,
         peer_closed=lambda: False,
         features=frozenset(),
         connections=SimpleNamespace(
@@ -349,6 +358,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
             manager=manager, read_scope=lambda: ReadScope("test-project"),
+            web_devices=WebDevices(tmp_path), _websocket=None,
         ),
     )
     controller = SimpleNamespace(
@@ -1763,6 +1773,42 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"codex:work1 cannot use gpt-x","data":{"code":"model_unavailable","reason":"model_not_in_accessible_catalog","model":"gpt-x","account":"codex:work1","available_models":["gpt-a"],"available_count":1,"available_on":[],"checked_at":"2026-12-30T09:14:00Z"}}}\n',
     ),
     (
+        ErrorDescriptor.UNAUTHORIZED,
+        "the method is not allowed for this connection's role",
+        {"reason": "unauthorized"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"the method is not allowed for this connection\'s role","data":{"code":"unauthorized","reason":"unauthorized"}}}\n',
+    ),
+    (
+        ErrorDescriptor.DEVICE_CANNOT_PAIR,
+        "a device-authenticated connection cannot mint pairing codes",
+        {"reason": "device_cannot_pair"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"a device-authenticated connection cannot mint pairing codes","data":{"code":"device_cannot_pair","reason":"device_cannot_pair"}}}\n',
+    ),
+    (
+        ErrorDescriptor.PAIRING_CODE_CONSUMED,
+        "the pairing code was already used or expired",
+        {"reason": "pairing_code_consumed"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"the pairing code was already used or expired","data":{"code":"pairing_code_consumed","reason":"pairing_code_consumed"}}}\n',
+    ),
+    (
+        ErrorDescriptor.DEVICE_LIMIT,
+        "32 devices are already paired",
+        {"reason": "device_limit"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"32 devices are already paired","data":{"code":"device_limit","reason":"device_limit"}}}\n',
+    ),
+    (
+        ErrorDescriptor.DEVICE_NOT_FOUND,
+        "no paired device has this id",
+        {"reason": "device_not_found"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"no paired device has this id","data":{"code":"device_not_found","reason":"device_not_found"}}}\n',
+    ),
+    (
+        ErrorDescriptor.WEB_DEVICES_UNAVAILABLE,
+        "the home is below the web-devices storage epoch, or its devices file is refused",
+        {"reason": "web_devices_unavailable"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"the home is below the web-devices storage epoch, or its devices file is refused","data":{"code":"web_devices_unavailable","reason":"web_devices_unavailable"}}}\n',
+    ),
+    (
         ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CONFLICT,
         "child spawn operation request differs",
         None,
@@ -1999,6 +2045,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_health_v1",
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
+        "web_devices_v1",
     } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
@@ -2007,6 +2054,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_health_v1",
         "resident_budget_ceiling_v1",
         "openai_account_import_v1",
+        "web_devices_v1",
     }
     upgrade_22 = storage_upgrade(22)
     assert upgrade_22 is not None
@@ -2014,6 +2062,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "openai_account_import_v1",
         "resident_budget_ceiling_v1",
         "session_tree_budget_set_v1",
+        "web_devices_v1",
     ]
     upgrade_23 = storage_upgrade(23)
     assert upgrade_23 is not None and upgrade_23.features == (
@@ -2025,10 +2074,11 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.ATTENTION_DEFAULT,
         StorageFeature.CATALOG_LOGIN_ID,
         StorageFeature.MODEL_LISTING,
+        StorageFeature.WEB_DEVICES,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
-        "openai_account_import_v1", "resident_budget_ceiling_v1",
+        "openai_account_import_v1", "resident_budget_ceiling_v1", "web_devices_v1",
     ]
     assert STORAGE_GATED_FEATURES[FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1] is StorageFeature.OPENAI_ACCOUNTS
     assert "openai_account_import_v1" in storage_gated_off(24)
@@ -2039,42 +2089,46 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
-        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.WEB_DEVICES,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
-        "openai_account_import_v1", "resident_budget_ceiling_v1",
+        "openai_account_import_v1", "resident_budget_ceiling_v1", "web_devices_v1",
     ]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
     assert upgrade_25.features == (
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
-        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.WEB_DEVICES,
     )
-    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1"]
+    assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1", "web_devices_v1"]
     upgrade_26 = storage_upgrade(26)
     assert upgrade_26 is not None and upgrade_26.features == (
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
-        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.WEB_DEVICES,
     )
-    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == []
+    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["web_devices_v1"]
     upgrade_27 = storage_upgrade(27)
     assert upgrade_27 is not None and upgrade_27.features == (
         StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
-        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.WEB_DEVICES,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
-    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == []
+    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["web_devices_v1"]
     # the attention default changes no negotiated feature: attention_card_v1 reports null below it
     upgrade_28 = storage_upgrade(28)
     assert upgrade_28 is not None and upgrade_28.features == (
-        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.WEB_DEVICES,
     )
-    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == []
+    assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["web_devices_v1"]
     # catalog_login_id and model_listing change no serve method or field.
     upgrade_29 = storage_upgrade(29)
     assert upgrade_29 is not None and upgrade_29.features == (
-        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.WEB_DEVICES,
     )
-    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == []
-    assert storage_upgrade(30) is None
+    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == ["web_devices_v1"]
+    upgrade_30 = storage_upgrade(30)
+    assert upgrade_30 is not None and upgrade_30.features == (StorageFeature.WEB_DEVICES,)
+    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == ["web_devices_v1"]
+    assert "web_devices_v1" not in storage_gated_off(32)
+    assert storage_upgrade(32) is None
