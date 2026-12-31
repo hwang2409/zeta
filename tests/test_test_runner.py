@@ -86,8 +86,9 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (repo / "scripts").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "zeta").mkdir(parents=True)
-    for script in (RUNNER, RUNNER.with_name("test_pr.py"), RUNNER.with_name("test_pr_owner.py")):
-        shutil.copy2(script, repo / "scripts" / script.name)
+    monkeypatch.setenv("ZETA_TEST_SLOT_DIR", str(tmp_path / "slots"))
+    for name in ("test-pr.sh", "test_pr.py", "test_pr_owner.py", "test_pr_xdist.py", "test_slot.py"):
+        shutil.copy2(RUNNER.with_name(name), repo / "scripts" / name)
     (repo / "src" / "zeta" / "__init__.py").touch()
     (repo / "tests" / "test_deleted.py").touch()
     for role in ("AUTHOR", "COMMITTER"):
@@ -102,6 +103,11 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     worktree = tmp_path / "repo"
     subprocess.run(["git", "worktree", "add", "-q", str(worktree)], cwd=repo, check=True)
     return worktree
+
+
+def pytest_call(*targets: str) -> str:
+    plugin = " -p scripts.test_pr_xdist" if os.environ.get("GITHUB_ACTIONS") != "true" else ""
+    return f"-m pytest{plugin} -q {' '.join(targets)}".rstrip()
 
 
 def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
@@ -253,7 +259,7 @@ def test_runner_records_explicit_test(tmp_path: Path, runner_repo: Path) -> None
     assert "head sha:" in contents
     assert "dirty-tree digest:" in contents
     assert "zeta.__file__: " in contents
-    assert "/.venv/bin/python -m pytest -q" in contents
+    assert f"/.venv/bin/python {pytest_call()}" in contents
     assert "pytest exit 0" in contents
     assert "1 passed" in contents
 
@@ -307,12 +313,12 @@ def test_runner_invokes_discovered_tests(
     calls = log.read_text().splitlines()
     contents = record.read_text()
     if target_count == 1:
-        assert calls == [f"-m pytest -q {targets[0]}"], "one changed file must run once"
+        assert calls == [pytest_call(targets[0])], "one changed file must run once"
         assert f"run: file {targets[0]} (all changed tests)\n" in contents
     else:
         assert calls == [
-            *(f"-m pytest -q {target}" for target in targets),
-            f"-m pytest -q {' '.join(targets)}",
+            *(pytest_call(target) for target in targets),
+            pytest_call(*targets),
         ]
         labels = [line for line in contents.splitlines() if line.startswith("run: ")]
         assert labels == [*(f"run: file {target}" for target in targets), "run: all changed tests"]
@@ -367,7 +373,7 @@ def test_runner_streams_and_records_failed_output(
     assert f"test-pr: failed: file {target} (all changed tests) (pytest exit {status})".encode() in stderr
     pytest_output = early + b"x" * 1048576 + b"\n1 failed\n\n\n"
     python = runner_repo / ".venv" / "bin" / "python"
-    command = f"\ncommand: isolated {python} -m pytest -q {target}\n".encode()
+    command = f"\ncommand: isolated {python} {pytest_call(target)}\n".encode()
     streamed = (prefix + stdout).removeprefix(command)
     if status == 7:
         assert streamed == pytest_output
@@ -496,7 +502,7 @@ def test_runner_explicit_paths_override_discovery(tmp_path: Path, runner_repo: P
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert log.read_text().splitlines() == [
-        "-m pytest -q tests/test_deleted.py::test_a tests/test_extra.py"
+        pytest_call("tests/test_deleted.py::test_a", "tests/test_extra.py")
     ]
     contents = record.read_text()
     assert [line for line in contents.splitlines() if line.startswith("run: ")] == [

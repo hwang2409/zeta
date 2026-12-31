@@ -820,7 +820,8 @@ async def test_root_starts_one_background_refresh_and_close_cancels_it(
     async def blocked(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         del self
         requests.append(str(request.url))
-        request_started.set()
+        if request.url.path == "/api/oauth/usage":
+            request_started.set()
         # only the root's stop ends this request
         await await_or_fail(asyncio.Event().wait(), timeout=60, what="root stop to cancel the request")
         raise AssertionError("unreachable")
@@ -831,15 +832,16 @@ async def test_root_starts_one_background_refresh_and_close_cancels_it(
     home = await asyncio.to_thread(homes.open, tmp_path)
     closed = False
     try:
-        home.start_usage_refresh()
-        home.start_usage_refresh()
+        home.start_refresh()
+        home.start_refresh()
         assert await await_or_fail(
             asyncio.to_thread(request_started.wait, hang_guard()), what="background usage request"
         )
-        home.start_usage_refresh()
+        home.start_refresh()
         await await_or_fail(homes.close(), what="account homes close")
         closed = True
-        assert requests == ["https://api.anthropic.com/api/oauth/usage"]
+        # the listing refresher's own request runs at start too; usage sends exactly one
+        assert [url for url in requests if "/v1/models" not in url] == ["https://api.anthropic.com/api/oauth/usage"]
         assert read_usage(home.store, account).error == "refresh canceled; retry"
         assert not [task for task in asyncio.all_tasks() if task.get_name() == "usage refresher"]
     finally:

@@ -1084,6 +1084,7 @@ class StreamEventType(StrEnum):
     CHILD_MESSAGE_DELIVERED = "child_message_delivered"
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
+    MODEL_SUCCESSOR = "model_successor"
     TURN_END = "turn_end"
     AGENT_END = "agent_end"
     NOTIFICATION_CONTEXT_ASSOCIATED = "notification_context_associated"
