@@ -21,7 +21,6 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
@@ -40,7 +39,7 @@ from .core.child_runs import (
     read_agent_status,
     unreadable_agent_status,
 )
-from .core.session import read_session_metadata, validate_session_id
+from .core.session import read_session_metadata
 from .core.session_execution import execution_owner_state
 from .core.session_files import (
     SessionError,
@@ -50,6 +49,7 @@ from .core.session_files import (
 )
 from .core.store import ConversationStore
 from .fleet.presence import FleetAddress, read_root_presence
+from .fleet.provenance import InvalidFleetSend, address_from_wire
 from .fleet_board import (
     ADVANCE_SECONDS,
     BOARD_PAGE_LIMIT,
@@ -79,7 +79,6 @@ BRIEF_SECONDS = 3.0
 # briefly for another reader and advances a short step, else reads PARTIAL.
 SERVE_LOCK_WAIT = 0.1
 SERVE_ADVANCE_SECONDS = 0.25
-_HEX_ID = re.compile(r"[0-9a-f]{32}\Z")
 _CURSOR_VERSION = 1
 _MAX_CURSOR_CHARS = 4096
 
@@ -522,19 +521,10 @@ class FleetRemoteRoot(Exception):
 
 def parse_root_address(value: object) -> FleetAddress:
     """The exact closed ``address`` object that ``fleet.list`` returns, for a top-level root."""
-    if not isinstance(value, Mapping) or set(value) != {"machine_id", "session_id", "activation_id", "execution_epoch"}:
-        raise InvalidParams("root must be the exact fleet.list address")
-    hex_ids = (value["machine_id"], value["activation_id"], value["execution_epoch"])
-    session_id = value["session_id"]
-    if any(type(item) is not str or _HEX_ID.match(item) is None for item in hex_ids) or (
-        type(session_id) is not str or not 0 < len(session_id) <= 240 or ":" in session_id
-    ):
-        raise InvalidParams("invalid root address")
     try:
-        validate_session_id(session_id)
-    except SessionError:
-        raise InvalidParams("invalid root address") from None
-    return FleetAddress(**value)
+        return address_from_wire(value)
+    except InvalidFleetSend:
+        raise InvalidParams("root must be the exact fleet.list address") from None
 
 
 def _encode_cursor(session_id: str, cursor: BoardCursor) -> str:
