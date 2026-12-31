@@ -367,7 +367,8 @@ def may_refuse(provider: str, *, now: float | None = None) -> bool:
     )
 
 
-def _live_model_names(provider: str) -> frozenset[str]:
+def live_model_names(provider: str) -> frozenset[str]:
+    """Every name a published listing for ``provider`` reports, advisory or complete."""
     return frozenset().union(
         *(listing.models for listing in _LISTINGS.values() if listing.provider == provider)
     )
@@ -466,25 +467,29 @@ def model_refusal(
 
 
 def known_model_names(*, include_openai: bool = False) -> list[str]:
-    """Return every known static or successfully loaded live model, sorted."""
+    """Return every known static or successfully loaded live model, sorted.
 
-    live = (listing.models for listing in _LISTINGS.values())
+    OpenAI-compatible names come only with ``include_openai``, as their metadata does.
+    """
+
+    live = (
+        listing.models for listing in _LISTINGS.values() if include_openai or listing.provider != "openai"
+    )
     return sorted(set().union(*PROVIDER_MODELS.values(), *live, _OPENAI_METADATA if include_openai else ()))
 
 
 def provider_for_model(model: str) -> str:
     """Return the provider serving a model, or raise naming the valid choices.
 
-    Backed by the static table above rather than tui.models.load_model_catalog:
-    that one reaches the network for claude and returns None whenever it fails,
-    neither of which a tool call can absorb.
+    Backed by the static table and the published listings only: no I/O, so a
+    tool call can always absorb it.
     """
 
     if model.startswith("openai:"):
         OpenAIModelName.parse(model)
         return "openai"
     for provider, models in PROVIDER_MODELS.items():
-        if model in models or model in _live_model_names(provider):
+        if model in models or model in live_model_names(provider):
             return provider
     if ":" in model:
         return "ollama"
@@ -512,6 +517,7 @@ __all__ = [
     "default_model",
     "forget_account_listings",
     "known_model_names",
+    "live_model_names",
     "may_refuse",
     "model_refusal",
     "provider_for_model",

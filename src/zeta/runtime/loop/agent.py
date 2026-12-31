@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from ...accounts import AccountCredentials
-from ...accounts.model_admission import serving_refusal
+from ...accounts.model_admission import serving_refusal, wake_on_provider_refusal
 from ...accounts.static import StaticCredentials
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
@@ -1180,6 +1180,8 @@ class AgentLoop(
                     provider_error = _error_info(cleanup_error, provider_error=True)
                     provider_error_source = cleanup_error
                 inference.error = None if provider_error is None else provider_error_source or provider_error
+                if provider_error is not None:
+                    wake_on_provider_refusal(self.backend, provider_error, provider_error_source)
             if provider_error is not None and can_retry_context(
                 provider_error, retrying_context, partial_blocks, assistant_message
             ):

@@ -1,7 +1,9 @@
 """Fetch each account's model listing through its own credential owner and keep it current.
 
 One ``AccountRefresher`` per home runs ``refresh_listings`` every 30 s, at once on
-start, and on a wake. Each run syncs this process with the shared ``models.json``
+start, and on a wake (a saved login, a provider ``model_not_found``, an opened model
+picker); every 5 min and on a wake it also publishes the advisory ollama and
+openai-compatible names. Each run syncs this process with the shared ``models.json``
 files, then fetches the listings older than their wake's ``min_age`` (5 min by
 default). ``models.lock`` is a try-lock, so one fetch serves every process on the
 machine. A fetch uses only the account's OAuth bearer from ``AccountCredentials``
@@ -15,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Mapping
@@ -25,7 +28,13 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from ..codex import CODEX_CATALOG_CLIENT_VERSION, CODEX_MODELS_URL
-from ..models.catalog import _MODEL_ID, CatalogRoute, publish_newer_listing
+from ..models.catalog import (
+    _MODEL_ID,
+    CatalogRoute,
+    ModelListing,
+    publish_listing,
+    publish_newer_listing,
+)
 from ..oauth import CredentialReadError, raise_if_out_of_files
 from .model_listings import (
     MAX_LISTED_MODELS,
@@ -53,17 +62,13 @@ SYNC_SECONDS = 30.0
 REFRESH_AFTER_SECONDS = 300.0  # the codex CLI's own model cache TTL
 DECISIVE_SECONDS = 45 * 60.0
 REQUEST_TIMEOUT_SECONDS = 10.0
+OLLAMA_TIMEOUT_SECONDS = 1.0
 ACCOUNT_TIMEOUT_SECONDS = 30.0
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_CLAUDE_PAGES = 5
 _CLAUDE_PAGE_SIZE = 1000
 _FAILURE_BACKOFF = {"auth_failed": 3600.0, "rate_limited": 900.0}
 _DEFAULT_BACKOFF = 60.0
-# The codex catalog depends on client_version (probe 2026-12-30: client 0.100.0 lists 1
-# slug, 0.174.0 lists 11 on every account), and no source keeps the version current, so
-# a codex listing stays advisory until one does. A fully parsed body is still marked by
-# its ETag, which is what a 304 may renew.
-CODEX_LISTINGS_COMPLETE = False
 _DATED = re.compile(r"(?P<base>claude-[a-z0-9.-]+?)-(?P<date>20\d{6})")
 _FAMILY_MAJOR = re.compile(r"claude-[a-z]+-\d+")
 
@@ -86,8 +91,14 @@ def listing_refresher(store: AccountStore) -> AccountRefresher:
     """The home's listing refresher; its first run is at once, so a new root has listings early."""
     from .refresher import AccountRefresher
 
+    advisory_at: list[float] = []
+
     async def cycle(wakes: Mapping[AccountId, float]) -> None:
         await refresh_listings(store, wakes)
+        now = time.time()
+        if wakes or not advisory_at or now - advisory_at[0] >= REFRESH_AFTER_SECONDS:
+            advisory_at[:] = [now]
+            await refresh_advisory_listings(store)
 
     return AccountRefresher(cycle, period=SYNC_SECONDS, first_delay=0.0, name="model listing refresher")
 
@@ -122,6 +133,37 @@ async def refresh_listings(
             )
             if cached is not None:
                 publish_newer_listing(cached.listing())
+
+
+async def refresh_advisory_listings(
+    store: AccountStore, *, transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    """Publish the ollama and openai-compatible names as advisory listings: they add names, never refuse.
+
+    No credential is sent: ollama is local, and openai-compatible model lists are
+    public and keep their own per-endpoint cache. A failed read keeps what was published.
+    """
+    from ..config.settings import load_settings
+    from ..providers.ollama import ollama_endpoint
+    from ..providers.openai_catalog import refresh_openai_catalog
+
+    settings = (await asyncio.to_thread(load_settings, home=store.home)).settings
+    base = os.environ.get("ZETA_OLLAMA_BASE_URL") or ollama_endpoint(settings.ollama_base_url)
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(OLLAMA_TIMEOUT_SECONDS), transport=transport, trust_env=False, follow_redirects=False,
+    ) as client:
+        try:
+            response = await client.get(f"{base.rstrip('/')}/api/tags")
+            entries = _json(response.content).get("models") if response.status_code == 200 else None
+        except (httpx.HTTPError, _Failed) as exc:
+            logger.debug("ollama model list skipped: %s", type(exc).__name__)
+            entries = None
+    if type(entries) is list:
+        names = {entry.get("name") for entry in entries if type(entry) is dict}
+        publish_listing(ModelListing("ollama", frozenset(name for name in names if _valid_id(name))))
+    if settings.openai_endpoints:
+        names = await asyncio.to_thread(refresh_openai_catalog, store.home, settings.openai_endpoints)
+        publish_listing(ModelListing("openai", frozenset(names)))
 
 
 async def refresh_listing(
@@ -318,7 +360,7 @@ async def _fetch_codex(
         rank = priority if type(priority) is int and priority >= 0 else None
         models.setdefault(slug, ListedModel(slug, rank, entry.get("visibility") == "list"))
     listed, complete = _capped(tuple(models.values()), complete)
-    return _Fetched(listed, complete and CODEX_LISTINGS_COMPLETE, _etag(response) if complete else None)
+    return _Fetched(listed, complete, _etag(response) if complete else None)
 
 
 async def _fetch_claude(
