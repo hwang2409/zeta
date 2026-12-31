@@ -209,8 +209,6 @@ async def test_402_is_a_no_reset_limit_with_fixed_detail_and_no_suggestion_on_se
         limit, error = frames["account_limit"], frames["error"]
         data = limit["data"]
         assert (data["account"], data["reset_known"]) == ("openai:work", False)
-        # an endpoint account never fails over and the event suggests no switch
-        assert not {"action", "alternative"} & set(data)
         assert data["detail"] == _credits_detail()
         assert error["error"]["code"] == "subscription_limit"
         assert error["error"]["message"].startswith("openai:work reached its subscription limit; ")

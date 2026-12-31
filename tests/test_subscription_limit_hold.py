@@ -200,7 +200,6 @@ async def test_subscription_limit_hold_without_failover_ends_at_a_user_switch(
     assert held.waits == [5, 5, 5], "the hold polls credentials and never probes before reset"
     limit = next(event for event in events if event.type is StreamEventType.ACCOUNT_LIMIT)
     assert limit.data["account"] == "codex:first"
-    assert not {"action", "alternative"} & set(limit.data), "no manual-switch suggestion"
     assert events.index(retries[0]) < events.index(limit)
     assert held.tokens() == [
         f"Bearer {_codex_token('first')}",

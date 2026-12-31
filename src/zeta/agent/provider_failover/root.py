@@ -1,6 +1,6 @@
 """Continuous failover of a root session (ZETA-630 S4).
 
-A root (TUI, serve, or resident session) held at a subscription limit, or refused
+A root (TUI or serve session; resident keeps its backend-owner path) held at a subscription limit, or refused
 for a limit, a lost login, or an unavailable model, runs the same Deciding as a
 child (``deciding`` over ``AccountPool.choose``, off the event loop) on its own
 ``SessionAccountContext``: the same model on another account, then its model
@@ -141,7 +141,9 @@ class RootFailover:
                 dict(self._left), preferred,
             )
             if isinstance(step, Exhausted):
-                if not failed:
+                # a pending model_fallback (a model just chosen in serve) owns the refusal: serve reverts the model,
+                # so no account is spent and no attention item is filed
+                if not failed and context.metadata.model_fallback is None:
                     await self._class_exhausted(class_name or from_model, step.models)
                 return RootOutcome("switch_failed" if failed else "exhausted")
             if step.account == held and step.model == from_model:

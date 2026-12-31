@@ -34,6 +34,7 @@ from zeta.accounts.registry import AccountId
 from zeta.accounts.session import SessionAccountContext
 from zeta.accounts.usage import UsageSnapshot, UsageWindow, record_usage_snapshot
 from zeta.agent.provider_failover import deciding
+from zeta.agent.provider_failover.engine import Switch
 from zeta.agent.provider_failover.root import RootFailover
 from zeta.cli.main import build_parser
 from zeta.core.session import SessionManager
@@ -132,6 +133,34 @@ async def test_tui_root_held_at_a_subscription_limit_moves_once_with_one_line(
     assert pinned == SECOND and persisted["selected_accounts"]["codex"] == str(SECOND)
     assert any("hello" in line for line in visible), visible
     assert not any("opening /accounts" in line or "switch account" in line for line in visible), visible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failover", [False, True])
+async def test_resume_model_override_persists_unless_a_root_failover_switched_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failover: bool,
+) -> None:
+    codex = Codex()
+    home = await asyncio.to_thread(_home, tmp_path, monkeypatch, codex)
+    monkeypatch.chdir(tmp_path)
+    # test-contract: seam the suite scripts the TUI backend; this test needs the real Codex one
+    monkeypatch.setattr(tui_app, "build_backend", build_backend)
+    stored = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="gpt-5.4-mini", cwd=tmp_path)
+    stored.store.close()
+    args = build_parser().parse_args(
+        ["--resume", stored.metadata.session_id, "--model", MODEL, "--force-provider", "--no-auto-memory"],
+    )
+    app = await asyncio.to_thread(create_app, args)
+    async with owned_app(app):
+        loop = app.loop
+        if failover:
+            # the first turn's Deciding switched the class model before the turn completed
+            await loop.root_failover._commit(loop.account_context, Switch(SECOND, "gpt-5.4"))
+        await loop.on_completion_success()
+        meta = loop.store.session_dir / "meta.json"
+        persisted = json.loads(await asyncio.to_thread(meta.read_text))
+    expected = "gpt-5.4" if failover else MODEL
+    assert (persisted["model"], loop.backend.model) == (expected, expected), "the model the session runs is stored"
 
 
 @pytest.mark.asyncio
@@ -386,6 +415,44 @@ async def test_logged_out_root_with_no_account_left_waits_held_and_resumes_after
     assert not [event for event in events if event.type is StreamEventType.ACCOUNT_FAILOVER]
     assert any(event.type is StreamEventType.MESSAGE_END for event in events)
     assert [row["status"] for row in _attention_items(home)] == ["resolved"], "the login resolves the one item"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_pending", [False, True])
+async def test_exhausted_root_files_the_spent_accounts_item_unless_a_model_fallback_owns_the_refusal(
+    tmp_path: Path, fallback_pending: bool,
+) -> None:
+    home = tmp_path / "home"
+    store = await asyncio.to_thread(_three_accounts, home)
+    for account in (SECOND, THIRD):
+        await asyncio.to_thread(_seed_usage, home, account, 100.0)
+    manager = SessionManager(home)
+    opened = await asyncio.to_thread(manager.create, provider="codex", model=MODEL, cwd=tmp_path)
+    metadata = opened.metadata
+    if fallback_pending:
+        # serve's model picker: the user chose a model no account serves; the refusal reverts to gpt-5.4
+        await asyncio.to_thread(
+            manager.record_session_settings, metadata, model=MODEL, provider="codex", approval_mode="ask",
+            budget=metadata.compaction_budget, model_fallback=("codex", "gpt-5.4", metadata.compaction_budget),
+        )
+        metadata = await asyncio.to_thread(manager.read_metadata, metadata.session_id)
+    context = await asyncio.to_thread(SessionAccountContext.load, home, manager, metadata)
+    await asyncio.to_thread(context.resolve, "codex")
+    loop = AgentLoop(_LoggedOut([]), opened.store, skill_catalog=SkillCatalog.empty())
+    loop.manager, loop.session_metadata, loop.account_context = manager, metadata, context
+    loop.root_failover = RootFailover(
+        loop, build_backend=lambda *a, **k: pytest.fail("no target"), approval_default=lambda: "ask",
+        model_class=None, model_classes={},
+    )
+    try:
+        outcome = await await_or_fail(loop.root_failover.attempt("model_unavailable"), what="root Deciding")
+        assert await asyncio.to_thread(store.pool.marks.wait_idle, 10)
+        items = await asyncio.to_thread(_attention_items, home)
+    finally:
+        await loop.close()
+        opened.store.close()
+    assert outcome is not None and outcome.state == "exhausted"
+    assert [item["status"] for item in items] == ([] if fallback_pending else ["open"])
 
 
 def _attention_items(home: Path) -> list[dict]:

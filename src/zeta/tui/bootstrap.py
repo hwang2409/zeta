@@ -481,26 +481,28 @@ def _create_app_with_root(
         if pending_override is not None:
             selected_provider = pending_override[0] or metadata.provider
             selected_model = pending_override[1] or metadata.model
+            # a root failover that switched model in this turn stands over the override
+            if getattr(loop.backend, "model", selected_model) == selected_model:
 
-            def prepare(current: SessionMetadata) -> SessionMetadata:
-                return manager._apply_session_settings(
-                    current,
-                    model=selected_model,
-                    approval_mode=current.approval_mode
-                    or approval_policy.default.value,
-                    budget=loop.context_assembler.token_budget,
-                    provider=selected_provider,
-                    model_fallback=current.model_fallback,
+                def prepare(current: SessionMetadata) -> SessionMetadata:
+                    return manager._apply_session_settings(
+                        current,
+                        model=selected_model,
+                        approval_mode=current.approval_mode
+                        or approval_policy.default.value,
+                        budget=loop.context_assembler.token_budget,
+                        provider=selected_provider,
+                        model_fallback=current.model_fallback,
+                    )
+
+                authoritative = await loop.account_context.switch_model(
+                    loop, prepare=prepare, build_backend=lambda _current: None
                 )
-
-            authoritative = await loop.account_context.switch_model(
-                loop, prepare=prepare, build_backend=lambda _current: None
-            )
-            if (
-                authoritative.provider != selected_provider
-                or authoritative.model != selected_model
-            ):
-                raise OSError("session override was not persisted")
+                if (
+                    authoritative.provider != selected_provider
+                    or authoritative.model != selected_model
+                ):
+                    raise OSError("session override was not persisted")
             pending_override = None
         if recency is not None:
             recency.refresh()

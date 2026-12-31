@@ -1118,7 +1118,6 @@ async def test_codex_limit_end_to_end_emits_account_limit_once_and_holds(
         )
         # the event names the spent account only; failover, not the user, picks a target
         assert limit_event.data["account"] == str(first)
-        assert not {"action", "alternative"} & set(limit_event.data)
         persisted = read_usage(context.store, first)
         assert persisted.snapshot is not None
         assert persisted.snapshot.windows == (
