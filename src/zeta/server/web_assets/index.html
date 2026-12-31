@@ -9,7 +9,7 @@
   <script type="module" src="/web/app.js"></script>
 </head>
 <body>
-  <a class="skip" href="#catalog">Skip to sessions</a>
+  <a class="skip" href="#catalog" id="skip">Skip to sessions</a>
   <header class="masthead">
     <div class="bar"><span class="brand">zeta<span class="mark">/</span><span class="workspace">web client</span></span>
       <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
@@ -40,9 +40,10 @@
     <section class="catalog" id="catalog" tabindex="-1" aria-labelledby="catalog-title">
       <div class="catalog-heading">
         <h1 id="catalog-title">Sessions</h1>
-        <button type="button" id="refresh" disabled>Refresh</button>
+        <div class="actions"><button type="button" id="refresh" disabled>Refresh</button>
+          <button type="button" id="new-session" hidden>New session</button></div>
       </div>
-      <p class="help catalog-note">Browse the catalog on this server. No session is opened or controlled here.</p>
+      <p class="help catalog-note">Select a session to read it. Opening it for work is a separate action.</p>
       <div class="project-filter" id="projects" hidden>
         <label for="project">Project</label>
         <select id="project"><option value="">All projects</option></select>
@@ -56,6 +57,45 @@
         <button type="button" id="previous">Previous</button>
         <button type="button" id="next">Next</button>
       </nav>
+    </section>
+    <section class="transcript" id="transcript" aria-label="Selected session">
+      <div class="transcript-head" id="session-head" hidden>
+        <button type="button" class="back" id="back-sessions">Sessions</button>
+        <div class="session-heading">
+          <h2 id="session-title" tabindex="-1">Transcript</h2>
+          <span class="tag" id="access"></span>
+        </div>
+        <p id="session-meta" class="meta"></p>
+        <div class="actions session-actions">
+          <button type="button" id="acquire" hidden></button>
+          <button type="button" id="reload-history" hidden>Reload transcript</button>
+        </div>
+      </div>
+      <div class="transcript-scroll" id="transcript-scroll" role="region" aria-label="Transcript history" tabindex="0">
+        <p id="transcript-empty">Select a session to open its transcript.</p>
+        <ol class="entries" id="entries" aria-label="Transcript entries"></ol>
+      </div>
+      <div class="transcript-nav" id="transcript-nav" hidden>
+        <button type="button" id="older">Older</button>
+        <button type="button" id="newer">Newer</button>
+        <button type="button" id="latest">Latest</button>
+        <p id="history-position"></p>
+      </div>
+      <div class="work-status">
+        <p id="session-status" role="status"></p>
+        <p id="delivery-status" role="status"></p>
+      </div>
+      <form id="composer" hidden>
+        <label for="draft">Message</label>
+        <textarea id="draft" rows="3" maxlength="32000" placeholder="Write a message…" aria-describedby="composer-help"></textarea>
+        <div class="composer-actions">
+          <p class="help" id="composer-help">Ctrl/⌘ + Enter to send or steer · Enter for a new line</p>
+          <button type="button" id="stop">Stop turn</button>
+          <button type="button" id="steer">Steer</button>
+          <button class="primary" type="submit" id="send">Send</button>
+        </div>
+        <button type="button" id="check-delivery" hidden>Check delivery</button>
+      </form>
     </section>
   </main>
 </body>

@@ -17,6 +17,10 @@ _ASSETS = {
     "/web/style.css": ("style.css", "text/css"),
     "/web/app.js": ("app.js", "text/javascript"),
     "/web/rpc.js": ("rpc.js", "text/javascript"),
+    "/web/workspace.js": ("workspace.js", "text/javascript"),
+    "/web/replay.js": ("replay.js", "text/javascript"),
+    "/web/transcript.js": ("transcript.js", "text/javascript"),
+    "/web/delivery.js": ("delivery.js", "text/javascript"),
 }
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _TAILNET = re.compile(rf"(?:{_LABEL}\.)+ts\.net")

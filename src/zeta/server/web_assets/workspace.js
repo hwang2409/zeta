@@ -1,0 +1,859 @@
+import {projection, replay} from "./replay.js";
+import {$, transcriptView} from "./transcript.js";
+import {deliveries} from "./delivery.js";
+
+export const workFeatures = ["session_replay_seq", "in_flight_replay", "session_history_read_v1",
+  "shared_session_interaction", "assistant_reset", "approval_reconnect", "turn_reconnect", "approval_history",
+  "served_turn_end", "delivery_id", "delivery_session_guard", "user_message_delivery_id"];
+
+const joinMethod = "session_history_and_subscribe";
+const sharedMethod = "session_interaction_join";
+const resident = (s) => s.row.resident === true;
+const stored = (s) => s.row.in_scope === true && !resident(s);
+const endsHistoryGroup = (row) => Boolean(row && (
+  row.role === "user" || row.role === "assistant" || row.role === "tool" ||
+  row.notification || row.transcript_recovery || row.event === "turn_start" ||
+  (row.role === "system" && !row.event && Array.isArray(row.content))
+));
+const has = (link, method, ...features) => link?.requests.includes(method) &&
+  features.every((name) => link.features.includes(name));
+const canReplay = (link) => has(link, joinMethod, "session_replay_seq", "in_flight_replay");
+const reclaimable = (link) => link?.features.includes("approval_reconnect") && link.features.includes("turn_reconnect");
+const ownerConnected = (error) => error?.code === -32014 ||
+  (error?.code === -32003 && error?.reason === "session_mismatch");
+const failed = (error) => {
+  if (error?.reason === "session_mismatch") {
+    return "This live session has no connected owner right now. Reclaim session to take control, or refresh the list.";
+  }
+  return ({
+    [-32014]: "Another controller owns this session. Refresh the list and select it again.",
+    [-32003]: "This session is no longer live. Refresh the session list to reopen it.",
+    [-32004]: "This session is busy or already owned. Wait, then try the action again.",
+    [-32005]: "Serve could not open the session. Check its provider setup and storage on the host.",
+    [-32009]: "The transcript changed during the read. Reload the transcript to start again.",
+  }[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
+};
+
+export function workspace(catalogChanged, sessionLinkChanged) {
+  const view = transcriptView();
+  const delivery = deliveries(paint);
+  const readingPositions = new Map();
+  const maxSavedPositions = 32;
+  let catalog;
+  let selected;
+  let link;
+  let receiver;
+  let busy = false;
+  let generation = 0;
+  let reclaimTimer;
+  let participantTimer;
+  const reclaimMaxTries = 6;
+  const notifyLink = () => sessionLinkChanged?.(Boolean(selected?.reclaiming));
+  const cancelReclaim = () => {
+    clearTimeout(reclaimTimer);
+    reclaimTimer = undefined;
+    if (selected?.reclaiming) {
+      selected.reclaiming = false;
+      notifyLink();
+    }
+  };
+  const cancelParticipantCheck = () => {
+    clearTimeout(participantTimer);
+    participantTimer = undefined;
+  };
+  function setActionDisabled(el, disabled) {
+    if (!disabled) {
+      el.disabled = false;
+      el.removeAttribute("tabindex");
+      el.setAttribute("aria-disabled", "false");
+      return;
+    }
+    el.setAttribute("aria-disabled", "true");
+    if (document.activeElement === el) {
+      el.disabled = false;
+      el.tabIndex = -1;
+    } else {
+      el.disabled = true;
+      el.removeAttribute("tabindex");
+    }
+  }
+  for (const id of ["new-session", "acquire", "reload-history", "older", "newer", "latest", "stop"]) {
+    $(id).addEventListener("blur", (event) => {
+      const el = event.currentTarget;
+      if (el.getAttribute("aria-disabled") === "true") {
+        el.disabled = true;
+        el.removeAttribute("tabindex");
+      }
+    });
+  }
+  function saveReading(s) {
+    if (!s?.session_id || !s.transcript) return;
+    const captured = view.captureAnchor();
+    if (!captured) return;
+    readingPositions.delete(s.session_id);
+    readingPositions.set(s.session_id, {
+      ...captured,
+      mode: s.mode,
+      cursors: [...s.cursors],
+      validator: s.validator,
+    });
+    while (readingPositions.size > maxSavedPositions) {
+      readingPositions.delete(readingPositions.keys().next().value);
+    }
+  }
+  const active = (s) => selected === s;
+  const controller = () => catalog?.role === "controller";
+  const close = () => {
+    cancelParticipantCheck();
+    const prior = link;
+    link = receiver = undefined;
+    prior?.rpc.close();
+  };
+  function action(s) {
+    if (!controller() || !s || !canReplay(catalog) || !reclaimable(catalog) || s.authority) return null;
+    if (s.reclaiming) return null;
+    if (s.reclaimable && resident(s) && !s.interrupted) return ["Reclaim session", "reclaim"];
+    if (resident(s) && !s.interrupted && has(catalog, sharedMethod, "shared_session_interaction")) return ["Join live work", "participant"];
+    if ((s.interrupted || (stored(s) && s.row.in_use === false)) && has(catalog, "resume")) return ["Resume session", "owner"];
+    return null;
+  }
+  function paint(reset = false, anchor = null) {
+    $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
+    setActionDisabled($("new-session"), busy);
+    notifyLink();
+    const s = selected;
+    if (!s) return;
+    const next = action(s);
+    const value = s.session_id && (controller() || s.draft) ? (s.draft ??= delivery.draft(s.session_id)) : null;
+    const write = Boolean(!busy && s.live && s.authority && link && reclaimable(link));
+    const canDeliver = write && has(link, "send", "delivery_id", "delivery_session_guard");
+    const running = ["running", "tool"].includes(s.turn);
+    const blocked = Boolean(value?.pending && (s.authority === "owner" || value.pending.state !== "uncertain"));
+    const canSubmit = Boolean(canDeliver && value?.text.trim() && !blocked);
+    const canLiveHistory = Boolean(s.mode === "live" && s.live && has(link, "session_history"));
+    const firstCursor = s.transcript?.firstCursor;
+    const canLiveOlder = canLiveHistory && (
+      s.older ? s.next != null :
+      s.transcript?.trimmed ? (firstCursor == null || firstCursor > 0) :
+      s.next != null
+    );
+    const canOlder = Boolean(!busy && s.cursors.length < 128 &&
+      (s.mode === "live" ? canLiveOlder : s.next != null));
+    const canNewer = Boolean(!busy && s.older);
+    const canStop = Boolean(write && running && has(link, "abort") && !s.stopping);
+    $("access").textContent = s.reclaimable && resident(s) && !s.authority && !s.interrupted ? "Owner disconnected" :
+      s.live ? ({owner: "Live · owner", participant: "Live · participant"}[s.authority] ?? "Live · read-only") :
+      s.interrupted ? "Interrupted" :
+      s.reclaiming ? "Reconnecting…" :
+      s.mode === "stored" ? "Stored · read-only" : "No live access";
+    $("acquire").hidden = !next;
+    setActionDisabled($("acquire"), busy);
+    if (next) $("acquire").textContent = next[0];
+    $("reload-history").hidden = !catalog || !s.session_id || s.interrupted;
+    setActionDisabled($("reload-history"), busy);
+    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · approve in the zeta TUI` : ""}` : "");
+    $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
+      s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
+    $("transcript-nav").hidden = !s.transcript;
+    setActionDisabled($("older"), !canOlder);
+    setActionDisabled($("newer"), !canNewer);
+    setActionDisabled($("latest"), busy || !s.transcript);
+    $("composer").hidden = !value || !(s.authority || s.interrupted || value.text || value.pending);
+    if (value && $("draft").value !== value.text) $("draft").value = value.text;
+    $("send").disabled = !canSubmit || running;
+    $("steer").disabled = !canSubmit || !running || !has(link, "steer");
+    setActionDisabled($("stop"), !canStop);
+    $("check-delivery").hidden = !write || s.authority !== "owner" || !has(link, "delivery_status", "delivery_id") ||
+      value?.pending?.state !== "uncertain";
+    $("delivery-status").textContent = value?.notice || (write && !canDeliver ? "This server did not negotiate guarded delivery. Update zeta to send." : "");
+    view.update(s.older ?? s.transcript, s.transcript ? "No messages on this page." : s.note || "No transcript loaded.", reset, anchor);
+  }
+  function initialize(row, note, {focus = true, reclaiming = false} = {}) {
+    saveReading(selected);
+    cancelReclaim();
+    close();
+    generation++;
+    receiver = undefined;
+    selected = {
+      row, ...row, note, cursors: [], eventRevision: 0,
+      reclaiming, reclaimable: false,
+    };
+    view.show(selected);
+    catalogChanged();
+    paint(true);
+    if (focus) $("session-title").focus();
+    return selected;
+  }
+  async function lock(s, work) {
+    if (busy || !active(s)) return;
+    busy = true;
+    paint();
+    const epoch = generation;
+    try { await work(); }
+    catch (error) { if (active(s) && epoch === generation) s.note = failed(error); }
+    finally {
+      if (epoch === generation) {
+        busy = false;
+        paint();
+      }
+    }
+  }
+  function setPage(s, response, mode, pageEnd = response?.history_validator?.end) {
+    if (!Array.isArray(response?.messages)) throw new Error("Invalid history page");
+    const transcript = projection();
+    if (mode === "live") {
+      const base = response.next_before ?? 0;
+      let groupCount = 0;
+      for (const row of response.messages) if (endsHistoryGroup(row)) groupCount++;
+      const exact = Number.isSafeInteger(pageEnd) && base + groupCount === pageEnd;
+      let group = base;
+      for (const row of response.messages) {
+        const meta = {
+          ...(typeof row?.id === "string" ? {rowId: row.id} : {}),
+          ...(exact ? {cursor: group} : {}),
+        };
+        transcript.message(row, undefined, meta);
+        if (endsHistoryGroup(row)) group++;
+      }
+      const next = transcript.trimmed && Number.isSafeInteger(transcript.firstCursor) ?
+        (transcript.firstCursor > 0 ? transcript.firstCursor : null) : response.next_before;
+      return {transcript, next, validator: response.history_validator};
+    }
+    for (const row of response.messages) transcript.message(row);
+    return {transcript, next: response.next_cursor, validator: response.history_validator};
+  }
+  async function readStored(s, cursor) {
+    const connection = catalog;
+    const response = await connection.rpc.call("session_history_read", {session_id: s.session_id,
+      limit: 48, max_bytes: 524288, ...(cursor != null && {cursor})});
+    if (catalog !== connection) throw new Error("Catalog changed");
+    return response;
+  }
+  async function read(s, {restore = true, tryReclaim = false} = {}) {
+    if (resident(s) && canReplay(catalog)) {
+      if (tryReclaim && controller() && reclaimable(catalog) && s.session_id) {
+        s.reclaiming = true;
+        s.note = "Reconnecting to your session…";
+        paint();
+        try {
+          await connect(s, "owner", null, {id: s.session_id, instance: catalog.instance}, {restore});
+          return;
+        } catch (error) {
+          close();
+          if (!active(s) || !catalog) return;
+          if (!ownerConnected(error)) {
+            s.reclaiming = false;
+            throw error;
+          }
+          try {
+            await connect(s, "reader", null, null, {restore});
+            return;
+          } catch (readerError) {
+            close();
+            if (active(s)) s.reclaiming = false;
+            throw readerError;
+          }
+        }
+      }
+      return connect(s, "reader", null, null, {restore});
+    }
+    if (!stored(s) || !has(catalog, "session_history_read", "session_history_read_v1")) {
+      s.note = s.row.in_scope === false ? "This session is outside this server’s project scope." :
+        "History is unavailable with this connection. Check the session’s scope or refresh the list.";
+      return;
+    }
+    const response = await readStored(s);
+    if (!active(s)) return;
+    Object.assign(s, setPage(s, response, "stored"), {mode: "stored", newest: response.next_cursor, cursors: [], older: null,
+      note: s.row.in_use ? "Owned by another process. This is a stored snapshot, not a live feed." :
+        action(s) ? "Stored history. Resume to work here." : "Stored snapshot. This connection is read-only."});
+    let anchor = null;
+    const saved = restore ? readingPositions.get(s.session_id) : null;
+    if (saved && saved.mode === "stored") {
+      if (saved.cursors.length) {
+        try {
+          const olderResp = await readStored(s, saved.cursors.at(-1));
+          if (!active(s)) return;
+          const olderPage = setPage(s, olderResp, "stored");
+          s.cursors = [...saved.cursors];
+          s.older = olderPage.transcript;
+          s.next = olderPage.next;
+          if (!saved.follow) anchor = saved.anchor;
+        } catch { /* Fall back to the newest stored page if a saved cursor is invalid. */ }
+      } else if (!saved.follow) {
+        anchor = saved.anchor;
+      }
+    }
+    paint(true, anchor);
+  }
+  async function reconcileSettledTools(s, target) {
+    if (!s?.transcript?.hasUnreconciledTools || !s.live || !target || link !== target || !has(target, "session_history")) return;
+    const epoch = generation;
+    try {
+      const page = await target.rpc.call("session_history", {session_id: s.session_id, before: null});
+      if (epoch === generation && active(s) && link === target && s.live && Array.isArray(page?.messages)) {
+        if (s.transcript.reconcileTools(page.messages)) paint();
+      }
+    } catch { /* Keep the local Stopped state when history read is unavailable. */ }
+  }
+  async function reconcileIdlePages(s, target, record, revision, epoch, firstPage, maxPages = 3) {
+    const id = s.session_id;
+    const stillValid = () => epoch === generation && active(s) && link === target && s.live &&
+      s.authority !== "owner" && s.draft?.pending === record && record.state === "uncertain" &&
+      s.eventRevision === revision && s.turn === "idle";
+    delivery.reconcile(id, firstPage.messages, {checkPending: true, idle: false});
+    if (!stillValid()) return;
+    let cursor = firstPage.next_before;
+    const validator = firstPage.history_validator;
+    for (let checked = 1; checked < maxPages && cursor != null; checked++) {
+      if (!has(target, "session_history")) break;
+      let olderPage;
+      try {
+        olderPage = await target.rpc.call("session_history", {
+          session_id: id, before: cursor, history_validator: validator,
+        });
+      } catch { return; }
+      if (!stillValid() || !Array.isArray(olderPage?.messages)) return;
+      delivery.reconcile(id, olderPage.messages, {checkPending: true, idle: false});
+      if (!stillValid()) return;
+      cursor = olderPage.next_before;
+    }
+    if (stillValid()) delivery.conclude(id, record);
+  }
+  function scheduleParticipantCheck(s, target, delay = 0, attempt = 0) {
+    cancelParticipantCheck();
+    const epoch = generation;
+    const record = s.draft?.pending;
+    if (!record || record.state !== "uncertain" || s.authority !== "participant") return;
+    const revision = s.eventRevision;
+    participantTimer = setTimeout(() => {
+      participantTimer = undefined;
+      void verifyParticipantDelivery(s, target, record, revision, epoch, attempt);
+    }, delay);
+  }
+  async function verifyParticipantDelivery(s, target, record, revision, epoch, attempt) {
+    const currentRecord = () => epoch === generation && active(s) && link === target && s.live &&
+      s.authority === "participant" && s.draft?.pending === record && record.state === "uncertain" &&
+      s.eventRevision === revision;
+    if (!currentRecord() || (attempt === 0 && s.turn !== "idle")) return;
+    if (has(target, "status")) {
+      let status;
+      try { status = await target.rpc.call("status", {session_id: s.session_id}); }
+      catch { return; }
+      if (!currentRecord()) return;
+      if (["running", "tool"].includes(status?.state)) {
+        s.turn = status.state;
+        paint();
+        if (attempt < 5) scheduleParticipantCheck(s, target, 150, attempt + 1);
+        return;
+      }
+      if (status?.state !== "idle") return;
+      if (s.turn !== "idle") {
+        s.turn = "idle";
+        s.transcript?.settleTools();
+        delivery.turnEnded(s.session_id);
+        paint();
+      }
+    } else if (attempt === 0) {
+      scheduleParticipantCheck(s, target, 150, 1);
+      return;
+    }
+    if (!has(target, "session_history")) return;
+    let page;
+    try { page = await target.rpc.call("session_history", {session_id: s.session_id, before: null}); }
+    catch { return; }
+    if (!currentRecord() || s.turn !== "idle" || !Array.isArray(page?.messages)) return;
+    if (!s.older) {
+      const livePage = setPage(s, page, "live");
+      Object.assign(s, livePage, {newest: livePage.next});
+      paint();
+    }
+    await reconcileIdlePages(s, target, record, revision, epoch, page);
+  }
+  async function join(s, target, kind, retry = true, {restore = true} = {}) {
+    const id = s.session_id;
+    let invalid;
+    let installed = false;
+    const feed = replay(s, (reason) => {
+      invalid = reason ?? "gap";
+      if (installed) invalidate(s, target, kind, invalid);
+    }, (frame, approvals) => {
+      s.approvals = approvals;
+      s.eventRevision = (s.eventRevision ?? 0) + 1;
+      if (!frame.agent_instance_id && !frame.delegated) {
+        if (["agent_start", "turn_start"].includes(frame.event)) { s.turn = "running"; cancelParticipantCheck(); }
+        if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event)) {
+          s.turn = "idle";
+          if (installed && s.transcript?.hasUnreconciledTools) void reconcileSettledTools(s, target);
+        }
+        if (frame.event === "tool_start") { s.turn = "tool"; cancelParticipantCheck(); }
+        if (frame.event === "tool_end" && s.turn === "tool") s.turn = "running";
+        if (frame.event === "user_message" && frame.mode === "send") { s.turn = "running"; cancelParticipantCheck(); }
+        delivery.event(id, frame);
+        if (installed && ["agent_end", "served_turn_end"].includes(frame.event)) {
+          if (s.authority === "owner" && has(target, "delivery_status", "delivery_id")) {
+            void delivery.check({rpc: target.rpc, id}, s.draft);
+          } else if (s.authority === "participant" && s.draft?.pending?.state === "uncertain") {
+            scheduleParticipantCheck(s, target);
+          }
+        }
+        if (installed && frame.event === "turn_aborted" && s.authority === "participant" && s.draft?.pending?.state === "uncertain") {
+          scheduleParticipantCheck(s, target);
+        }
+      }
+      paint();
+    });
+    receiver = feed.receive;
+    let page;
+    try { page = await target.rpc.call(kind === "participant" ? sharedMethod : joinMethod, {session_id: id}); }
+    catch (error) {
+      if (retry && error.code === -32009 && active(s) && link === target) return join(s, target, kind, false, {restore});
+      throw error;
+    }
+    if (!active(s) || link !== target) return;
+    if (kind === "participant" && (page.interaction?.role !== "participant" || page.interaction.session_id !== id)) throw new Error("Invalid interaction");
+    const livePage = setPage(s, page, "live");
+    Object.assign(s, livePage, {turn: page.status.state, mode: "live", newest: livePage.next,
+      older: null, cursors: [], note: "", interrupted: false, reclaiming: false,
+      reclaimable: kind === "reader" ? Boolean(resident(s) && s.reclaimable) : false});
+    feed.install(page);
+    if (invalid) {
+      if (retry) return join(s, target, kind, false, {restore});
+      throw new Error("Lost replay baseline");
+    }
+    installed = true;
+    s.live = true;
+    s.approvals = feed.approvalCount;
+    s.authority = kind === "reader" ? null : kind;
+    if (!active(s) || link !== target) return;
+    let anchor = null;
+    const saved = restore ? readingPositions.get(id) : null;
+    if (saved && saved.mode === "live") {
+      if (saved.cursors.length && saved.validator && has(target, "session_history")) {
+        try {
+          const savedBefore = saved.cursors.at(-1);
+          const olderResp = await target.rpc.call("session_history", {
+            session_id: id, before: savedBefore, history_validator: saved.validator,
+          });
+          if (active(s) && link === target && s.live) {
+            const olderPage = setPage(s, olderResp, "live", savedBefore);
+            s.cursors = [...saved.cursors];
+            s.older = olderPage.transcript;
+            s.next = olderPage.next;
+            s.validator = saved.validator;
+            if (!saved.follow) anchor = saved.anchor;
+          }
+        } catch { /* Fall back to the newest live page if saved cursor went stale. */ }
+      } else if (!saved.follow) {
+        anchor = saved.anchor;
+      }
+    }
+    paint(true, anchor);
+    const canCheck = kind === "owner" && has(target, "delivery_status", "delivery_id");
+    if (canCheck) {
+      delivery.reconcile(id, page.messages, {checkPending: false, idle: false});
+      if (active(s) && link === target) {
+        await delivery.check({rpc: target.rpc, id}, s.draft);
+      }
+    } else {
+      const record = s.draft?.pending;
+      if (s.turn === "idle" && record?.state === "uncertain") {
+        await reconcileIdlePages(s, target, record, s.eventRevision, generation, page);
+      } else {
+        delivery.reconcile(id, page.messages, {checkPending: true, idle: false});
+      }
+    }
+  }
+  function invalidate(s, target, kind, reason) {
+    if (!active(s) || link !== target) return;
+    s.live = false;
+    receiver = undefined;
+    s.note = "Live stream ended. Rejoining…";
+    paint();
+    if (busy) return; // The current operation will settle before an explicit reload is available.
+    void lock(s, async () => {
+      try { await join(s, target, kind); }
+      catch (error) {
+        s.note = reason === "session_replaced" ? "The live session changed. Refresh the list to see its current owner." : failed(error);
+        if (kind !== "owner") s.authority = null;
+      }
+    });
+  }
+  async function connect(s, kind, method, reclaim, {restore = true} = {}) {
+    const connection = catalog;
+    close();
+    s.live = false;
+    const target = connection.open((closed) => lost(s, closed, kind), (frame, source) => {
+      if (link === source && active(s)) receiver?.(frame);
+    }, reclaim?.id);
+    link = target;
+    let upgraded = false;
+    const upgrade = target.rpc.ready.then(() => { upgraded = true; }, () => {});
+    try { await target.ready; }
+    catch (error) {
+      await upgrade;
+      if (!upgraded) throw Object.assign(error instanceof Error ? error : new Error("Upgrade failed"), {upgrade: true});
+      throw error;
+    }
+    if (!active(s) || link !== target) return;
+    if (!canReplay(target) || (kind !== "reader" && !reclaimable(target)) ||
+        (reclaim && target.instance !== reclaim.instance)) throw new Error("Server or capabilities changed");
+    if (method) {
+      if (!has(target, method)) throw new Error("Acquisition unavailable");
+      const result = await target.rpc.call(method, method === "resume" ? {session_id: s.session_id} : {});
+      if (!active(s) || link !== target) return;
+      if (typeof result?.session?.session_id !== "string" || (s.session_id && s.session_id !== result.session.session_id)) throw new Error("Unexpected acquired root");
+      Object.assign(s, result.session);
+      s.row = {...s.row, ...result.session, resident: true};
+      s.authority = "owner";
+      view.show(s);
+      catalogChanged(true);
+    }
+    await join(s, target, kind, true, {restore});
+  }
+  function scheduleReclaim(s, instance, attempt = 0) {
+    clearTimeout(reclaimTimer);
+    const epoch = generation;
+    const delay = Math.min(5000, 300 * 2 ** attempt);
+    reclaimTimer = setTimeout(() => {
+      reclaimTimer = undefined;
+      if (epoch !== generation || !active(s) || link || !catalog || !s.interrupted || busy) return;
+      void lock(s, async () => {
+        s.note = "Reconnecting to the resident session…";
+        paint();
+        try {
+          await connect(s, "owner", null, {id: s.session_id, instance}, {restore: false});
+          s.reclaiming = false;
+        } catch (error) {
+          close();
+          if (error?.upgrade && attempt + 1 < reclaimMaxTries && epoch === generation && active(s) && catalog && s.interrupted) {
+            s.note = "Reconnecting to the resident session…";
+            scheduleReclaim(s, instance, attempt + 1);
+          } else {
+            s.reclaiming = false;
+            s.note = "Could not reclaim this session. Resume to reopen it explicitly.";
+          }
+        }
+      });
+    }, delay);
+  }
+  function lost(s, target, kind) {
+    if (!active(s) || target !== link) return;
+    if (s.reclaiming && !s.interrupted && !s.authority) return;
+    close();
+    s.live = false;
+    s.note = "Connection lost. Writes are disabled.";
+    if (s.authority !== "owner" || kind !== "owner") {
+      s.authority = null;
+      paint();
+      return;
+    }
+    s.interrupted = true;
+    s.authority = null;
+    if (!reclaimable(target) || !catalog) { paint(); return; }
+    s.reclaiming = true;
+    // A close rejects in-flight requests first; let their handlers mark uncertainty.
+    scheduleReclaim(s, target.instance, 0);
+    paint();
+  }
+  function acquire(s, kind, method, {reclaim = null, focusComposer = false} = {}) {
+    cancelReclaim();
+    void lock(s, async () => {
+      s.note = method === "new_session" ? "Opening a new session…" :
+        reclaim ? "Reclaiming the selected session…" : "Acquiring the selected session…";
+      paint();
+      try {
+        await connect(s, kind, method, reclaim, {restore: !method});
+        if (focusComposer && active(s) && s.authority && !$("composer").hidden) {
+          $("draft").focus();
+        }
+      } catch (error) {
+        close();
+        if (kind === "participant" && error?.code === -32003 && error?.reason === "session_mismatch" && resident(s)) {
+          s.reclaimable = true;
+        } else if (reclaim) {
+          s.reclaimable = false;
+        }
+        s.interrupted ||= s.authority === "owner";
+        s.authority = null;
+        throw error;
+      }
+    });
+  }
+  function rowMatchesEntry(row, targetEntry) {
+    if (!row || !targetEntry) return false;
+    if (targetEntry.rowId && row.id === targetEntry.rowId) return true;
+    if (targetEntry.kind === "tool" && targetEntry.toolId) {
+      if (row.tool_result?.tool_call_id === targetEntry.toolId) return true;
+      if (Array.isArray(row.content) && row.content.some((b) => b?.type === "tool_use" && b.tool_call?.id === targetEntry.toolId)) return true;
+    }
+    if (targetEntry.kind === "user" && targetEntry.deliveryId && row.role === "user" && row.delivery_id === targetEntry.deliveryId) return true;
+    if ((targetEntry.kind === "user" || targetEntry.kind === "assistant") && row.role === targetEntry.kind && Array.isArray(row.content)) {
+      return row.content.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.startsWith(targetEntry.text.slice(0, 120)));
+    }
+    return false;
+  }
+  async function locateWindowAnchor(s, target) {
+    const entries = [...(s.transcript?.entries.values() ?? [])];
+    const anchor = entries.find((e) => e.rowId || e.toolId || e.deliveryId || e.kind === "user" || e.kind === "assistant");
+    if (!anchor) return null;
+    const anchorIndex = entries.indexOf(anchor);
+    const nextEntry = entries[anchorIndex + 1] ?? null;
+    let before = null;
+    let validator;
+    let fallback = null;
+    let nextPageFirstRow = null;
+    for (let hops = 0; hops < 6; hops++) {
+      const params = before == null ? {session_id: s.session_id, before: null} :
+        {session_id: s.session_id, before, history_validator: validator};
+      const page = await target.rpc.call("session_history", params);
+      if (!active(s) || !s.live || link !== target || !Array.isArray(page?.messages)) return null;
+      validator ??= page.history_validator;
+      const pageEnd = before ?? page.history_validator?.end;
+      const pageStart = page.next_before ?? 0;
+      let groupCount = 0;
+      for (const row of page.messages) if (endsHistoryGroup(row)) groupCount++;
+      let group = 0;
+      const exact = Number.isSafeInteger(pageEnd) && pageStart + groupCount === pageEnd;
+      const matches = [];
+      for (let i = 0; i < page.messages.length; i++) {
+        const row = page.messages[i];
+        const g = exact ? pageStart + group : Math.max(pageStart, (pageEnd ?? groupCount) - (groupCount - group));
+        if (rowMatchesEntry(row, anchor)) {
+          const strong = Boolean(anchor.rowId || anchor.toolId || anchor.deliveryId);
+          let follower = nextPageFirstRow;
+          for (let j = i + 1; j < page.messages.length; j++) {
+            if (endsHistoryGroup(page.messages[j])) { follower = page.messages[j]; break; }
+          }
+          if (strong || !nextEntry || !follower || rowMatchesEntry(follower, nextEntry)) matches.push(g);
+        }
+        if (endsHistoryGroup(row)) group++;
+      }
+      if (matches.length) return {cursor: matches[0], validator};
+      nextPageFirstRow = page.messages.find(endsHistoryGroup) ?? nextPageFirstRow;
+      fallback = page.next_before;
+      if (page.next_before == null) return {cursor: null, validator};
+      before = page.next_before;
+    }
+    return {cursor: fallback, validator};
+  }
+  async function older(s) {
+    if (s.mode === "live" && (!s.live || !has(link, "session_history"))) return;
+    const target = link;
+    let cursor = s.next;
+    if (s.mode === "live" && !s.older && s.transcript?.trimmed) {
+      const firstCursor = s.transcript.firstCursor;
+      if (Number.isSafeInteger(firstCursor) && s.validator) {
+        if (firstCursor <= 0) { s.newest = s.next = null; return; }
+        s.newest = cursor = firstCursor;
+      } else {
+        const located = await locateWindowAnchor(s, target);
+        if (!active(s) || !s.live || link !== target) return;
+        if (located?.cursor == null || located.cursor <= 0) {
+          s.newest = s.next = null;
+          return;
+        }
+        s.newest = cursor = located.cursor;
+        s.validator = located.validator;
+      }
+    }
+    if (cursor == null) return;
+    const response = s.mode === "stored" ? await readStored(s, cursor) : await target.rpc.call("session_history", {
+      session_id: s.session_id, before: cursor, history_validator: s.validator,
+    });
+    if (!active(s) || (s.mode === "live" && (!s.live || link !== target))) return;
+    const page = setPage(s, response, s.mode, cursor);
+    s.cursors.push(cursor); // Keep cursors, not previous pages.
+    s.older = page.transcript;
+    s.next = page.next;
+    if (s.mode === "live" && s.authority !== "owner" && s.draft?.pending?.state === "uncertain") {
+      delivery.reconcile(s.session_id, response.messages, {checkPending: true, idle: false});
+    }
+    paint(true);
+  }
+  $("older").onclick = () => {
+    if ($("older").getAttribute("aria-disabled") === "true") return;
+    const s = selected;
+    void lock(s, () => older(s));
+  };
+  $("newer").onclick = () => {
+    if ($("newer").getAttribute("aria-disabled") === "true") return;
+    const s = selected;
+    if (!s || !s.older || busy) return;
+    s.cursors.pop();
+    if (!s.cursors.length) { latest(s); return; }
+    s.next = s.cursors.pop();
+    void lock(s, () => older(s));
+  };
+  function latest(s) {
+    s.cursors = [];
+    s.older = null;
+    s.next = s.newest;
+    paint(true);
+    view.latest();
+  }
+  $("latest").onclick = () => {
+    if ($("latest").getAttribute("aria-disabled") === "true") return;
+    if (selected && !busy) latest(selected);
+  };
+  $("reload-history").onclick = () => {
+    if ($("reload-history").getAttribute("aria-disabled") === "true") return;
+    const s = selected;
+    void lock(s, () => s.authority && link ? join(s, link, s.authority, true, {restore: false}) : read(s, {restore: false}));
+  };
+  $("back-sessions").onclick = () => view.catalog();
+  $("new-session").onclick = () => {
+    if ($("new-session").getAttribute("aria-disabled") === "true" || busy || !catalog) return;
+    acquire(initialize({name: "New session"}, "Opening a new session…"), "owner", "new_session");
+  };
+  $("acquire").onclick = () => {
+    if ($("acquire").getAttribute("aria-disabled") === "true") return;
+    const s = selected;
+    const next = action(s);
+    if (!next) return;
+    if (next[1] === "reclaim") {
+      acquire(s, "owner", null, {reclaim: {id: s.session_id, instance: catalog.instance}, focusComposer: true});
+    } else {
+      acquire(s, next[1], next[1] === "owner" ? "resume" : null, {focusComposer: true});
+    }
+  };
+  const targetDelivery = () => ({id: selected.session_id, rpc: link.rpc, owner: selected.authority === "owner"});
+  $("draft").oninput = () => {
+    const value = selected?.draft;
+    if (!value) return;
+    value.text = $("draft").value;
+    value.revision++;
+    paint();
+  };
+  function submit(method) {
+    if ($(method).disabled || $("composer").hidden) return;
+    const s = selected;
+    s.note = "";
+    if (method === "send") s.turn = "running";
+    const source = link;
+    void delivery.submit(targetDelivery(), s.draft, method).then(async () => {
+      if (active(s) && !$("composer").hidden && !$("draft").disabled) {
+        $("draft").focus();
+      }
+      if (!active(s) || link !== source || !s.live || !has(source, "status")) return;
+      try {
+        const revision = s.eventRevision;
+        const status = await source.rpc.call("status", {session_id: s.session_id});
+        if (active(s) && link === source && s.live && s.eventRevision === revision && ["idle", "tool", "running"].includes(status?.state)) {
+          s.turn = status.state;
+          if (s.turn === "idle") {
+            s.transcript?.settleTools();
+            delivery.turnEnded(s.session_id);
+            void reconcileSettledTools(s, source);
+          }
+          paint();
+          if (s.turn === "idle" && s.authority === "participant" && s.draft?.pending?.state === "uncertain") {
+            scheduleParticipantCheck(s, source);
+          }
+        }
+      } catch { /* The live stream or a fresh join remains authoritative. */ }
+    });
+  }
+  $("composer").onsubmit = (event) => { event.preventDefault(); submit("send"); };
+  $("draft").onkeydown = (event) => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      if (event.repeat) return;
+      const running = ["running", "tool"].includes(selected?.turn);
+      submit(running ? "steer" : "send");
+    }
+  };
+  $("steer").onclick = () => submit("steer");
+  $("check-delivery").onclick = () => {
+    if (!$("check-delivery").hidden) void delivery.check(targetDelivery(), selected.draft);
+  };
+  $("stop").onclick = async () => {
+    if ($("stop").getAttribute("aria-disabled") === "true") return;
+    const s = selected;
+    const source = link;
+    s.stopping = true;
+    paint();
+    try {
+      const result = await source.rpc.call("abort", {});
+      if (active(s) && link === source) {
+        if (result?.aborted) {
+          s.turn = "idle";
+          s.transcript?.settleTurn(true);
+          delivery.turnEnded(s.session_id);
+          void reconcileSettledTools(s, source);
+        }
+        s.note = result?.aborted ? "Turn stopped." : "No running turn to stop.";
+      }
+    } catch {
+      if (active(s) && link === source) s.note = "Stop was not confirmed. Check the live turn state.";
+    } finally {
+      s.stopping = false;
+      if (active(s)) paint();
+    }
+  };
+  return {
+    get id() { return selected?.session_id; },
+    get busy() { return busy; },
+    attach(state) { catalog = state; paint(); },
+    offline() {
+      catalog = undefined;
+      cancelReclaim();
+      generation++;
+      busy = false;
+      close();
+      if (selected) {
+        selected.interrupted ||= selected.authority === "owner";
+        selected.reclaiming = false;
+        selected.live = false;
+        selected.authority = null;
+        selected.note = "Offline. Connect to read or resume this session.";
+      }
+      paint();
+    },
+    syncRows(rows) {
+      if (!catalog || busy || !Array.isArray(rows)) return;
+      if (!selected?.session_id) return;
+      const fresh = rows.find((row) => row.session_id === selected.session_id);
+      if (!fresh) return;
+      const changed = fresh.resident !== selected.row.resident ||
+        fresh.in_use !== selected.row.in_use ||
+        fresh.in_scope !== selected.row.in_scope;
+      const applyRow = (row) => {
+        selected.row = row;
+        selected.name = row.name;
+        if (row.provider !== undefined) selected.provider = row.provider;
+        if (row.model !== undefined) selected.model = row.model;
+      };
+      if (selected.authority && selected.live && fresh.resident === true) {
+        applyRow(fresh);
+        view.show(selected);
+        paint();
+        return;
+      }
+      if (changed || (!selected.live && !selected.interrupted && !selected.reclaimable && selected.mode !== "stored")) {
+        const s = initialize(fresh, "Loading transcript…", {focus: false});
+        void lock(s, () => read(s));
+      } else {
+        applyRow(fresh);
+        view.show(selected);
+        paint();
+      }
+    },
+    select(row) {
+      if (!catalog || busy) return;
+      if (row.session_id === selected?.session_id && selected.authority && selected.live && row.resident === true) {
+        selected.row = row;
+        selected.name = row.name;
+        if (row.provider !== undefined) selected.provider = row.provider;
+        if (row.model !== undefined) selected.model = row.model;
+        view.show(selected);
+        paint();
+        $("session-title").focus();
+        return;
+      }
+      const tryReclaim = Boolean(row.resident === true && row.session_id && controller() && canReplay(catalog) && reclaimable(catalog));
+      const s = initialize(row, tryReclaim ? "Reconnecting to your session…" : "Loading transcript…", {reclaiming: tryReclaim});
+      void lock(s, () => read(s, {tryReclaim}));
+    },
+  };
+}

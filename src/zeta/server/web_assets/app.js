@@ -1,10 +1,20 @@
 import {openSocket} from "./rpc.js";
+import {workspace, workFeatures} from "./workspace.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects"];
+const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", ...workFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 let current;
+const work = workspace((reload) => {
+  for (const button of $("rows").querySelectorAll(".session-select")) {
+    button.setAttribute("aria-current", String(button.dataset.session === work.id));
+  }
+  if (reload && current) void loadSessions(current, [0]);
+}, (reclaiming) => {
+  if (!current?.connected) return;
+  setConnection(reclaiming ? "Session reconnecting…" : "Connected", reclaiming ? "pending" : "online");
+});
 
 function node(tag, content, className) {
   const element = document.createElement(tag);
@@ -16,7 +26,12 @@ function node(tag, content, className) {
 function sessionRow(row) {
   const item = node("li", "", "session");
   const head = node("div", "", "row-head");
-  head.append(node("strong", row.name || "Untitled session"));
+  const select = node("button", row.name || "Untitled session", "session-select");
+  select.type = "button";
+  select.dataset.session = row.session_id;
+  select.setAttribute("aria-current", String(row.session_id === work.id));
+  select.onclick = () => work.select(row);
+  head.append(select);
   const holding = row.resident === true ? "Resident here" :
     row.in_use === true ? "Other process" : row.in_use === false ? "Stored" : "Ownership unknown";
   const tags = node("div", "", "tags");
@@ -53,6 +68,7 @@ function offline(message = "", focus = false, keepRows = false) {
   const previous = current;
   current = undefined;
   previous?.rpc.close();
+  work.offline();
   setConnection("Offline", "offline");
   $("role").textContent = "Not connected";
   $("connection-error").textContent = message;
@@ -122,6 +138,7 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
           "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh.";
     if (state.offsets.length < 2 && state.next === null) hidePagination();
     else $("pagination").hidden = false;
+    work.syncRows(page.sessions);
     if (scrollTop) $("list-status").scrollIntoView({block: "nearest"});
   } catch {
     if (state !== current) return;
@@ -166,7 +183,19 @@ async function loadProjects(state) {
   }
 }
 
-// Reduce the paste to the bearer protocol only; no token in reconnect state.
+function hello(role, sessionId) {
+  // On multi-controller serve, an exact session_id in hello is resident-only.
+  return {protocol_version: "1.0", client_version: "1.2", role, features,
+    ...(sessionId && {session_id: sessionId})};
+}
+
+function capabilities(target, result) {
+  target.features = result?.capabilities?.features ?? [];
+  target.requests = result?.capabilities?.requests ?? [];
+  target.instance = result?.instance_id;
+}
+
+// The pasted bearer is kept only by this page's socket factory, never in RPC or storage.
 function startConnection() {
   const token = $("token").value.trim();
   $("token").value = "";
@@ -174,10 +203,32 @@ function startConnection() {
     offline("Paste just the serve token, without quotes or other text.", true);
     return;
   }
-  const state = {offsets: [0], next: null, projectOffset: 0, project: ""};
-  try {
-    state.rpc = openSocket(token, () => {
-      if (current === state && state.connected) {
+  const role = $("requested-role").value;
+  const state = {offsets: [0], next: null, projectOffset: 0, project: "", role};
+  state.open = (onClose, onEvent, sessionId) => {
+    const target = {};
+    target.rpc = openSocket(token, () => onClose(target), (frame) => onEvent(frame, target));
+    target.ready = target.rpc.ready.then(async () => {
+      const result = await target.rpc.call("hello", hello(role, sessionId));
+      capabilities(target, result);
+      if (role === "controller" && !target.features.includes("multi_controller")) throw new Error("Controller unavailable");
+    });
+    return target;
+  };
+  function openCatalog() {
+    const rpc = openSocket(token, () => {
+      if (current !== state || state.rpc !== rpc || !state.connected) return;
+      state.connected = false;
+      setConnection("Reconnecting…", "pending");
+      $("refresh").disabled = true;
+      if ($("rows").childElementCount) {
+        $("rows").dataset.stale = "true";
+        $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
+      }
+      try {
+        state.rpc = openCatalog();
+        void negotiate(state, role, true);
+      } catch {
         offline(
           "The server closed the connection. If you restarted zeta serve, open the new URL it printed and paste its new token.",
           document.activeElement !== document.body,
@@ -185,20 +236,23 @@ function startConnection() {
         );
       }
     });
-  } catch {
+    return rpc;
+  }
+  try { state.rpc = openCatalog(); }
+  catch {
     offline("Could not open a connection. Reload the page and try again.", true);
     return;
   }
   current = state;
-  negotiate(state, $("requested-role").value);
+  void negotiate(state, role);
 }
 
-async function negotiate(state, role) {
-  setConnection("Connecting…", "pending");
+async function negotiate(state, role, restoring = false) {
+  setConnection(restoring ? "Reconnecting…" : "Connecting…", "pending");
   $("connection-error").textContent = "";
   if ($("rows").dataset.stale) $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
   $("disconnect").hidden = false;
-  $("disconnect").focus();
+  if (!restoring) $("disconnect").focus();
   $("connect-form").hidden = true;
   let stage = "upgrade";
   try {
@@ -206,30 +260,34 @@ async function negotiate(state, role) {
     if (current !== state) return;
     stage = "hello";
     setConnection("Negotiating…", "pending");
-    const hello = await state.rpc.call("hello", {protocol_version: "1.0", client_version: "1.2", role, features});
+    const result = await state.rpc.call("hello", hello(role));
     if (current !== state) return;
-    const accepted = hello?.capabilities?.features ?? [];
-    const requests = hello?.capabilities?.requests ?? [];
+    capabilities(state, result);
+    const {features: accepted, requests} = state;
     if (!accepted.includes("list_sessions_paging") || !requests.includes("list_sessions") ||
         (role === "controller" && !accepted.includes("multi_controller"))) {
       offline("This server did not negotiate the required capabilities. Update zeta and reload.", true);
       return;
     }
     state.connected = true;
+    work.attach(state);
     setConnection("Connected", "online");
-    $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller · no session attached";
+    $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
     $("refresh").disabled = false;
     await loadSessions(state, [0]);
-    if (state === current && role === "controller" && requests.includes("list_projects")) {
+    if (!restoring && state === current && role === "controller" && requests.includes("list_projects")) {
       loadProjects(state);
     }
   } catch (error) {
     if (current !== state) return;
-    const recovery = stage === "upgrade" ? "Could not connect. Check the URL and paste a current token." :
+    const recovery = stage === "upgrade" ?
+      (restoring ?
+        "The server closed the connection. If you restarted zeta serve, open the new URL it printed and paste its new token." :
+        "Could not connect. Check the URL and paste a current token.") :
       error.code === -32602 && role === "controller" ? "This token may be observer-only. Select Observer or paste a controller token." :
       error.code === -32001 ? "No slot available for this role. Try again when a slot is free." :
       "Could not negotiate a connection. Check that this server is current and reconnect.";
-    offline(recovery, true);
+    offline(recovery, !restoring || document.activeElement !== document.body, restoring);
   }
 }
 
