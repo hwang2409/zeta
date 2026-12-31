@@ -797,6 +797,8 @@ async def test_cancelled_transport_diagnostic_write_joins_before_claim_release(
                 raise RuntimeError("transport-close-secret-canary") from None
 
     def mock_http(_request: httpx.Request) -> httpx.Response:
+        if _request.url.path.endswith("/models"):
+            return httpx.Response(404)  # the root's model listing refresher; only the turn's stream is held
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},

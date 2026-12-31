@@ -392,6 +392,9 @@ class Settings:
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
 
 
+DEFAULT_MEMORY_MODEL = "gpt-5.6-luna"
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedConfig:
     """CLI-vs-settings-vs-default resolution for one session."""
@@ -421,7 +424,7 @@ class ResolvedConfig:
     allow_hooks: bool = False
     allow_external_tools: bool = False
     memory_auto: bool = True
-    memory_model: str = "gpt-5.6-luna"
+    memory_model: str = DEFAULT_MEMORY_MODEL
     memory_token_threshold: int = 50_000
     memory_idle_minutes: int = 10
     command_niceness: int = 10
@@ -434,6 +437,8 @@ class ResolvedConfig:
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
     configured_model: str | None = None
+    # ``model`` came from the command line (or a serve client), not settings or a default
+    model_explicit: bool = False
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
     # idle-time compaction size for root sessions; 0 is off
     idle_compaction_tokens: int = 0
@@ -677,7 +682,7 @@ def resolve(
             if cli_auto_memory is None
             else cli_auto_memory
         ),
-        memory_model=settings.memory_model or "gpt-5.6-luna",
+        memory_model=settings.memory_model or DEFAULT_MEMORY_MODEL,
         memory_token_threshold=settings.memory_token_threshold or 50_000,
         memory_idle_minutes=settings.memory_idle_minutes or 10,
         command_niceness=settings.command_niceness,
@@ -690,6 +695,7 @@ def resolve(
         voice_engine=settings.voice_engine,
         voice_model=settings.voice_model,
         configured_model=settings.model,
+        model_explicit=cli_model is not None,
         openai_endpoints=settings.openai_endpoints,
         idle_compaction_tokens=settings.idle_compaction_tokens or 0,
     )

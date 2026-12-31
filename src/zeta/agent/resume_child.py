@@ -200,8 +200,11 @@ async def _resume_child(
                 await parent.store._commit_storage_command(_SelectChildAccountsCommand(run_id=run_id, pins=selected))
         except RoleError:
             raise
-        except ChildControlError:
-            await owner.block_recovery("credentials are busy; reopen the parent session to retry recovery")
+        except ChildControlError as exc:
+            await owner.block_recovery(
+                exc.detail if exc.refusal is not None and exc.detail
+                else "credentials are busy; reopen the parent session to retry recovery"
+            )
             return 0
         except (OSError, ValueError, RuntimeError):
             await owner.block_recovery("saved model or account is unavailable")

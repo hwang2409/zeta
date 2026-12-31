@@ -267,7 +267,7 @@ class SourceRecovery(ChildResultPayloadMixin):
             for task in tasks:
                 task.cancel()
             await outcome.step("source tracked task cleanup", asyncio.gather(*tasks, return_exceptions=True))
-            await outcome.step("source store lease close", asyncio.to_thread(self._background_owner.store_leases.close))
+            await outcome.step("source store lease close", asyncio.to_thread(self._background_owner.close_leases))
             await outcome.step("source durable writer release", asyncio.to_thread(self.store.release_durable_writer))
 
         if lifetime is None:

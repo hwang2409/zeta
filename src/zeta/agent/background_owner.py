@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..context_eviction.notification_lanes import PendingQuestionSnapshot
@@ -48,6 +49,13 @@ class CancellationOutcome:
 class _CancellationConfirmation:
     instance_id: str
     task: asyncio.Task[bool] | asyncio.Task[None]
+
+
+def _close_stacks(stacks: list[ExitStack]) -> None:
+    """Close every stack, newest first; a failure is raised after all ran."""
+    with ExitStack() as all_stacks:
+        for stack in stacks:
+            all_stacks.push(stack)
 
 
 async def _close_store(store: ConversationStore, deliveries: tuple[asyncio.Future[Any], ...]) -> None:
@@ -96,8 +104,9 @@ class BackgroundAgentOwner:
         # that never exit; it is not a user setting.
         self.finish_gate_task_timeout = float(finish_gate_task_timeout)
         # Receipts and adopted descendants can outlive their immediate loop.
-        # The tree owns child leases until root shutdown joins all watchers.
-        self.store_leases = ExitStack()
+        # Each child's leases are released once its store closes; root
+        # shutdown releases any left after all watchers joined.
+        self._leases: dict[ConversationStore, ExitStack] = {}
         self._stores: list[ConversationStore] = []
         self._pending_stores: set[ConversationStore] = set()
         self._store_close_tasks: set[asyncio.Task[Any]] = set()
@@ -331,6 +340,22 @@ class BackgroundAgentOwner:
     def conversation_stores(self) -> tuple[ConversationStore, ...]:
         stores = [self.notification_store, *self._stores, *self._parent_stores.values()]
         return tuple(dict.fromkeys(stores))
+
+    def leases(self, store: ConversationStore) -> ExitStack:
+        """Return the stack of objects released after ``store`` closes.
+
+        Its entries pin the child's runtime (store, tool registry, loop), so
+        it is dropped as soon as the store's close succeeds, not at root exit.
+        """
+
+        return self._leases.setdefault(store, ExitStack())
+
+    def close_leases(self) -> None:
+        """Release every lease whose store never closed; the shutdown safety net."""
+
+        stacks = list(self._leases.values())
+        self._leases.clear()
+        _close_stacks(stacks)
 
     def track_store(self, store: ConversationStore) -> None:
         """Track a child store so completed trees can release its directory fd."""
@@ -665,12 +690,20 @@ class BackgroundAgentOwner:
                     if task.done() and not task.cancelled() and task.exception() is not None
                 )
                 raise
+            released: list[ExitStack] = []
             for task in close_tasks:
                 store = self._store_close_stores.pop(task, None)
                 self._store_close_tasks.discard(task)
                 if store is not None:
                     self._pending_stores.discard(store)
                     self._stores.remove(store)
+                    if (stack := self._leases.pop(store, None)) is not None:
+                        released.append(stack)
+            if released:
+                # The stores are closed; this drops what pins each child's runtime.
+                await self.notification_store._to_thread_store(
+                    partial(_close_stacks, released)
+                )
 
     async def wait(self) -> None:
         current = asyncio.current_task()

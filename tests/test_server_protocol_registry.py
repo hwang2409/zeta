@@ -1769,6 +1769,16 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"document looks like it contains a secret","data":{"code":"secret_detected"}}}\n',
     ),
     (
+        ErrorDescriptor.MODEL_UNAVAILABLE,
+        "codex:work1 cannot use gpt-x",
+        {
+            "reason": "model_not_in_accessible_catalog", "model": "gpt-x", "account": "codex:work1",
+            "available_models": ["gpt-a"], "available_count": 1, "available_on": [],
+            "checked_at": "2026-12-30T09:14:00Z",
+        },
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"codex:work1 cannot use gpt-x","data":{"code":"model_unavailable","reason":"model_not_in_accessible_catalog","model":"gpt-x","account":"codex:work1","available_models":["gpt-a"],"available_count":1,"available_on":[],"checked_at":"2026-12-30T09:14:00Z"}}}\n',
+    ),
+    (
         ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CONFLICT,
         "child spawn operation request differs",
         None,
@@ -2057,6 +2067,8 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.EVICTION_VIEW_ZLIB,
         StorageFeature.REPLY_CAUSE,
         StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID,
+        StorageFeature.MODEL_LISTING,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
@@ -2072,6 +2084,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.OPENAI_ACCOUNTS, StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1",
@@ -2081,19 +2094,20 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_25.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
-        StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1", "watch_v1"]
     upgrade_26 = storage_upgrade(26)
     assert upgrade_26 is not None and upgrade_26.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["watch_v1"]
     upgrade_27 = storage_upgrade(27)
     assert upgrade_27 is not None and upgrade_27.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.REPLY_CAUSE,
-        StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["watch_v1"]
@@ -2101,15 +2115,22 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_28 = storage_upgrade(28)
     assert upgrade_28 is not None and upgrade_28.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["watch_v1"]
+    # catalog_login_id and model_listing change no serve method or field.
+    upgrade_29 = storage_upgrade(29)
+    assert upgrade_29 is not None and upgrade_29.features == (
+        StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK,
+        StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
+    )
+    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == ["watch_v1"]
     # epoch 31 owns both CHILD_PARK, which gates watch_v1, and WATCH_INPUT, which gates no serve feature
     assert FEATURE_EPOCHS[StorageFeature.CHILD_PARK] == FEATURE_EPOCHS[StorageFeature.WATCH_INPUT] == 31
     assert STORAGE_GATED_FEATURES[FeatureDescriptor.WATCH_V1] is StorageFeature.CHILD_PARK
-    for epoch in (29, 30):
-        upgrade = storage_upgrade(epoch)
-        assert upgrade is not None and upgrade.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
-        assert storage_upgrade_signal(upgrade)["unavailable_features"] == ["watch_v1"]
+    upgrade_30 = storage_upgrade(30)
+    assert upgrade_30 is not None and upgrade_30.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
+    assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == ["watch_v1"]
     assert storage_upgrade(31) is None
 
 

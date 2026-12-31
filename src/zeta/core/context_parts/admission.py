@@ -8,7 +8,12 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from ...models.catalog import OpenAIModelMetadata, OpenAIModelName
+from ...accounts.model_admission import serving_refusal
+from ...models.catalog import (
+    ModelUnavailableError,
+    OpenAIModelMetadata,
+    OpenAIModelName,
+)
 from ...protocol.types import (
     CompletionBackend,
     ErrorInfo,
@@ -160,8 +165,14 @@ class SessionRequestAdmission:
         estimated_tokens: int | None = None,
         commit_input: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
-        """Dispatch only an admitted request and record its exact estimate."""
+        """Dispatch only an admitted request and record its exact estimate.
 
+        Refuses first, before any tree-budget turn or provider call, when the
+        serving account's fresh complete listing omits the backend's model: a
+        listing that changed mid-turn, memory, and compaction all pass here.
+        """
+        if (refusal := serving_refusal(backend)) is not None:
+            raise ModelUnavailableError(refusal)
         turn = None
         if self.tree_budget is not None:
             turn = await self.tree_budget.admit_turn(BudgetSource(self.source_session_id, purpose))

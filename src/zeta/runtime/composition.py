@@ -13,9 +13,12 @@ from typing import Any
 from ..accounts import SessionAccountContext
 from ..accounts._credential_identity import credential_fingerprint
 from ..accounts.home import AccountHome, AccountHomes
+from ..accounts.model_admission import SuccessorSource, configured_model
+from ..accounts.model_listings import sync_current_logins
+from ..accounts.registry import AccountError, AccountId
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..agent.source_recovery import SourceRecovery
-from ..config.settings import ResolvedConfig
+from ..config.settings import DEFAULT_MEMORY_MODEL, ResolvedConfig
 from ..config.tool_policy import ToolPolicy
 from ..core.approval import ApprovalDecision, ApprovalPolicy
 from ..core.hooks import load_hooks
@@ -107,6 +110,18 @@ class RuntimeComposition:
     inbox_enabled: bool = True
 
 
+def _configured_source(
+    opened: OpenedSession | None, backend: CompletionBackend | None, config: ResolvedConfig,
+    provider: str, model: str | None,
+) -> SuccessorSource | None:
+    """Where a new session's model comes from when it is a configured default; None when named or resumed."""
+    if opened is not None or backend is not None or provider not in ("claude", "codex") or config.model_explicit:
+        return None
+    if model is None:
+        return "default"
+    return "settings" if model == config.configured_model else None
+
+
 def compose_runtime(
     *,
     home: Path,
@@ -136,6 +151,7 @@ def compose_runtime(
     account_context: SessionAccountContext | None = None,
     defer_account_context: bool = False,
     child_recovery_sources: tuple[SourceRecovery, ...] = (),
+    prepared_account: AccountId | None = None,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
@@ -164,6 +180,18 @@ def compose_runtime(
         )
         session_model = model if opened is None else model or opened.metadata.model
         selected_model = session_model or default_model(provider) or "unknown"
+        homes = account_homes if account_homes is not None else AccountHomes()
+        model_notice = None
+        if (source := _configured_source(opened, backend, config, provider, model)) is not None:
+            # a new session on a configured default: load the stored listings, then run on its
+            # successor when no account of the provider can serve it
+            try:
+                sync_current_logins(homes.open(account_home(home)).store)
+            except (AccountError, OSError):
+                pass  # no stored listing loads; only listings already in this process decide
+            chosen, model_notice = configured_model(selected_model, source)
+            if chosen != selected_model:
+                selected_model = session_model = chosen
         effective_budget, budget_pinned, openai_metadata = prepare_session_budget(
             home, config.openai_endpoints, provider, selected_model,
             stored_budget=opened.metadata.compaction_budget if opened else 0,
@@ -213,7 +241,6 @@ def compose_runtime(
             if capture_home is not None
             else None
         )
-        homes = account_homes if account_homes is not None else AccountHomes()
         if backend is not None:
             if account_context is None and not defer_account_context:
                 account_context = SessionAccountContext.load(
@@ -224,6 +251,8 @@ def compose_runtime(
                 account_context = SessionAccountContext.load(
                     home, manager, metadata, account_runtime=homes.open(account_home(home))
                 )
+            if prepared_account is not None:
+                account_context.pin_prepared(provider, selected_model, prepared_account)
             if require_selected_account:
                 account_context.require_active_available(provider, selected_model, recorder=capture_recorder)
             backend_kwargs.update(account_context.backend_kwargs(
@@ -398,6 +427,7 @@ def compose_runtime(
         if metadata.project_id and not metadata.parent_session_id:
             loop.configure_relay(manager, metadata, durable=durable_relay)
         loop.openai_metadata = openai_metadata
+        loop.show_model_notice(model_notice)
         loop.explicit_finish = config.agents_explicit_finish
         loop.stall_notice_minutes = config.agents_stall_notice_minutes
         if not metadata.parent_session_id:
@@ -479,11 +509,16 @@ def compose_runtime(
                     async with memory_backend_lock:
                         if memory_backend is None:
                             memory_provider = provider_for_model(config.memory_model)
+                            memory_model, notice = configured_model(
+                                config.memory_model,
+                                "default" if config.memory_model == DEFAULT_MEMORY_MODEL else "settings",
+                            )
+                            loop.show_model_notice(notice)
                             # Credential bootstrap during construction can write locally.
                             memory_backend, _ = await memory_storage.run(
                                 backend_builder,
                                 memory_provider,
-                                config.memory_model,
+                                memory_model,
                                 home=home,
                                 account=memory_account,
                                 account_runtime=account_context.account_runtime,

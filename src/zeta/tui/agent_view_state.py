@@ -60,12 +60,13 @@ class PreparedNavigation:
 
 
 def child_breadcrumb_failure(metadata: dict[str, Any]) -> str | None:
+    # a catalog failure's receipt names the account and its models; prefer that line
+    if metadata.get("state") == "failed" and (
+        detail := catalog_failure_receipt_message(metadata.get("final_result"))
+    ) is not None:
+        return detail
     error = read_terminal_error(metadata.get("terminal_error"))
-    if error is not None:
-        return error["message"]
-    if metadata.get("state") == "failed":
-        return catalog_failure_receipt_message(metadata.get("final_result"))
-    return None
+    return error["message"] if error is not None else None
 
 
 @dataclass(frozen=True, slots=True)

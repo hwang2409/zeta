@@ -129,6 +129,9 @@ def resolve_child_backend(
         account_kwargs = context.backend_kwargs(provider, model) if context is not None else {}
         if recovery_source is not None:
             account_kwargs["home"] = recovery_source.source.home
+        account = account_kwargs.get("account")
+        if account is not None and (refusal := context.model_refusal(provider, model, account)) is not None:
+            return None, ChildControlError("model_unavailable", detail=refusal.message(), refusal=refusal)
         store = credential_store(provider, **account_kwargs)
         if (error := child_credential_error(store, provider)) is not None:
             return None, error
@@ -548,7 +551,7 @@ async def _build_child_loop(
             child_registry.account_context = child_account_context
         elif preset.harness is not None:
             child_registry.account_context = None
-        loop._background_owner.store_leases.callback(
+        loop._background_owner.leases(child_store).callback(
             child_registry.background_tasks.release_directory
         )
         if follow_up_loop and preset.harness is None:
