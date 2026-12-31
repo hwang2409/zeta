@@ -906,14 +906,23 @@ class ServerRuntime:
         role_target: RoleTarget | None = None,
     ) -> RuntimeComposition:
         if session_id is not None:
-            setup = self._open_and_compose(
-                session_id, session_cwd, budget_limits, window_policy, assignment_limit, role_target=role_target,
-            )
-            # Any root may be a role root: a canceled setup cannot leave a writer or claim in a reaper.
+            # Any root may be a role root, so the open is joined: a cancel cannot leave a claim behind.
             lifetime = JoinedLifetime()
-            composition = await lifetime.join("session setup", setup)
+            opened = await lifetime.join("session open", asyncio.to_thread(
+                open_root, self.manager, session_id, foreground=role_target is not None,
+                effects=self.manager.watch_effects, homes=self.account_homes, target=role_target,
+            ))
+            if lifetime.error is not None and opened is not None:
+                await lifetime.join("canceled session open close", asyncio.to_thread(close_opened, opened))
+            lifetime.finish()
+            assert opened is not None
+            setup = self._compose_root(opened, session_id, session_cwd, budget_limits, window_policy, assignment_limit)
+            if not isinstance(opened, RoleOpenedSession):
+                return await self._await_setup(setup, owned_opened=opened)
+            # A canceled role setup cannot leave a writer or claim in a reaper.
+            composition = await lifetime.join("role setup", setup)
             if lifetime.error is not None and composition is not None:
-                await lifetime.join("canceled session setup close", close_session(composition.loop))
+                await lifetime.join("canceled role setup close", close_session(composition.loop))
             lifetime.finish()
             assert composition is not None
             return composition
@@ -938,15 +947,10 @@ class ServerRuntime:
             project_discovery=discovery,
         )
 
-    async def _open_and_compose(
-        self, session_id: str, session_cwd: Path, budget_limits: BudgetLimits | None,
-        window_policy: BudgetWindowPolicy | None, assignment_limit: int | None = None, *,
-        role_target: RoleTarget | None = None,
+    async def _compose_root(
+        self, opened: OpenedSession, session_id: str, session_cwd: Path, budget_limits: BudgetLimits | None,
+        window_policy: BudgetWindowPolicy | None, assignment_limit: int | None,
     ) -> RuntimeComposition:
-        opened = await asyncio.to_thread(
-            open_root, self.manager, session_id, foreground=role_target is not None,
-            effects=self.manager.watch_effects, homes=self.account_homes, target=role_target,
-        )
         try:
             if budget_limits is not None:
                 # Check before composition repairs interrupted children or schedules recovery.

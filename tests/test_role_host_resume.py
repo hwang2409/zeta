@@ -153,6 +153,9 @@ async def test_tui_takes_the_role_over_from_serve(role_home, tmp_path, monkeypat
         assert record.close_task is not None and record.close_task.done()
         assert server.controllers.resident(root) is None
         assert app.loop.store.session_id == root
+        # The released root was serve's legacy default; a new legacy client still connects.
+        later = await _client(stack, server)
+        assert "error" not in await later.request(2, "state_roles", {})
 
 
 @pytest.mark.parametrize("multi", [False, True])
@@ -211,7 +214,8 @@ async def test_unprovable_holders_are_named_and_never_signalled(role_home, tmp_p
             await asyncio.to_thread(child.wait, hang_guard())
 
 
-async def test_serve_role_open_takes_over_a_proved_resident(role_home, tmp_path, monkeypatch):
+@pytest.mark.parametrize("multi", [False, True])
+async def test_serve_role_open_takes_over_a_proved_resident(role_home, tmp_path, monkeypatch, multi):
     home, _, _, root, _, _, _ = role_home
     # test-contract: seam the resident health record; the signal and lease wait are real.
     monkeypatch.setattr(host, "_resident_proved", lambda _home, _root, pid: pid == child.pid)
@@ -220,7 +224,7 @@ async def test_serve_role_open_takes_over_a_proved_resident(role_home, tmp_path,
         try:
             async with AsyncExitStack() as stack:
                 server = await _serve(stack, home, tmp_path)
-                client = await _client(stack, server)
+                client = await _client(stack, server, multi=multi)
                 reply = await await_or_fail(client.request(2, "role_open", {"role_id": ROLE}), what="role_open")
                 assert "error" not in reply, reply
                 assert reply["result"]["took_over"] == {"surface": "headless", "pid": child.pid}
@@ -414,3 +418,22 @@ async def test_serve_role_open_new_stages_a_successor_and_adopts_an_unknown_role
         assert "error" not in adopted, adopted
         roles = {row["role_id"]: row for row in (await client.request(6, "state_roles", {}))["result"]["roles"]}
         assert (roles[other]["current_root"], roles[other]["generation"]) == (adopted["result"]["session"]["session_id"], 1)
+
+
+async def test_new_replay_after_the_commit_opens_the_committed_root(role_home):
+    _, manager, project, root, _, _, _ = role_home
+
+    def open_new():
+        target = host.role_target(manager, project, ROLE, new=True, switch_id="f" * 32)
+        opened = open_root(manager, target.root_id, foreground=False, target=target)
+        try:
+            return target, opened.record
+        finally:
+            opened.close()
+
+    first, committed = await asyncio.to_thread(open_new)
+    assert first.switch is not None and committed.current_root == first.root_id != root
+    # A second process replays the same `role_open {new, switch_id}` after the commit.
+    replay, record = await asyncio.to_thread(open_new)
+    assert (replay.root_id, replay.switch) == (first.root_id, None)
+    assert (record.current_root, record.generation) == (committed.current_root, committed.generation)

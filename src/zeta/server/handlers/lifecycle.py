@@ -629,7 +629,9 @@ class _ResumeTarget:
             kwargs = _budget_kwargs(limits, policy, assignment_limit)
             if force:
                 kwargs["force"] = True
-            await runtime.resume_session(self.session_id, role_target=self.role, **kwargs)
+            if self.role is not None:
+                kwargs["role_target"] = self.role
+            await runtime.resume_session(self.session_id, **kwargs)
         except RoleError as exc:
             from .roles import role_protocol_error
 

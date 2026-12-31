@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from ..core.session_execution import execution_owner_state, session_owner
 from ..core.session_files import SessionError, require_off_loop_lock, session_directory
+from ..project_errors import ProjectRegistryBusyError, ProjectRegistryError
 from ..storage_format import StorageFeature, feature_enabled
 from . import RoleBusy, RoleConflict, RoleError, RoleRecord, read_roles
 from ._validation import check_id
@@ -38,8 +39,8 @@ if TYPE_CHECKING:
 
 # The serve requester's wait for a released close, and the resident's wait for its lease.
 ROLE_RELEASE_TIMEOUT = 30.0
-# The requester's socket outlives the serve side's bound so a late reply still arrives.
-_SOCKET_MARGIN = 5.0
+# Slightly above serve's 30 s release bound, so its `role_busy` reply still arrives.
+_SOCKET_TIMEOUT = 31.0
 _MAX_REPLY = 1 << 20
 
 
@@ -99,7 +100,13 @@ def _lookup(manager: SessionManager, root_id: str) -> _Found | None:
     metadata = manager.read_metadata(root_id)
     if metadata.project_id is None or metadata.parent_session_id is not None:
         return None
-    roles = read_roles(registry, metadata.project_id)
+    try:
+        roles = read_roles(registry, metadata.project_id)
+    except ProjectRegistryBusyError:
+        raise
+    except ProjectRegistryError:
+        # A missing project or an unavailable registry holds no role; a corrupt role document still fails closed.
+        return None
     for record in roles.values():
         if record.current_root == root_id:
             return _Found(metadata.project_id, record, True)
@@ -162,7 +169,6 @@ class RoleTarget:
 def open_root(
     manager: SessionManager, root_id: str, *, foreground: bool, effects: WatchEffects | None = None,
     homes: AccountHomes | None = None, target: RoleTarget | None = None,
-    release_timeout: float = ROLE_RELEASE_TIMEOUT,
 ) -> OpenedSession:
     """Open `root_id` for this host. Sync; call off-loop.
 
@@ -174,7 +180,7 @@ def open_root(
     if target is not None:
         if target.root_id != root_id:
             raise RoleConflict("role target changed")
-        return _open_role(manager, target, foreground, effects, homes, release_timeout)
+        return _open_role(manager, target, foreground, effects, homes)
     found = _lookup(manager, root_id)
     if found is None:
         opened = manager.open(root_id)
@@ -190,7 +196,7 @@ def open_root(
     if not found.current:
         raise RoleRootSuperseded(root_id, found.record.role_id, found.record.current_root)
     target = RoleTarget(found.project_id, found.record.role_id, root_id, None)
-    return _open_role(manager, target, foreground, effects, homes, release_timeout)
+    return _open_role(manager, target, foreground, effects, homes)
 
 
 def role_target(
@@ -219,6 +225,9 @@ def role_target(
         switch_id = _hex(project_id, role_id, str(0 if expected is None else expected.generation))
     check_id(switch_id)
     root = _hex(project_id, role_id, switch_id)
+    if expected is not None and expected.handoff.switch_id == switch_id and expected.current_root == root:
+        # A replay of a committed switch opens the root it made current.
+        return RoleTarget(project_id, role_id, root, None)
     _stage_root(manager, root, project_id, expected, cwd, launch)
     refs = () if expected is None else _carried_refs(manager, expected)
     return RoleTarget(project_id, role_id, root, RoleSwitch(expected, switch_id, refs))
@@ -266,7 +275,7 @@ def _carried_refs(manager: SessionManager, expected: RoleRecord) -> tuple[RoleRe
 
 def _open_role(
     manager: SessionManager, target: RoleTarget, foreground: bool, effects: WatchEffects | None,
-    homes: AccountHomes | None, release_timeout: float,
+    homes: AccountHomes | None,
 ) -> OpenedSession:
     from ..runtime.role_resume import RoleResume
 
@@ -288,7 +297,7 @@ def _open_role(
             if attempt or not foreground or holder is None:
                 label = "another process" if holder is None else f"{holder[0]} pid {holder[1]}"
                 raise RoleHeld(role_id, label) from None
-            took_over = _take_over(manager.home, role_id, record.current_root, holder, release_timeout)
+            took_over = _take_over(manager.home, role_id, record.current_root, holder)
             continue
         return opened if took_over is None else replace(opened, took_over=took_over)
     raise AssertionError("unreachable")
@@ -313,13 +322,13 @@ def role_holder(sessions: Path, root: str) -> str | None:
     return None if holder is None else f"{holder[0]} pid {holder[1]}"
 
 
-def _take_over(home: Path, role_id: str, root: str, holder: tuple[str, int], timeout: float) -> TookOver:
+def _take_over(home: Path, role_id: str, root: str, holder: tuple[str, int]) -> TookOver:
     surface, pid = holder
     if surface == "serve":
-        _request_release(home, role_id, root, pid, timeout)
+        _request_release(home, role_id, root, pid)
     elif surface == "headless" and _resident_proved(home, root, pid):
         os.kill(pid, signal.SIGTERM)
-        _wait_lease_free(home / "sessions", root, timeout)
+        _wait_lease_free(home / "sessions", root)
     else:
         # A TUI, a `zeta -p` run, a child or a recovery opener is never signalled.
         raise RoleHeld(role_id, f"{surface} pid {pid}")
@@ -349,16 +358,16 @@ def _resident_proved(home: Path, root: str, pid: int) -> bool:
         os.close(home_fd)
 
 
-def _wait_lease_free(sessions: Path, root: str, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
+def _wait_lease_free(sessions: Path, root: str) -> None:
+    deadline = time.monotonic() + ROLE_RELEASE_TIMEOUT
     while _holder(sessions, root) is not None and time.monotonic() < deadline:
         time.sleep(0.05)
 
 
-def _request_release(home: Path, role_id: str, root: str, pid: int, timeout: float) -> None:
+def _request_release(home: Path, role_id: str, root: str, pid: int) -> None:
     """Ask the hosting serve to retire this role's root; wait as its reply says, then return."""
     try:
-        reply = _release_call(home / "run" / "serve.sock", role_id, root, timeout)
+        reply = _release_call(home / "run" / "serve.sock", role_id, root)
     except (OSError, ValueError):
         raise RoleHeld(role_id, f"serve pid {pid}") from None
     error = reply.get("error")
@@ -368,16 +377,16 @@ def _request_release(home: Path, role_id: str, root: str, pid: int, timeout: flo
     data = data if isinstance(data, dict) else {}
     holder = data.get("holder") if isinstance(data.get("holder"), str) else f"serve pid {pid}"
     retry = data.get("retry_after_ms")
-    if data.get("code") == "role_busy" and type(retry) is int and 0 < retry <= timeout * 1000:
+    if data.get("code") == "role_busy" and type(retry) is int and 0 < retry <= ROLE_RELEASE_TIMEOUT * 1000:
         # The close is still running; it always finishes. Retry the claim once after it.
         time.sleep(retry / 1000)
         return
     raise RoleHeld(role_id, holder)
 
 
-def _release_call(path: Path, role_id: str, root: str, timeout: float) -> dict:
+def _release_call(path: Path, role_id: str, root: str) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(timeout + _SOCKET_MARGIN)
+        client.settimeout(_SOCKET_TIMEOUT)
         # A home deep enough to pass the AF_UNIX length limit may link a shorter socket path.
         client.connect(os.path.realpath(path))
         reader = client.makefile("rb")

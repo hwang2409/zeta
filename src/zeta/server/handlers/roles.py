@@ -81,7 +81,9 @@ async def role_open(client, request_id, params, controller):
     except RoleError as exc:
         raise role_protocol_error(exc) from None
     result = await lifecycle.resume_role(client, target, controller)
-    took_over = getattr(controller.runtime.opened, "took_over", None)
+    # In multi mode `controller` is the sessionless record; the role root has its own.
+    record = client.server.controllers.resident(target.root_id)
+    took_over = None if record is None else getattr(record.runtime.opened, "took_over", None)
     return {
         **result, "role_id": role_id,
         "took_over": None if took_over is None else {"surface": took_over.surface, "pid": took_over.pid},
@@ -149,7 +151,8 @@ async def role_release(client, request_id, params, controller):
     record = controllers.resident(root_id)
     opened = record.runtime.opened if record is not None else None
     if record is None or not isinstance(opened, RoleOpenedSession) or opened.record.role_id != role_id:
-        # Not hosted here: nothing to release; the requester's claim decides.
+        # Not hosted here, or a close is in flight: answer once no close of this root still holds its lease.
+        await controllers.wait_closed(root_id)
         return {"released": True}
     busy = {"role_id": role_id, "holder": "serve client"}
     if record.control._controller_attached or controllers._resident_owner(record) is not None:
@@ -158,8 +161,9 @@ async def role_release(client, request_id, params, controller):
         controllers.require_lifecycle_idle(record)
     except ProtocolError:
         raise ProtocolError(ErrorDescriptor.ROLE_BUSY, "role is attached to a serve client", busy) from None
-    # Settlement keeps the ordinary close's bounded cancel; publishers stay unbounded.
-    close = controllers.retire(record)
+    # Settlement keeps the ordinary close's bounded cancel; publishers stay unbounded. A released
+    # legacy default is no longer the default, so the next legacy client gets a fresh record.
+    close = controllers.retire_for_reopen(record)
     # Never wait_for: a timed-out or disconnected requester must not cancel the close.
     done, _ = await asyncio.wait({close}, timeout=RELEASE_WAIT)
     if not done:
