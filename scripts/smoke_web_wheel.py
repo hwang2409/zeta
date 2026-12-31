@@ -483,6 +483,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         token = page.get_by_label("Serve token")
         token.fill(tokens["controller_token"])
         token.press("Enter")
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         root = page.locator("#session-meta").inner_text().split(" · ")[0]
@@ -996,6 +997,7 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
         token = page.get_by_label("Serve token")
         token.fill(tokens["controller_token"])
         token.press("Enter")
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
 
@@ -3148,6 +3150,8 @@ def main(artifacts: Path) -> None:
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait(timeout=5)
+        resume_smoke = runpy.run_path(str(Path(__file__).with_name("smoke_web_resume.py")))
+        resume_smoke["check_resume"](endpoint, artifacts)
     print("installed-wheel Chromium smoke passed")
 
 
