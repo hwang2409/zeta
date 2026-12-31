@@ -427,7 +427,7 @@ async def test_drained_root_and_restart_marker_set_resume_pending(tmp_path, monk
 
 
 async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, monkeypatch):
-    from zeta.cli.main import _role_opener
+    from zeta.cli.main import _bootstrap_opener
 
     _, _, _, root, _, create, _ = role_home
     other = await create()
@@ -443,7 +443,7 @@ async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, mon
         assert await app.slash_role("Orchestrator") == (
             "role unchanged: invalid role: expected a name ([a-z][a-z0-9-]*, up to 64 characters) or a 32-hex role id"
         )
-        app.resume_choices.role_opener = _role_opener(args)
+        app.resume_choices.role_opener = _bootstrap_opener(args, "role")
         exits = []
         # test-contract: seam the window swap; the role opens through the real --role bootstrap.
         monkeypatch.setattr(app, "request_exit", lambda: exits.append(True))
@@ -456,7 +456,7 @@ async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, mon
 
 
 async def test_role_opens_by_name_from_the_command_line_the_role_panel_and_serve(role_home, tmp_path, monkeypatch):
-    from zeta.cli.main import _role_opener
+    from zeta.cli.main import _bootstrap_opener
 
     home, _, _, _, _, create, _ = role_home
     named = role_name_id("orchestrator")
@@ -475,7 +475,7 @@ async def test_role_opens_by_name_from_the_command_line_the_role_panel_and_serve
         await stack.enter_async_context(owned_app(app))
         listing = (await app.slash_role("")).splitlines()
         assert f"role orchestrator · generation 1 · root {root[:8]} · 0 live lanes · no host" in listing
-        app.resume_choices.role_opener = _role_opener(args)
+        app.resume_choices.role_opener = _bootstrap_opener(args, "role")
         # test-contract: seam the window swap; the role opens through the real --role bootstrap.
         monkeypatch.setattr(app, "request_exit", lambda: None)
         assert await app.slash_role("orchestrator") == "opening role orchestrator..."

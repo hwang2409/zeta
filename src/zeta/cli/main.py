@@ -1171,28 +1171,17 @@ def _run_tui_command(
     return exit_status
 
 
-def _resume_opener(args: argparse.Namespace) -> Callable[[str], object]:
-    """Open a first-screen pick through the ``--resume`` bootstrap, off the event loop."""
+def _bootstrap_opener(args: argparse.Namespace, target: str) -> Callable[[str], object]:
+    """Open a first-screen pick (``resume``) or `/role <name>` (``role``) through its CLI bootstrap, off the event loop."""
     from ..tui.bootstrap import create_app
 
-    def open_session(session_id: str) -> object:
-        resume_args = copy.copy(args)
-        resume_args.resume, resume_args.continue_session = session_id, False
-        return create_app(resume_args)
+    def open_target(value: str) -> object:
+        opened = copy.copy(args)
+        opened.resume, opened.continue_session, opened.role, opened.new = None, False, None, False
+        setattr(opened, target, value)
+        return create_app(opened)
 
-    return open_session
-
-
-def _role_opener(args: argparse.Namespace) -> Callable[[str], object]:
-    """Open `/role <name>` through the ``--role`` bootstrap (a foreground open), off the event loop."""
-    from ..tui.bootstrap import create_app
-
-    def open_role(role: str) -> object:
-        role_args = copy.copy(args)
-        role_args.resume, role_args.continue_session, role_args.role, role_args.new = None, False, role, False
-        return create_app(role_args)
-
-    return open_role
+    return open_target
 
 
 async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
@@ -1218,8 +1207,8 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     async def build_fork(fork_id: str) -> object:
         return await asyncio.to_thread(_build_fork, fork_id)
 
-    app.resume_choices.opener = _resume_opener(args)
-    app.resume_choices.role_opener = _role_opener(args)
+    app.resume_choices.opener = _bootstrap_opener(args, "resume")
+    app.resume_choices.role_opener = _bootstrap_opener(args, "role")
 
     return await run_fork_stack(app, build_fork)
 
