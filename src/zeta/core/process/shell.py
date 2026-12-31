@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import errno
 import json
 import logging
 import os
@@ -25,9 +27,12 @@ from .os_sandbox import OsSandbox
 logger = logging.getLogger(__name__)
 
 _LAUNCHER_START_TIMEOUT_SECONDS = 10.0
-# Members already have SIGKILL pending; only a zombie nobody reaps outlives this.
-_KILLED_GROUP_EXIT_SECONDS = 1.0
-_KILLED_GROUP_POLL_SECONDS = 0.005
+# Allow signaled members to exit after the leader has been reaped.
+_GROUP_EXIT_SECONDS = 1.0
+_GROUP_POLL_SECONDS = 0.005
+_PROC_PGRP_ONLY = 2
+_PROC_BSDINFO_SIZE = 136
+_SZOMB = 5
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
 
 _LAUNCHER = """
@@ -142,6 +147,7 @@ class _SpawnedProcess:
         self.stderr = stderr
         self.ready = ready
         self.returncode: int | None = None
+        self.reaped = False
 
         self.group_ready = False
         self.report_exec_error = False
@@ -216,7 +222,8 @@ class _SpawnedProcess:
         if self._force is not None:
             self._force.cancel()
             self._force = None
-        self.returncode = os.waitstatus_to_exitcode(status) if status is not None else 255
+        self.reaped = status is not None
+        self.returncode = os.waitstatus_to_exitcode(status) if self.reaped else 255
         if error is not None:
             # Close even inherited pipes, after asyncio finishes connecting them.
             self._transport._call(self._transport.close)
@@ -283,12 +290,11 @@ class ToolProcess(asyncio.subprocess.Process):
         await asyncio.shield(self._transport.owner._exited)
         return await super().wait()
 
-    async def stop(self, grace: float) -> None:
-        """Signal this owned group; return once its leader is reaped and a killed group is empty."""
+    async def stop(self, grace: float) -> bool:
+        """Stop the pinned group. True requires leader reap and no live group members."""
         owner = self._transport.owner
         await asyncio.shield(owner.begin_stop(grace))
-        if owner._killed:
-            await _wait_group_gone(self.pid)
+        return owner.reaped and owner.group_ready and await _wait_group_gone(self.pid)
 
     def close_pipes(self) -> None:
         """Discard local stdio after stopping, even if descendants hold it open."""
@@ -325,19 +331,70 @@ class _ToolSubprocessTransport(unix_events._UnixSubprocessTransport):  # type: i
         self.owner = self._proc = _posix_spawn(args, stdin, stdout, stderr, **kwargs)
 
 
-async def _wait_group_gone(pgid: int) -> None:
-    # The leader was reaped after the group got SIGKILL, so other members can still be
-    # exiting (seen under CPU load). Signal 0 only: the group id is no longer pinned.
+def _group_has_no_live_members(pgid: int) -> bool:
+    # Darwin can report EPERM for a group with only zombies. Enumerate the
+    # group without exec (sandboxed hosts may deny /bin/ps); failure is not proof.
+    try:
+        if sys.platform == "darwin":
+            return not any(_darwin_live(pid) for pid in _darwin_group_pids(pgid))
+        if sys.platform == "linux":
+            return not any(_linux_live_member(pid, pgid) for pid in filter(str.isdigit, os.listdir("/proc")))
+    except OSError:
+        pass
+    return False
+
+
+def _darwin_group_pids(pgid: int) -> list[int]:
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    buffer = (ctypes.c_int * 4096)()
+    size = libproc.proc_listpids(_PROC_PGRP_ONLY, ctypes.c_uint32(pgid), buffer, ctypes.sizeof(buffer))
+    if size < 0 or size >= ctypes.sizeof(buffer):
+        raise OSError("cannot list process group")
+    return [pid for pid in buffer[: size // ctypes.sizeof(ctypes.c_int)] if pid > 0]
+
+
+def _darwin_live(pid: int) -> bool:
+    # PROC_PIDTBSDINFO: pbi_status is the second uint32; a zombie fails with ESRCH or reports SZOMB.
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    info = ctypes.create_string_buffer(_PROC_BSDINFO_SIZE)
+    ctypes.set_errno(0)
+    if libproc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, _PROC_BSDINFO_SIZE) != _PROC_BSDINFO_SIZE:
+        if ctypes.get_errno() == errno.ESRCH:
+            return False
+        raise OSError("cannot read process status")
+    return int.from_bytes(info.raw[4:8], sys.byteorder) != _SZOMB
+
+
+def _linux_live_member(pid: str, pgid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as file:
+            fields = file.read().rsplit(b") ", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        # The process exited between listing /proc and reading its stat.
+        return False
+    return int(fields[2]) == pgid and fields[0] not in {b"Z", b"X"}
+
+
+async def _wait_group_gone(pgid: int) -> bool:
+    # Signal 0 only: the group ID is no longer pinned after the leader was reaped.
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _KILLED_GROUP_EXIT_SECONDS
-    while loop.time() < deadline:
+    deadline = loop.time() + _GROUP_EXIT_SECONDS
+    while True:
         try:
             os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
-            # Darwin reports a group with no live members as EPERM.
-            return
-        await asyncio.sleep(_KILLED_GROUP_POLL_SECONDS)
-    logger.warning("killed tool process group %d still has members after %.1f s", pgid, _KILLED_GROUP_EXIT_SECONDS)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # Darwin can answer EPERM while a signaled member is still exiting, so a live
+            # member found here is not final until the deadline.
+            if await asyncio.to_thread(_group_has_no_live_members, pgid):
+                return True
+        if loop.time() >= deadline:
+            if await asyncio.to_thread(_group_has_no_live_members, pgid):
+                return True
+            logger.warning("tool process group %d still has unverified members", pgid)
+            return False
+        await asyncio.sleep(_GROUP_POLL_SECONDS)
 
 
 async def _join_cleanup(future: asyncio.Future[None]) -> None:

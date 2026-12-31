@@ -6986,6 +6986,7 @@ async def test_child_profile_allowlist_applies_to_inherited_and_late_registered_
     child_store = ConversationStore(
         parent_store.session_dir / "agents", session_id="1", cwd=tmp_path
     )
+    parent_loop._background_owner.track_store(child_store)
     child_loop, _ = await agent_runner_module._build_child_loop(
         parent_loop,
         child_backend=FakeBackend([]),
@@ -7234,6 +7235,7 @@ async def test_monitor_shape_resolves_against_the_live_session_registry(
     child_store = ConversationStore(
         parent_store.session_dir / "agents", session_id="1", cwd=tmp_path
     )
+    parent_loop._background_owner.track_store(child_store)
     child_loop, _ = await agent_runner_module._build_child_loop(
         parent_loop,
         child_backend=FakeBackend([]),
