@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import threading
 import time
@@ -35,6 +36,25 @@ def normal_overshoot_bytes(cap_bytes: int) -> int:
 
 LOW_WATER_BYTES = low_water_bytes(CAP_BYTES)
 NORMAL_OVERSHOOT_BYTES = normal_overshoot_bytes(CAP_BYTES)
+
+
+def probe_db_layout(path: Path) -> tuple[int, int, int] | None:
+    """Read the SQLite header layout before the writer opens or migrates the database."""
+    if not path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)
+    except sqlite3.Error:
+        return None
+    try:
+        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        return user_version, schema_version, page_size
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -542,7 +562,7 @@ class CapacityTimer:
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
-        self._thread = None
+        # Keep the reference so callers can distinguish a timed-out join from a stop.
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval):

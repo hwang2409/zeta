@@ -20,7 +20,7 @@ import stat
 import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -638,6 +638,49 @@ def open_target(
             create_parents=create_parents,
         ) as target_info:
             yield target_info
+
+
+@contextmanager
+def open_search_root(
+    registry: ToolRegistry, raw_path: str, *, execution_context: ToolExecutionContext,
+) -> Iterator[tuple[int, Path, bool]]:
+    """Open an explicit search root without following links at the leaf."""
+    candidate = _resolve_file_path(registry, raw_path)
+    binding = execution_context.consume_path_binding(raw_path)
+    resolved = registry.policy.resolve(binding.target if binding is not None else str(candidate))
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with ExitStack() as stack:
+        if binding is not None:
+            parent, components = stack.enter_context(_open_approved_parent(binding, create_parents=False))
+            fd = os.open(components[-1], flags, dir_fd=parent)
+        elif resolved.absolute == registry.cwd:
+            fd = registry._open_cwd()
+        elif resolved.in_cwd:
+            components = _cwd_relative_components(registry.cwd, resolved.absolute)
+            parent, _, _ = stack.enter_context(_open_parent_in_cwd(
+                registry, components, resolved.absolute, create_parents=False,
+            ))
+            fd = os.open(components[-1], flags, dir_fd=parent)
+        else:
+            fd = os.open(resolved.absolute, flags)
+        stack.callback(os.close, fd)
+        state = os.fstat(fd)
+        if binding is not None and binding.target_identity != (state.st_dev, state.st_ino):
+            raise ValueError("approved search root identity changed")
+        path = Path(_path_from_fd(fd))
+        if not stat.S_ISDIR(state.st_mode) and not stat.S_ISREG(state.st_mode):
+            raise ValueError(f"search root must be a regular file or directory: {path}")
+        if not registry.policy.allow_outside:
+            cwd_fd = registry._open_cwd()
+            stack.callback(os.close, cwd_fd)
+            if not path.is_relative_to(_path_from_fd(cwd_fd)):
+                raise _escape_error(registry.policy)
+        recursive = stat.S_ISDIR(state.st_mode)
+        if registry.approval_policy is not None and registry.approval_policy.search_root_refused(
+            str(path), recursive, registry.bash_cwd,
+        ):
+            raise ValueError("search root overlaps a restricted path; choose narrower explicit roots")
+        yield fd, path, recursive
 
 
 # ---------------------------------------------------------------------------

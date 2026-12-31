@@ -59,6 +59,8 @@ def card_path(call: ToolCall, result: Any | None = None) -> str:
     arguments_path = call.arguments.get("path")
     if isinstance(arguments_path, str) and arguments_path:
         return strip_terminal_controls(arguments_path)
+    if isinstance(files := call.arguments.get("files"), list):
+        return f"{len(files)} files"
     structured = getattr(result, "structured_content", None)
     result_path = structured.get("path") if isinstance(structured, dict) else None
     return strip_terminal_controls(result_path) if isinstance(result_path, str) else "<unknown>"
@@ -112,6 +114,10 @@ def read_header(call: ToolCall, content: str, result: Any, image_read: bool) -> 
             if isinstance(original, dict)
             else "image"
         )
+    elif isinstance(files := call.arguments.get("files"), list):
+        ranges = sum(len(file["ranges"]) for file in files
+                     if isinstance(file, dict) and isinstance(file.get("ranges"), list))
+        span = f"{ranges} requested ranges" if ranges else "whole files"
     elif not content:
         span = "empty"
     else:
@@ -351,6 +357,19 @@ def diff_from_structured(result: Any, path: str) -> tuple[list[str], str, int] |
 def edit_argument_diff(arguments: dict[str, Any]) -> tuple[list[str], str, int] | None:
     """The diff an edit call's arguments describe, or None when they hold no edit."""
 
+    if isinstance(files := arguments.get("files"), list):
+        lines: list[str] = []
+        omitted = 0
+        for file in files[:16]:
+            if not isinstance(file, dict) or not isinstance(file.get("path"), str):
+                continue
+            diff = edit_argument_diff({"edits": file.get("edits")})
+            if diff is not None and diff[0]:
+                path = strip_terminal_controls(file["path"])[:MAX_CARD_COLUMNS]
+                lines.extend((f"--- {path}", f"+++ {path}", *diff[0]))
+                omitted += diff[2]
+        visible, hidden = cap_diff_lines(lines)
+        return visible, f"{len(files)} files", omitted + hidden
     old = arguments.get("old_string")
     new = arguments.get("new_string")
     if isinstance(old, str) and isinstance(new, str):
@@ -508,20 +527,38 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     result = event.tool_result
     if result.is_error:
         return tool_card(event)
+    structured = result.structured_content or {}
+    warnings = structured.get("cleanup_warnings")
+    has_cleanup = structured.get("outcome") == "committed" and isinstance(warnings, list) and bool(warnings)
     path = card_path(call, result)
     lines, note, omitted = diff_lines(event, path)
-    if not lines:
+    if not lines and not has_cleanup:
         return tool_card(event)
     header = Text.assemble(
         (call.name, theme.COMMAND),
         (f" {path}{edit_line_range(call, result)}", theme.BODY),
-        (" · diff", theme.DIM),
+        (" · diff" if lines else "", theme.DIM),
     )
-    card = tool_panel(call, render_diff(lines, note, omitted), header=header)
-    # Folded, an edit keeps the head of its diff: the change stays readable at a glance.
-    short, folded = diff_preview(lines, note, omitted)
-    if not folded:
-        return card
+    body = render_diff(lines, note, omitted) if lines else None
+    short, diff_folds = diff_preview(lines, note, omitted) if lines else (None, False)
+    if not has_cleanup:
+        card = tool_panel(call, body, header=header)
+        if not diff_folds:
+            return card
+    else:
+        assert isinstance(warnings, list)
+        noun = "warning" if len(warnings) == 1 else "warnings"
+        header = header_with_status(header, Text(f"· committed with {len(warnings)} cleanup {noun}", style=theme.WARNING))
+        details = Text(style=theme.WARNING)
+        for warning in warnings[:4]:
+            if isinstance(warning, str):
+                visible = strip_terminal_controls(warning[:4096]).replace("\n", "\\n").replace("\r", "\\r")
+                details.append(f"Cleanup: {visible}{'…' if len(warning) > 4096 else ''}\n")
+        if len(warnings) > 4:
+            details.append(f"… {len(warnings) - 4} more cleanup warnings")
+        details.rstrip()
+        card = tool_panel(call, Group(body, details) if body is not None else Group(details), header=header)
+    # Cleanup adds a fold even if there are no diff rows to hide.
     return Fold(
         ("tool", result.tool_call_id), tool_panel(call, short, header=header), card, default_open=False
     )
@@ -763,3 +800,53 @@ def skill_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         Text("prompt loaded", style=theme.DIM),
         header=Text.assemble(("skill", theme.COMMAND), (f" {label}", theme.BODY)),
     )
+
+
+def mcp_discover_label(call: ToolCall, structured: Any) -> str | None:
+    """Summarize a catalog search result from its structured payload."""
+
+    if not isinstance(structured, dict) or structured.get("action") != "search":
+        return None
+    matches = structured.get("matches")
+    if not isinstance(matches, list):
+        return None
+    query = structured.get("query")
+    if not isinstance(query, str):
+        raw_query = call.arguments.get("query", "")
+        query = raw_query if isinstance(raw_query, str) else ""
+    server = structured.get("server")
+    callable_count = sum(
+        1
+        for item in matches
+        if isinstance(item, dict) and item.get("availability") == "callable"
+    )
+    activatable_count = sum(
+        1
+        for item in matches
+        if isinstance(item, dict) and item.get("availability") == "activatable"
+    )
+    count = len(matches)
+    noun = "match" if count == 1 else "matches"
+    parts = [f'search "{strip_terminal_controls(query)}"' if query else "search"]
+    if isinstance(server, str) and server:
+        parts.append(f"server={strip_terminal_controls(server)}")
+    breakdown = [
+        f"{n} {kind}"
+        for n, kind in ((callable_count, "callable"), (activatable_count, "activatable"))
+        if n
+    ]
+    detail = f"{count} {noun}" + (f" ({', '.join(breakdown)})" if breakdown else "")
+    parts.append(detail)
+    return " · ".join(parts)
+
+
+@register_tool_card("mcp_discover")
+def mcp_discover_tool_card(event: StreamEvent, running: bool) -> RenderableType:
+    call = event.tool_call
+    if call is None or running or event.tool_result is None or event.tool_result.is_error:
+        return tool_card(event, running=running)
+    label = mcp_discover_label(call, event.tool_result.structured_content)
+    if label is None:
+        return tool_card(event)
+    header = Text.assemble(("mcp_discover", theme.COMMAND), (f" · {label}", theme.DIM))
+    return tool_panel(call, tool_body(event), header=header)
