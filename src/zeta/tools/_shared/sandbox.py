@@ -27,10 +27,16 @@ from typing import TYPE_CHECKING, Literal
 
 from ...core.process.os_sandbox import (
     SANDBOX_EXEC,
+    LandlockSandbox,
     OsSandbox,
     SandboxLayer,
+    SeatbeltSandbox,
     darwin_user_dir,
     describe_sandbox,
+    landlock_abi,
+    landlock_rights,
+    landlock_unavailable,
+    path_beneath,
     process_is_sandboxed,
 )
 from ...runtime.execution import ToolExecutionContext
@@ -688,7 +694,9 @@ def open_search_root(
 # never re-opens a protected tree. macOS expresses the rule as ordered Seatbelt
 # layers (last match wins) and ends with literal denies on every writable
 # directory that is an ancestor of a protected entry, so a rename cannot move a
-# protected tree.
+# protected tree. Linux grants roots with landlock: a root that holds a protected
+# entry is expanded around it, and the entries a whole grant must cover (temp
+# roots, roots inside a protected entry) are named residuals in `reason`.
 
 _HARD_ZETA_HOME_ENTRIES = (
     "sessions", "accounts", "accounts.json", "account-locks", "secrets", "settings.toml",
@@ -730,7 +738,7 @@ class _Entry:
     def covers(self, path: str) -> bool:
         if self.literal or path == self.path:
             return path == self.path
-        return self.path == "/" or path.startswith(self.path + "/")
+        return path_beneath(path, self.path)
 
 
 def _governing(path: str, entries: Iterable[_Entry]) -> _Entry | None:
@@ -750,12 +758,15 @@ class ChildWriteScope:
     tmux_dir: str | None = None
     fence_dir: str = "/private/tmp"
     worktree_hint: str | None = None
+    landlock: LandlockSandbox | None = None  # Linux; macOS uses the layers
 
     def os_payload(self) -> OsSandbox | None:
-        """The launcher's layered rules, or ``None`` when the child runs unsandboxed."""
+        """The launcher's rules, or ``None`` when the child runs unsandboxed."""
 
         if self.state != "on":
             return None
+        if self.landlock is not None:
+            return self.landlock
         layers = [
             SandboxLayer(
                 allow=index % 2 == 0,
@@ -765,7 +776,7 @@ class ChildWriteScope:
             for index, layer in enumerate(self.layers)
         ]
         layers.append(SandboxLayer(allow=False, literals=self.ancestors))
-        return OsSandbox(tuple(layers), self.fence_dir)
+        return SeatbeltSandbox(tuple(layers), self.fence_dir)
 
     def apply_env(self, environment: dict[str, str]) -> None:
         """Append the child git config after the user's and point tmux at the child's dir."""
@@ -785,6 +796,8 @@ class ChildWriteScope:
         """The kernel's answer for a real path when the state is ``on``."""
 
         real = os.path.realpath(path)
+        if self.landlock is not None:
+            return self.landlock.allows(real)
         if real in self.ancestors:
             return False
         entry = _governing(real, self.entries)
@@ -942,90 +955,196 @@ def child_write_scope(
     *,
     environ: Mapping[str, str] = os.environ,
     platform: str = sys.platform,
-    tmux_root: str = "/private/tmp",
+    tmux_root: str | None = None,
 ) -> ChildWriteScope:
-    """Build one child's write scope. Blocking (git, mkdir): call it in a worker thread."""
+    """Build one child's write scope. Blocking (git, mkdir, scandir): call it in a worker thread."""
+
+    if (unenforced := _unenforced(settings, platform)) is not None:
+        return unenforced
+    linux = platform == "linux"
+    real = os.path.realpath
+    cwd, home, zeta_home = real(cwd), real(home), real(zeta_home)
+    tmux_root = tmux_root or ("/tmp" if linux else "/private/tmp")
+    main, running, checkout_reason = (
+        _zeta_checkout(zeta_file) if zeta_file is not None else (None, None, None)
+    )
+    reasons = [checkout_reason] if checkout_reason is not None else []
+    fixed = _fixed_entries(home, zeta_home, main, running, temp_roots, tmux_root)
+    derived = [_Entry(cwd, True, derived=True, label="cwd")]
+    layout = _git_layout(cwd)
+    if layout is not None:
+        git_fixed, git_derived = _git_entries(layout, {main, running}, linux=linux)
+        fixed += git_fixed
+        derived += git_derived
+    tmux_dir, isolated = _tmux_dir(tmux_root, child_key)
+    if not isolated:
+        reasons.append("tmux dir not isolated")
+    fixed.append(_allow(tmux_dir, rank=2))
+    extras, refused = _extra_entries(settings.sandbox_write, home, zeta_home)
+    fixed += extras
+    reasons += refused
+    derived += _derived_entries(environ, home)
+    if linux:
+        fixed, residuals = _linux_residuals(fixed, temp_roots)
+        reasons += residuals
+    kept, dropped = _kept_derived(derived, fixed)
+    reasons[:0] = dropped
+    entries = _deduplicated([*fixed, *kept])
+    hint = os.path.join(main, ".worktrees/") if main is not None and kept[:1] != derived[:1] else None
+    if linux:
+        if layout is not None:
+            _create_owned_roots(layout)
+        reasons += [
+            f"linux: {entry.path} config, hooks, and info not protected"
+            for entry in kept if entry.label.startswith("git dir ")
+        ]
+        granted = _landlock_grants(entries)
+        if granted is None:
+            return _unavailable_after_build(tmux_dir, "cwd too wide")
+        grants, missing = granted
+        return ChildWriteScope(
+            "on", "; ".join([*reasons, *missing]) or None, entries=tuple(entries),
+            tmux_dir=tmux_dir, worktree_hint=hint,
+            landlock=LandlockSandbox(grants, landlock_rights(landlock_abi())),
+        )
+    layers = _layers(entries)
+    if layers is None:
+        return _unavailable_after_build(tmux_dir, "scope too deep")
+    return ChildWriteScope(
+        "on",
+        "; ".join(reasons) or None,
+        entries=tuple(entries),
+        layers=layers,
+        ancestors=_ancestors(entries),
+        tmux_dir=tmux_dir,
+        fence_dir=real(environ.get("TMPDIR") or tempfile.gettempdir()),
+        worktree_hint=hint,
+    )
+
+
+def _unenforced(settings: Settings, platform: str) -> ChildWriteScope | None:
+    """The state of a child whose writes this host cannot or must not restrict."""
 
     if not settings.sandbox_children:
         return ChildWriteScope("off", None)
     if platform == "linux":
-        return ChildWriteScope("unavailable", "linux support not shipped")
+        why = landlock_unavailable(landlock_abi())
+        return None if why is None else ChildWriteScope("unavailable", why)
     if platform != "darwin":
         return ChildWriteScope("unavailable", f"{platform} not supported")
     if not os.path.exists(SANDBOX_EXEC):
         return ChildWriteScope("unavailable", "no sandbox-exec")
     if process_is_sandboxed():
         return ChildWriteScope("inherited", "zeta scope not applied")
-    real = os.path.realpath
-    cwd, home, zeta_home = real(cwd), real(home), real(zeta_home)
-    reasons: list[str] = []
-    fixed: list[_Entry] = []
-    derived: list[_Entry] = [_Entry(cwd, True, derived=True, label="cwd")]
+    return None
 
-    def protect(path: str, *, literal: bool = False) -> None:
-        fixed.append(_Entry(real(path), False, literal=literal, rank=1))
 
-    def allow(path: str, *, literal: bool = False, rank: int = 0) -> None:
-        fixed.append(_Entry(real(path), True, literal=literal, rank=rank))
+def _unavailable_after_build(tmux_dir: str, reason: str) -> ChildWriteScope:
+    with contextlib.suppress(OSError):
+        os.rmdir(tmux_dir)
+    return ChildWriteScope("unavailable", reason)
 
-    protect(zeta_home)
-    allow(os.path.join(zeta_home, "scratch"))
-    allow(os.path.join(home, ".zeta", "scratch"))
-    main, running, checkout_reason = (
-        _zeta_checkout(zeta_file) if zeta_file is not None else (None, None, None)
-    )
-    if checkout_reason is not None:
-        reasons.append(checkout_reason)
-    for checkout in (main, running):
-        if checkout is not None:
-            protect(checkout)
+
+def _protect(path: str, *, literal: bool = False, label: str = "") -> _Entry:
+    return _Entry(os.path.realpath(path), False, literal=literal, rank=1, label=label)
+
+
+def _allow(path: str, *, literal: bool = False, rank: int = 0, label: str = "") -> _Entry:
+    return _Entry(os.path.realpath(path), True, literal=literal, rank=rank, label=label)
+
+
+def _fixed_entries(
+    home: str, zeta_home: str, main: str | None, running: str | None,
+    temp_roots: Sequence[str], tmux_root: str,
+) -> list[_Entry]:
+    """Live zeta state, zeta's own checkout, credentials, and the built-in roots."""
+
+    entries = [
+        _protect(zeta_home, label="zeta home"),
+        _allow(os.path.join(zeta_home, "scratch")),
+        _allow(os.path.join(home, ".zeta", "scratch")),
+    ]
     if main is not None:
-        protect(os.path.join(main, ".git"))
-    for name in (f"tmux-{os.getuid()}", f"zt-{os.getuid()}"):
-        protect(os.path.join(tmux_root, name))
-    for name in _CREDENTIAL_DIRS:
-        protect(os.path.join(home, name))
-    for name in _CREDENTIAL_FILES:
-        protect(os.path.join(home, name), literal=True)
-    for root in (*temp_roots, "/dev"):
-        allow(root)
-    layout = _git_layout(cwd)
-    if layout is not None:
-        gitdir, common, top = layout
-        if gitdir != common:
-            protect(common)
-            primary = os.path.dirname(common) if os.path.basename(common) == ".git" else None
-            if primary is not None:
-                allow(os.path.join(primary, ".worktrees"))
-            allow(gitdir)
-            for name in ("worktrees", "worktree-receipts", "objects", "refs", "logs/refs", "merge-gate"):
-                allow(os.path.join(common, name))
-            for name in ("packed-refs", "packed-refs.lock", "packed-refs.new"):
-                allow(os.path.join(common, name), literal=True)
-        elif top not in {main, running}:
-            derived.append(_Entry(common, True, derived=True, label=f"git dir {common}"))
-            protect(os.path.join(common, "config"), literal=True)
-            protect(os.path.join(common, "hooks"))
-            protect(os.path.join(common, "info"))
-    tmux_dir, isolated = _tmux_dir(tmux_root, child_key)
-    if not isolated:
-        reasons.append("tmux dir not isolated")
-    allow(tmux_dir, rank=2)
-    for raw in settings.sandbox_write:
-        extra = real(home + raw[1:] if raw == "~" or raw.startswith("~/") else os.path.expanduser(raw))
+        entries.append(_protect(main, label="zeta checkout"))
+    if running is not None:
+        entries.append(_protect(running, label="running worktree"))
+    if main is not None:
+        entries.append(_protect(os.path.join(main, ".git")))
+    entries += [_protect(os.path.join(tmux_root, f"{name}-{os.getuid()}")) for name in ("tmux", "zt")]
+    entries += [_protect(os.path.join(home, name)) for name in _CREDENTIAL_DIRS]
+    entries += [_protect(os.path.join(home, name), literal=True) for name in _CREDENTIAL_FILES]
+    entries += [_allow(root) for root in (*temp_roots, "/dev")]
+    return entries
+
+
+def _git_entries(
+    layout: tuple[str, str, str], zeta_checkouts: set[str | None], *, linux: bool
+) -> tuple[list[_Entry], list[_Entry]]:
+    """(fixed, derived) entries for the repository that holds the cwd."""
+
+    gitdir, common, top = layout
+    if gitdir != common:
+        fixed = [_protect(common)]
+        if os.path.basename(common) == ".git":
+            fixed.append(_allow(os.path.join(os.path.dirname(common), ".worktrees")))
+        fixed.append(_allow(gitdir))
+        fixed += [
+            _allow(os.path.join(common, name))
+            for name in ("worktrees", "worktree-receipts", "objects", "refs", "logs/refs", "merge-gate")
+        ]
+        if not linux:  # landlock rules name directories, not files that git replaces by rename
+            fixed += [
+                _allow(os.path.join(common, name), literal=True)
+                for name in ("packed-refs", "packed-refs.lock", "packed-refs.new")
+            ]
+        return fixed, []
+    if top in zeta_checkouts:
+        return [], []
+    derived = [_Entry(common, True, derived=True, label=f"git dir {common}")]
+    if linux:  # a landlock grant cannot keep files out of the dir it grants (residual, in `reason`)
+        return [], derived
+    return [
+        _protect(os.path.join(common, "config"), literal=True),
+        _protect(os.path.join(common, "hooks")),
+        _protect(os.path.join(common, "info")),
+    ], derived
+
+
+def _extra_entries(raw_extras: Sequence[str], home: str, zeta_home: str) -> tuple[list[_Entry], list[str]]:
+    """The `[sandbox] write` roots, and why any of them is refused."""
+
+    entries: list[_Entry] = []
+    reasons: list[str] = []
+    for raw in raw_extras:
+        extra = os.path.realpath(
+            home + raw[1:] if raw == "~" or raw.startswith("~/") else os.path.expanduser(raw)
+        )
         if (refusal := _refused_extra(extra, home, zeta_home)) is not None:
             reasons.append(f"write extra {raw} refused: {refusal}")
         else:
-            allow(extra, rank=2)
+            entries.append(_allow(extra, rank=2, label="write extra"))
+    return entries, reasons
+
+
+def _derived_entries(environ: Mapping[str, str], home: str) -> list[_Entry]:
+    """$TMPDIR and the tool caches that exist; each is kept only outside protected trees."""
+
     tmpdir = environ.get("TMPDIR")
     candidates = [
         *([(tmpdir, "$TMPDIR")] if tmpdir else []),
         *((environ[name], f"${name}") for name in _CACHE_ENV if environ.get(name)),
         *((os.path.join(home, name), f"~/{name}") for name in _CACHE_DIRS),
     ]
-    for path, label in candidates:
-        if os.path.isdir(path):
-            derived.append(_Entry(real(path), True, derived=True, label=label))
+    return [
+        _Entry(os.path.realpath(path), True, derived=True, label=label)
+        for path, label in candidates
+        if os.path.isdir(path)
+    ]
+
+
+def _kept_derived(derived: Sequence[_Entry], fixed: Sequence[_Entry]) -> tuple[list[_Entry], list[str]]:
+    """Keep a derived root only when no protected entry is the deepest fixed entry above it."""
+
     kept: list[_Entry] = []
     dropped: list[str] = []
     for entry in derived:
@@ -1034,14 +1153,13 @@ def child_write_scope(
             kept.append(entry)
         else:
             dropped.append(f"{entry.label} not writable: inside protected {governing.path}")
-    reasons[:0] = dropped
-    entries = _deduplicated([*fixed, *kept])
-    layers = _layers(entries)
-    if layers is None:
-        with contextlib.suppress(OSError):
-            os.rmdir(tmux_dir)
-        return ChildWriteScope("unavailable", "scope too deep")
-    ancestors = sorted({
+    return kept, dropped
+
+
+def _ancestors(entries: Sequence[_Entry]) -> tuple[str, ...]:
+    """macOS: every existing writable dir above a protected entry; it must not be renamed."""
+
+    return tuple(sorted({
         parent
         for entry in entries
         if not entry.allow
@@ -1049,19 +1167,133 @@ def child_write_scope(
         if (governing := _governing(parent, entries)) is not None
         and governing.allow
         and os.path.isdir(parent)
-    })
-    return ChildWriteScope(
-        "on",
-        "; ".join(reasons) or None,
-        entries=tuple(entries),
-        layers=layers,
-        ancestors=tuple(ancestors),
-        tmux_dir=tmux_dir,
-        fence_dir=real(tmpdir or tempfile.gettempdir()),
-        worktree_hint=(
-            os.path.join(main, ".worktrees/") if main is not None and kept[:1] != derived[:1] else None
+    }))
+
+
+# Linux: landlock can only allow. A root is granted whole unless it holds a protected
+# entry; then the dirs on the way down to that entry are expanded instead: each child
+# that is neither protected nor above a protected entry gets its own grant.
+_LANDLOCK_RULE_CAP = 512
+
+
+def _linux_residuals(fixed: Sequence[_Entry], temp_roots: Sequence[str]) -> tuple[list[_Entry], list[str]]:
+    """Drop the protected entries that a whole grant covers; name the ones worth telling.
+
+    Temp roots are granted whole (expanding /tmp would stop every new /tmp entry), and so
+    is each root inside a protected entry (expanding `<main>/.worktrees` would stop every
+    new worktree there), so an entry inside one is a Linux residual.
+    """
+
+    temp = {os.path.realpath(root) for root in temp_roots}
+    whole = sorted(
+        (
+            entry for entry in fixed
+            if entry.allow and not entry.literal
+            and (
+                entry.path in temp
+                or _inside_protected(entry, fixed)
+            )
         ),
+        key=lambda entry: entry.path not in temp,
     )
+    kept: list[_Entry] = []
+    reasons: list[str] = []
+    reported: list[str] = []
+    for entry in fixed:
+        container = None if entry.allow else next(
+            (root for root in whole if root.path != entry.path and root.covers(entry.path)), None
+        )
+        if container is None:
+            kept.append(entry)
+            continue
+        if not entry.label or any(path_beneath(entry.path, path) for path in reported):
+            continue
+        reported.append(entry.path)
+        if container.path in temp:
+            reasons.append(f"linux: {entry.path} inside temp root {container.path} not protected")
+        elif entry.label == "running worktree":
+            reasons.append(f"linux: running worktree {entry.path} inside {container.path} not protected")
+        else:
+            reasons.append(f"linux: {entry.path} inside {container.path} not protected")
+    return kept, reasons
+
+
+def _inside_protected(entry: _Entry, entries: Sequence[_Entry]) -> bool:
+    governing = _governing(entry.path, [other for other in entries if other is not entry])
+    return governing is not None and not governing.allow
+
+
+def _create_owned_roots(layout: tuple[str, str, str]) -> None:
+    """Linux: a grant needs an existing dir, so make the zeta-owned ones a worktree child uses."""
+
+    gitdir, common, _top = layout
+    if gitdir == common:
+        return
+    owned = [os.path.join(common, "merge-gate"), os.path.join(common, "worktree-receipts")]
+    if os.path.basename(common) == ".git":
+        owned.append(os.path.join(os.path.dirname(common), ".worktrees"))
+    for path in owned:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(path, 0o755)
+
+
+def _landlock_grants(entries: Sequence[_Entry]) -> tuple[tuple[str, ...], list[str]] | None:
+    """(grants, reasons for missing `write` extras), or ``None`` above the rule cap.
+
+    A missing built-in root (no scratch dir, no /dev/shm) is skipped silently.
+    """
+
+    protected = {
+        entry.path for entry in entries
+        if not entry.allow and not _governing(entry.path, entries).allow
+    }
+    grants: set[str] = set()
+    missing: list[str] = []
+    for root in entries:
+        if not root.allow or root.literal or not _governing(root.path, entries).allow:
+            continue
+        if not os.path.exists(root.path):
+            if root.label == "write extra":
+                missing.append(f"linux: missing root {root.path} not granted")
+            continue
+        inside = [path for path in protected if path_beneath(path, root.path)]
+        if inside:
+            _expand(root.path, inside, protected, grants)
+        else:
+            grants.add(root.path)
+    pruned = tuple(
+        grant for grant in sorted(grants)
+        if not any(parent in grants for parent in _proper_ancestors(grant))
+    )
+    return None if len(pruned) > _LANDLOCK_RULE_CAP else (pruned, missing)
+
+
+def _expand(directory: str, inside: Sequence[str], protected: set[str], grants: set[str]) -> None:
+    """Grant each child of ``directory`` but the protected ones; recurse toward them."""
+
+    toward: dict[str, list[str]] = {}
+    for path in inside:
+        toward.setdefault(os.path.relpath(path, directory).split("/", 1)[0], []).append(path)
+    try:
+        with os.scandir(directory) as listing:
+            children = list(listing)
+    except OSError:
+        return  # grant nothing that cannot be listed
+    for child in children:
+        path = os.path.join(directory, child.name)
+        if path in protected:
+            continue
+        try:
+            if child.is_symlink():
+                continue  # the link's target is governed by its own path
+            is_dir = child.is_dir(follow_symlinks=False)
+            if child.name in toward:
+                if is_dir:
+                    _expand(path, toward[child.name], protected, grants)
+            elif is_dir or child.is_file(follow_symlinks=False):
+                grants.add(path)
+        except OSError:
+            continue
 
 
 def _deduplicated(entries: Sequence[_Entry]) -> list[_Entry]:

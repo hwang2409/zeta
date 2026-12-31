@@ -159,8 +159,8 @@ def test_transient_git_failure_is_reported_and_not_cached(
 @pytest.mark.parametrize(
     ("platform", "children", "expected"),
     [
-        ("linux", True, ("unavailable", "linux support not shipped")),
         ("darwin", False, ("off", None)),
+        ("linux", False, ("off", None)),
         ("win32", True, ("unavailable", "win32 not supported")),
     ],
 )
