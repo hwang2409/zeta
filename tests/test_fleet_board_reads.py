@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import os
 import sqlite3
 import threading
 from contextlib import closing
@@ -17,7 +18,7 @@ from zeta import fleet_board
 from zeta.core import history_status
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
-from zeta.core.store._history_rebuild import history_index_ready
+from zeta.core.store._history_rebuild import catch_up_history, history_index_ready
 from zeta.fleet_board import (
     BoardPage,
     BoardStatus,
@@ -666,3 +667,52 @@ async def test_board_read_after_discard_timeout_never_recreates_the_board(
         release.set()
         if read is not None:
             await await_or_fail(read, what='parked board read')
+async def test_live_catch_up_parses_the_transcript_before_taking_the_append_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The owner's on-loop appends block on .lock, so a reader must not hold it
+    # for a whole-transcript parse: only the suffix is read under the lock.
+    manager = SessionManager(tmp_path)
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    store, root = opened.store, opened.store.session_dir
+    full_loads: list[bool] = []
+    original = ConversationStore._load_full
+    reader = threading.get_ident()
+
+    def append_lock_held() -> bool:
+        with (root / '.lock').open('r+b') as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            return False
+
+    def spy(self: ConversationStore, *args: object, **kwargs: object) -> None:
+        if threading.get_ident() == reader:
+            full_loads.append(append_lock_held())
+        return original(self, *args, **kwargs)
+
+    try:
+        def prefix() -> None:
+            for turn in range(64):
+                store.append_message(_turn(f'prefix {turn}'))
+        await asyncio.to_thread(prefix)
+        store.append_message(_turn('on-loop suffix'))  # Leaves the index behind.
+        assert _lease_held(root)
+
+        def catch_up() -> bool | None:
+            nonlocal reader
+            reader = threading.get_ident()
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                return catch_up_history(root, fd)
+            finally:
+                os.close(fd)
+
+        # test-contract: complexity only the suffix load may run while .lock is held
+        monkeypatch.setattr(ConversationStore, '_load_full', spy)
+        assert await asyncio.to_thread(catch_up) is True
+        assert full_loads == [False], f'full transcript parses under the append lock: {full_loads}'
+    finally:
+        await asyncio.to_thread(store.close)

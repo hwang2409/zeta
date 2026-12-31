@@ -468,7 +468,7 @@ def _apply(path: Path, fd: int) -> bool | None | list[str]:
             [*selected, (ROOT_TRANSCRIPT, None)], outcomes, strict=True) if outcome is None]
 
 
-def _pass(root_path: Path, fd: int) -> bool | None:
+def _pass(root_path: Path, fd: int, deadline: float) -> bool | None:
     """One batch per transcript: True at every tip, False after progress, None when stalled.
 
     A stall (lock contention, a busy or missing source) ends this read's
@@ -478,9 +478,12 @@ def _pass(root_path: Path, fd: int) -> bool | None:
         outcome = _apply(root_path, fd)
         if not isinstance(outcome, list):
             return outcome
-        # No board write transaction during validation. Catch up at most one
-        # transcript per pass; busy or unavailable sources do not block siblings.
+        # No board write transaction during validation. Try stalled
+        # transcripts in order until one recovers or the read's deadline
+        # passes; busy or unavailable sources do not block siblings.
         for transcript in outcome:
+            if time.monotonic() >= deadline:
+                break
             try:
                 with transcript_directory(fd, root_path.name, transcript) as child_fd:
                     path = root_path.joinpath(*child_components(root_path.name, transcript)) if transcript else root_path
@@ -500,11 +503,14 @@ def _pass(root_path: Path, fd: int) -> bool | None:
 def advance_board(root_path: Path, fd: int) -> None:
     """Advance the projection within one read's budget; the caller holds ``board_lock``.
 
-    ``fd`` pins the root directory without a session lease, so a read never
-    makes the session look in use to fork, retention or resume. Stops at every
+    ``fd`` pins the root directory without a session lease. A stalled
+    finished transcript's catch-up takes its runtime lease non-blocking; while
+    held, a resume of that session fails as in use. The full parse runs before
+    the lease, so the hold covers only the new log bytes and the index write
+    (a whole-index rebuild when the index does not extend). Stops at every
     tip, on contention or failure, or when the pass or time budget runs out.
     """
     deadline = time.monotonic() + ADVANCE_SECONDS
     for _ in range(ADVANCE_PASSES):
-        if _pass(root_path, fd) is not False or time.monotonic() >= deadline:
+        if _pass(root_path, fd, deadline) is not False or time.monotonic() >= deadline:
             return

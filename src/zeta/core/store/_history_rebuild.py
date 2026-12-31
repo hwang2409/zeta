@@ -68,20 +68,31 @@ def catch_up_history(path: Path, directory_fd: int) -> bool | None:
     """Catch a store's lagging index up to its committed log, without opening a runtime.
 
     None means temporary lock contention: an append or snapshot holder is
-    active. False means the source is unavailable or corrupt. Lock order is
-    the runtime lease, then ``.lock``, both non-blocking. A finished store
-    (free runtime lease) is revalidated and rebuilt if needed. A live
-    store's runtime keeps its lease: then ``.lock`` alone stops its appends,
-    and only the rows its existing index is missing are added, so the
-    owner's own update finds a contiguous index or one already at its facts.
-    Hold the locks through validation and publication; a momentary
-    observation that a writer is absent is not sufficient.
+    active. False means the source is unavailable or corrupt. The read-only
+    observer parses the whole log before any lock, as observers always may,
+    so the locks are held only to read and validate the bytes appended since
+    and to write the index. Lock order is the runtime lease, then ``.lock``,
+    both non-blocking. A finished store (free runtime lease) gets the missing
+    suffix, or a revalidating rebuild when its index does not extend; only
+    that rebuild holds the lease for O(transcript) SQLite work. A live store's
+    runtime keeps its lease: then ``.lock`` alone stops its appends, and only
+    the rows its existing index is missing are added, so the owner's own
+    update finds a contiguous index or one already at its facts. Hold the
+    locks through validation and publication; a momentary observation that a
+    writer is absent is not sufficient.
     """
     from ._store import ConversationStore
 
     session_files.require_off_loop_lock("history catch-up")
     directory = os.fstat(directory_fd)
-    with ExitStack() as locks:
+    try:
+        observer = ConversationStore(
+            path.parent, session_id=path.name, _read_only=True, _must_exist=True,
+            _expected_directory=directory,
+        )
+    except (HistoryIndexError, OSError, ValueError, KeyError, TypeError):
+        return False
+    with observer, ExitStack() as locks:
         finished = True
         for name in (RUNTIME_LEASE_NAME, ".lock"):
             try:
@@ -100,21 +111,17 @@ def catch_up_history(path: Path, directory_fd: int) -> bool | None:
         if not finished and not session_files.regular_file_exists(directory_fd, HistoryIndex._NAME):
             return None  # A live owner rebuilds its own lost index.
         try:
-            with ConversationStore(
-                path.parent, session_id=path.name, _read_only=True, _must_exist=True,
-                _expected_directory=directory,
-            ) as observer:
-                index = HistoryIndex(path, observer.directory_fd)
-                try:
-                    if finished:
-                        _sync_validated_history(observer, index)
-                    else:
-                        index.catch_up_validated(
-                            observer._history_index_facts(), observer._resident_rows.lazy_branch()
-                        )
-                    return index.available
-                finally:
-                    index.close()
+            observer._load()  # Loaded: reads and validates only the new bytes.
+            index = HistoryIndex(path, observer.directory_fd)
+            try:
+                caught_up = index.catch_up_validated(
+                    observer._history_index_facts(), observer._resident_rows.lazy_branch()
+                )
+                if finished and not caught_up:
+                    _sync_validated_history(observer, index)
+                return index.available
+            finally:
+                index.close()
         except (HistoryIndexError, OSError, ValueError, KeyError, TypeError):
             return False
 
