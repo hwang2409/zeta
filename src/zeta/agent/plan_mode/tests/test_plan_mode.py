@@ -219,7 +219,7 @@ def test_plan_mode_checks_the_allowlist_without_mutating_approval_policy(
         else:
             assert not loop.plan_mode_allows(call), name
     for name in sorted(PLAN_MODE_TOOLS):
-        arguments = {"path": "README.md"} if name == "read" else {}
+        arguments = {"read": {"path": "README.md"}, "search": {"pattern": "plan"}}.get(name, {})
         assert loop.plan_mode_allows(ToolCall(f"call-{name}", name, arguments)), name
     assert not loop.plan_mode_allows(ToolCall("call-read-empty", "read", {}))
     assert policy.decide(loop.tool_registry.resolve_call("bash", {})) is ApprovalDecision.ALLOW

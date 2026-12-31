@@ -629,6 +629,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
 | `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
+| `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -872,6 +873,9 @@ has finished (`completed`, `failed`, `canceled`, or `turn_limit`), its
 `recent_terminal: [{"handle":"...","state":"...","finished_at":"...","description":"..."}]`:
 the newest ten by `finished_at`, newest first, with `description` cut to 120
 bytes. Lost and unreadable children are not in it; they stay in `children`.
+The agent tool's start and terminal results, and each running child row of
+`agent_status`, add the same `sandbox: {"state", "reason"}` record for that
+child; it is live state and is not stored on the child row.
 A finished child below a finished child with no unfinished descendant is
 counted in `finished_omitted` but not listed, because the list call does not
 read that finished parent's transcript, which links it. Query a handle from it for the child's result.
@@ -2044,6 +2048,47 @@ returns `session_not_found`; a deletion between the visibility check and the
 end of the read returns `owner_state: "deleted"` and `state: "deleted"` with
 no text.
 
+### retained usage (`usage_read_v1` feature)
+
+`usage_query` sums retained native completions, as `zeta usage` and the TUI
+`/usage` panel do. It needs the controller role (`controller_read`). Serve has
+no home-owner authority, so no request covers the whole home:
+
+- without `session_id`: only the stored root sessions that this connection's
+  read scope can see (see "Session visibility"), with their children;
+- with `session_id` (a root id or a child handle `root:1:2`): that root must be
+  visible or resident here. A hidden and a missing session both return
+  `session_not_found` with `data.session_id`.
+
+Params: `since` (`30m`, `24h`, `7d`, `2w`, at most `365d`; default `7d`;
+`null` or `"all"` is lifetime and needs `session_id`), `by` (`session`,
+`model`, or `project`; default `session`; there is no account grouping
+because historical account attribution is not recorded), `limit` (1-200,
+default 50), and `cursor`.
+
+```json
+{"scope":"project","since":"7d","start":"2026-12-23T00:00:00+00:00","as_of":"2026-12-30T00:00:00+00:00","by":"model","rows":[{"key":{"provider":"codex","model":"example-model"},"requests":21,"observed_input_tokens":102400,"input_tokens":102400,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":7090,"reasoning_output_tokens":null,"total_tokens":109490,"missing_input":0,"missing_output":0}],"total":{"requests":21,"observed_input_tokens":102400,"input_tokens":102400,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":7090,"reasoning_output_tokens":null,"total_tokens":109490,"missing_input":0,"missing_output":0},"coverage":{"readable_logs":3,"unreadable_logs":0,"capped_logs":0,"directory_gaps":0,"metadata_gaps":0,"inherited_rows":0,"unverified_origin_rows":0,"undated":0,"unknown_model":0,"unknown_project":0,"partial":false},"account_attribution":"unavailable","next_cursor":null}
+```
+
+Rows sort by observed input plus output tokens, then by key, both descending.
+`total` and `coverage` describe the whole filter on every page. When
+`coverage.partial` is true the known counters are lower bounds and
+`total.total_tokens` is `null`. If the read itself was incomplete (unreadable
+or capped logs, gaps, undated rows in a window, or missing counters), every
+row's `total_tokens` is `null` too. If only a root's visibility could not be
+resolved (its project is unknown, or its `meta.json` is unreadable), that root
+is left out and each row keeps its exact `total_tokens` for the visible roots. A
+cursor binds the method, every param, and the scope, and pins the first page's
+`as_of`; when the retained usage changes under it, the next page returns
+`-32602`. Scope is checked again on every page. A request with no visible
+roots returns zero rows, not an error. Rows hold only typed counters and
+identifier labels: no account, path, prompt, or message text.
+
+`slash_run` `/usage [fleet] [--since 7d] [--by session|model|project]` is
+listed and runs only when `usage_read_v1` is negotiated. It reads the attached
+session, or with `fleet` the same scoped roots as `usage_query`, through the
+same read, and returns `output` text with at most 20 rows.
+
 ### state catalog (`state_read_v1` feature)
 
 Request `state_read_v1` in a protocol 1.2 `hello` and check that the server
@@ -2118,6 +2163,20 @@ Memory    {memory_id, project_id, kind, automatic, accepted, summary, created_ns
 Inbox     {message_id, project_id, kind, status, sender, summary, created_ns, updated_ns, trusted_assignment, has_body}
 Attention {attention_id, project_id, session_id, kind, requires_action, status, title, created_ns, updated_ns}
 ```
+
+An Attention row's `title` is the item's one-line ask (at most 160
+characters for items written since `attention_card_v1`; older items keep their
+topic title). When a controller connection negotiated `attention_card_v1`,
+every Attention row from `state_attention` and from `state_session` with
+`collection: "attention"` also has `options` (a list of strings, empty for
+non-decision kinds), `default` (the 0-based index in `options` of the choice
+the agent takes if the user does not answer, or `null`), `recommendation`
+(free-text advice from the older tool contract, or `null`; it never implies a
+default), and `why` (the context: at most 600 characters for a call that
+uses `ask`; a call with the older `title` name may still store up to 32,000). A
+client shows `title`, `options`, `default`, and `recommendation` before `why`.
+Observer rows and rows without the feature are unchanged. Only a home at
+storage epoch 29 or newer stores a `default`.
 
 An Attention row has two optional fields. `resolved_by`
 `{message_id, from_project, from_session}` names the inbox message that closed
@@ -3352,7 +3411,10 @@ An approval request may also
 carry `label`, an optional display-only string that names the call's target for
 the operator (for example `"beta (p_...)"` for an inbox send to a project); it is
 derived from the call, never stored, and is absent when there is no label or when
-the lookup that would produce it fails. `approval_end`
+the lookup that would produce it fails. A live request for an MCP tool may also
+carry `warning`, a display-only string built from the server's tool annotations
+(for example a `destructiveHint`, or an unverified `readOnlyHint`); it never
+changes authorization and is absent from `session_history`. `approval_end`
 carries the same `request_id` as its matching `approval_request`, the tool call,
 and `data`. When a durable outcome is stored, `data.decision` is `allow`, `deny`,
 or `abort`, and an abort also sets `data.reason`. `data` can carry other
@@ -3513,6 +3575,14 @@ for the new session or resumed session. Its `data` has `notification_id`,
 or replayed. It uses the existing `sub_agent_receipt` event envelope, so this is
 additive and older clients can ignore the unknown `kind` and continue normally.
 
+A command hook can return feedback that zeta does not use: output with the
+expected keys but a wrong shape, output over the stdout limit, or a second stop
+block after the turn's one stop retry. For each, the server sends one live
+`hook_notice` notification for that session. Its `data` has `notification_id`,
+`kind` (`hook_notice`), and `text`. It is not persisted, replayed, or sent to the
+model, and it uses the same `sub_agent_receipt` envelope, so older clients can
+ignore it. Accepted feedback is a persisted `harness_notice` instead.
+
 `child_hold` is sent once per hold when a
 background child waits more than 15 minutes on a provider rate limit or a
 subscription limit; its data has `reason` (`rate_limit` or
@@ -3545,8 +3615,10 @@ not in a provider hold, and neither it nor any live descendant made progress
 `status` (`stalled`), `last_progress_at` (ISO 8601, the newest progress in the
 child's subtree), `stalled_seconds` (integer), and `current_step` (string or
 null). The child stays running; progress re-arms the notice.
-`task_exit_notification.data.note` contains the task kill cause when
-the server stopped the task. `child_message_delivered` is emitted for the parent
+`task_exit_notification.data.note` contains the stop cause when the server
+stopped the task. `data.background_phase: "task_timeout"` identifies a deadline
+expiry even if the process handles TERM and exits with code `0`. The same fields
+remain in the legacy `sub_agent_receipt` envelope. `child_message_delivered` is emitted for the parent
 session after a running child starts answering a staged `agent_send`; its data
 contains the child label and the bounded one-line message preview.
 
@@ -4675,20 +4747,30 @@ recipient's running sessions get the existing `project_inbox` notification.
 `pending: true` means the recipient could not be reached now, but the message
 is saved and the attached session delivers it on a later inbox poll; do not
 resend it (a resend with the same `delivery_id` is still one message).
+If a reply was delivered but its inbox auto-close did not finish, the result
+has `pending: false` and `close_status: "pending"` (automatic retry) or
+`close_status: "failed"` (no automatic retry). Do not resend the reply.
 
 With the `inbox_reply_to_v1` feature (it requires `project_writes_v1`),
-`mutation` also accepts `in_reply_to`: the 32-hex id of the attention item the
-message answers (the `attention_id` of a `state_attention` row). It is stored
+`mutation` also accepts `in_reply_to`: the 32-hex id of the attention item or
+project inbox message the reply answers. It is stored
 on the message and is part of the payload, so a retry that changes it returns
 `-32602` with `data.reason` `delivery_id_reused`. Without the feature,
 `in_reply_to` is an unknown field and returns `-32602`. `/decisions reply` and
 `/decisions batch` send one user message per item, each with `in_reply_to`
-set to that item's id. serve does not address the message for you: set
+set to that item's id. For attention replies, serve does not address the message
+for you: set
 `to_session` to the row's `session_id` only when you know that session is
 running, so only it wakes; otherwise omit `to_session`, so any session of the
 project can take the reply when the owner session is gone. `/inbox send
 --in-reply-to <attention-id>` in the TUI and in `slash_run` does this check
 itself: it addresses the owner only while the owner session is live.
+For a local project inbox reply, omitting `to_session` leaves delivery
+project-wide, even when `in_reply_to` identifies an original sender. A local
+reply with persisted user origin can auto-close the eligible original only
+once delivery to its sender's project is durable. An explicit `to_session`
+routes the reply as requested, but permits closure only when it matches the
+original sender's recorded session.
 
 Inbox claim and done are not exposed: they are agent actions taken by the
 session that does the work, and the TUI has no user transition.
@@ -4852,6 +4934,44 @@ session_compact -------------------------^ (no wait, no repeat gate)   if it rea
 - `/status` shows `idle_compaction:` as `off`, `off: above hard trigger`,
   `running`, or `at T, to T/2`, with `; floor above target (N)` after a run
   that wrote nothing; N is the smallest whole request that run could reach.
+
+### operator notifications (`operator_notification_v1` feature)
+
+A client that negotiates `operator_notification_v1` gets one
+`operator_notification` event when a root session needs the operator:
+
+| `data.kind` | when |
+|---|---|
+| `completion` | a root turn ended normally |
+| `error` | a root turn ended with an error or raised a failure (never also `completion`) |
+| `approval` | a new approval request in the root's tree starts waiting |
+
+- `data` is exactly `{"kind"}`; it carries no tool, provider, or user text.
+  A client shows its own fixed text for each kind (the TUI rings the terminal
+  with OSC 9 and BEL).
+- It is a best-effort **sideband**, not part of the event stream. The frame is
+  `{"method": "event", "params": {"event": "operator_notification",
+  "session_id", "data": {"kind"}}}` and never has `stream_id` or `seq`, even on
+  a peer with a joined replay stream. It takes no replay seq, so the stream's
+  seq order and acknowledgements are unchanged. A replay client must not treat
+  its missing `seq` as a gap. Every other event on a joined stream still
+  carries `stream_id` and `seq`.
+- Only the session's owner and peers already joined to that root (not still
+  joining) get it. Each peer holds at most one unsent notice; a newer one
+  replaces it. It is written only when the peer has no queued event, so it
+  never delays or displaces a required frame. It is dropped, not queued, when
+  the peer's output is backed up, overflowing, released, or closed.
+- It is live only. It has no history row: `session_history`, a join, and a
+  replay never send it. An approval recovered after a restart and a turn the
+  operator interrupted send none, and neither does a wake deferred before
+  its model step ran. Child sessions send none; their approvals notify
+  through the root.
+- It can arrive before or after the turn's `agent_end`, so it is not turn
+  state.
+- A TUI's observer endpoint sends it too, to observers that negotiate the
+  feature. The stock `/remote` view does not negotiate it.
+- The same moment runs the `notification` hook (`hooks.toml`,
+  `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
 
 ## errors
 
@@ -5066,6 +5186,7 @@ Event routing is:
 | `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none | none |
 | `session_tree_budget_config_changed` | `session_tree_budget_set_v1` | `read` | session | no | `session_tree_budget_window` needs `session_tree_budget_windows_v1` | none |
 | `error` | none | `read` | session | no | none | none |
+| `operator_notification` | `operator_notification_v1` | `read` | session | no | none | none |
 | `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none | none |
 | `memory_updated` | `memory_updated` | `read` | session | no | none | none |
 | `turn_aborted` | none | `read` | session | no | none | none |
@@ -5099,7 +5220,8 @@ produced (for example `served_turn_end` history rows); their sections say so.
 Event field notes the schema cannot state:
 
 - `approval_request`: `agent_instance_id` exists only for a delegated request,
-  `label` is display-only, and `harness` names an external child.
+  `label` and `warning` are display-only (`warning` is live-only), and `harness`
+  names an external child.
 - `served_turn_end` exists only as a `session_history` row (with `id` and
   `role`); it is never sent live.
 - `replay_stream_ended` never carries `seq`.
@@ -5530,6 +5652,9 @@ error code and message. Provider status and origin remain internal.
   it is `false` only when both bash flags are explicitly false and the wire cuts
   nothing; otherwise it is `null`. Bash structured content includes `exit_code`,
   `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated`, and `cwd_after`.
+  A child agent's bash result adds `sandbox: {"state", "reason"}`: its OS write
+  sandbox, `state` one of `on`, `inherited`, `unavailable`, or `off`, and
+  `reason` a short string or `null`. Root sessions never send it.
   Edit structured content includes `path`, `bytes_before`, `bytes_after`, and
   `sha256_after`; a single `old_string` edit also includes `start_line`, the
   1-based file line where `new_string` starts. These fields describe retained output; spill paths and spill bytes are never
@@ -5902,6 +6027,7 @@ The shared slash registry has this order and surface availability:
 | `unpin` | yes | unpin the attached root session |
 | `retention` | yes | show or change session retention: /retention [arm|disarm] |
 | `decisions` | yes | read, reply, dismiss, or batch-reply to attention items; /decisions closed lists items a reply closed |
+| `usage` | yes | retained token usage: `/usage [fleet] [--since 7d] [--by session|model|project]` |
 | `send` | no | send a follow-up to a run: `/send <id> <message>` |
 | `help` | yes | list commands |
 | `approve` | no | `/approve [key]` |
@@ -6057,7 +6183,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `memory_profile_kinds` | `state_read_v1` | none | `state_memory` and `state_memory_detail` report the real kind of entries in projects with a non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds |
 | `inbox_reply_cause_v1` | `state_read_v1` | none | `state_inbox` and `state_inbox_detail` relay rows add `reply_cause` `{code, resets_at?}` when the sending machine reported one: zeta resident nodes set it from typed failure data; information, not authority |
 | `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
-| `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message answers; without it the field returns `-32602` |
+| `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item or inbox message the reply answers; without it the field returns `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
@@ -6085,7 +6211,10 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
+| `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
+| `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
@@ -6159,9 +6288,11 @@ Live `session_tree_budget_changed` events are routed to the root (`session_id`).
 Each metric emits one warning at 80% and one exhaustion at 100%, in metric order
 and warning before exhaustion for a simultaneous crossing. Use `status` as the
 baseline on reconnect: these events are not replayed. A refused call emits the
-ordinary terminal `error` with code `session_tree_budget_exhausted` and message
-`session tree usage budget exhausted`; negotiated clients also receive the
-snapshot in `data.session_tree_budget`. A budgeted call whose endpoint returns
+ordinary terminal `error` with code `session_tree_budget_exhausted`.
+Clients with the corresponding budget capability receive a snapshot in
+`data.session_tree_budget` and, for a user send, a message with the exhausted
+counters and what to do next. Other clients still receive the message
+`session tree usage budget exhausted`. A budgeted call whose endpoint returns
 no token usage ends with the terminal `error` code
 `session_tree_budget_usage_missing` and message
 `endpoint returned no token usage; session budgets need it`. No budget event or error snapshot carries
@@ -6216,7 +6347,8 @@ snapshot has `root_session_id`, `state`, `kind`, `window_id`, `starts_at`,
 The accounting maps have the same keys as cumulative budgets. The end is
 exclusive and timestamps are UTC. A refused call still emits
 `session_tree_budget_exhausted`; window-aware clients also receive
-`data.session_tree_budget_window`. A client without window support can attach
+`data.session_tree_budget_window` and, for a user send, the UTC reset time in
+`error.message`. A client without window support can attach
 and remains subject to enforcement; it gets no window events or snapshots,
 not even a cumulative substitute. Cumulative roots always use the v1 projection.
 

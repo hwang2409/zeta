@@ -18,8 +18,9 @@ nothing takes over a live holder.
 
 Optimistic macOS (ZETA-639): no PR waits for macOS. A 30-day audit found every
 PR and main macOS red to be a test timing flake or a test-environment bug, none a
-macOS-only product bug. The `macos` label still runs macOS on the PR as advisory
-signal, and the gate never reads it except for the red-main hold below. Main
+macOS-only product bug. PR macOS runs only when someone adds the `macos` label
+(a push starts none) or the red-main hold below asks for it, as advisory signal;
+the gate never reads it except for that hold. Main
 runs the full macOS suite after each merge: `verify` settles it, names the
 suspects of a red, and `repair-macos` reverts a confirmed red range.
 
@@ -64,6 +65,34 @@ commit is known, then `green` or `red` (with the failing check names) when
 main's required checks, `pytest (macos-latest)`, and the main-only check
 `pytest (ubuntu-latest)` (the Python 3.12 shards)
 finish on that commit.
+
+Receipt read contract (ZETA-629): JSON objects in `<git-common-dir>/merge-gate/receipts/`
+(or `<state-dir>/receipts/` when overridden). Only `*.json` files are receipts.
+`<pr>-<head>.json` holds `merging` or `abandoned`; `<merge-sha>.json` holds
+`verifying`, `green` or `red`. A merge publishes the SHA-keyed receipt before
+removing the `merging` one, so readers may briefly see both. Each file is
+published by atomic replacement and terminal receipts expire after 14 days.
+
+- `schema_version`: JSON integer 1. Missing means the original schema (also 1).
+  The gate adds the field when it publishes, not when it reads an existing file.
+- `pr`: JSON integer PR number. `head`: string, the full 40-character lowercase hex
+  commit SHA of that PR (the final head when merging). `state`: string, one of
+  `merging`, `abandoned`, `verifying`, `green`, `red`. `abandoned` does not record
+  a completed merge. `green` and `red` are settled main results.
+- `merge_sha`: full SHA string matching the filename stem in `verifying`, `green`
+  and `red`. Absent in `merging` and `abandoned`.
+- `macos_covered_by`: optional full SHA string. At the top level of a settled
+  receipt it identifies a later main commit whose result covers `merge_sha`.
+  Absent or JSON null means no covering SHA is recorded; that alone is not a
+  macOS verdict. It is not a pre-merge macOS result.
+- A train's top-level `pr` and `head` identify the train PR, not its source PRs.
+  It also has `train` (branch-name string) and `members` (array of objects in train
+  order). Each member has its own `pr` (integer) and `head` (full SHA string).
+  A member `macos_covered_by` exists only in receipts written before pre-merge
+  macOS was removed; readers ignore it. Members inherit the outer merge SHA and
+  state; they have no separate SHA-keyed receipts. Non-train receipts omit these
+  train fields. Additional diagnostic fields may be present.
+
 Coalesced main macOS: a merge commit with no macOS result of its own (missing or
 cancelled before it ran) settles from the nearest later first-parent main commit
 with a completed one (`macos_covered_by`); only a completed success is green. A
@@ -71,7 +100,9 @@ red macOS names every PR in its range (from the last commit with its own macOS
 result, exclusive) in `suspects`, and until a later main commit has green macOS
 `run` refuses PRs that change a test file the red job failed, unless the PR head
 is green on macOS itself (one read of its `pytest (macos-latest)` check with no
-wait, so only a labeled PR can pass). Every other check is the commit's own
+wait). With no macOS result on that head the gate starts one run (it removes and
+re-adds the `macos` label, once per head, recorded in macos-request-<head>.json)
+and refuses: re-run once it is green. Every other check is the commit's own
 result, unless its workflow (`CI`, or `CI py3.12` for `pytest (ubuntu-latest)`) never ran jobs
 on the commit: no run 20 min after it landed, or every run ended
 startup_failure, completed with no jobs, or sat queued with no jobs over 20 min.
@@ -81,11 +112,15 @@ covers them (`checks_covered_by`); a red or missing later result never covers.
 pauses while it holds the lock; past it the run exits 3 before taking the lock, with the reason in an `abandoned`
 receipt and its queue place kept for a re-run. --deadline-min (the lock-hold bound) restarts at each lock
 acquisition and covers the update, checks, train, and merge (past it: exit 3, "lock-hold bound reached").
-`run` releases the merge lock first, then verifies main until that lock-hold deadline.
+`run` releases the merge lock, hands its verifier lock to a detached worker, and waits for
+its result until the verification deadline. The worker survives the caller exiting.
 `verify` adopts one receipt (or every pending one), holding a flock per
 receipt; it settles a `merging` receipt from the PR state first. Plain
 `verify` skips and names a receipt that another live process owns.
-`status` and `verify` drop green, red, and abandoned receipts older than 14 days.
+`status` starts one bounded background recovery batch for unowned `verifying` receipts.
+It does not wait for GitHub. A later status can retry after a five-minute cooldown;
+its log is `verify-recovery.log` in the gate state directory. `verify` still handles
+uncertain `merging` receipts. Both commands prune terminal receipts older than 14 days.
 
 exit codes: 0 merged and main green (verify: every adopted receipt green);
 1 refused (check failed, head moved, base moved, ownership lost, github 4xx);
@@ -106,10 +141,10 @@ exit 1 (fail-closed). On main a cancelled check is red; nothing is cancelled
 there. One exception on main: a failed macOS run whose only unfinished
 shards GitHub never ran (cancelled, no runner, no step, and GitHub's exact
 annotation "The job was not acquired by Runner of type hosted even after
-multiple attempts") gets those jobs rerun, once per run attempt, on every
-attempt that again ends this way, until the gate deadline: a rerun the gate
-could not poll for before its deadline is not made, and the receipt names why
-(`macos_rerun_stopped`). A shard with a failed test, a timeout, or any other
+multiple attempts") gets those jobs rerun once per run, while its commit is
+the main tip: a rerun that again finds no runner is no result, and a later
+commit's run covers it. A rerun the gate could not poll for before its
+deadline is not made, and the receipt names why (`macos_rerun_stopped`). A shard with a failed test, a timeout, or any other
 cancel keeps the run red with no rerun. Each rerun is listed in the receipt
 (`macos_reruns`: run, attempt, jobs, at) of the merge commit, bounded by the
 verification deadline; main verification waits for the rerun's result.
@@ -152,6 +187,7 @@ import time
 from pathlib import Path
 
 REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED, NOT_ADMITTED = 1, 2, 3, 4, 5, 6, 7
+RECEIPT_SCHEMA_VERSION = 1
 RECEIPT_STATES = ("merging", "verifying", "green", "red", "abandoned")
 MACOS_LABEL = "macos"
 MACOS_CHECK = "pytest (macos-latest)"
@@ -181,6 +217,7 @@ MERGE_RESOLUTION_CHECK = "merge resolution"  # not required on main; a gate trai
 EPOCH_FILE = "src/zeta/storage_format.py"  # two PRs that each bump WRITER_EPOCH never share a train
 EPOCH_LINE = re.compile(r"^WRITER_EPOCH: Final = (\d+)$", re.MULTILINE)
 RECEIPT_KEEP_SECONDS = 14 * 86400
+RECOVERY_COOLDOWN_SECONDS = 300
 TERMINAL = ("green", "red", "abandoned")
 # repair-macos (ZETA-639): intent phases; the last seven are terminal for their red commit
 REPAIR_PHASES = ("observed", "confirming", "confirmed", "proposed",
@@ -301,7 +338,9 @@ class State:
         return {key: receipt for key, receipt in found.items() if receipt}
 
     def write_receipt(self, key: str, receipt: dict) -> None:
-        self._write(f"receipts/{key}.json", {**receipt, "updated_at": time.time()})
+        self._write(f"receipts/{key}.json", {
+            **receipt, "schema_version": RECEIPT_SCHEMA_VERSION, "updated_at": time.time(),
+        })
 
     def drop_receipt(self, key: str) -> None:
         self.path(f"receipts/{key}.json").unlink(missing_ok=True)
@@ -332,6 +371,13 @@ class State:
     def drop_outcome(self, pr: int) -> None:
         self.path(f"outcome-{pr}.json").unlink(missing_ok=True)
 
+    def macos_request(self, head: str) -> dict | None:
+        """The gate's one labeled macOS run request for head (request_macos), if it made one."""
+        return self._read(f"macos-request-{head}.json", lambda data: isinstance(data, dict) and data.get("head") == head)
+
+    def write_macos_request(self, pr: int, head: str) -> None:
+        self._write(f"macos-request-{head}.json", {"pr": pr, "head": head, "at": time.time()})
+
     def next_train(self) -> int:
         """The number of a new gate train; call under state.lock."""
         counter = self.path("train-counter")
@@ -344,8 +390,8 @@ class State:
 
     def prune(self) -> None:
         """Drop old green and red receipts with their verifier lock (a live verifier keeps its receipt), old
-        train outcomes, and old settled repair-macos intents."""
-        for path in self.root.glob("outcome-*.json"):
+        train outcomes and macOS requests, and old settled repair-macos intents."""
+        for path in [*self.root.glob("outcome-*.json"), *self.root.glob("macos-request-*.json")]:
             if time.time() - path.stat().st_mtime > RECEIPT_KEEP_SECONDS:
                 path.unlink(missing_ok=True)
         for red, intent in self.repairs().items():
@@ -358,6 +404,7 @@ class State:
                 if fd is not None:
                     self.drop_receipt(key)
                     self.verifier_lock(key).unlink(missing_ok=True)
+                    self.path(f"receipts/{key}.log").unlink(missing_ok=True)
                     os.close(fd)
 
     def lock_owner(self) -> dict | None:
@@ -592,10 +639,11 @@ def outcome(run: dict | None) -> str:
 # run steps
 
 
-def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, reran: bool) -> str:
+def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, reran: int | None) -> str:
     """Decide a red or cancelled macOS check from facts already loaded: its run (status, run_attempt, conclusion),
     the shard jobs of the run's latest attempt (conclusion, not_acquired, fallback), whether its commit is the
-    first-parent main tip (a commit off main counts as the tip), and whether its receipt lists a rerun of this attempt.
+    first-parent main tip (a commit off main counts as the tip), and the attempt its receipt lists a rerun of (None
+    when it lists none: the gate reruns a run at most once).
     Rule order is fixed:
     0. run unreadable: "red" (never hide a test failure)
     1. run not completed: "wait" (the aggregate check finishes about 1 s before the run, or a rerun runs)
@@ -605,9 +653,10 @@ def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, re
     4. no shard failed, attempt 1, a shard is one ci-macos-fallback cancelled (it waited for the self-hosted
        runner): "wait" at the tip (the fallback reruns it, never the gate), "no result" below the tip
     5. no shard failed, one did not finish:
-       a. every unfinished shard is one no runner took (any attempt), at the tip: "rerun"; "wait" once the
-          receipt lists a rerun of this attempt. A rerun that again finds no runner is a new attempt, rerun
-          again; the gate deadline bounds the loop (rerun_not_acquired)
+       a. every unfinished shard is one no runner took (any attempt), at the tip: "rerun" when the receipt lists
+          no rerun of this run; "wait" when it lists a rerun of this attempt (the rerun has not started yet);
+          "no result" when it lists a rerun of an earlier attempt (that rerun again found no runner: a later
+          commit's run covers it, as in b, so a backlogged hosted queue gets no second rerun)
        b. the same below the tip: "no result" (one macOS group: a later run replaces its rerun, and the later
           commit's run covers it)
        c. attempt >= 2, run cancelled: "no result" (a later push replaced the rerun)
@@ -624,7 +673,9 @@ def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, re
     if run.get("run_attempt") == 1 and any(job["fallback"] for job in shards):
         return "wait" if at_tip else "no result"
     if shards and all(job["conclusion"] == "success" or job["not_acquired"] for job in shards):
-        return ("wait" if reran else "rerun") if at_tip else "no result"
+        if not at_tip:
+            return "no result"
+        return "rerun" if reran is None else "wait" if reran == run.get("run_attempt") else "no result"
     if run.get("run_attempt") != 1 and run.get("conclusion") == "cancelled":
         return "no result"
     return "red no tests"
@@ -637,8 +688,8 @@ def run_id(check: dict | None) -> str | None:
 
 def macos_verdict(gate: Gate, sha: str, check: dict | None, receipt: dict | None = None) -> tuple[str, int | None]:
     """macos_decision for the macOS check of sha, and the run attempt it read (None when it read none): green,
-    wait while pending or missing, else loads the facts of its run; receipt's `macos_reruns` tell whether this
-    attempt was rerun. A cancelled check keeps only a "wait", "no result" or "green" decision (a fallback or a
+    wait while pending or missing, else loads the facts of its run; receipt's `macos_reruns` tell which attempt of
+    this run was rerun (the newest, by run id). A cancelled check keeps only a "wait", "no result" or "green" decision (a fallback or a
     rerun in progress, which leave the cancelled check listed); else it is "red no tests". The caller fetched
     origin/main (the tip fact reads it)."""
     state = outcome(check)
@@ -651,8 +702,9 @@ def macos_verdict(gate: Gate, sha: str, check: dict | None, receipt: dict | None
                "fallback": fallback(job)} for job in jobs] if jobs is not None else None
     run = run if run_status == 200 and isinstance(run, dict) else None
     attempt = run.get("run_attempt") if run else None
-    reran = any((done.get("run"), done.get("attempt")) == (int(run_number) if run_number else None, attempt)
-                for done in (receipt or {}).get("macos_reruns", []))
+    reran = max((done.get("attempt") for done in (receipt or {}).get("macos_reruns", [])
+                 if run_number and done.get("run") == int(run_number) and isinstance(done.get("attempt"), int)),
+                default=None)
     verdict = macos_decision(run, shards, not later_main(gate, sha), reran)
     if state == "cancelled" and verdict not in ("wait", "no result", "green"):
         return "red no tests", attempt
@@ -661,9 +713,10 @@ def macos_verdict(gate: Gate, sha: str, check: dict | None, receipt: dict | None
 
 def rerun_not_acquired(gate: Gate, key: str, receipt: dict, check: dict, attempt: int) -> str:
     """Rerun the failed jobs of check's run at attempt (macos_verdict said "rerun" and read attempt: only shards no
-    runner took are unfinished) and list the rerun in receipt, written under key. "rerun" when gh accepted it,
+    runner took are unfinished, and receipt lists no rerun of this run) and list the rerun in receipt, written under
+    key; that entry stops any later rerun of the run (macos_decision 5a). "rerun" when gh accepted it,
     "failed" when gh refused it, "stopped" when the gate cannot poll before its deadline: the deadline bounds the
-    reruns, and receipt names why until a later rerun or result replaces it."""
+    rerun, and receipt names why until a later rerun or result replaces it."""
     run_number = run_id(check)
     where = f"run {run_number} attempt {attempt}"
     if gate.remaining() <= gate.args.github_poll_seconds:
@@ -913,11 +966,30 @@ def macos_red_tests(gate: Gate) -> tuple[str, set[str]] | None:
     return named, tests
 
 
-def macos_hold(gate: Gate, head: str, red: tuple[str, set[str]] | None | bool = True) -> None:
-    """Refuse a PR head that changes a test file red main macOS fails, until a later main commit is green on macOS.
-    The fix path passes: head's own macOS check (the label route) green right now, one read with no wait; pending,
-    missing, or red stays held. red: macos_red_tests when the caller read it once for several PRs; True reads it
-    here."""
+def request_macos(gate: Gate, pr: int) -> str:
+    """Start one macOS run on PR pr's current head by removing and re-adding the `macos` label (only a `labeled`
+    event runs ci-macos-label.yml), at most once per head: the state record keeps a re-run from asking again. The
+    current head, not the held one: merge_solo holds the reviewed head after its own main merge moved the PR. Never
+    waits. Returns what the refusal tells the caller."""
+    head = gate.read_pr(pr)["head"]["sha"]
+    again = f"re-run after `{MACOS_CHECK}` is green on head {head[:12]}"
+    if gate.state.macos_request(head):
+        return f"macOS was already requested on head {head[:12]}; {again}"
+    status, _ = gate.api(f"issues/{pr}/labels/{MACOS_LABEL}", "DELETE")
+    if status not in (200, 404):
+        raise GateExit(REFUSED, f"could not remove the `{MACOS_LABEL}` label of #{pr}: HTTP {status}")
+    status, _ = gate.api(f"issues/{pr}/labels", "POST", (f"labels[]={MACOS_LABEL}",))
+    if status != 200:
+        raise GateExit(REFUSED, f"could not add the `{MACOS_LABEL}` label to #{pr}: HTTP {status}")
+    gate.state.write_macos_request(pr, head)
+    return f"started macOS on head {head[:12]} (re-added the `{MACOS_LABEL}` label of #{pr}); {again}"
+
+
+def macos_hold(gate: Gate, pr: int, head: str, red: tuple[str, set[str]] | None | bool = True) -> None:
+    """Refuse PR pr's head when it changes a test file red main macOS fails, until a later main commit is green on
+    macOS. The fix path passes: head's own macOS check green right now, one read with no wait. With no macOS result
+    on head the gate starts one (request_macos) and refuses; pending or red stays held. red: macos_red_tests when
+    the caller read it once for several PRs; True reads it here."""
     red = macos_red_tests(gate) if red is True else red
     if red is None:
         return
@@ -927,11 +999,19 @@ def macos_hold(gate: Gate, head: str, red: tuple[str, set[str]] | None | bool = 
     held = sorted(tests & set(files.split())) if not code else sorted(tests)
     if not held:
         return
-    if outcome(gate.check_runs(head).get(MACOS_CHECK)) != "success":
-        raise GateExit(
-            REFUSED, f"{named} fails {', '.join(held)}, which this PR changes; merge after main macOS is green, "
-            f"or add the `{MACOS_LABEL}` label and re-run once macOS is green on head {head[:12]}",
-        )
+    runs = gate.check_runs(head)
+    mac = outcome(runs.get(MACOS_CHECK))
+    # the aggregate check appears only after the shards finish: running shards are a pending run, not a missing one
+    if mac == "missing" and any(name.startswith(MACOS_SHARD_PREFIX) and outcome(run) == "pending"
+                                for name, run in runs.items()):
+        mac = "pending"
+    if mac != "success":
+        why = (request_macos(gate, pr) if mac == "missing"
+               else f"macOS is pending on head {head[:12]}; re-run once it is green" if mac == "pending"
+               else f"macOS is {mac} on head {head[:12]}; remove and re-add the `{MACOS_LABEL}` label for a fresh "
+                    "run, then re-run once it is green")
+        raise GateExit(REFUSED, f"{named} fails {', '.join(held)}, which this PR changes; merge after main macOS is "
+                                f"green, or {why}")
     say(f"{named} fails {', '.join(held)}; admitted: macOS green on {head[:12]}")
 
 
@@ -1236,7 +1316,7 @@ def merge_solo(gate: Gate, expected: str | None) -> None:
     if gate.entry.get("red_main_fix", {}).get("priority") == "macos-revert":
         gate.times.update(macos_revert(gate, head))  # no wait: latest main macOS and the exact tree, then merge
     else:
-        macos_hold(gate, reviewed)  # the gate's own main merge adds no PR change: macOS of the reviewed head
+        macos_hold(gate, gate.pr, reviewed)  # the gate's own main merge adds no PR change: macOS of the reviewed head
     verify_and_merge(gate, head)
 
 
@@ -1261,7 +1341,7 @@ def not_ready(gate: Gate, entry: dict, required: list[str], red: tuple[str, set[
         runs = gate.check_runs(entry["head"])
         if classify({name: outcome(runs.get(name)) for name in required}) != "done":
             return "required checks not green on its head"
-        macos_hold(gate, entry["head"], red)
+        macos_hold(gate, entry["pr"], entry["head"], red)
     except GateExit as error:
         if error.code != REFUSED:
             raise
@@ -1435,7 +1515,7 @@ def merge_train(gate: Gate, branch: str, head: str, members: list[dict]) -> dict
         red = macos_red_tests(gate)
         for member in members:
             try:
-                macos_hold(gate, member["head"], red)
+                macos_hold(gate, member["pr"], member["head"], red)
             except GateExit as error:
                 raise Dropped(member["pr"], error.code, str(error)) if error.code == REFUSED else error
             pr = gate.read_pr(member["pr"])
@@ -1494,7 +1574,7 @@ def finish_train(gate: Gate, train: dict) -> int:
     unclosed = close_sources(gate, train, sha)
     if unclosed:
         gate.state.write_receipt(sha, {**(gate.state.receipt(sha) or {}), "unclosed": unclosed})
-    return verify_held(gate, sha, fd)
+    return handoff_verification(gate, sha, fd)
 
 
 def train_result(gate: Gate, settled: dict) -> int:
@@ -1512,7 +1592,7 @@ def train_result(gate: Gate, settled: dict) -> int:
         fd = adopt(gate, sha) if sha else None
         if fd is not None:
             say(f"#{gate.pr} merged in gate train #{number} as {sha}")
-            return verify_held(gate, sha, fd)
+            return handoff_verification(gate, sha, fd)
         gate.sleep(gate.args.poll_seconds)
 
 
@@ -1598,17 +1678,28 @@ def claim(gate: Gate) -> int:
 # receipts and main verification
 
 
+def record_verifier_pid(fd: int) -> None:
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, str(os.getpid()).encode(), 0)
+
+
 def adopt(gate: Gate, sha: str) -> int | None:
     """Hold the verifier lock of a merge sha, or None when another live process verifies it."""
     fd = try_flock(gate.state.verifier_lock(sha))
     if fd is not None:
-        os.ftruncate(fd, 0)
-        os.write(fd, str(os.getpid()).encode())
+        try:
+            record_verifier_pid(fd)
+        except BaseException:
+            os.close(fd)
+            raise
     return fd
 
 
 def verifier_pid(gate: Gate, sha: str) -> str:
-    return gate.state.verifier_lock(sha).read_text().strip() or "?"
+    try:
+        return gate.state.verifier_lock(sha).read_text().strip() or "?"
+    except FileNotFoundError:
+        return "?"  # the last owner settled and its lock was pruned
 
 
 class Owned(GateExit):
@@ -1646,7 +1737,7 @@ def reconcile(gate: Gate, number: int, pr: dict) -> tuple[str, int] | None:
 def macos_wait(gate: Gate, sha: str, receipt: dict, mac_sha: str, mac: dict | None, verdict: str,
                attempt: int | None, alone: bool) -> str:
     """The poll state of mac_sha's macOS check from its verdict. When macOS is the only red check, the verifier of
-    mac_sha reruns the shards no runner took, once per attempt until its deadline, and a commit it covers waits."""
+    mac_sha reruns the shards no runner took, once per run before its deadline, and a commit it covers waits."""
     if verdict == "rerun" and alone:
         if mac_sha != sha:
             return "pending"
@@ -1760,16 +1851,20 @@ def settle_merging(gate: Gate, held: dict[str, int], skipped: set[str]) -> None:
             held[sha] = fd
 
 
-def adopt_pending(gate: Gate, held: dict[str, int], skipped: set[str]) -> None:
+def adopt_pending(gate: Gate, held: dict[str, int], skipped: set[str], *, quiet: bool = False) -> None:
     for key, receipt in gate.state.receipts().items():
-        if receipt["state"] != "verifying" or key in held or key in skipped:
+        if receipt["state"] != "verifying" or key in held or key in skipped or not re.fullmatch(r"[0-9a-f]{40}", key):
             continue
         fd = adopt(gate, key)
         if fd is None:
-            say(str(Owned(gate, key)))
+            if not quiet:
+                say(str(Owned(gate, key)))
             skipped.add(key)
-        else:
+        elif (gate.state.receipt(key) or {}).get("state") == "verifying":
             held[key] = fd
+        else:
+            # The old owner finished after our scan. Do not reopen its terminal result.
+            os.close(fd)
 
 
 def verify_command(gate: Gate) -> int:
@@ -1808,7 +1903,7 @@ def run(gate: Gate) -> int:
     fix = None
     if not merged_sha(pr):
         if not gate.args.macos_revert:  # only the admitted exact generated revert passes the macOS file hold
-            macos_hold(gate, pr["head"]["sha"])
+            macos_hold(gate, gate.pr, pr["head"]["sha"])
         flag, admit = (("--macos-revert", macos_revert) if gate.args.macos_revert
                        else ("--red-main-fix", red_main_fix) if gate.args.red_main_fix else (None, None))
         try:
@@ -1828,7 +1923,7 @@ def run(gate: Gate) -> int:
         if adopted:
             gate.merged = True
             gate.deadline = min(gate.deadline, time.monotonic() + gate.args.deadline_min * 60)  # verify like a merge
-            return verify_held(gate, *adopted)
+            return handoff_verification(gate, *adopted, pr_fd=pr_fd)
         with gate.state.locked():
             join_queue(gate, fix)
         while True:
@@ -1852,9 +1947,89 @@ def run(gate: Gate) -> int:
         pr = gate.read_pr()
         if merged_sha(pr) is None:
             raise GateExit(PENDING, "merge commit not visible yet")
-        return verify_held(gate, *reconcile(gate, gate.pr, pr))
+        return handoff_verification(gate, *reconcile(gate, gate.pr, pr), pr_fd=pr_fd)
     finally:
         os.close(pr_fd)
+
+
+def start_verifier(gate: Gate, held: dict[str, int], log, *extra_fds: int) -> subprocess.Popen:
+    """Transfer the same locked open files, not the lock paths, across process creation."""
+    command = [
+        sys.executable, os.path.abspath(__file__), "--state-dir", str(gate.state.root.absolute()),
+        "verify-worker", f"--budget={gate.remaining()}",
+        f"--github-poll-seconds={getattr(gate.args, 'github_poll_seconds', 60.0)}",
+        f"--rate-limit-seconds={getattr(gate.args, 'rate_limit_seconds', 300.0)}",
+        *(f"{sha}:{fd}" for sha, fd in held.items()),
+    ]
+    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                            pass_fds=(*held.values(), *extra_fds), start_new_session=True)
+
+
+def verify_worker(gate: Gate) -> int:
+    shas = []
+    for item in gate.args.held:
+        sha, _, raw_fd = item.partition(":")
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise GateExit(USAGE, "bad inherited verifier lock key")
+        fd = int(raw_fd)
+        if not os.path.samestat(os.fstat(fd), gate.state.verifier_lock(sha).stat()):
+            raise GateExit(USAGE, f"wrong inherited verifier lock for {sha}")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record_verifier_pid(fd)
+        shas.append(sha)
+    gate.deadline = time.monotonic() + gate.args.budget
+    say(f"verifying main in pid {os.getpid()}: {', '.join(shas)}")
+    gate.sleep(0)  # do not start an external call on an exhausted budget
+    return verify(gate, shas)
+
+
+def handoff_verification(gate: Gate, sha: str, fd: int, pr_fd: int | None = None) -> int:
+    path = gate.state.path(f"receipts/{sha}.log")
+    # Keep waiting for the normal exit code and output, but the child never writes to our pipe or terminal.
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    with contextlib.ExitStack() as stack:
+        try:
+            with tmp.open("wb") as writer:
+                # Replace rather than truncate: the previous caller may still be reading its worker's log.
+                os.replace(tmp, path)
+                reader = stack.enter_context(path.open("r", errors="replace"))
+                proc = start_verifier(gate, {sha: fd}, writer, *((pr_fd,) if pr_fd is not None else ()))
+        finally:
+            os.close(fd)
+            tmp.unlink(missing_ok=True)
+        while True:
+            try:
+                code = proc.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                code = None
+            print(reader.read(), end="", flush=True)
+            if code in (0, MAIN_RED):
+                return code
+            if code is not None:
+                raise GateExit(PENDING, f"verifier exited {code} (log: {path})")
+
+
+def recover_verification(gate: Gate) -> None:
+    """Start at most one recovery batch, without holding state.lock or waiting for CI."""
+    batch_fd = try_flock(gate.state.path("verify-recovery.lock"))
+    if batch_fd is None:
+        return
+    held: dict[str, int] = {}
+    path = gate.state.path("verify-recovery.log")
+    try:
+        if path.exists() and time.time() - path.stat().st_mtime < RECOVERY_COOLDOWN_SECONDS:
+            return
+        adopt_pending(gate, held, set(), quiet=True)
+        if held:
+            with path.open("wb") as log:
+                proc = start_verifier(gate, held, log, batch_fd)
+            print(f"verification recovery started (pid {proc.pid}, log: {path})")
+    except OSError as error:
+        say(f"could not start verification recovery: {error}; run verify")
+    finally:
+        for fd in held.values():
+            os.close(fd)
+        os.close(batch_fd)
 
 
 def receipt_owner(gate: Gate, key: str, receipt: dict) -> str:
@@ -1864,7 +2039,7 @@ def receipt_owner(gate: Gate, key: str, receipt: dict) -> str:
     if fd is None:
         return f"verifier pid {verifier_pid(gate, key)}"
     os.close(fd)
-    return "no verifier: run verify"
+    return "no verifier: see verify-recovery.log or run verify"
 
 
 def status(gate: Gate) -> int:
@@ -1883,14 +2058,15 @@ def status(gate: Gate) -> int:
                   f"seen {now - entry['seen_at']:.0f}s ago")
         if owner is not None:
             print(f"owner: {owner.get('kind', 'run')} pid {owner.get('pid', '?')}")
-        print("receipts:")
-        for key, receipt in gate.state.receipts().items():
-            if receipt["state"] not in TERMINAL:
-                print(f"{key} {receipt['state']} #{receipt['pr']} ({receipt.get('lane') or '?'}) "
-                      f"{receipt_owner(gate, key, receipt)}")
-        for red, intent in gate.state.repairs().items():
-            if intent["phase"] in REPAIR_OPEN:
-                print(f"repair {red[:12]} {intent['phase']}" + (f" #{intent['pr']}" if intent.get("pr") else ""))
+    recover_verification(gate)
+    print("receipts:")
+    for key, receipt in gate.state.receipts().items():
+        if receipt["state"] not in TERMINAL:
+            print(f"{key} {receipt['state']} #{receipt['pr']} ({receipt.get('lane') or '?'}) "
+                  f"{receipt_owner(gate, key, receipt)}")
+    for red, intent in gate.state.repairs().items():
+        if intent["phase"] in REPAIR_OPEN:
+            print(f"repair {red[:12]} {intent['phase']}" + (f" #{intent['pr']}" if intent.get("pr") else ""))
     return 0
 
 
@@ -2172,6 +2348,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                             help="bound on the time without the merge lock (queued)")
     verify_parser = commands.add_parser("verify", help="verify main's checks on merge commits with receipts")
     verify_parser.add_argument("sha", nargs="?", help="one merge sha; default: every pending receipt")
+    worker_parser = commands.add_parser("verify-worker", help=argparse.SUPPRESS)
+    worker_parser.add_argument("--budget", type=float, required=True)
+    worker_parser.add_argument("--github-poll-seconds", type=float, required=True)
+    worker_parser.add_argument("--rate-limit-seconds", type=float, required=True)
+    worker_parser.add_argument("held", nargs="+")
     # test-only intervals; the defaults are the shared GitHub polling rules
     for sub, flags in (
         (run_parser, (("--poll-seconds", 5.0), ("--github-poll-seconds", 60.0), ("--rate-limit-seconds", 300.0),
@@ -2206,6 +2387,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("verify takes a full 40-character merge sha")
     if args.command in ("run", "verify") and not 0 < args.deadline_min * 60 < MAX_DEADLINE_SECONDS:
         parser.error(f"--deadline-min must be above 0 and below {MAX_DEADLINE_SECONDS // 60}")
+    if args.command == "verify-worker" and not -MAX_DEADLINE_SECONDS < args.budget < MAX_DEADLINE_SECONDS:
+        parser.error("invalid inherited verifier budget")
     if args.command == "run" and not args.queue_max_min > 0:
         parser.error("--queue-max-min must be above 0")
     return args
@@ -2222,17 +2405,18 @@ def main(argv: list[str]) -> int:
         if args.state_dir is None:
             args.state_dir = default_state_dir()
         gate = Gate(args)
-        if args.command in ("run", "verify", "hold", "repair-macos"):
+        if args.command in ("run", "verify", "verify-worker", "hold", "repair-macos"):
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
-        commands = {"run": run, "verify": verify_command, "hold": keep_hold, "take": take, "renew": renew,
+        commands = {"run": run, "verify": verify_command, "verify-worker": verify_worker,
+                    "hold": keep_hold, "take": take, "renew": renew,
                     "release": release, "leave": leave, "status": status,
                     "repair-macos": repair_command}
         return commands[args.command](gate)
     except GateExit as error:
         if gate is not None and gate.merged:
             error = GateExit(PENDING, f"{error}; merged, main not verified yet: run verify")
-        elif args.command == "verify" and error.code != USAGE:  # refused, requeue, or a signal
+        elif args.command in ("verify", "verify-worker") and error.code != USAGE:  # refused, requeue, or a signal
             error = GateExit(error.code if error.code > 128 else PENDING, f"{error}; main not verified yet: re-run verify")
         elif gate is not None and gate.merge_started:
             error = GateExit(error.code, f"{error}; merge may have landed: the next run or verify settles its receipt")

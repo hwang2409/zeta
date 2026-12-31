@@ -55,6 +55,17 @@ class Clock:
 
 
 gate.time = Clock()
+# Keep the same virtual clock for an exec'd verifier; it starts with the caller's remaining budget.
+popen = gate.subprocess.Popen
+
+
+def start(args, *pos, **kw):
+    if args[:2] == [sys.executable, sys.argv[1]] and args[4] == "verify-worker":
+        args = [args[0], "-c", sys.orig_argv[2], *args[1:]]
+    return popen(args, *pos, **kw)
+
+
+gate.subprocess.Popen = start
 sys.exit(gate.main(sys.argv[2:]))
 """
 
@@ -122,6 +133,12 @@ with open(scenario_path + ".lock", "a") as lock:
     os.replace(counts_path + ".tmp", counts_path)
     with open(log_path, "a") as log:
         log.write(json.dumps({"t": time.time(), "key": key, "argv": args}) + "\\n")
+if "wait_for_file" in reply:
+    until = time.monotonic() + 20
+    while not os.path.exists(reply["wait_for_file"]):
+        if time.monotonic() >= until:
+            refuse("FAKE ERROR", "timed out waiting for test to release GH")
+        time.sleep(0.02)
 status = reply.get("status", 200)
 sys.stderr.write(reply.get("stderr", ""))
 if "text" in reply:
@@ -501,7 +518,11 @@ def test_ready_prs_queued_behind_a_merge_ride_one_gate_train(gate: Harness) -> N
     keys = gate.call_keys()
     assert {"PATCH pulls/12", "PATCH pulls/13", "POST issues/12/comments", "POST issues/13/comments"} <= set(keys)
     receipt = gate.receipt(merge_sha(TRAIN))
-    assert receipt["train"] == "train/gate-1" and receipt["state"] == "green", receipt
+    assert {key: receipt[key] for key in ("schema_version", "pr", "head", "state", "merge_sha", "train")} == {
+        "schema_version": 1, "pr": TRAIN, "head": gate.merges()[-1][5], "state": "green",
+        "merge_sha": merge_sha(TRAIN), "train": "train/gate-1",
+    }
+    assert "macos_covered_by" not in receipt
     assert [(m["pr"], m["head"]) for m in receipt["members"]] == [(12, heads[12]), (13, heads[13])]
     body = next(c["argv"] for c in gate.calls() if c["key"] == "POST pulls")
     assert all(f"#{pr} | l{pr} | `{heads[pr]}`" in " ".join(body) for pr in (12, 13))
@@ -804,7 +825,7 @@ def test_a_rerun_on_a_successful_train_outcome_stops_verifying_at_50_minutes(gat
     gate.set(f"GET commits/{main}/check-runs", PENDING, PENDING, PENDING, GREEN)
     code, output = gate.run("run", "12", "--head", head, fake_clock=True, github_poll_seconds=1000)
     assert code == 5, output
-    assert "deadline reached; merged, main not verified yet: run verify" in output
+    assert "deadline reached" in output and "merged, main not verified yet: run verify" in output
     assert gate.receipt(main)["state"] == "verifying"
 
 
@@ -929,12 +950,20 @@ def test_main_macos_shard_not_acquired_by_a_runner_is_rerun(
     if case == "duplicate verify":
         a = gate.start("run", "12", "--lane", "a")
         a.wait_for(reran)
-        # a concurrent verify of the same merge never polls it, so it cannot rerun it again
-        code, output = gate.run("verify", main)
-        assert code == 2 and "duplicate" in output, output
+        lock = gate.state / "receipts" / f"{main}.lock"
+        worker = int(lock.read_text())
+        assert worker != a.proc.pid
+        assert f"verifying main in pid {worker}: {main}" in a.output
         a.proc.send_signal(signal.SIGKILL)
         assert a.finish() == -signal.SIGKILL
-        # a later verify still sees the cancelled run as latest: it waits, and never reruns it a second time
+        # The detached worker still owns the receipt and has already recorded the one allowed rerun.
+        code, output = gate.run("verify", main)
+        assert code == 2 and f"owned by pid {worker}" in output, output
+        assert reruns() == [["run", "rerun", "504", "--failed"]]
+        os.kill(worker, signal.SIGKILL)
+        # The worker is no longer our child. Wait for the kernel to release its lock, not for a guessed delay.
+        subprocess.run([sys.executable, "-c", "import fcntl, sys; fcntl.flock(open(sys.argv[1], 'a'), fcntl.LOCK_EX)",
+                        str(lock)], check=True, timeout=GUARD)
         code, output = gate.run("verify", "--deadline-min", WAITS)
         assert code == 5 and reran not in output, output
         go.touch()
@@ -1198,7 +1227,7 @@ def merged_reply(pr: int, head: str) -> dict:
     return reply
 
 
-def test_run_verifies_main_and_resumes_after_a_restart_mid_verify(gate: Harness) -> None:
+def test_run_verifier_survives_a_killed_caller(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     main = merge_sha(12)
     gate.set("GET pulls/12", pr_reply(h12))
@@ -1213,20 +1242,21 @@ def test_run_verifies_main_and_resumes_after_a_restart_mid_verify(gate: Harness)
     assert gate.receipt(f"12-{h12}") is None
     times = {"updated_at": 0, "queued_at": 0, "lock_at": 0, "merged_at": 0}
     assert gate.receipt(main) | times == {
-        "state": "verifying", "pr": 12, "head": h12, "lane": "a", "merge_sha": main, **times}
+        "schema_version": 1, "state": "verifying", "pr": 12, "head": h12, "lane": "a", "merge_sha": main, **times}
+    worker = int((gate.state / "receipts" / f"{main}.lock").read_text())
+    assert worker != a.proc.pid
     a.proc.send_signal(signal.SIGKILL)
     assert a.finish() == -signal.SIGKILL
     code, output = gate.run("status")
-    assert code == 0 and f"{main} verifying #12 (a) no verifier: run verify" in output, output
-    code, output = gate.run("verify", "--deadline-min", WAITS)
-    assert code == 5 and "re-run verify" in output and "queue place" not in output, output
-    assert gate.receipt(main)["state"] == "verifying"
+    assert code == 0 and f"{main} verifying #12 (a) verifier pid {worker}" in output, output
+    assert "recovery started" not in output
     go.touch()
-    code, output = gate.run("verify")
-    assert code == 0 and f"main {main[:12]} (#12) green" in output, output
-    assert gate.receipt(main)["state"] == "green" and gate.receipt(main)["failing"] == []
-    code, output = gate.run("status")
-    assert main not in output
+    gate.until("status", done=lambda out: main not in out)
+    settled = gate.receipt(main)
+    assert {key: settled[key] for key in ("schema_version", "pr", "head", "state", "merge_sha", "failing")} == {
+        "schema_version": 1, "pr": 12, "head": h12, "state": "green", "merge_sha": main, "failing": [],
+    }
+    assert "macos_covered_by" not in settled
     assert [argv[2] for argv in gate.merges()] == ["12"]
 
 
@@ -1241,9 +1271,12 @@ def test_second_verifier_of_a_receipt_exits_2(gate: Harness) -> None:
     for args in (("verify", main), ("verify",)):
         code, output = gate.run(*args)
         assert code == 2 and "duplicate" in output, output
-    assert f"owned by pid {a.proc.pid}" in output
+    worker = int((gate.state / "receipts" / f"{main}.lock").read_text())
+    assert worker != a.proc.pid
+    assert f"owned by pid {worker}" in output
     code, output = gate.run("status")
-    assert f"{main} verifying #12 (a) verifier pid {a.proc.pid}" in output, output
+    assert f"{main} verifying #12 (a) verifier pid {worker}" in output, output
+    assert "recovery started" not in output
     go.touch()
     assert a.finish() == 0, a.output
 
@@ -1385,6 +1418,50 @@ def put_receipt(gate: Harness, key: str, state: str, pr: int, age: float = 0) ->
     (gate.state / "receipts" / f"{key}.json").write_text(json.dumps(receipt))
 
 
+def test_status_recovers_an_orphan_and_records_red_main(gate: Harness) -> None:
+    main = merge_sha(12)
+    key = f"GET commits/{main}/check-runs"
+    put_receipt(gate, main, "verifying", 12)
+    go = gate.tmp / "go-main"
+    gate.set(key, {**runs_reply(
+        (REQUIRED[0], "completed", "success"), ("ruff", "completed", "failure"),
+        (MAC, "completed", "success"), (PY312, "completed", "success")), "wait_for_file": str(go)})
+    try:
+        first, second = (gate.start("status") for _ in range(2))
+        for status in (first, second):
+            assert status.finish() == 0, status.output
+        assert (first.output + second.output).count("recovery started") == 1, first.output + second.output
+        assert gate.lock_free("merge.lock") and gate.lock_free("state.lock")
+        code, output = gate.run("verify", main)
+        assert code == 2 and "owned by pid" in output, output
+    finally:
+        go.touch()
+    gate.until("status", done=lambda out: main not in out)
+    receipt = gate.receipt(main)
+    assert receipt["state"] == "red" and receipt["failing"] == ["ruff"]
+    assert gate.call_keys().count(key) == 1
+
+
+def test_status_recovery_logs_github_failure_and_does_not_retry_immediately(gate: Harness) -> None:
+    main = merge_sha(12)
+    key = f"GET commits/{main}/check-runs"
+    put_receipt(gate, main, "verifying", 12)
+    gate.set(key, {"status": 502, "body": {"message": "Bad Gateway"}}, GREEN)
+    code, output = gate.run("status")
+    assert code == 0 and "recovery started" in output, output
+    gate.until("status", done=lambda out: "no verifier" in out)
+    log = gate.state / "verify-recovery.log"
+    assert "HTTP 502" in log.read_text()
+    assert gate.receipt(main)["state"] == "verifying"
+    assert gate.call_keys().count(key) == 1
+    os.utime(log, (0, 0))
+    code, output = gate.run("status")
+    assert code == 0 and "recovery started" in output, output
+    gate.until("status", done=lambda out: main not in out)
+    assert gate.receipt(main)["state"] == "green"
+    assert gate.call_keys().count(key) == 2
+
+
 def test_plain_verify_skips_a_merge_another_verifier_owns_and_verifies_the_rest(gate: Harness) -> None:
     put_receipt(gate, f"12-{'e' * 40}", "merging", 12)
     put_receipt(gate, merge_sha(13), "verifying", 13)
@@ -1425,8 +1502,14 @@ def test_status_drops_green_and_red_receipts_older_than_14_days(gate: Harness) -
     (gate.state / "receipts" / f"{old}.lock").write_text("1")
     put_receipt(gate, fresh, "green", 13, age=13 * 86400)
     put_receipt(gate, stuck, "verifying", 14, age=15 * 86400)
-    code, output = gate.run("status")
+    legacy = gate.state / "receipts" / f"{fresh}.json"
+    original = legacy.read_bytes()
+    # This test is about pruning, not recovery of an unowned pending receipt.
+    with (gate.state / "receipts" / f"{stuck}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, output = gate.run("status")
     assert code == 0, output
+    assert legacy.read_bytes() == original
     assert gate.receipt(old) is None and not (gate.state / "receipts" / f"{old}.lock").exists()
     assert gate.receipt(fresh)["state"] == "green" and gate.receipt(stuck)["state"] == "verifying"
 
@@ -1476,31 +1559,32 @@ REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"} 
 
 
 @pytest.mark.parametrize("case, run, shards, at_tip, reran, expected", [
-    ("0 run unreadable", None, [OK, NOT_TAKEN], True, False, "red"),
-    ("1 run or its rerun in progress", {"status": "in_progress", "run_attempt": 2}, [OK, NOT_TAKEN], True, True,
+    ("0 run unreadable", None, [OK, NOT_TAKEN], True, None, "red"),
+    ("1 run or its rerun in progress", {"status": "in_progress", "run_attempt": 2}, [OK, NOT_TAKEN], True, 1,
      "wait"),
-    ("2 jobs unreadable", FRESH, None, True, False, "red"),
-    ("2 failed shard, other not acquired, at the tip", FRESH, [FAIL, NOT_TAKEN], True, False, "red"),
-    ("2 failed shard, other not acquired, below the tip", FRESH, [FAIL, NOT_TAKEN], False, False, "red"),
-    ("2 failed shard in a replaced rerun", REPLACED, [FAIL, NOT_TAKEN], False, True, "red"),
-    ("2 timed-out shard is a hang, not a cancel", FRESH, [OK, shard("timed_out")], True, False, "red"),
+    ("2 jobs unreadable", FRESH, None, True, None, "red"),
+    ("2 failed shard, other not acquired, at the tip", FRESH, [FAIL, NOT_TAKEN], True, None, "red"),
+    ("2 failed shard, other not acquired, below the tip", FRESH, [FAIL, NOT_TAKEN], False, None, "red"),
+    ("2 failed shard in a replaced rerun", REPLACED, [FAIL, NOT_TAKEN], False, 1, "red"),
+    ("2 timed-out shard is a hang, not a cancel", FRESH, [OK, shard("timed_out")], True, None, "red"),
     ("3 every shard green, before the rerun's check is listed", USED | {"conclusion": "success"}, [OK, OK], True,
-     True, "green"),
-    ("4 fallback cancelled at the tip: the fallback reruns it", CANCELLED, [FELL_BACK, CANCEL], True, False, "wait"),
-    ("4 fallback cancelled below the tip", CANCELLED, [FELL_BACK, CANCEL], False, False, "no result"),
-    ("4 fallback cancelled beside a failed shard is red", CANCELLED, [FELL_BACK, FAIL], True, False, "red"),
-    ("4 plain cancel in attempt 1 is not a fallback", CANCELLED, [OK, CANCEL], True, False, "red no tests"),
-    ("5a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, False, "rerun"),
-    ("5a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, True, "wait"),
-    ("5a not acquired again on a rerun", USED, [OK, NOT_TAKEN], True, False, "rerun"),
-    ("5b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, False, "no result"),
-    ("5c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, True, "no result"),
-    ("5c replaced rerun lists no jobs", REPLACED, [], True, True, "no result"),
-    ("5d another cancel", FRESH, [OK, CANCEL], True, False, "red no tests"),
-    ("5d another cancel beside a shard no runner took", FRESH, [NOT_TAKEN, CANCEL], True, False, "red no tests"),
+     1, "green"),
+    ("4 fallback cancelled at the tip: the fallback reruns it", CANCELLED, [FELL_BACK, CANCEL], True, None, "wait"),
+    ("4 fallback cancelled below the tip", CANCELLED, [FELL_BACK, CANCEL], False, None, "no result"),
+    ("4 fallback cancelled beside a failed shard is red", CANCELLED, [FELL_BACK, FAIL], True, None, "red"),
+    ("4 plain cancel in attempt 1 is not a fallback", CANCELLED, [OK, CANCEL], True, None, "red no tests"),
+    ("5a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, None, "rerun"),
+    ("5a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, 1, "wait"),
+    ("5a not acquired again on a rerun the gate did not make", USED, [OK, NOT_TAKEN], True, None, "rerun"),
+    ("5a not acquired again after the gate's one rerun", USED, [OK, NOT_TAKEN], True, 1, "no result"),
+    ("5b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, None, "no result"),
+    ("5c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, 1, "no result"),
+    ("5c replaced rerun lists no jobs", REPLACED, [], True, 1, "no result"),
+    ("5d another cancel", FRESH, [OK, CANCEL], True, None, "red no tests"),
+    ("5d another cancel beside a shard no runner took", FRESH, [NOT_TAKEN, CANCEL], True, None, "red no tests"),
 ])
 def test_macos_decision_applies_its_rules_in_order(
-    case: str, run: dict | None, shards: list | None, at_tip: bool, reran: bool, expected: str
+    case: str, run: dict | None, shards: list | None, at_tip: bool, reran: int | None, expected: str
 ) -> None:
     assert load_gate_module().macos_decision(run, shards, at_tip, reran) == expected
 
@@ -1594,17 +1678,21 @@ def main_macos(gate: Harness, macs: list, run777: dict, shard1: str = "success")
      "success", False, 5, {"macos_reruns": [(777, 2, [972])]}),
     ("a marked rerun of this attempt waits", ["success", None, None, None, "not acquired"], 4, USED, "success",
      True, 5, {"macos_reruns": [(777, 2, [972])]}),
+    # one rerun per run: a rerun that again found no runner is no result (a later commit's run covers it), never
+    # another rerun into a backlogged hosted queue
+    ("not acquired again at the tip after a rerun is not rerun again", ["success", None, None, None, "not acquired"],
+     4, USED, "success", 1, 5, {"macos_reruns": [(777, 1, [972])]}),
 ])
 def test_main_macos_verify_settles_from_the_commit_that_ran_it(
-    gate: Harness, case: str, macs: list, target: int, run777: dict, shard1: str, marked: bool, code: int,
+    gate: Harness, case: str, macs: list, target: int, run777: dict, shard1: str, marked: bool | int, code: int,
     expect: dict,
 ) -> None:
     commits = main_macos(gate, macs, run777, shard1)
     sha = commits[target]
     put_receipt(gate, sha, "verifying", 21 + target)
-    if marked:  # its verifier reran this attempt: the receipt lists it
+    if marked:  # its verifier reran this attempt (True) or the given earlier attempt: the receipt lists it
         path = gate.state / "receipts" / f"{sha}.json"
-        done = {"run": 777, "attempt": run777["run_attempt"], "jobs": [972], "at": 0}
+        done = {"run": 777, "attempt": run777["run_attempt"] if marked is True else marked, "jobs": [972], "at": 0}
         path.write_text(json.dumps({**json.loads(path.read_text()), "macos_reruns": [done]}))
     got, output = gate.run("verify", sha, "--deadline-min", WAITS if code == 5 else SETTLES)
     receipt = gate.receipt(sha)
@@ -1676,19 +1764,20 @@ CONCURRENCY = [{**REAL_NOT_ACQUIRED_NOTES[0], "message": "Canceling since a high
 AGAIN, LATE = (REAL_NOT_ACQUIRED_NOTES, "success", WAITS), "0.3"  # LATE: below one 20 s poll, no time for a rerun
 
 
-@pytest.mark.parametrize("case, attempts, reruns, stopped", [
-    # each attempt of run 777 on the main tip: shard 1's annotations, shard 2's conclusion, verify --deadline-min
-    ("not acquired at attempts 1, 2, 3", [AGAIN, AGAIN, AGAIN], [1, 2, 3], False),
-    ("deadline reached", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "success", LATE)], [1], True),
-    ("a rerun after a deadline stop clears the stop", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "success", LATE), AGAIN],
-     [1, 3], False),
+@pytest.mark.parametrize("case, attempts, reruns, codes, stopped", [
+    # each attempt of run 777 on the main tip: shard 1's annotations, shard 2's conclusion, verify --deadline-min;
+    # the verify exit code per attempt (5 waits, 6 red) and the attempt whose rerun the deadline stopped
+    ("one rerun: not acquired again is no result", [AGAIN, AGAIN, AGAIN], [1], [5, 5, 5], None),
+    ("deadline reached", [(REAL_NOT_ACQUIRED_NOTES, "success", LATE)], [], [5], 1),
+    ("a rerun after a deadline stop clears the stop", [(REAL_NOT_ACQUIRED_NOTES, "success", LATE), AGAIN, AGAIN],
+     [2], [5, 5, 5], None),
     ("a test failure beside a shard no runner took", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "failure", SETTLES)], [1],
-     False),
-    ("a concurrency cancel", [AGAIN, (CONCURRENCY, "success", SETTLES)], [1], False),
-    ("a near-miss annotation", [(NEAR_MISS, "success", SETTLES)], [], False),
+     [5, 6], None),
+    ("a concurrency cancel", [AGAIN, (CONCURRENCY, "success", SETTLES)], [1], [5, 6], None),
+    ("a near-miss annotation", [(NEAR_MISS, "success", SETTLES)], [], [6], None),
 ])
-def test_main_tip_reruns_a_shard_no_runner_took_on_every_attempt_until_the_deadline(
-    gate: Harness, case: str, attempts: list, reruns: list[int], stopped: bool
+def test_main_tip_reruns_a_shard_no_runner_took_once_per_run(
+    gate: Harness, case: str, attempts: list, reruns: list[int], codes: list[int], stopped: int | None
 ) -> None:
     commits = main_macos(gate, ["success", None, None, None, "not acquired"], FRESH)
     tip = commits[4]
@@ -1704,15 +1793,16 @@ def test_main_tip_reruns_a_shard_no_runner_took_on_every_attempt_until_the_deadl
         before = len([call for call in gate.calls() if call["key"].startswith("rerun")])
         got, output = gate.run("verify", tip, "--deadline-min", deadline)
         made = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")][before:]
-        rerun = attempt in reruns
-        # a rerun waits for its result; a red that ran tests, or a cancel GitHub did not mark not-acquired, is red
-        assert got == (5 if rerun or deadline == LATE else 6), (attempt, output)
-        assert made == ([["run", "rerun", "777", "--failed"]] if rerun else []), (attempt, made)
+        # a rerun, or a rerun's not-acquired again (no result), waits; a red that ran tests, or a cancel GitHub did
+        # not mark not-acquired, is red
+        assert got == codes[attempt - 1], (attempt, output)
+        assert made == ([["run", "rerun", "777", "--failed"]] if attempt in reruns else []), (attempt, made)
     receipt = gate.receipt(tip)
     listed = [(entry["run"], entry["attempt"], entry["jobs"]) for entry in receipt.get("macos_reruns", [])]
     assert listed == [(777, attempt, [1000 + attempt]) for attempt in reruns], receipt
     assert all(isinstance(entry["at"], float) for entry in receipt.get("macos_reruns", [])), receipt
-    assert ("deadline reached: no rerun of run 777 attempt 2" == receipt.get("macos_rerun_stopped")) == stopped, receipt
+    stop = f"deadline reached: no rerun of run 777 attempt {stopped}" if stopped else None
+    assert receipt.get("macos_rerun_stopped") == stop, receipt
 
 
 def test_covered_commit_waits_for_the_covering_rerun(gate: Harness) -> None:
@@ -1851,11 +1941,13 @@ def test_red_main_macos_holds_prs_that_change_its_failing_tests(
     mac = [] if "macos" not in action else [(MAC, "queued", None)] if "queued" in action else MAC_GREEN
     gate.set(f"GET commits/{head}/check-runs", runs_reply(
         *[(name, "completed", "success") for name in [*REQUIRED, "merge resolution"]], *mac))
+    gate.set("POST issues/30/labels", {"body": [{"name": "macos"}]})
     got, output = gate.run("run", "30", "--lane", "a")
     assert got == code, output
     held = f"main macOS red on {red} (merged in range: {rng}) fails tests/test_x.py"
     if code:
-        assert held in output and "add the `macos` label" in output and gate.merges() == [], output
+        why = f"macOS is pending on head {head[:12]}" if "queued" in action else f"started macOS on head {head[:12]}"
+        assert held in output and why in output and gate.merges() == [], output
         assert "took the merge lock" not in output, output  # refused before the queue
         assert gate.call_keys().count(f"GET commits/{head}/check-runs") == 1, gate.call_keys()  # never waits
     elif "macos" in action:
@@ -1866,6 +1958,45 @@ def test_red_main_macos_holds_prs_that_change_its_failing_tests(
         assert "main macOS red" not in output or case == "hold admits an unrelated PR", output
     if not code:
         assert len(gate.merges()) == 1, output
+
+
+def test_red_main_hold_starts_pr_macos_once_per_head_and_never_waits(gate: Harness) -> None:
+    """A held PR head with no macOS result gets one labeled macOS run (ZETA-639): the gate removes and re-adds the
+    `macos` label once for that head, exits 1 at once, and a re-run on the same head asks again for nothing."""
+    main_macos(gate, ["success", None, None, "failure", None], USED)
+    (gate.repo.work / "tests").mkdir(exist_ok=True)
+    head = gate.repo.pull(30, {"tests/test_x.py": "fix"})
+    gate.set("GET pulls/30", pr_reply(head, ("macos",)))
+    gate.set(f"GET commits/{head}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in [*REQUIRED, "merge resolution"]]))
+    gate.set("DELETE issues/30/labels/macos", {"body": []})
+    gate.set("POST issues/30/labels", {"body": [{"name": "macos"}]})
+    requests = ["DELETE issues/30/labels/macos", "POST issues/30/labels"]
+    for again in (False, True):
+        got, output = gate.run("run", "30", "--lane", "a", "--head", head)
+        assert got == 1 and gate.merges() == [] and "took the merge lock" not in output, output
+        said = "macOS was already requested on head" if again else "started macOS on head"
+        assert f"{said} {head[:12]}" in output and f"re-run after `{MAC}` is green on head" in output, output
+        keys = gate.call_keys()
+        assert [key for key in keys if key in requests] == requests, keys  # one request per head, never again
+        assert keys.count(f"GET commits/{head}/check-runs") == (2 if again else 1), keys  # one read per run
+    post = next(call for call in gate.calls() if call["key"] == "POST issues/30/labels")
+    assert "labels[]=macos" in post["argv"], post
+
+
+def test_red_main_hold_never_restarts_pr_macos_whose_shards_are_still_running(gate: Harness) -> None:
+    """The aggregate macOS check appears only after the shards finish: a head whose shards run is pending, so the
+    gate refuses without touching the label (a re-add would cancel the running run)."""
+    main_macos(gate, ["success", None, None, "failure", None], USED)
+    (gate.repo.work / "tests").mkdir(exist_ok=True)
+    head = gate.repo.pull(30, {"tests/test_x.py": "fix"})
+    gate.set("GET pulls/30", pr_reply(head, ("macos",)))
+    gate.set(f"GET commits/{head}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in [*REQUIRED, "merge resolution"]],
+        ("pytest (macos-latest, shard 1/2)", "in_progress", None), ("pytest (macos-latest, shard 2/2)", "queued", None)))
+    got, output = gate.run("run", "30", "--lane", "a", "--head", head)
+    assert got == 1 and gate.merges() == [] and f"macOS is pending on head {head[:12]}" in output, output
+    assert not [key for key in gate.call_keys() if key.startswith(("DELETE issues/", "POST issues/"))], output
 
 
 @pytest.mark.parametrize("push", ["success", None])
@@ -2004,7 +2135,7 @@ def test_red_main_fix_priority_lasts_only_while_its_admission_holds(gate: Harnes
     fix.wait_for("#30 is #1 in the queue; lock owner #12")
     if case == "re-run without the flag":
         fix.proc.kill()
-        fix.finish()
+        assert fix.finish() == -signal.SIGKILL
         fix = gate.start("run", "30", "--lane", "c", "--head", heads[30])
         fix.wait_for("#30 is #2 in the queue; lock owner #12")
     runs[30] = fix

@@ -339,6 +339,9 @@ class AgentLoop(
             self.tool_registry.set_approval_policy(approval_policy)
         if self.tool_registry.approval_policy is not None:
             self.tool_registry.bind_approval_store(store)
+        root_policy = self.tool_registry.approval_policy
+        if self.agent_depth == 0 and isinstance(root_policy, ApprovalPolicy):
+            root_policy.on_operator_wait = partial(self._notify_operator, "approval")
         self.tool_schemas = tuple(
             tool_schemas if tool_schemas is not None else self.tool_registry.schemas
         )
@@ -376,6 +379,7 @@ class AgentLoop(
         self.hooks = hooks
         if self.hooks is not None:
             self.hooks.bind_session(store.session_id)
+            self.hooks.diagnostic_sink = self._publish_hook_diagnostic
             if self.tool_registry.pre_execute_hook is None:
                 self.tool_registry.set_pre_execute_hook(self.hooks.pre_tool)
         self._resource_notice = ResourceNotice()
@@ -627,7 +631,6 @@ class AgentLoop(
                     task.cancel()
                 await asyncio.gather(*tracked_tasks, return_exceptions=True)
                 if self.hooks is not None:
-                    self.hooks.stop()
                     await self.hooks.close()
                 if self._mcp_mount_task is not None and not self._mcp_mount_task.done():
                     self._mcp_mount_task.cancel()
@@ -839,6 +842,7 @@ class AgentLoop(
         if system_message is None and persist_user_message:
             await self._append_turn_message(user_message)
         await self._flush_live_config_notices()
+        await self._begin_hook_turn()
         inbox_status_message = self._project_inbox_status_message()
         if inbox_status_message is not None:
             scanner = self._inbox_scanner
@@ -1199,6 +1203,9 @@ class AgentLoop(
                 source = provider_error_source or provider_error
                 if isinstance(source, (BudgetRefusal, BudgetCapacityRefusal)):
                     self._dispatch_progress.reset()
+                    if (isinstance(source, BudgetRefusal) and source.reason == "exhausted"
+                            and not notification_turn and not self.agent_background and system_message is None):
+                        provider_error = replace(provider_error, message=source.operator_message(), provider_error=False)
                     self._persist_partial_with_cancelled_tools(
                         partial_blocks, assistant_message, failure=provider_error,
                     )
@@ -1437,6 +1444,7 @@ class AgentLoop(
                 batch,
                 abort_signal=turn_abort_signal,
                 host_environment=host_environment,
+                catalog_schemas=admitted_request.tool_schemas,
                 nested_factory=partial(self._nested_executor_for, authority=code_authority),
             )
             try:
@@ -1471,6 +1479,7 @@ class AgentLoop(
                 self._schedule_transcript_index()
                 yield StreamEvent(StreamEventType.AGENT_END)
                 return
+            await self._apply_post_tool_feedback()
             await self._check_project_inbox()
             if self.child_turn_control is not None:
                 self.child_turn_control.finish_completion()

@@ -391,9 +391,15 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
             "attention_id decision",
         ),
         "run_background": (
-            "command=string cwd=unconstrained",
+            "command=string cwd=unconstrained max_output=integer timeout=number",
             "command",
-            {"command.minLength": 1},
+            {
+                "command.minLength": 1,
+                "max_output.maximum": 1048576,
+                "max_output.minimum": 4,
+                "timeout.exclusiveMinimum": 0,
+                "timeout.maximum": 3600,
+            },
         ),
         "search": (
             "context=integer max=integer paths=array paths[]=string pattern=string",

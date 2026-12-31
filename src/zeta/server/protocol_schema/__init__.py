@@ -215,6 +215,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'activity, effect, and ACP child series of one operation, with capture state and loss) and the '
         '`telemetry_content` method (bounded, verified slices of their redacted canonical content)'
     ),
+    FeatureDescriptor.USAGE_READ_V1: (
+        'enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one '
+        'visible session or for the stored roots in the connection\'s read scope (never the whole home); '
+        'no account attribution'
+    ),
     FeatureDescriptor.STATE_READ_V1: (
         'enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, '
         '`state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, '
@@ -233,8 +238,8 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602`'
     ),
     FeatureDescriptor.INBOX_REPLY_TO_V1: (
-        '`project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message '
-        'answers; without it the field returns `-32602`'
+        '`project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item or inbox '
+        'message the reply answers; without it the field returns `-32602`'
     ),
     FeatureDescriptor.HOME_SETTINGS_V1: 'enables the [home settings](#home-settings-home_settings_v1-feature) resource family',
     FeatureDescriptor.AGENT_RUN_CATALOG_V1: 'enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family',
@@ -319,6 +324,15 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) '
         'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
+    ),
+    FeatureDescriptor.OPERATOR_NOTIFICATION_V1: (
+        'adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval '
+        'waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature)'
+    ),
+    FeatureDescriptor.ATTENTION_CARD_V1: (
+        '`state_attention` and `state_session` `collection: "attention"` rows read by a controller add '
+        '`options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a '
+        'client can show a decision card: the one-line `title` ask, options, and default before the context'
     ),
 }
 
