@@ -3105,6 +3105,10 @@ def check_browser(
         retire_resident_sessions(base, tokens, keep_ids=(aborted_root,))
         nav_inbox = runpy.run_path(str(Path(__file__).with_name("smoke_web_nav_inbox.py")))
         nav_inbox["check_nav_and_m1"](browser, base, tokens, release, live_sid=aborted_root)
+        # N1 notify reclaims the same M-1 root, so keep it resident through nav-inbox.
+        retire_resident_sessions(base, tokens, keep_ids=(aborted_root,))
+        notify = runpy.run_path(str(Path(__file__).with_name("smoke_web_notify.py")))
+        notify["check_notifications"](browser, base, tokens, artifacts, live_sid=aborted_root)
         retire_resident_sessions(base, tokens)
 
 
