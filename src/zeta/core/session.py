@@ -86,7 +86,6 @@ from ..runtime.project_registry_state import (
 )
 from .store.session_preferences import SessionPreferenceMixin
 from .thread_call import run_must_complete_thread_call
-from ..transcript_search.index import delete_indexed_session
 from ..session_display import (
     SESSION_NAME_MAX_LENGTH,
     format_relative_age,
@@ -101,6 +100,7 @@ from .session_metadata import (
 from .session_links import (
     _PROJECT_ROLES,
     associate_project as associate_project_link,
+    forget_deleted_session,
     _persist_pending_root_link,
     project_links_lock,
     reconcile_child_links,
@@ -1246,27 +1246,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             raise SessionError(
                 f"session {full_id} could not be deleted: {exc}"
             ) from exc
-        from ..fleet_board import discard_board
-
-        discard_board(self.sessions_dir, full_id)
-        if project_id is None or self.project_registry is None:
-            return None
-        warnings = []
-        try:
-            self.project_registry.remove_session_links(
-                (project_id,), (full_id,), charge=lambda: None
-            )
-        except (OSError, ProjectRegistryError) as exc:
-            warnings.append(
-                f"project {project_id} still links deleted session {full_id} "
-                f"({exc}); transcript search skips it"
-            )
-        index_repair = delete_indexed_session(
-            self.project_registry.root, project_id, full_id
-        )
-        if index_repair is not None:
-            warnings.append(index_repair)
-        return "; ".join(warnings) or None
+        return forget_deleted_session(self, full_id, project_id)
 
     @contextmanager
     def _publication_export(self, session_id: str):
