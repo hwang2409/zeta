@@ -22,8 +22,6 @@ from rich.text import Text
 
 from ..agent.child_stream import live_child_text, started_child_calls
 from ..core.agent_progress import (
-    live_agent_lifecycle,
-    overlay_agent_progress,
     register_child_run_sink,
 )
 from ..core.checkpoints import ConversationIntegrityError
@@ -62,10 +60,13 @@ from .cards.agent_list import (
 )
 from .cards.agent_shutdown import close_agent_owners
 from .cards.agent_sync import (
+    AgentMetadataCache,
     AgentTodoControl,
+    agent_child_entries,
     agent_child_paths,
     agent_path_signature,
     agent_tree_signature,
+    cached_agent_metadata,
     candidate_paths,
     registered_child_markers,
 )
@@ -887,7 +888,7 @@ class AgentNavigation:
         self._external_view_container: Any = None
         self._external_view_transcript: Any = None
         self._todo_control = AgentTodoControl(cwd=self.store.cwd)
-        self._metadata_cache: dict[Path, tuple[tuple[object, ...], dict[str, Any]]] = {}
+        self._metadata_cache: AgentMetadataCache = {}
         self._refresh_signature: tuple[object, ...] | None = None
         self._last_refresh_at = float("-inf")
         self._reconciled_at = float("-inf")
@@ -1264,47 +1265,15 @@ class AgentNavigation:
         self, path: Path, fallback: dict[Path, dict[str, Any]], *,
         candidates: set[Path] | None = None,
     ) -> list[AgentEntry]:
-        children = agent_child_paths(path, candidates)
-        entries: list[AgentEntry] = []
-        for child in children:
-            metadata = self._cached_agent_metadata(child, fallback.get(child))
-            entries.append(
-                AgentEntry(
-                    child,
-                    str(metadata.get("description") or f"child {child.name}"),
-                    str(metadata.get("agent_type") or "child"),
-                    str(metadata.get("state") or "running"),
-                )
-            )
-        candidate_set = set(children)
-        self._metadata_cache = {
-            child: cached
-            for child, cached in self._metadata_cache.items()
-            if child == self.root_path or child in candidate_set
-        }
-        return [
-            entry for entry in entries if entry.state not in _TERMINAL_AGENT_STATES
-        ]
+        entries, self._metadata_cache = agent_child_entries(
+            path, fallback, candidates, self._metadata_cache, self.root_path
+        )
+        return entries
 
     def _cached_agent_metadata(
         self, path: Path, fallback: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        lifecycle_path = path / "agent_lifecycle.json"
-        try:
-            stat = lifecycle_path.stat()
-            key: tuple[object, ...] = (1, stat.st_mtime_ns, stat.st_size, stat.st_ino)
-        except OSError:
-            # No lifecycle yet: the parent's marker, written later, supplies the label.
-            try:
-                stat = (path / "session_state.json").stat()
-                key = (0, stat.st_mtime_ns, stat.st_size, stat.st_ino, fallback)
-            except OSError:
-                key = (0, 0, 0, 0, fallback)
-        cached = self._metadata_cache.get(path)
-        if cached is None or cached[0] != key:
-            cached = (key, _durable_agent_metadata(path, fallback))
-            self._metadata_cache[path] = cached
-        return overlay_agent_progress(cached[1], live_agent_lifecycle(lifecycle_path))
+        return cached_agent_metadata(self._metadata_cache, path, fallback)
 
     def _root_entry(self, metadata: dict[str, Any] | None = None) -> AgentEntry:
         if metadata is None:
