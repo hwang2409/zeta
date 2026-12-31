@@ -3355,7 +3355,10 @@ An approval request may also
 carry `label`, an optional display-only string that names the call's target for
 the operator (for example `"beta (p_...)"` for an inbox send to a project); it is
 derived from the call, never stored, and is absent when there is no label or when
-the lookup that would produce it fails. `approval_end`
+the lookup that would produce it fails. A live request for an MCP tool may also
+carry `warning`, a display-only string built from the server's tool annotations
+(for example a `destructiveHint`, or an unverified `readOnlyHint`); it never
+changes authorization and is absent from `session_history`. `approval_end`
 carries the same `request_id` as its matching `approval_request`, the tool call,
 and `data`. When a durable outcome is stored, `data.decision` is `allow`, `deny`,
 or `abort`, and an abort also sets `data.reason`. `data` can carry other
@@ -5161,7 +5164,8 @@ produced (for example `served_turn_end` history rows); their sections say so.
 Event field notes the schema cannot state:
 
 - `approval_request`: `agent_instance_id` exists only for a delegated request,
-  `label` is display-only, and `harness` names an external child.
+  `label` and `warning` are display-only (`warning` is live-only), and `harness`
+  names an external child.
 - `served_turn_end` exists only as a `session_history` row (with `id` and
   `role`); it is never sent live.
 - `replay_stream_ended` never carries `seq`.
