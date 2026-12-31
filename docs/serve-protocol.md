@@ -3464,7 +3464,19 @@ stores one `[zeta] skill refresh: pending: ...` notice after its user message an
 sends it as one `sub_agent_receipt` with `kind: "harness_notice"`. The notice
 that `/refresh` applied a change is stored the same way at the next turn but not
 sent again, because `/refresh` already returned it and `config_changed` reported
-it. The top-level project session's `relay` tool uses the ordinary
+it. The first activation of each new execution incarnation of a top-level
+session that already has history may store one `[zeta] session: resumed on
+<sha7>, N children re-attached, M watches re-armed` notice and send it as one
+`sub_agent_receipt` with `kind: "harness_notice"`. It does so only when the
+notice carries information: the previous incarnation ended without a clean
+close, the process re-executed itself to resume this session, or N or M is
+above zero. An ordinary resume of a quiet session after a clean close stores
+none. `<sha7>` is the first seven characters of the running build's commit, or
+`unknown` when the build has no known commit. N counts the background children
+re-attached, nested and role-source children included; M counts the pending
+watches of the session and its child tree. A client reconnect or a second
+runtime on the same lease adds none. The top-level
+project session's `relay` tool uses the ordinary
 `tool_start` and `tool_end` events with no relay-specific event fields. The
 `status` tool result contains `state`, `address` (or null), and `text`, a fixed
 message for that state. Failed calls report their errors in their own results.

@@ -362,9 +362,9 @@ def internal(db: sqlite3.Connection, home: Path, kind: Kind, facts: tuple[Scalar
 def startup(db: sqlite3.Connection, home: Path, schema_version: int) -> None:
     import sys
 
-    from ..health import _build
+    from ..health import build_identity
 
-    version, sha = _build()
+    version, sha = build_identity()
     platform = sys.platform if sys.platform in {'linux', 'darwin'} else None
     provenance = (
         VersionFact(Dimension.ZETA, version),

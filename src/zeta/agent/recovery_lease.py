@@ -168,12 +168,13 @@ async def _close_sources(
     ))
 
 
-async def activate_agent_children(loop: AgentLoop) -> None:
-    await _activate_tree(loop)
+async def activate_agent_children(loop: AgentLoop) -> int:
+    """Re-attach the root's saved child tree and its sources; return how many children re-attached."""
+    attached = await _activate_tree(loop)
     if loop._child_recovery_sources:
         async with loop._source_recovery_lock:
             if loop._closed:
-                return
+                return attached
             newly_claimed: list[SourceRecovery] = []
             try:
                 for source in loop._child_recovery_sources:
@@ -183,7 +184,7 @@ async def activate_agent_children(loop: AgentLoop) -> None:
                     finally:
                         if not was_claimed and source.is_claimed_by(loop):
                             newly_claimed.append(source)
-                    await _activate_tree(source, source=source)
+                    attached += await _activate_tree(source, source=source)
             except BaseException as exc:
                 if newly_claimed:
                     lifetime = JoinedLifetime()
@@ -192,6 +193,7 @@ async def activate_agent_children(loop: AgentLoop) -> None:
                         "child recovery source rollback", _close_sources(loop, tuple(newly_claimed), lifetime),
                     )
                 raise
+    return attached
 
 
 async def close_child_recovery_sources(loop: AgentLoop, lifetime: JoinedLifetime) -> None:
@@ -204,7 +206,8 @@ async def close_child_recovery_sources(loop: AgentLoop, lifetime: JoinedLifetime
 
 async def _activate_tree(
     loop: AgentLoop | SourceRecovery, *, source: SourceRecovery | None = None,
-) -> None:
+) -> int:
+    attached = 0
     if not loop._children_recovered:
         if source is not None or _has_recovery_work(loop):
             bounds = await recover_agent_children_off_loop(loop, source=source)
@@ -212,11 +215,12 @@ async def _activate_tree(
                 from .resume_child import resume_agent_children
 
                 owners = await loop._background_owner.deferred_policies.resolve(bounds)
-                await resume_agent_children(loop, {
+                attached = await resume_agent_children(loop, {
                     bound: owners[bound.causal_policy_id]
                     for bound in bounds if bound.causal_policy_id in owners
                 }, source=source)
         loop._children_recovered = True
+    return attached
 
 
 async def recover_agent_children_off_loop(

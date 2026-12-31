@@ -90,7 +90,9 @@ async def _close_child_approval_history(
 async def resume_agent_children(
     loop: AgentLoop | SourceRecovery, bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
     *, source: SourceRecovery | None = None,
-) -> None:
+) -> int:
+    """Re-attach saved background children and return how many, nested ones included."""
+    attached = 0
     for key, marker in loop.store.agent_children().items():
         if not marker.get("background") or "resume" not in marker:
             continue
@@ -109,9 +111,12 @@ async def resume_agent_children(
             if acquired and path in stores:
                 current = loop.store.agent_children().get(marker["child_instance_id"])
                 if current is not None and current["child_session_path"] == str(path) and "resume" in current:
-                    await _resume_child(loop, current, stores[path], stores, retained, bindings, source=source)
+                    attached += await _resume_child(
+                        loop, current, stores[path], stores, retained, bindings, source=source,
+                    )
         finally:
             await await_joined_offload(leases.close)
+    return attached
 
 
 async def _resume_child(
@@ -119,25 +124,24 @@ async def _resume_child(
     stores: dict[Path, ConversationStore], retained: set[ConversationStore],
     bindings: Mapping[PolicyRevision, CausalToolPolicyOwner],
     *, source: SourceRecovery | None = None,
-) -> None:
+) -> int:
     tree = parent._background_owner
     run_id = marker["child_instance_id"]
     if tree.owns_running(run_id) or not await await_joined_offload(_recoverable_marker, marker, store, parent.store):
-        return
+        return 0
     if source is not None and not await await_joined_offload(source.admit, parent.store, run_id, marker):
-        return
+        return 0
     # Set before any suspension or recovery row posts progress from this store.
     store.accepts_follow_ups = marker.get("accepts_follow_ups") is True
     saved = marker["resume"]
     if "harness" in saved:
-        await _resume_external_child(parent, marker, store, retained, source=source)
-        return
+        return await _resume_external_child(parent, marker, store, retained, source=source)
     required = child_policy_bounds(saved)
     if any(bound not in bindings for bound in required):
         await store._commit_storage_command(_ChildSuspensionCommand(
             blocked="latest delivery tool policy is unavailable",
         ))
-        return
+        return 0
     binding = combine_policy_owners(tuple(bindings[bound] for bound in required))
     preset = restore_preset(saved["preset"])
     tool_call = ToolCall.from_dict(marker["tool_call"])
@@ -169,7 +173,7 @@ async def _resume_child(
     try:
         state = await owner.persist_suspension("owner_lost")
         if state is None:
-            return
+            return 0
 
         await owner.repair_activation_notice(state)
         await reconcile_after_restart(store, saved)
@@ -198,16 +202,16 @@ async def _resume_child(
             raise
         except ChildControlError:
             await owner.block_recovery("credentials are busy; reopen the parent session to retry recovery")
-            return
+            return 0
         except (OSError, ValueError, RuntimeError):
             await owner.block_recovery("saved model or account is unavailable")
-            return
+            return 0
         if state["resume_mode"] == "active":
             try:
                 await repair_interrupted_child(tree.notification_store, store, run_id)
             except OrphanedToolProcessError as exc:
                 await owner.block_recovery(str(exc))
-                return
+                return 0
         store.bind_owner_thread()
         try:
             with parent.tool_registry.delivery_turn(binding):
@@ -222,10 +226,10 @@ async def _resume_child(
             raise
         except ChildRecoveryPolicyError as exc:
             await owner.block_recovery(str(exc))
-            return
+            return 0
         except (OSError, ValueError, RuntimeError):
             await owner.block_recovery("saved child runtime could not be reconstructed")
-            return
+            return 0
         child.agent_background = True
         owner.restore_provider_window(state)
         was = {
@@ -259,16 +263,18 @@ async def _resume_child(
             if "next_retry_at" in state:
                 suspension["next_retry_at"] = state["next_retry_at"]
             await owner.publish_suspension_notice(episode, suspension)
+        attached = 1
         for descendant in store.agent_children().values():
             if nested := stores.get(Path(descendant["child_session_path"])):
-                await _resume_child(child, descendant, nested, stores, retained, bindings, source=source)
+                attached += await _resume_child(child, descendant, nested, stores, retained, bindings, source=source)
         if source is not None and not await await_joined_offload(source.admit, parent.store, run_id, marker):
-            return
+            return 0
         await owner.reconcile_questions()
         await owner.activate_recovered(episode)
         # The resumed loop can assemble as soon as its activation gate opens.
         tree.notification_recovery_ready(store)
         activation.set()
+        return attached
     finally:
         if not installed:
             tree.unregister(run_id)
@@ -284,7 +290,7 @@ async def _resume_child(
 async def _resume_external_child(
     parent: AgentLoop | SourceRecovery, marker: dict[str, Any], store: ConversationStore, retained: set[ConversationStore],
     *, source: SourceRecovery | None = None,
-) -> None:
+) -> int:
     saved = marker["resume"]
     run_id = marker["child_instance_id"]
     description = saved["description"]
@@ -339,7 +345,7 @@ async def _resume_external_child(
             await flow.initialize()
             tree.conversation_channel.register_delivery_flow(run_id, flow)
             await fail(EXTERNAL_HARNESS_MESSAGE, code=EXTERNAL_HARNESS_CODE)
-            return
+            return 0
         try:
             await parent.check_external_child_budget()
         except ExternalHarnessBudgetRefusal as exc:
@@ -347,7 +353,7 @@ async def _resume_external_child(
             await flow.initialize()
             tree.conversation_channel.register_delivery_flow(run_id, flow)
             await fail(str(exc), code=exc.code)
-            return
+            return 0
         try:
             if lifecycle is None or lifecycle.get("handle") != run_id:
                 raise ValueError("missing child lifecycle identity")
@@ -356,12 +362,12 @@ async def _resume_external_child(
                 raise ValueError("child harness mismatch")
         except ValueError:
             await fail("external_session_nonrecoverable")
-            return
+            return 0
         await flow.initialize()
         tree.conversation_channel.register_delivery_flow(run_id, flow)
         state = await owner.persist_suspension("owner_lost")
         if state is None:
-            return
+            return 0
         await owner._withdraw_external_questions()
         # The leased child store is not bound yet; the resident root stays on its owner.
         await await_joined_offload(recover_store_approvals, store, store.observed_storage_epoch)
@@ -375,7 +381,7 @@ async def _resume_external_child(
             await await_joined_offload(tool_process_record.check_interrupted_external_process, store.session_dir, record)
         except tool_process_record.ExternalTreeUnproven as exc:
             await fail(str(exc))
-            return
+            return 0
 
         await parent.store._commit_storage_command(_CheckpointExternalChildCommand(
             run_id=run_id, checkpoint={"process": None, "prompt_state": (
@@ -385,7 +391,7 @@ async def _resume_external_child(
         # A one-shot child resumes only by a send it would reject, so it cannot recover.
         if saved["session_id"] is None or marker.get("accepts_follow_ups") is not True:
             await fail("external_session_nonrecoverable")
-            return
+            return 0
         try:
             external = await _ExternalChild.select(
                 parent, saved["harness"], background=True, selected_model=identity.model,
@@ -409,7 +415,7 @@ async def _resume_external_child(
             await tree.conversation_channel.unregister_delivery_flow(run_id)
             tree.conversation_channel.register_delivery_flow(run_id, flow)
             await fail("external_session_nonrecoverable")
-            return
+            return 0
         child.agent_background = True
         tree.attach_loop(child)
         tree.track_store(store)
@@ -429,12 +435,13 @@ async def _resume_external_child(
         done, _ = await asyncio.wait((ready, watcher), return_when=asyncio.FIRST_COMPLETED)
         if watcher in done:
             watcher.result()
-            return
+            return 0
         if source is not None and not await await_joined_offload(source.admit, parent.store, run_id, marker):
-            return
+            return 0
         await owner.activate_recovered(state["suspension_episode"])
         await store._commit_storage_command(_ChildActivityCommand(state="idle"))
         activation.set()
+        return 1
     finally:
         if not installed:
             tree.unregister(run_id)

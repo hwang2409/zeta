@@ -45,6 +45,7 @@ from ...storage_format import (
     storage_upgrade,
 )
 from ..offload import JoinedLifetime, await_joined_offload, join_offload
+from .resume_notice import announce_resume
 
 logger = logging.getLogger(__name__)
 # Seconds before each re-drain of a window outbox that a drain could not deliver; the last repeats.
@@ -405,6 +406,7 @@ class SessionStartupMixin:
             return
         self.store.bind_owner_thread()
         self._activated = True
+        resumed = self.agent_depth == 0 and bool(self.store.branch_refs())
         if budget is not None:
             budget.on_window_events = self._drain_budget_window_events
             await budget.snapshot()
@@ -429,8 +431,10 @@ class SessionStartupMixin:
             await self.tool_registry.background_tasks.deliver_recovered_exit(item)
         self._pending_task_recovery = ()
         await self._recover_nested_approvals()
-        await recovery_lease.activate_agent_children(self)
+        reattached = await recovery_lease.activate_agent_children(self)
         self._background_owner.notification_recovery_ready(self.store)
+        if resumed:
+            await announce_resume(self, reattached)
         self.session_start()
         account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)
         if account_runtime is not None:

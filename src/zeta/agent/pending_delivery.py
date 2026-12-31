@@ -795,8 +795,15 @@ class StepDeliveryFlow:
         prompt_pending = bool(self.store.delivery_fold.active_prompts)
         if self._low_capacity_notifications and not prompt_pending:
             pending = False
-        if pending and self.pending_ids():
-            self._edges.update(("prompt", "notification"))
+        if pending and (ids := self.pending_ids()):
+            fold = self.store.delivery_fold
+            # An idle wake seeds level state like initialize_resident_edges: a reserved watch
+            # input wakes only through its watch dispatch, whose turn never clears these edges.
+            if intent != "idle_wake" or any(
+                item in fold.active_prompts or not is_reserved_watch_notice(fold.active_notifications[item])
+                for item in ids
+            ):
+                self._edges.update(("prompt", "notification"))
         elif pending:
             pending = False
         return TerminalResult(pending, closed)

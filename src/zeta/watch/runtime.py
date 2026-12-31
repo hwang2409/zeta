@@ -46,6 +46,7 @@ class RuntimeWatches:
         self._incoming = incoming
         self.service: WatchService | None = None
         self.pending_count = 0
+        self._collecting = True
         self._stop = asyncio.Event()
         self._settled = asyncio.Event()
         self._tasks: tuple[asyncio.Task[None], ...] = ()
@@ -144,13 +145,21 @@ class RuntimeWatches:
             if not self._stop.is_set():
                 await self._reconcile(dispatch)
 
+    def pause_collection(self) -> None:
+        """Start no new discovery step; a step in flight and delivery continue."""
+        self._collecting = False
+
+    def resume_collection(self) -> None:
+        self._collecting = True
+
     async def _collect(self, collector: WatchCollector) -> None:
         try:
             while not self._stop.is_set():
-                try:
-                    await asyncio.to_thread(collector.step)
-                except (OSError, ValueError):
-                    _LOG.warning("watch discovery could not be reconciled", exc_info=True)
+                if self._collecting:
+                    try:
+                        await asyncio.to_thread(collector.step)
+                    except (OSError, ValueError):
+                        _LOG.warning("watch discovery could not be reconciled", exc_info=True)
                 await self._tick(5)
         finally:
             await asyncio.to_thread(collector.close)
