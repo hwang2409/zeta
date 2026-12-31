@@ -282,7 +282,7 @@ class ServerSlashSession:
             batch,
             from_session,
         )
-        refusals = [item.detail for item in outcome.items if item.status == "broken"]
+        refusals = [item.detail for item in outcome.items if item.detail is not None]
         replied = len(outcome.items) - len(refusals)
         lines = [f"replied to {replied} attention item(s)"] if replied else []
         return "\n".join([*lines, *refusals])

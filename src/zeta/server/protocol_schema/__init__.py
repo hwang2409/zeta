@@ -329,6 +329,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval '
         'waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature)'
     ),
+    FeatureDescriptor.ATTENTION_CARD_V1: (
+        '`state_attention` and `state_session` `collection: "attention"` rows read by a controller add '
+        '`options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a '
+        'client can show a decision card: the one-line `title` ask, options, and default before the context'
+    ),
 }
 
 
