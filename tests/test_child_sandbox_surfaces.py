@@ -228,6 +228,7 @@ async def test_failed_child_construction_releases_tmux_dir_after_scope_build(
     tmux_dir.mkdir(parents=True)
     scope = ChildWriteScope("on", None, tmux_dir=str(tmux_dir))
 
+    # test-contract: seam fail between scope build and clone_for_session
     monkeypatch.setattr(child_context, "_build_write_scope", lambda cwd, key: scope)
     backend = FakeBackend([])
     backend.model = "gpt-5.6-sol"

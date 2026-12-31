@@ -273,6 +273,35 @@ async def test_cwd_home_refuses_protected_entries_and_allows_normal_files(layout
     assert (layout.home / "notes.txt").read_text(encoding="utf-8") == "updated"
 
 
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform != "darwin", reason="darwin case-insensitive path matching")
+@pytest.mark.asyncio
+async def test_cwd_home_refuses_case_variants_of_absent_protected_entries(layout: Layout) -> None:
+    """S3-c: on darwin, cwd = fake $HOME refuses case variants of absent ~/.netrc and ~/.aws."""
+    scope = build_scope(layout, layout.home)
+    assert not (layout.home / ".netrc").exists()
+    assert not (layout.home / ".aws").exists()
+    assert not scope.allows_write(str(layout.home).upper())
+
+    results = await _run_calls(
+        layout.t / "sessions",
+        layout.home,
+        scope,
+        [
+            ("write", {"path": ".NETRC", "content": "machine x\n"}),
+            ("write", {"path": ".AWS/x", "content": "key\n", "create_parents": True}),
+        ],
+    )
+
+    for result in results:
+        assert result["isError"] is True, result
+        assert _text(result).startswith(DENIED_PREFIX), _text(result)
+    assert not (layout.home / ".NETRC").exists()
+    assert not (layout.home / ".netrc").exists()
+    assert not (layout.home / ".AWS").exists()
+    assert not (layout.home / ".aws").exists()
+
+
 @pytest.mark.asyncio
 async def test_dropped_cwd_refuses_writes_and_allows_reads(layout: Layout) -> None:
     """When cwd is dropped (inside protected checkout), in-cwd write/edit refuse and read works."""

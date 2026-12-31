@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 _MAX_ANCESTRY_DEPTH = 256
 _DELETED_MARKER = " (deleted)"
 _Identity = tuple[int, int]
@@ -147,7 +148,7 @@ def _active_write_scope(policy: SandboxPolicy) -> ChildWriteScope | None:
 
 
 def _is_write_flags(flags: int) -> bool:
-    return bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
+    return bool(flags & _WRITE_FLAGS)
 
 
 def _write_scope_denied(real_path: str | os.PathLike[str]) -> ValueError:
@@ -924,6 +925,10 @@ _MAX_LAYER = 4
 SandboxState = Literal["on", "inherited", "unavailable", "off"]
 
 
+def _match_path(path: str) -> str:
+    return path.casefold() if sys.platform == "darwin" else path
+
+
 @dataclass(frozen=True, slots=True)
 class _Entry:
     path: str
@@ -936,9 +941,11 @@ class _Entry:
     label: str = ""
 
     def covers(self, path: str) -> bool:
-        if self.literal or path == self.path:
-            return path == self.path
-        return self.path == "/" or path.startswith(self.path + "/")
+        entry_path = _match_path(self.path)
+        candidate = _match_path(path)
+        if self.literal or candidate == entry_path:
+            return candidate == entry_path
+        return entry_path == "/" or candidate.startswith(entry_path + "/")
 
 
 def _governing(path: str, entries: Iterable[_Entry]) -> _Entry | None:
@@ -995,7 +1002,8 @@ class ChildWriteScope:
         if self.state != "on":
             return True
         real = os.path.realpath(path)
-        if real in self.ancestors:
+        candidate = _match_path(real)
+        if any(_match_path(ancestor) == candidate for ancestor in self.ancestors):
             return False
         entry = _governing(real, self.entries)
         return entry is not None and entry.allow
@@ -1132,11 +1140,17 @@ def _tmux_dir(tmux_root: str, child_key: str) -> tuple[str, bool]:
 
 
 def _refused_extra(path: str, home: str, zeta_home: str) -> str | None:
-    if path in {"/", home, zeta_home}:
+    candidate = _match_path(path)
+    if candidate in {"/", _match_path(home), _match_path(zeta_home)}:
         return "it is /, $HOME, or $ZETA_HOME"
     for name in _HARD_ZETA_HOME_ENTRIES:
         hard = os.path.join(zeta_home, name)
-        if path == hard or path.startswith(hard + "/") or hard.startswith(path + "/"):
+        matched_hard = _match_path(hard)
+        if (
+            candidate == matched_hard
+            or candidate.startswith(matched_hard + "/")
+            or matched_hard.startswith(candidate + "/")
+        ):
             return f"it overlaps {hard}"
     return None
 
@@ -1226,8 +1240,10 @@ def child_write_scope(
         if (refusal := _refused_extra(extra, home, zeta_home)) is not None:
             reasons.append(f"write extra {raw} refused: {refusal}")
         else:
+            extra_key = _match_path(extra)
             is_protected_literal = any(
-                not entry.allow and entry.literal and entry.path == extra for entry in fixed
+                not entry.allow and entry.literal and _match_path(entry.path) == extra_key
+                for entry in fixed
             )
             allow(extra, literal=is_protected_literal, rank=2)
     tmpdir = environ.get("TMPDIR")
@@ -1280,7 +1296,7 @@ def child_write_scope(
 def _deduplicated(entries: Sequence[_Entry]) -> list[_Entry]:
     best: dict[tuple[str, bool], _Entry] = {}
     for entry in entries:
-        key = (entry.path, entry.literal)
+        key = (_match_path(entry.path), entry.literal)
         if key not in best or entry.rank > best[key].rank:
             best[key] = entry
     return list(best.values())
