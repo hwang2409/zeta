@@ -22,6 +22,15 @@ _RECOMMENDATION = "<b>route A</b> for latency"
 _LONG_WHY = ("L" + "长问题文本" * 20 + "\n") * 260  # > 64 KiB UTF-8, < 32,000 chars
 
 
+def _open_note(store, **fields):
+    """Seed an open FYI note the way an older writer stored it; new notes are auto-acknowledged."""
+    from zeta.attention_records import encode_record
+
+    record = replace(store.request(kind="answer", **fields), status="open", resolved_at=None)
+    (store.directory / f"{record.id}.json").write_bytes(encode_record(record))
+    return record
+
+
 def seed(home):
     from zeta.attention_records import AttentionStore, encode_record
     from zeta.core.session import SessionManager
@@ -39,15 +48,14 @@ def seed(home):
             owner = session.store.session_id
             store = AttentionStore(session.store.session_dir, writer_epoch=WRITER_EPOCH)
             for idx in range(1, 23):
-                store.request(session_id=owner, project_id=project.project_id, entry_id=None,
-                              entry_seq=None, title=f"Bulk FYI {idx:02d}",
-                              why=f"Bulk detail {idx:02d}", kind="answer")
+                _open_note(store, session_id=owner, project_id=project.project_id, entry_id=None,
+                           entry_seq=None, title=f"Bulk FYI {idx:02d}", why=f"Bulk detail {idx:02d}")
             records = [
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
                               entry_seq=None, title="Pick a route", why=_WHY,
                               options=_OPTIONS, default=_OPTIONS[1], recommendation=_RECOMMENDATION, kind="decision"),
-                store.request(session_id=owner, project_id=project.project_id, entry_id=None,
-                              entry_seq=None, title="Read this FYI", why="Synthetic queue detail", kind="answer"),
+                _open_note(store, session_id=owner, project_id=project.project_id, entry_id=None,
+                           entry_seq=None, title="Read this FYI", why="Synthetic queue detail"),
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
                               entry_seq=None, title="Waiting for reply", why="Synthetic queue detail", kind="decision"),
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
@@ -507,9 +515,9 @@ def _seed_bg(home: Path):
                 session_id=owner_id, project_id=project.project_id, entry_id=None, entry_seq=None,
                 title="Background decision", why="Wait for child before replying.", kind="decision",
             )
-            store.request(
-                session_id=owner_id, project_id=project.project_id, entry_id=None, entry_seq=None,
-                title="Background FYI", why="FYI while child runs.", kind="answer",
+            _open_note(
+                store, session_id=owner_id, project_id=project.project_id, entry_id=None, entry_seq=None,
+                title="Background FYI", why="FYI while child runs.",
             )
         finally:
             session.store.close()
