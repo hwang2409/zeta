@@ -19,6 +19,7 @@ from prompt_toolkit.document import Document
 
 from ...attention_decisions import format_closed_decisions, format_open_decisions
 from ...attention_records import Broken, broken_record_refusal
+from ...mcp.forms.schema import FormError
 from ...protocol.types import StreamEvent, StreamEventType
 from ...runtime.project_registry_state import (
     ProjectRegistryState,
@@ -271,16 +272,46 @@ class DecisionsMixin:
                 self.loop.store.session_id,
             )
             return f"replied to {attention_id}"
-        return format_open_decisions(items, fyi=command == "fyi")
+        forms = self._viewed_forms()
+        return format_open_decisions(
+            items, fyi=command == "fyi", forms=forms.list() if forms is not None and command != "fyi" else (),
+        )
 
     # -- status-bar count scan ----------------------------------------------
 
+    def _viewed_forms(self):
+        root = self.loop.tool_registry.mcp_forms
+        path = self._viewed_session_path()
+        if path == self.loop.store.session_dir:
+            return root
+        return root.viewed_child(path)
+
+    def _decisions_viewed_session_changed(self) -> None:
+        self._viewed_session_changed()
+        self._form_rows_changed()
+
+    def _form_rows_changed(self) -> None:
+        forms = self._viewed_forms()
+        rows = forms.list() if forms is not None else ()
+        panel = self._decisions_panel
+        editing = panel.mode == "form"
+        old_count = len(panel.forms)
+        panel.set_forms(rows)
+        self._decisions_count += len(rows) - old_count
+        if editing and panel.mode != "form":
+            self._exit_decisions_answer()
+        self._refresh_decisions_panel(keep_offset=True)
+        self._invalidate_prompt()
+
     def start_decisions_poll(self) -> None:
         self._decisions_stopping = False
+        self.loop.tool_registry.mcp_forms.set_tui(self._form_rows_changed)
+        self._form_rows_changed()
         self.request_decisions_refresh()
 
     async def stop_decisions_poll(self) -> None:
         self._decisions_stopping = True
+        self.loop.tool_registry.mcp_forms.set_tui(None)
         task = self._decisions_scan_task
         self._decisions_scan_task = None
         self._decisions_scan_requested.clear()
@@ -378,7 +409,7 @@ class DecisionsMixin:
             }
         )
         counts = (
-            len(here),
+            len(here) + len(self._decisions_panel.forms),
             len(elsewhere),
             sum(item.is_fyi and item.record.status == "open" for item in items),
             sum(item_id in staged for _, item_id in here),
@@ -498,7 +529,7 @@ class DecisionsMixin:
 
     def _print_broken_outcomes(self, outcome) -> None:
         for item in outcome.items:
-            if item.status == "broken":
+            if item.detail is not None:  # broken record or a reply too large to close it
                 self._print_system(f"decision not delivered: {item.detail}")
 
     # -- keyboard -----------------------------------------------------------
@@ -512,6 +543,9 @@ class DecisionsMixin:
             self._decisions_panel_control.page(-1)
         elif key == "pagedown":
             self._decisions_panel_control.page(1)
+        elif panel.mode == "form":
+            self._decisions_form_key(key)
+            return
         elif panel.mode == "answer":
             self._decisions_answer_key(key)
             return
@@ -524,6 +558,9 @@ class DecisionsMixin:
             panel.move(-1)
         elif key in {"down", "j"}:
             panel.move(1)
+        elif panel.selected_form is not None and key in {"enter", "a", "d", "x"}:
+            self._decisions_form_key(key)
+            return
         elif (
             key == "d"
             and panel.selected is not None
@@ -551,6 +588,32 @@ class DecisionsMixin:
                 return
         self._refresh_decisions_panel(keep_offset=key in {"pageup", "pagedown"})
 
+    def _decisions_form_key(self, key: str) -> None:
+        panel = self._decisions_panel
+        row = panel.selected_form
+        forms = self._viewed_forms()
+        if row is None or forms is None:
+            self._exit_decisions_answer()
+            return
+        try:
+            if panel.mode == "form":
+                if key == "escape":
+                    self._exit_decisions_answer()
+                elif key in {"tab", "s-tab", "enter"}:
+                    panel.move_field(-1 if key == "s-tab" else 1)
+                elif key == "c-s":
+                    forms.submit(row["id"], "accept", panel.answer_values())
+                    self._exit_decisions_answer()
+            elif key in {"d", "x"}:
+                forms.submit(row["id"], "decline" if key == "d" else "cancel")
+            else:
+                panel.edit_form(forms.detail(row["id"]))
+                if panel.fields() and isinstance(self._active_session, FullScreenPromptSession):
+                    self._decisions_answer_field.focus(self._active_session.layout)
+        except FormError as exc:
+            panel.form_error = str(exc)
+        self._refresh_decisions_panel()
+
     def _decisions_answer_key(self, key: str) -> None:
         if key == "escape":
             self._exit_decisions_answer()
@@ -570,8 +633,9 @@ class DecisionsMixin:
             session.layout.focus(self._decisions_panel_window)
 
     def _decisions_answer_input(self) -> None:
-        if self._decisions_panel.mode != "answer":
+        if self._decisions_panel.mode not in {"answer", "form"}:
             return
+        self._decisions_panel.bound_form_input()
         self._refresh_decisions_panel(keep_offset=True)
 
     def _refresh_decisions_panel(self, *, keep_offset: bool = False) -> None:

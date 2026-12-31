@@ -86,7 +86,7 @@ def _resolve_exact_subject(
         resolved = resolver(arguments)
     except ValueError:
         return pattern
-    return pattern if resolved is None else resolved
+    return resolved if isinstance(resolved, str) else pattern
 
 
 class ApprovalBinding(StrEnum):
@@ -230,7 +230,7 @@ def resolve_capability(
     resolved_arguments = dict(arguments)
     if definition.approval_subject_resolver is not None:
         subject_value = definition.approval_subject_resolver(arguments)
-        if subject_field is not None and subject_value is not None:
+        if subject_field is not None and isinstance(subject_value, str):
             resolved_arguments[subject_field] = subject_value
     else:
         subject_value = (

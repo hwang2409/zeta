@@ -25,6 +25,7 @@ from zeta.memory.entry_reconciler import (
     EntryReconciliationConflict,
     EntryReconciliationResult,
 )
+from zeta.memory.entry_store import AddOperation, MemorySource
 from zeta.memory.profiles import memory_profile
 from zeta.memory.reconciler import ReconciliationResponse, RequestTooLargeError
 from zeta.memory.user_authorization import MemoryMutationAuthorization
@@ -155,10 +156,7 @@ async def test_scheduled_retry_waits_for_scanner_recovery(tmp_path: Path) -> Non
     assert json.loads(runner.position_path.read_text(encoding="utf-8"))["pending_failures"]
 
     path.unlink()
-    path.write_text(
-        json.dumps({"seq": 1, "id": "m1", "parent_id": None, "type": "message", "data": {}}) + "\n",
-        encoding="utf-8",
-    )
+    _write_transcript(runner.session_dir, 1)
     runner.activity(1)
     await runner.drain()
     assert calls == 1
@@ -716,6 +714,186 @@ async def test_rejected_entry_reconciliation_advances_without_publishing_or_retr
     assert calls == 1
 
 
+_HARNESS_ONLY_ROWS = (
+    {"seq": 1, "type": "notification", "data": {"text": "child 7 finished"}},
+    {
+        "seq": 2,
+        "type": "message",
+        "data": {"message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "Use the release branch."}],
+            "metadata": {"zeta.origin": "agent_prompt"},
+        }},
+    },
+    {
+        "seq": 3,
+        "type": "message",
+        "data": {"message": {
+            "role": "user",
+            "tool_result": {"tool_use_id": "t1", "content": "tests passed"},
+            "content": [{"type": "text", "text": "tests passed"}],
+        }},
+    },
+)
+
+
+def _harness_only_proposal(_prompt: str, budget=None) -> str:
+    return json.dumps({"operations": [
+        {
+            "op": "add",
+            "kind": "decisions",
+            "text": f"The release branch is used ({seq}).",
+            "sources": [{"seq_start": seq, "seq_end": end}],
+            "reason": "durable evidence",
+        }
+        for seq, end in ((1, 1), (2, 2), (3, 3), (1, 3))
+    ]})
+
+
+async def _harness_only_end_state(
+    tmp_path: Path, invoke, monkeypatch: pytest.MonkeyPatch, *, expiring: bool
+) -> tuple[dict[str, object], list[str]]:
+    import zeta.memory.auto as auto_module
+    from zeta.memory.entry_reconciler import reconcile_entry_range
+
+    rejected: list[str] = []
+
+    async def recording(**kwargs):
+        result = await reconcile_entry_range(**kwargs)
+        rejected.extend(group.split(": ", 1)[1] for group in result.rejected_groups)
+        return result
+
+    monkeypatch.setattr(auto_module, "reconcile_entry_range", recording)
+    tmp_path.mkdir()
+    runner, registry, project_id, notices = await asyncio.to_thread(
+        _runner, tmp_path, invoke, transcript_count=0, minimum_interval=0
+    )
+    try:
+        snapshot = await asyncio.to_thread(registry._entry_memory_state, project_id)
+        await asyncio.to_thread(
+            registry._compare_and_swap_entries,
+            project_id,
+            expected_digest=snapshot.digest,
+            operations=(
+                AddOperation(
+                    "state",
+                    "Temporary rollout state.",
+                    (MemorySource(SESSION, 9, 9, ("user",), "2026-01-01T00:00:00.000000Z", 2),),
+                    expires_at="2026-01-02T00:00:00.000000Z"
+                    if expiring
+                    else None,
+                ),
+                AddOperation(
+                    "brief",
+                    "The project ships weekly.",
+                    (MemorySource(SESSION, 9, 9, ("user",), "2026-01-01T00:00:00.000000Z", 2),),
+                ),
+            ),
+            reconciliation_key="e" * 64,
+            now="2026-01-01T00:00:00.000000Z",
+        )
+        runner.session_dir.joinpath("conversation.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in _HARNESS_ONLY_ROWS),
+            encoding="utf-8",
+        )
+        runner.before_eviction(1, 3)
+        await runner.drain()
+        runner.activity(3)
+        await runner.drain()
+        diagnostics = registry.root.parent / "logs" / "memory-reconciliation.jsonl"
+        state = (await asyncio.to_thread(registry._entry_memory_state, project_id)).state
+        return {
+            "entries": sorted(
+                (entry.kind, entry.text, entry.status) for entry in state.entries.values()
+            ),
+            "log": len(await asyncio.to_thread(registry._entry_memory_log, project_id)),
+            "position": {
+                k: v
+                for k, v in json.loads(runner.position_path.read_text(encoding="utf-8")).items()
+                if k != "project_id"
+            },
+            "outcomes": [
+                {k: v for k, v in json.loads(line).items() if k not in {"timestamp", "project_id"}}
+                for line in diagnostics.read_text(encoding="utf-8").splitlines()
+            ],
+            "last_reconciled_seq": runner.last_reconciled_seq,
+            "failures": (runner.last_failure, runner.scanner_failure, runner.terminal_receipts()),
+            "notices": notices,
+        }, rejected
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiring", [True, False])
+async def test_harness_only_rows_skip_the_model_with_the_rejected_call_end_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expiring: bool
+) -> None:
+    from zeta.memory import entry_reconciler
+
+    calls = 0
+
+    async def counted(prompt: str, budget) -> str:
+        nonlocal calls
+        calls += 1
+        return _harness_only_proposal(prompt)
+
+    skipped, skipped_rejected = await _harness_only_end_state(
+        tmp_path / "skip", counted, monkeypatch, expiring=expiring
+    )
+    assert calls == 0, "a harness-only request must not call the model"
+    assert skipped_rejected == []
+
+    # Oracle: the old path, where the model runs and the validator rejects
+    # every proposal it makes over these rows.
+    # test-contract: seam force the old model path as the parity oracle
+    monkeypatch.setattr(
+        entry_reconciler, "_model_cannot_change_state", lambda _rows: False
+    )
+    oracle, oracle_rejected = await _harness_only_end_state(
+        tmp_path / "oracle", counted, monkeypatch, expiring=expiring
+    )
+    assert calls == 1
+    assert oracle_rejected == ["uncorroborated harness or tool evidence"] * 4
+    assert skipped == oracle
+    status = "expired" if expiring else "active"
+    assert ("state", "Temporary rollout state.", status) in skipped["entries"]
+    assert skipped["last_reconciled_seq"] == 3
+
+
+@pytest.mark.asyncio
+async def test_agent_row_still_calls_the_model(tmp_path: Path) -> None:
+    calls = 0
+
+    async def counted(prompt: str, budget) -> str:
+        nonlocal calls
+        calls += 1
+        return _no_op_proposal(prompt)
+
+    runner, _registry, _project_id, _ = await asyncio.to_thread(
+        _runner, tmp_path, counted, transcript_count=0, minimum_interval=0
+    )
+    agent_row = {
+        "seq": 4,
+        "type": "message",
+        "data": {"message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "I use the release branch."}],
+        }},
+    }
+    try:
+        runner.session_dir.joinpath("conversation.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in (*_HARNESS_ONLY_ROWS, agent_row)),
+            encoding="utf-8",
+        )
+        runner.before_eviction(1, 4)
+        await runner.drain()
+        assert calls == 1
+        assert runner.last_reconciled_seq == 4
+    finally:
+        await runner.close()
+
+
 @pytest.mark.asyncio
 async def test_entry_reconciliation_persists_cursor_at_selected_end(tmp_path: Path) -> None:
     prompts: list[str] = []
@@ -742,7 +920,7 @@ async def test_entry_reconciliation_persists_cursor_at_selected_end(tmp_path: Pa
             "seq": seq, "type": "message",
             "data": {"message": {"role": "user", "content": [
                 {"type": "text", "text": f"evidence-{seq}: " + "é" * 8_000},
-            ]}},
+            ], "metadata": {"zeta.origin": "user"}}},
         }, ensure_ascii=False) + "\n"
         for seq in range(1, 4)
     ]
@@ -993,7 +1171,8 @@ async def test_token_growth_counts_from_ranges_closed_past_a_ledger_hole(
     def row(seq: int, text: str) -> str:
         return json.dumps(
             {"seq": seq, "id": f"m{seq}", "parent_id": f"m{seq - 1}", "type": "message",
-             "data": {"message": {"role": "user", "content": [{"type": "text", "text": text}]}}}
+             "data": {"message": {"role": "user", "content": [{"type": "text", "text": text}],
+                                  "metadata": {"zeta.origin": "user"}}}}
         ) + "\n"
 
     def append(line: str) -> None:
@@ -1216,10 +1395,12 @@ async def test_oversized_row_is_bounded_once_and_preserves_tail_evidence(
         _runner,
         tmp_path, invoke, transcript_count=1, minimum_interval=0
     )
+    # an agent row: a generated row alone (notification, tool output) never
+    # reaches the model, because no proposal from it can be accepted
     row = {
         "seq": 1,
-        "type": "notification",
-        "data": {"text": "x" * (70 * 1024) + fact},
+        "type": "message",
+        "data": {"message": {"role": "assistant", "content": "x" * (70 * 1024) + fact}},
     }
     (runner.session_dir / "conversation.jsonl").write_text(
         json.dumps(row) + "\n", encoding="utf-8"
@@ -1568,8 +1749,12 @@ async def test_failed_range_waits_for_retry_while_later_range_continues(
     )
     oversized = {
         "seq": 1,
-        "type": "notification",
-        "data": {"text": "x" * (100 * 1024)},
+        "type": "message",
+        "data": {"message": {
+            "role": "user",
+            "content": "evidence-1: " + "é" * 8_000,
+            "metadata": {"zeta.origin": "user"},
+        }},
     }
     second = {
         "seq": 2,
@@ -1668,7 +1853,11 @@ async def test_provider_failure_records_exact_unit_and_prior_usage(tmp_path: Pat
         retry_backoff_seconds=60,
     )
     rows = [
-        {"seq": seq, "type": "notification", "data": {"text": "x" * 70_000}}
+        {"seq": seq, "type": "message", "data": {"message": {
+            "role": "user",
+            "content": f"evidence-{seq}: " + "é" * 8_000,
+            "metadata": {"zeta.origin": "user"},
+        }}}
         for seq in (1, 2)
     ]
     (runner.session_dir / "conversation.jsonl").write_text(
@@ -2667,7 +2856,11 @@ async def test_leading_delivery_row_is_covered_by_the_next_unit(tmp_path: Path) 
                 "outcome": {"accepted": True},
             },
         },
-        {"seq": 2, "type": "message", "data": {"text": "user says remember X"}},
+        {"seq": 2, "type": "message", "data": {"message": {
+            "role": "user",
+            "content": "remember X",
+            "metadata": {"zeta.origin": "user"},
+        }}},
         {"seq": 3, "type": "message", "data": {"text": "assistant ok"}},
     ]
     path.write_text(

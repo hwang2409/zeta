@@ -36,6 +36,7 @@ from ...core.child_runs import (
     progress_age,
     project_child_worktree,
 )
+from ...core.process.os_sandbox import describe_sandbox
 from ...protocol.types import (
     MessageOrigin,
     StreamEvent,
@@ -704,6 +705,12 @@ class AgentCard:
             overflow="ellipsis",
         )
         worktree_line = format_child_worktree_line(lifecycle)
+        if isinstance(sandbox := structured.get("sandbox"), dict) and isinstance(sandbox.get("state"), str):
+            reason = sandbox.get("reason")
+            sandbox_line = strip_terminal_controls(
+                f"child sandbox: {describe_sandbox(sandbox['state'], reason if isinstance(reason, str) else None)}"
+            )
+            worktree_line = f"{worktree_line}\n{sandbox_line}" if worktree_line else sandbox_line
         if structured_status == "running":
             # The start text is the model's handoff; the live card shows the child instead.
             if worktree_line:

@@ -33,6 +33,7 @@ from prompt_toolkit.keys import ALL_KEYS, Keys
 from prompt_toolkit.layout import Dimension
 from prompt_toolkit.output import Output
 
+from ..input_redaction import redact_oauth_callbacks
 from . import hyperlinks
 from .errors import TerminalRenderError
 from .word_wrap import WordWrapWindow
@@ -437,6 +438,8 @@ def build_key_bindings(
     interaction_ready: Callable[[], bool] | None = None,
     uncancellable_step: Callable[[], bool] | None = None,
     on_uncancellable_key: Callable[[], None] | None = None,
+    resume_choice_count: Callable[[], int] | None = None,
+    on_resume_choice: Callable[[int], None] | None = None,
     key_remap: Mapping[str, str] | None = None,
 ) -> KeyBindings:
     """Build the small key map used by the full-screen composer."""
@@ -655,6 +658,11 @@ def build_key_bindings(
     def insert_newline(event: KeyPressEvent) -> None:
         event.current_buffer.insert_text("\n")
 
+    @bindings.add(Keys.BracketedPaste, filter=has_focus(DEFAULT_BUFFER) & ~panel_mode)
+    def paste_text(event: KeyPressEvent) -> None:
+        text = event.data.replace("\r\n", "\n").replace("\r", "\n")
+        event.current_buffer.insert_text(redact_oauth_callbacks(text))
+
     @bindings.add(*resolved_keys["submit"], filter=~panel_mode)
     def submit(event: KeyPressEvent) -> None:
         nonlocal escape_chord_cursor_position, escape_chord_pending
@@ -791,7 +799,7 @@ def build_key_bindings(
 
     if on_telemetry_key is not None:
         for telemetry_key_name in (
-            "up", "down", "j", "k", "pageup", "pagedown", "home", "end",
+            "up", "down", "j", "k", "pageup", "pagedown", "home", "end", "f", "g",
         ):
             @bindings.add(telemetry_key_name, filter=telemetry_panel_mode, eager=True)
             def telemetry_key(event: KeyPressEvent, key: str = telemetry_key_name) -> None:
@@ -816,7 +824,7 @@ def build_key_bindings(
 
     if on_decisions_key is not None:
         for decisions_key_name in (
-            "up", "down", "j", "k", "pageup", "pagedown", "enter", "a", "d", "f", "backspace",
+            "up", "down", "j", "k", "pageup", "pagedown", "enter", "a", "d", "x", "f", "backspace",
             "1", "2", "3", "4", "5", "6", "7", "8", "9",
         ):
 
@@ -829,7 +837,7 @@ def build_key_bindings(
                 del event
                 on_decisions_key(key)
 
-        for decisions_page_key in ("pageup", "pagedown"):
+        for decisions_page_key in ("pageup", "pagedown", "tab", "s-tab", "c-s"):
             @bindings.add(decisions_page_key, filter=decisions_answer_mode, eager=True)
             def decisions_answer_page(
                 event: KeyPressEvent, key: str = decisions_page_key
@@ -1298,6 +1306,18 @@ def build_key_bindings(
         def toggle_all_folds(event: KeyPressEvent) -> None:
             del event
             on_toggle_all_folds()
+
+    if resume_choice_count is not None and on_resume_choice is not None:
+        # First-screen resume rows: ctrl+x then the row number; digits alone type.
+        for index in range(3):
+            @bindings.add(
+                "c-x", str(index + 1), eager=True,
+                filter=full_screen_mode & composer_focused & ~panel_mode
+                & Condition(lambda index=index: resume_choice_count() > index),
+            )
+            def resume_choice(event: KeyPressEvent, index: int = index) -> None:
+                del event
+                on_resume_choice(index)
 
     if on_voice_toggle is not None:
 
