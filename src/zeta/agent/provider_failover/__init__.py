@@ -38,7 +38,7 @@ from ...runtime.backend_state import PreparedBackendState
 from ...runtime.offload import await_joined_offload
 from ...storage_format import StorageFeature
 from ..child_context import _child_model_and_budget, resolve_child_backend
-from .engine import Cause, Exhausted, Move, Step, Switch, class_walk, decide, plan
+from .engine import FLAP_GUARD_SECONDS, Cause, Exhausted, Move, Step, Switch, class_walk, decide, plan
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -114,16 +114,18 @@ class ChildFailover:
             return False
 
     async def wait_bound(self) -> tuple[float, bool]:
-        """When a waiting child decides again: the earliest pool mark's end, else ``MAX_WAIT_SECONDS``.
+        """When a waiting child decides again: the earliest pool mark or flap guard end, else ``MAX_WAIT_SECONDS``.
 
-        The flag says whether that is a known reset.
+        The flag says whether that is a known reset (a flap guard's end is only a re-check).
         """
         context = self._parent.account_context
         assert context is not None
         state = await asyncio.to_thread(context.store.pool.read)
         now = time.time()
         resets = [mark.until for mark in (state.marks.values() if state is not None else ()) if mark.until > now]
-        return min(resets, default=now + MAX_WAIT_SECONDS), bool(resets)
+        guards = [at + FLAP_GUARD_SECONDS for at in self._left.values() if at + FLAP_GUARD_SECONDS > now]
+        deadline = min((*resets, *guards), default=now + MAX_WAIT_SECONDS)
+        return deadline, deadline in resets
 
     def wake_stamp(self) -> object:
         """The pool's wake stamp, taken before a Deciding pass so no wake after it is missed."""
@@ -258,7 +260,12 @@ class ChildFailover:
         try:
             await self._store._commit_storage_command(write)
         except asyncio.CancelledError:
-            self._swap(backend, context, step.model)
+            # the marker already names the target: finish S5 and close the backend it left
+            retired = self._swap(backend, context, step.model)
+            if held is not None:
+                self._left[held] = time.time()
+            if retired is not None:
+                await asyncio.shield(self._child.close_backend(retired, stage="provider_switch"))
             raise
         except Exception:
             logger.exception("could not record the account change of child %s", self._run_id)
@@ -361,15 +368,20 @@ async def reconcile_after_restart(store: ConversationStore, saved: Mapping[str, 
     """Record a switch whose marker commit landed but whose lifecycle write did not.
 
     A child can switch many times, so an older ``provider_switch`` record does not
-    mean this switch was recorded: only the model decides.
+    mean this switch was recorded: only the model and the pinned accounts decide (a
+    move keeps the model).
     """
     lifecycle = store.agent_lifecycle()
-    if lifecycle is None or lifecycle.get("model") in (None, saved["model"]):
+    if lifecycle is None or lifecycle.get("model") is None:
+        return
+    pins = {name: str(pin) for name, pin in saved["selected_accounts"].items()}
+    recorded = lifecycle.get("selected_accounts")
+    if lifecycle["model"] == saved["model"] and (not isinstance(recorded, dict) or recorded == pins):
         return
     record = {
         "state": "recovered", "reason": "recovered", "from_model": str(lifecycle["model"]),
         "to_model": str(saved["model"]), "at": datetime.now(UTC).isoformat(),
     }
     await store._commit_storage_command(_RecordProviderSwitchCommand(
-        model=saved["model"], selected_accounts=dict(saved["selected_accounts"]), record=record,
+        model=saved["model"], selected_accounts=pins, record=record,
     ))

@@ -29,7 +29,7 @@ from tests.test_child_hold_wake import _plain, _serve_frames, _usage_limit_reach
 from tests.test_rate_limit_hold import _collect
 from zeta.accounts import SessionAccountContext
 from zeta.accounts.exhaustion import classify_subscription_limit
-from zeta.accounts.pool import Choice, PoolFact, pool_wake_stamp
+from zeta.accounts.pool import Choice, Mark, PoolFact, pool_wake_stamp
 from zeta.accounts.store import AccountId, AccountStore
 from zeta.accounts.usage import UsageSnapshot, UsageWindow, record_usage_snapshot
 from zeta.agent import provider_failover, runner
@@ -625,29 +625,6 @@ async def test_held_child_moves_account_then_switches_provider_on_the_next_hold(
         await tree.close()
 
 
-@pytest.mark.asyncio
-async def test_flap_guard_keeps_a_switched_child_off_the_account_it_just_left(tmp_path: Path, monkeypatch) -> None:
-    tree_ref: list[Tree] = []
-    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()], block_wait=0)
-    target = TargetBackend("claude", OPUS, tree_ref, failures=[_claude_limit()])
-    tree = await asyncio.to_thread(Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={})
-    tree_ref.append(tree)
-    # codex:first looks free again at once; the guard still keeps the child off it for 10 minutes
-    await asyncio.to_thread(_seed_usage, tree.home, CODEX_FIRST, 10.0)
-    _spawn_on(monkeypatch, child)
-    _switch_to(monkeypatch, target)
-    try:
-        await tree.start()
-        await await_or_fail(target.held.wait(), what="second hold on the target")
-        (again,) = tree.holds()
-        assert again["provider_switch"]["reason"] == "exhausted"
-        assert [item["to_account"] for item in tree.failovers()] == ["anthropic:first"], "no A -> B -> A"
-        assert tree.child_loop().backend is target
-        assert tree.lifecycle()["model"] == OPUS
-    finally:
-        await tree.close()
-
-
 class _ReseedOnFirstCall(TargetBackend):
     """The first target: before its own limit, another codex account gets room."""
 
@@ -661,6 +638,42 @@ class _ReseedOnFirstCall(TargetBackend):
             await asyncio.to_thread(self.reseed)
         async for event in TargetBackend.complete.__wrapped__(self, messages, tool_schemas):
             yield event
+
+
+@pytest.mark.asyncio
+async def test_flap_guard_keeps_a_switched_child_off_the_account_it_just_left(tmp_path: Path, monkeypatch) -> None:
+    tree_ref: list[Tree] = []
+    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()], block_wait=0)
+    tree = await asyncio.to_thread(Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={})
+    tree_ref.append(tree)
+    pool = AccountStore(tree.home).pool
+    left_marks: list[object] = []
+
+    def clear_left_mark() -> None:
+        # codex:first is usable again before the next hold: no mark, only the guard keeps the child off it
+        assert tree.loop.account_context.store.pool.marks.wait_idle(10)
+        assert pool.commit([PoolFact(str(CODEX_FIRST), "mark", None)])
+        _seed_usage(tree.home, CODEX_FIRST, 10.0)
+        state = pool.read()
+        left_marks.append(None if state is None else state.marks.get(str(CODEX_FIRST)))
+
+    target = _ReseedOnFirstCall("claude", OPUS, tree_ref, failures=[_claude_limit()], reseed=clear_left_mark)
+    # codex:first has the most headroom; the guard still keeps the child off it for 10 minutes
+    await asyncio.to_thread(_seed_usage, tree.home, CODEX_FIRST, 10.0)
+    await asyncio.to_thread(_seed_usage, tree.home, CODEX_SECOND, 100.0)
+    _spawn_on(monkeypatch, child)
+    _switch_to(monkeypatch, target)
+    try:
+        await tree.start()
+        await await_or_fail(target.held.wait(), what="second hold on the target")
+        assert left_marks == [None], "the account the child left is unmarked"
+        (again,) = tree.holds()
+        assert again["provider_switch"]["reason"] == "exhausted"
+        assert [item["to_account"] for item in tree.failovers()] == ["anthropic:first"], "no A -> B -> A"
+        assert tree.child_loop().backend is target
+        assert tree.lifecycle()["model"] == OPUS
+    finally:
+        await tree.close()
 
 
 @pytest.mark.asyncio
@@ -1044,7 +1057,8 @@ async def test_restart_mid_switch_resumes_where_the_marker_points(tmp_path: Path
         )
     elif crash == "after_account_move":
         assert resolved == ["gpt-6.2-sol"] and restored == [{"codex": "codex:second"}], "resume on the new account"
-        assert "provider_switch" not in child_lifecycle, "a move is not a provider switch"
+        assert child_lifecycle["selected_accounts"] == {"codex": "codex:second"}, "restart repairs a lost move"
+        assert child_lifecycle["provider_switch"]["state"] == "recovered"
     else:
         assert resolved == ["gpt-6.2-sol"]
         assert "provider_switch" not in child_lifecycle, "still eligible on the next hold"
@@ -1328,3 +1342,60 @@ class _StallChannel:
     async def publish_stall(self, **data: object) -> None:
         self.notices.append(data)
 
+
+
+@pytest.mark.asyncio
+async def test_a_pool_wake_in_a_provider_hold_decides_again_and_never_retries_the_held_account(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    tree_ref: list[Tree] = []
+    # a three-day subscription hold; its first poll step blocks until the pool wakes
+    child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()], block_wait=1)
+    moved = TargetBackend("codex", "gpt-6.2-sol", tree_ref)
+    tree = await asyncio.to_thread(
+        Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={},
+        catalog=(_profile("worker", "codex_only"),),
+    )
+    tree_ref.append(tree)
+    await asyncio.to_thread(_seed_usage, tree.home, CODEX_FIRST, 10.0)
+    await asyncio.to_thread(_seed_usage, tree.home, CODEX_SECOND, 40.0)
+    pool = AccountStore(tree.home).pool
+    # codex:second is marked, so the first Deciding pass finds no target
+    assert await asyncio.to_thread(
+        pool.commit, [PoolFact(str(CODEX_SECOND), "mark", Mark("usage_limit", time.time() + 3600))],
+    )
+    retries: list[dict[str, object]] = []
+    decisions: list[object] = []
+    observe, original = HoldWake.observe, provider_failover.ChildFailover.attempt
+
+    async def observed(self, event):
+        if event.type is StreamEventType.RETRY:
+            retries.append(dict(event.data))
+        return await observe(self, event)
+
+    async def counted(self, cause, held, **kwargs):
+        decisions.append((cause, str(held)))
+        return await original(self, cause, held, **kwargs)
+
+    # test-contract: seam record each hold notice the child's consumer sees
+    monkeypatch.setattr(HoldWake, "observe", observed)
+    # test-contract: seam count Deciding passes
+    monkeypatch.setattr(provider_failover.ChildFailover, "attempt", counted)
+    _spawn_on(monkeypatch, child)
+    _switch_to(monkeypatch, moved)
+    try:
+        await tree.start()
+        await await_or_fail(child.held.wait(), what="the provider hold")
+        assert decisions == [("usage_limit", "codex:first")] and tree.failovers() == []
+        # the mark on codex:second ends early: one usable-again fact wakes the pool
+        assert await asyncio.to_thread(pool.commit, [PoolFact(str(CODEX_SECOND), "mark", None)])
+        child.release.set()
+        await tree.ended()
+        assert [retry.get("wake") for retry in retries] == [None, "pool"], "exactly one pool wake re-emits the hold"
+        assert "usage" not in retries[1], "the re-emitted notice repeats no usage"
+        assert decisions == [("usage_limit", "codex:first")] * 2, "the wake runs Deciding once more"
+        assert child.calls == [], "no request on the held account before the move"
+        assert [item["to_account"] for item in tree.failovers()] == ["codex:second"]
+        assert moved.calls, "the child continues on the account it moved to"
+    finally:
+        await tree.close()

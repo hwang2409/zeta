@@ -399,7 +399,8 @@ class InferenceObservation:
             reason = event.data.get("stop_reason")
             if type(reason) is str:
                 self._finish_reason = reason
-        elif event.type is StreamEventType.RETRY and "reason" in event.data:
+        elif event.type is StreamEventType.RETRY and "reason" in event.data and event.data.get("wake") != "pool":
+            # a pool wake re-emits the hold notice; it is no new attempt
             self._retries += 1
             delay = event.data.get("delay")
             self._span.retry(

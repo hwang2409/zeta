@@ -541,8 +541,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 remaining = await self._wait_for_retry(plan)
                 if remaining is not None and self._hold_notice is not None:
                     # the pool woke: the hold notice again, so the consumer decides, then the hold goes on
+                    # without ``usage``: the held attempt's usage is already counted
+                    notice = {key: value for key, value in self._hold_notice.data.items() if key != "usage"}
                     self._pending.append(StreamEvent(StreamEventType.RETRY, data={
-                        **self._hold_notice.data, "delay": remaining, "wake": "pool",
+                        **notice, "delay": remaining, "wake": "pool",
                     }))
                     self._pending_retry = replace(plan, delay=remaining)
                     continue
