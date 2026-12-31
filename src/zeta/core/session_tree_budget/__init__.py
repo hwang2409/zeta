@@ -212,6 +212,19 @@ class BudgetRefusal(BudgetError):
         self.reason = reason
         self.snapshot = snapshot
 
+    def operator_message(self) -> str:
+        """Exhausted-budget refusal text: which metric is used up, and how the operator can continue."""
+        snapshot = self.snapshot
+        usage = ", ".join(
+            f"{metric.replace('_', ' ')} {getattr(snapshot.used, metric):,}/{getattr(snapshot.limits, metric):,}"
+            for metric in snapshot.exhausted
+        )
+        next_step = (
+            f"wait for the UTC reset at {snapshot.ends_at}"
+            if isinstance(snapshot, BudgetWindowSnapshot) else "raise or clear the session budget"
+        )
+        return f"session tree usage budget exhausted ({usage}); check /status or {next_step}"
+
 
 class BudgetCapacityRefusal(BudgetError):
     """Typed pre-dispatch refusal when version-3 active-row or settlement reservation blocks publication."""
