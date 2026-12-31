@@ -21424,9 +21424,11 @@ async def test_question_close_keeps_recipient_targets_stable_during_cleanup(
     parent = ConversationStore(tmp_path / "parent")
     first_child = ConversationStore(tmp_path / "first-child")
     second_child = ConversationStore(tmp_path / "second-child")
-    seed_child_question(second_child,
-        child_instance_id="root:2", question_id="question", question="done?"
-    )
+    # both recipients hold the open card, so the close writes to both
+    for holder in (parent, second_child):
+        seed_child_question(holder,
+            child_instance_id="root:2", question_id="question", question="done?"
+        )
     owner = BackgroundAgentOwner(parent)
     owner.track_store(second_child)
     channel = owner.conversation_channel
@@ -21466,11 +21468,12 @@ async def test_question_close_keeps_recipient_targets_stable_during_cleanup(
     try:
         assert not cleanup_finished.is_set()
         release_first.set()
-        assert await await_or_fail(closing, what="questions close") == 1
+        assert await await_or_fail(closing, what="questions close") == 2
         await await_or_fail(cleanup, what="recipient cleanup completes")
-        assert second_child.agent_notifications()[-1].data["kind"] == (
-            "child_question_withdrawn"
-        )
+        for holder in (parent, second_child):
+            assert holder.agent_notifications()[-1].data["kind"] == (
+                "child_question_withdrawn"
+            )
     finally:
         release_first.set()
         await await_or_fail(

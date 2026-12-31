@@ -8,9 +8,10 @@ import pytest
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import bind_notice_owner, seed_child_question
 from zeta.agent.background_owner import BackgroundAgentOwner
+from zeta.agent.conversation_channel import recover_completion_mirrors
 from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import MessageOrigin, TextContent
+from zeta.protocol.types import MessageOrigin, TextContent, ToolCall
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 
@@ -325,6 +326,10 @@ async def test_grandchild_completion_reaches_parent_before_root_mirror(
     # test-contract: seam record the commit order of completion inputs.
     monkeypatch.setattr(StepDeliveryFlow, "produce", ordered)
     try:
+        tree.stores["root:1"].register_agent_child(
+            ToolCall(id="child-call", name="agent", arguments={}),
+            child_session_path="/sessions/root:1:2", description="nested work", background=True,
+        )
         await tree.owner.conversation_channel.publish_completion(
             child_instance_id="root:1:2",
             marker_key="child-call",
@@ -341,6 +346,58 @@ async def test_grandchild_completion_reaches_parent_before_root_mirror(
         (parent_row,) = tree.stores["root:1"].agent_notifications(pending_only=False)
         (mirror_row,) = tree.root.agent_notifications(pending_only=False)
         assert mirror_row.data == {**parent_row.data, "display_only": True}
+        assert tree.stores["root:1"].agent_children() == {}
+    finally:
+        tree.close()
+
+
+class _ProcessDied(Exception):
+    pass
+
+
+@pytest.mark.asyncio
+async def test_crash_before_root_mirror_leaves_the_marker_for_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = _Tree(tmp_path)
+    mid = tree.stores["root:1"]
+    produce = StepDeliveryFlow.produce
+
+    async def die_at_mirror(self, item, /):
+        if self.store is tree.root and item.data.get("display_only"):
+            raise _ProcessDied
+        return await produce(self, item)
+
+    # test-contract: seam the process dies after the parent receipt, before the root mirror commits.
+    monkeypatch.setattr(StepDeliveryFlow, "produce", die_at_mirror)
+    try:
+        mid.register_agent_child(
+            ToolCall(id="child-call", name="agent", arguments={}),
+            child_session_path="/sessions/root:1:2", description="nested work",
+            background=True, child_instance_id="root:1:2",
+        )
+        with pytest.raises(_ProcessDied):
+            await tree.owner.conversation_channel.publish_completion(
+                child_instance_id="root:1:2",
+                marker_key="root:1:2",
+                child_session_path="/sessions/root:1:2",
+                description="nested work",
+                status="completed",
+                text="nested work complete",
+                stats=None,
+                killed_task_ids=None,
+                killed_task_count=None,
+                killed_task_ids_truncated=False,
+            )
+        assert len(mid.agent_notifications(pending_only=False)) == 1
+        assert tree.root.agent_notifications(pending_only=False) == []
+        # restart recovery walks open markers; this one must survive the crash
+        assert list(mid.agent_children()) == ["root:1:2"]
+        for _restart in range(2):
+            recover_completion_mirrors(tree.root, mid, "root:1:2")
+        (receipt,) = mid.agent_notifications(pending_only=False)
+        (mirror,) = tree.root.agent_notifications(pending_only=False)
+        assert mirror.data == {**receipt.data, "display_only": True}
     finally:
         tree.close()
 

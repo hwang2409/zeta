@@ -27,6 +27,7 @@ class _Store:
         self.calls: list[tuple[object, int]] = []
         self.installed = False
         self.pending_prompt_queue = _PendingPromptQueue()
+        self._delivery_fold = SimpleNamespace(active_notifications={})
 
     def _warm_step_delivery_writer(self) -> None:
         return None
