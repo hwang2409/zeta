@@ -724,3 +724,99 @@ async def test_serve_brief_shows_nested_runs_and_board_facts(tmp_path: Path) -> 
             await close_serve(server, writer)
 
     await await_or_fail(journey(), timeout=120, what="/brief board serve journey")
+
+
+_PARTICIPANT = ["multi_controller", "session_replay_seq", "shared_session_interaction", "fleet_read_v1"]
+
+
+@pytest.mark.asyncio
+async def test_fleet_brief_over_the_socket_pages_board_data_without_a_model_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.support.serve_contract import ServeClient
+    from tests.test_server_session_read import Harness, out_of_scope
+
+    requests: list[int] = []
+    real_complete = FakeBackend.complete
+
+    def recorded(self, *args, **kwargs):
+        requests.append(1)
+        return real_complete(self, *args, **kwargs)
+
+    # test-contract: seam count every provider request serve makes during the reads
+    monkeypatch.setattr(FakeBackend, "complete", recorded)
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    home = harness.server.home
+    sid = await asyncio.to_thread(harness.session, harness.project)
+    other = await asyncio.to_thread(harness.session, harness.other_project)
+    lead_store = None
+
+    async def client(features: list[str], **hello: object) -> ServeClient:
+        reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
+        harness.writers.append(writer)
+        connection = ServeClient(reader, writer)
+        reply = await connection.request("hello", "hello", {"protocol_version": "1.2", "features": features, **hello})
+        assert "fleet.brief" in reply["result"]["capabilities"]["requests"], reply
+        return connection
+
+    try:
+        await harness.server.controllers.attached().runtime.resume_session(sid)
+        await harness.server.start()
+        store = harness.server.controllers.attached().runtime.loop.store
+        lead_store, lead, grandchild, failed = await _seed_board(store, home)
+        fleet = await client(["fleet_read_v1"], role="fleet_controller")
+        listed = (await fleet.request("list", "fleet.list", {}))["result"]
+        address = next(item["address"] for item in listed["items"] if item["session_id"] == sid)
+
+        pages, cursor = [], None
+        for number in range(4):
+            reply = await fleet.request(f"page-{number}", "fleet.brief", {"root": address, "limit": 1, "cursor": cursor})
+            pages.append(reply["result"])
+            cursor = reply["result"]["next_cursor"]
+            if cursor is None:
+                break
+        assert [page["board_status"] for page in pages] == ["current"] * 3 and cursor is None
+        assert not any(page["incomplete"] for page in pages)
+        assert pages[0]["root"] == address and pages[0]["machine_id"] == address["machine_id"]
+        runs = {child["child_instance_id"]: child for page in pages for child in page["children"]}
+        assert list(runs) == [lead, grandchild, failed]
+        assert [runs[run]["depth"] for run in runs] == [1, 2, 1]
+        nested = runs[grandchild]
+        assert nested["questions"] == [{"question_id": "q1", "pending": True}]
+        assert nested["hold"] == {"kind": "rate_limit", "active": True, "until": _UNTIL, "automatic_recovery": True}
+        assert nested["recovery_unknown"] is True
+        assert runs[failed]["state"] == "failed" and runs[failed]["ci"] == {
+            "repository": "owner/repo", "pr_number": 7, "expected_head": _HEAD, "observed_head": _HEAD,
+            "state": "failed", "checks": {"failed": 1, "passed": 1},
+        }
+
+        # A cursor names one board snapshot: after a new commit it reads as partial, never stale data.
+        first = (await fleet.request("again", "fleet.brief", {"root": address, "limit": 1}))["result"]
+        store.append_child_run_started(f"{sid}:9", None, "general", "late", "2026-11-08T00:00:09+00:00")
+        moved = (await fleet.request("moved", "fleet.brief", {"root": address, "cursor": first["next_cursor"]}))["result"]
+        assert (moved["board_status"], moved["incomplete"], moved["children"]) == ("partial", True, [])
+
+        foreign = await fleet.request("foreign", "fleet.brief", {"root": {**address, "machine_id": "f" * 32}})
+        assert foreign["error"]["code"] == -32602 and foreign["error"]["data"]["code"] == "fleet_remote_root"
+        other_root = {**address, "session_id": other}
+        assert "result" in await fleet.request("home-wide", "fleet.brief", {"root": other_root})
+
+        observer = await client(["serve_observers", "fleet_read_v1"], role="observer")
+        seen = (await observer.request("obs", "fleet.brief", {"root": address}))["result"]
+        assert [child["child_instance_id"] for child in seen["children"]] == [lead, grandchild, failed, f"{sid}:9"]
+        assert (await observer.request("obs-out", "fleet.brief", {"root": other_root}))["error"] == out_of_scope(
+            other, harness.project,
+        )
+        owner = await client(_PARTICIPANT)
+        shared = (await owner.request("new", "new_session", {}))["result"]["session"]["session_id"]
+        participant = await client(_PARTICIPANT)
+        joined = await participant.request("join", "session_interaction_join", {"session_id": shared})
+        assert joined["result"]["interaction"]["role"] == "participant", joined
+        assert (await participant.request("p-out", "fleet.brief", {"root": other_root}))["error"] == out_of_scope(
+            other, harness.project,
+        )
+        assert requests == []
+    finally:
+        if lead_store is not None:
+            await asyncio.to_thread(lead_store.close)
+        await close_serve(harness.server, *harness.writers)
