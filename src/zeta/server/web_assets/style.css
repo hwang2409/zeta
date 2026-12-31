@@ -138,6 +138,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .entry { min-width: 0; overflow-wrap: anywhere; }
 .entry-label { font-size: .75rem; font-weight: 700; color: var(--muted); }
 .entry[data-kind="user"] .entry-label { color: var(--accent); }
+.entry[data-dropped="true"] { opacity: .65; }
 .entry-text, .tool-output { white-space: pre-wrap; overflow-wrap: anywhere; margin: .15rem 0 0; max-width: 88ch; }
 .tool { border: 1px solid var(--line); border-radius: 4px; background: var(--canvas); }
 .tool summary { cursor: pointer; padding: .45rem .65rem; }

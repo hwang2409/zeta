@@ -36,7 +36,7 @@ def offline_model():
             pass
 
         def do_POST(self):
-            data = self.rfile.read(int(self.headers["Content-Length"]))
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
             if self.path == "/api/show":
                 body = b'{"model_info": {}, "capabilities": ["completion", "tools"]}'
                 self.send_response(200)
@@ -47,17 +47,36 @@ def offline_model():
             if self.path != "/api/chat":
                 self.send_error(404)
                 return
+            req = json.loads(raw)
+            msgs = req.get("messages", [])
+            tools = [t["function"]["name"] for t in req.get("tools", [])]
+            last = msgs[-1] if msgs else {}
+            users = [
+                m for m in msgs
+                if m.get("role") == "user" and not (m.get("content") or "").startswith("[harness-injected")
+            ]
+            utext = (users[-1].get("content") or "") if users else ""
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
-            messages = json.loads(data)["messages"]
-            latest = next((row for row in reversed(messages) if row.get("role") == "tool" or
-                           "Fixture approval" in row.get("content", "")), {})
-            if latest.get("role") == "user":
-                call = {"function": {"name": "bash", "arguments": {"command": "printf '%s' '<b>literal approval</b>'"}}}
-                self.wfile.write(json.dumps({"message": {"tool_calls": [call]}, "done": True, "done_reason": "tool_calls"}).encode() + b"\n")
-                return
             try:
+                latest = next((row for row in reversed(msgs) if row.get("role") == "tool" or
+                               "Fixture approval" in (row.get("content") or "")), {})
+                if latest.get("role") == "user":
+                    call = {"function": {"name": "bash", "arguments": {"command": "printf '%s' '<b>literal approval</b>'"}}}
+                    self.wfile.write(json.dumps({"message": {"tool_calls": [call]}, "done": True, "done_reason": "tool_calls"}).encode() + b"\n")
+                    return
+                if "TOOLCALL" in utext and last.get("role") != "tool":
+                    name = "bash" if "bash" in tools else tools[0]
+                    args = {"command": "echo line1 && sleep 30"} if name == "bash" else {}
+                    self.wfile.write(b'{"message":{"content":"Running a tool. "},"done":false}\n')
+                    self.wfile.flush()
+                    payload = {
+                        "message": {"content": "", "tool_calls": [{"function": {"name": name, "arguments": args}}]},
+                        "done": True, "done_reason": "stop",
+                    }
+                    self.wfile.write((json.dumps(payload) + "\n").encode())
+                    return
                 self.wfile.write(b'{"message":{"content":"Fixture reply: "},"done":false}\n')
                 self.wfile.flush()
                 release.wait(15)
@@ -142,18 +161,34 @@ def check_replay(browser, base, tokens, release, artifacts):
         release.set()
         expect(page.get_by_text("Fixture reply: complete", exact=True)).to_have_count(1)
         expect(page.locator("#session-status")).to_have_text("Ready")
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        header_text = page.locator("#session-head").inner_text()
+        assert "[object" not in header_text, f"N1: session header must not contain '[object': {header_text!r}"
+        expect(page.locator("#session-meta")).to_contain_text("ollama / fixture:1", timeout=15000)
         assert page.locator("#entries .entry-text").all_text_contents() == ["Synthetic replay\nexactly once", "Fixture reply: complete"]
         release.clear()
         draft.fill("Second turn")
         page.get_by_role("button", name="Send").click()
         expect(page.get_by_text("Second turn", exact=True)).to_have_count(1)
+        expect(draft).to_be_focused(timeout=15000)
         expect(page.get_by_text("Fixture reply:", exact=True)).to_be_visible()
         draft.fill("Steer me")
         page.get_by_role("button", name="Steer").click()
         expect(page.get_by_text("Steer me", exact=True)).to_have_count(1)
+        expect(draft).to_be_focused(timeout=15000)
         release.set()
         expect(page.get_by_text("Fixture reply: complete", exact=True)).to_have_count(3, timeout=15000)
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        expect(page.locator("#delivery-status")).to_have_text("", timeout=15000)
+        # B1: live transcript order after steer must match durable history order.
+        assert page.locator("#entries .entry-text").all_text_contents() == [
+            "Synthetic replay\nexactly once",
+            "Fixture reply: complete",
+            "Second turn",
+            "Fixture reply: complete",
+            "Steer me",
+            "Fixture reply: complete",
+        ], "B1: live transcript order after steer must match durable history"
         draft_after_steer = draft.input_value()
         draft.fill("Local draft")
         expect(page.locator("#send")).to_be_enabled()
@@ -219,6 +254,7 @@ def check_participant_steer(browser, owner_page, base, tokens, root, release):
         peer.get_by_role("button", name="Join live work").click()
         expect(peer.locator("#access")).to_have_text("Live · participant", timeout=15000)
         expect(peer.locator("#session-status")).to_have_text("Turn running", timeout=15000)
+        expect(peer.get_by_role("textbox", name="Message")).to_be_focused()
 
         peer.evaluate("""() => {
           window.__deliveryHistory = [];
@@ -237,6 +273,7 @@ def check_participant_steer(browser, owner_page, base, tokens, root, release):
         peer.get_by_role("button", name="Join live work").click()
         expect(peer.locator("#access")).to_have_text("Live · participant", timeout=15000)
         expect(peer.locator("#session-status")).to_have_text("Turn running", timeout=15000)
+        expect(peer.get_by_role("textbox", name="Message")).to_be_focused()
         unresolved_notice = peer.locator("#delivery-status").inner_text()
         unresolved_draft = peer_draft.input_value()
         steer_unlocked = peer.locator("#steer").is_enabled()
@@ -253,6 +290,261 @@ def check_participant_steer(browser, owner_page, base, tokens, root, release):
         assert unresolved_notice == "Delivery not confirmed yet; it will show in the transcript if it was delivered."
         assert unresolved_draft == "Participant steer"
         assert steer_unlocked
+
+
+def check_ux_regressions(browser, base, tokens, release):
+    from playwright.sync_api import expect
+
+    release.set()
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as context:
+        page = context.new_page()
+        page.goto(base)
+        token = page.get_by_label("Serve token")
+        token.fill(tokens["controller_token"])
+        token.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+
+        # M3 (stored Older/Newer focus) + M2 (live older history paging).
+        page.get_by_role("button", name="Catalog fixture 21").click()
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        older = page.locator("#older")
+        newer = page.locator("#newer")
+        older.focus()
+        older.press("Enter")
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(older).to_be_focused()
+        newer.focus()
+        newer.press("Enter")
+        expect(page.locator("#history-position")).to_have_text("Newest page", timeout=15000)
+        expect(newer).to_be_focused()
+
+        page.get_by_role("button", name="Resume session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#history-position")).not_to_contain_text("reload", ignore_case=True)
+        expect(older).to_have_attribute("aria-disabled", "false", timeout=15000)
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        resumed_header = page.locator("#session-head").inner_text()
+        assert "[object" not in resumed_header, f"N1: session header must not contain '[object': {resumed_header!r}"
+        expect(page.locator("#entries > li")).to_have_count(256, timeout=15000)
+        window_first = page.locator("#entries > li .entry-text").first.inner_text()
+        window_last = page.locator("#entries > li .entry-text").last.inner_text()
+        assert window_first == "stored question 072", f"unexpected live window start: {window_first!r}"
+        older.focus()
+        older.press("Enter")
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(older).to_be_focused()
+        expect(page.locator("#entries > li .entry-text").last).not_to_have_text(window_last, timeout=15000)
+        page1_last = page.locator("#entries > li .entry-text").last.inner_text()
+        assert page1_last == "stored answer 071", (
+            f"N2: first live Older page must end directly before {window_first!r}, got {page1_last!r}"
+        )
+        for step in range(2, 6):
+            if page.get_by_text("stored question 000", exact=True).count():
+                break
+            older.focus()
+            older.press("Enter")
+            label = f"History · {step} pages back"
+            expect(page.locator("#history-position")).to_have_text(label, timeout=15000)
+            expect(older).to_be_focused()
+        expect(page.get_by_text("stored question 000", exact=True)).to_be_visible(timeout=15000)
+
+        reload_btn = page.locator("#reload-history")
+        reload_btn.focus()
+        reload_btn.press("Enter")
+        expect(page.locator("#history-position")).not_to_contain_text("History ·", timeout=15000)
+        expect(reload_btn).to_be_focused()
+
+        # B2 + M3 + N4 (unusable controls not tab stops; Stop mid-tool settles and keeps focus).
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        assert page.evaluate(
+            "['older','newer','stop'].every((i)=>{const e=document.getElementById(i);return e.disabled || e.tabIndex < 0;})"
+        ), "N4: unusable Older/Newer/Stop must not be tab stops"
+        root = page.locator("#session-meta").inner_text().split(" · ")[0]
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("TOOLCALL bash stop")
+        page.get_by_role("button", name="Send").click()
+        expect(page.locator("#session-status")).to_have_text("Tool running", timeout=15000)
+        expect(page.locator("details.tool summary span").last).to_have_text("Running", timeout=15000)
+        stop_btn = page.locator("#stop")
+        stop_btn.focus()
+        stop_btn.press("Enter")
+        expect(page.locator("#session-status")).to_have_text("Turn stopped.", timeout=15000)
+        expect(stop_btn).to_be_focused()
+        expect(page.locator("details.tool summary span").last).to_have_text("Stopped", timeout=15000)
+
+        # N6 + N5: same-tab switch-back, second-tab Join, and tab-reload reclaim.
+        def start_reclaim_observer(target):
+            target.evaluate("""() => {
+              window.__reclaimLog = [];
+              const snap = () => {
+                const acq = document.getElementById("acquire");
+                const item = {
+                  access: document.getElementById("access").textContent,
+                  acquire: acq.hidden ? "" : acq.textContent,
+                  status: document.getElementById("session-status").textContent,
+                };
+                const prev = window.__reclaimLog.at(-1);
+                if (!prev || prev.access !== item.access || prev.acquire !== item.acquire || prev.status !== item.status) {
+                  window.__reclaimLog.push(item);
+                }
+              };
+              const obs = new MutationObserver(snap);
+              for (const id of ["access", "acquire", "session-status"]) {
+                obs.observe(document.getElementById(id), {
+                  childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["hidden"],
+                });
+              }
+              window.__stopReclaimObserver = () => { snap(); obs.disconnect(); return window.__reclaimLog; };
+            }""")
+
+        def assert_direct_reclaim(target, session_id, label):
+            start_reclaim_observer(target)
+            target.locator(f'.session-select[data-session="{session_id}"]').click()
+            target.wait_for_function(
+                "() => {"
+                "  const access = document.getElementById('access').textContent;"
+                "  const acquire = document.getElementById('acquire');"
+                "  return access === 'Live · owner' || ("
+                "    !acquire.hidden && !acquire.disabled && acquire.getAttribute('aria-disabled') !== 'true'"
+                "  );"
+                "}",
+                timeout=15000,
+            )
+            seq = target.evaluate("window.__stopReclaimObserver()")
+            access = target.locator("#access").inner_text()
+            acquire_visible = target.locator("#acquire").is_visible()
+            acquire_text = target.locator("#acquire").inner_text() if acquire_visible else ""
+            assert access == "Live · owner" and not acquire_visible, (
+                f"{label}: expected direct reclaim to 'Live · owner' without acquire action, "
+                f"got access={access!r} acquire={acquire_text!r} seq={seq!r}"
+            )
+            expect(target.locator("#composer")).to_be_visible(timeout=15000)
+            expect(target.locator("#acquire")).to_be_hidden(timeout=15000)
+            expect(target.locator("#session-status")).to_have_text("Ready", timeout=15000)
+            bad = [
+                step for step in seq
+                if step["access"] == "Owner disconnected"
+                or "read-only" in step["access"].lower()
+                or step["acquire"] in ("Join live work", "Reclaim session")
+                or "no connected owner" in step["status"].lower()
+                or "could not" in step["status"].lower()
+                or "error" in step["status"].lower()
+            ]
+            assert not bad, f"{label}: unexpected fallback/error step during reclaim: {bad!r} (seq={seq!r})"
+
+        # Same-tab switch away to another session and back must reclaim directly without failing first.
+        page.get_by_role("button", name="Catalog fixture 20").click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        expect(page.locator("#acquire")).to_have_text("Resume session", timeout=15000)
+        assert_direct_reclaim(page, root, "N6 switch-back")
+
+        # Second tab while the first tab owns the session must still offer Join live work with no error.
+        with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as second_ctx:
+            tab2 = second_ctx.new_page()
+            tab2_hellos = []
+
+            def tab2_route(client):
+                upstream = client.connect_to_server()
+
+                def request(raw):
+                    frame = json.loads(raw)
+                    if frame.get("method") == "hello":
+                        tab2_hellos.append(frame["params"].get("session_id"))
+                    upstream.send(raw)
+
+                client.on_message(request)
+                upstream.on_message(client.send)
+
+            tab2.route_web_socket("**/web/socket", tab2_route)
+            tab2.goto(base)
+            tab2_token = tab2.get_by_label("Serve token")
+            tab2_token.fill(tokens["controller_token"])
+            tab2_token.press("Enter")
+            expect(tab2.locator("#connection")).to_have_text("Connected", timeout=15000)
+            tab2.locator(f'.session-select[data-session="{root}"]').click()
+            expect(tab2.locator("#acquire")).to_have_text("Join live work", timeout=15000)
+            expect(tab2.locator("#access")).to_have_text("Live · read-only", timeout=15000)
+            expect(tab2.locator("#session-status")).to_have_text("Ready", timeout=15000)
+            assert tab2_hellos.count(root) == 1, f"expected one exact-id reclaim probe on selection, got {tab2_hellos!r}"
+
+        # Observer-role connection must never try exact-id reclaim on a resident row.
+        with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as obs_ctx:
+            obs = obs_ctx.new_page()
+            obs_hellos = []
+
+            def obs_route(client):
+                upstream = client.connect_to_server()
+
+                def request(raw):
+                    frame = json.loads(raw)
+                    if frame.get("method") == "hello":
+                        obs_hellos.append(frame["params"].get("session_id"))
+                    upstream.send(raw)
+
+                client.on_message(request)
+                upstream.on_message(client.send)
+
+            obs.route_web_socket("**/web/socket", obs_route)
+            obs.goto(base)
+            obs.get_by_label("Connect as").select_option("observer")
+            obs_token = obs.get_by_label("Serve token")
+            obs_token.fill(tokens["observer_token"])
+            obs_token.press("Enter")
+            expect(obs.locator("#connection")).to_have_text("Connected", timeout=15000)
+            obs.locator(f'.session-select[data-session="{root}"]').click()
+            expect(obs.locator("#access")).to_have_text("Live · read-only", timeout=15000)
+            expect(obs.locator("#acquire")).to_be_hidden(timeout=15000)
+            assert all(sid is None for sid in obs_hellos), f"observer must never send session_id in hello: {obs_hellos!r}"
+
+        # Tab reload must reclaim directly on selection without offering Join or showing Owner disconnected.
+        reload_hellos = []
+        drop_send_reply = False
+
+        def reload_route(client):
+            nonlocal drop_send_reply
+            upstream = client.connect_to_server()
+            send_id = None
+
+            def request(raw):
+                nonlocal send_id
+                frame = json.loads(raw)
+                if frame.get("method") == "hello":
+                    reload_hellos.append(frame["params"].get("session_id"))
+                if frame.get("method") == "send" and drop_send_reply:
+                    send_id = frame["id"]
+                upstream.send(raw)
+
+            def response(raw):
+                nonlocal drop_send_reply
+                frame = json.loads(raw)
+                if drop_send_reply and send_id is not None and frame.get("id") == send_id:
+                    drop_send_reply = False
+                    upstream.close()
+                    client.close()
+                    return
+                client.send(raw)
+
+            client.on_message(request)
+            upstream.on_message(response)
+
+        page.route_web_socket("**/web/socket", reload_route)
+        page.reload()
+        token = page.get_by_label("Serve token")
+        token.fill(tokens["controller_token"])
+        token.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        assert_direct_reclaim(page, root, "N5 tab-reload")
+        assert reload_hellos.count(root) == 1, f"expected one exact-id reclaim on reload selection, got {reload_hellos!r}"
+        # N8: focus returns to draft even when the socket drops while Send is in flight.
+        drop_send_reply = True
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("After reload reclaim")
+        page.get_by_role("button", name="Send").click()
+        expect(page.get_by_text("After reload reclaim", exact=True)).to_have_count(1, timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        expect(draft).to_be_focused(timeout=15000)
+        assert not drop_send_reply, "N8: expected mid-submission drop to trigger"
 
 
 def check_approval_reclaim_and_rejoin(browser, base, tokens):
@@ -424,15 +716,36 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        with_message_origin,
+    )
 
     project = ProjectRegistry(zeta_home / "projects").create_project("smoke", "smoke")
     manager = SessionManager(zeta_home, user_home=user_home)
     for number in range(21):
+        long_fixture = number == 20
         opened = manager.create(
-            provider="codex", model="offline", cwd=user_home, auto_project=False,
+            provider="ollama" if long_fixture else "codex",
+            model="fixture:1" if long_fixture else "offline",
+            cwd=user_home, auto_project=False,
             project_id=project.project_id if number == 0 else None,
             name=f"Catalog fixture {number + 1:02d}",
         )
+        if long_fixture:
+            for i in range(200):
+                opened.store.append_message(
+                    with_message_origin(
+                        Message(MessageRole.USER, [TextContent(f"stored question {i:03d}")]),
+                        MessageOrigin.USER,
+                    )
+                )
+                opened.store.append_message(
+                    Message(MessageRole.ASSISTANT, [TextContent(f"stored answer {i:03d}")])
+                )
         opened.store.close()
 
 
@@ -510,6 +823,7 @@ def check_browser(base: str, tokens: dict, home: Path, artifacts: Path, release:
         expect(token).to_have_value("")
         page.close()
         check_replay(browser, base, tokens, release, artifacts)
+        check_ux_regressions(browser, base, tokens, release)
         check_approval_reclaim_and_rejoin(browser, base, tokens)
         attention = runpy.run_path(str(Path(__file__).with_name("smoke_web_attention.py")))
         attention["check_attention"](browser, base, tokens, home, artifacts)
@@ -522,8 +836,11 @@ def main(artifacts: Path) -> None:
     artifacts.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="zeta-web-") as raw_home, offline_model() as (endpoint, release):
         home = Path(raw_home)
-        (home / "zeta").mkdir(mode=0o700)
-        (home / "zeta/settings.toml").write_text("enforce_approvals = true\n")
+        zeta_home = home / "zeta"
+        zeta_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        settings = zeta_home / "settings.toml"
+        settings.write_text('enforce_approvals = true\n\n[approval]\nallow = ["bash(echo line1)", "bash(sleep 30)"]\n')
+        settings.chmod(0o600)
         server_path = Path(sys.executable).with_name("zeta")
         env = {
             "HOME": str(home), "ZETA_HOME": str(home / "zeta"),
