@@ -95,7 +95,6 @@ _MODULES = {
     "zeta.core.session_tree_budget": FILE_LOCKS,
     "zeta.core.session_publication": FILE_LOCKS,
     "zeta.core.store.session_scrub": FILE_LOCKS,
-    "zeta.core.store._history_rebuild": FILE_LOCKS,
     "zeta.core.session_operation.transaction": FILE_LOCKS,
     "zeta.core.child_spawn_operation": FILE_LOCKS,
 
