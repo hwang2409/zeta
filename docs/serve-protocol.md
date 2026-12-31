@@ -3529,8 +3529,8 @@ it. A turn that ends in `error` before that publishes the event once, before the
 `error`; a later turn that delivers the same notification does not publish it
 again. After a wake turn fails with an error that the notification retry policy
 does not retry (the TUI's "automatic retry stopped"), serve does not start a new
-wake for the same pending input when a controller attaches; new input or a
-client `send` still runs a turn.
+wake for the same pending input when a controller attaches; new input, a
+client `send`, or a model, account, or login change still runs a turn.
 
 Completion, `child_idle`, `child_question`, `child_hold`, and `child_stall`
 notices delivered to a live ancestor after the direct lead ends include optional
