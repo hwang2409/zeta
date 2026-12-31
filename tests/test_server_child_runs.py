@@ -1282,8 +1282,10 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
 
         async def check(kind, *, live=True):
             [notice] = [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind]
-            assert notice.data.get("harness") == harness, f"canonical {kind} must keep the external lifecycle identity"
-            assert ("harness" in notice.data) == (harness is not None)
+            # a compact root mirror keeps the identity in the receipt it points at
+            stored = root.completion_mirror_payload(notice.data)
+            assert stored.get("harness") == harness, f"canonical {kind} must keep the external lifecycle identity"
+            assert ("harness" in stored) == (harness is not None)
             history = await client.request("history", "session_history", scope)
             [data] = [row["notification"] for row in history["result"]["messages"] if row.get("id") == notice.id]
             assert data.get("harness") == harness
@@ -1370,8 +1372,10 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
                 [receipt] = parent.agent_notifications(pending_only=False)
                 # Only root admission differs: the lead's receipt is delivered, the root mirror is board-only.
                 assert first.data.get("child_disposition") == "board_only" and "child_disposition" not in receipt.data
+                assert "text" not in first.data and first.data["mirror_of"]["id"] == receipt.id
                 assert {**receipt.data, "display_only": True} == {
-                    key: value for key, value in first.data.items() if key != "child_disposition"
+                    key: value for key, value in root.completion_mirror_payload(first.data).items()
+                    if key != "child_disposition"
                 }
             return
         notice = await check(kind)
