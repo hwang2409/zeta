@@ -60,6 +60,80 @@ def _utf8_tokens(data: bytes, *, live_tail: bool) -> Iterator[tuple[int, str, in
             yield pos, text, width
 
 
+def _token_select(
+    data: bytes, start: int, total: int, raw_limit: int, wire: int, text_budget: int | None,
+    live_tail: bool, header_ch: int, header_bytes: int, footer_ch: int, footer_bytes: int,
+) -> tuple[str, int, bool]:
+    """Select the longest fitting token prefix; return its text, raw end and whether any token was offered."""
+    chars: list[str] = []
+    shown_bytes = 0
+    selected = consumed = 0
+    offered = False
+    for end, token, width in _utf8_tokens(data, live_tail=live_tail):
+        offered = True
+        if end > raw_limit:
+            break
+        shown_bytes += width
+        chars.append(token)
+        cursor = start + end
+        left = total - cursor
+        digits = len(str(cursor))
+        overhead_chars, overhead_bytes = header_ch + digits, header_bytes + digits
+        if left:
+            extra = 2 * digits + len(str(left))
+            overhead_chars += footer_ch + extra
+            overhead_bytes += footer_bytes + extra
+        if shown_bytes + overhead_bytes <= wire and (
+            text_budget is None or len(chars) + overhead_chars <= text_budget
+        ):
+            consumed, selected = end, len(chars)
+        # A later EOF page can fit without a continuation footer, so only
+        # stop early once even the shorter form would overflow.
+        if shown_bytes + header_bytes + digits > wire or (
+            text_budget is not None and len(chars) + header_ch + digits > text_budget
+        ):
+            break
+    return "".join(chars[:selected]), consumed, offered
+
+
+def _ascii_consumed(
+    size: int, start: int, total: int, wire: int, text_budget: int | None,
+    header_ch: int, header_bytes: int, footer_ch: int, footer_bytes: int,
+) -> int:
+    """Return `_token_select`'s raw end for ASCII input without visiting each byte.
+
+    With one byte per token, shown bytes and chars both equal `end`. Between
+    the ends where the cursor digits, remaining digits or `remaining == 0`
+    change, the overhead is constant, so the fit and stop tests are bounds on
+    `end`.
+    """
+    consumed = 0
+    end = 1
+    while end <= size:
+        cursor = start + end
+        left = total - cursor
+        digits = len(str(cursor))
+        overhead_chars, overhead_bytes = header_ch + digits, header_bytes + digits
+        last = min(size, 10**digits - start - 1)
+        if left:
+            left_digits = len(str(left))
+            extra = 2 * digits + left_digits
+            overhead_chars += footer_ch + extra
+            overhead_bytes += footer_bytes + extra
+            last = min(last, total - start - 10 ** (left_digits - 1))
+        fit = wire - overhead_bytes
+        stop = wire - header_bytes - digits + 1
+        if text_budget is not None:
+            fit = min(fit, text_budget - overhead_chars)
+            stop = min(stop, text_budget - header_ch - digits + 1)
+        if min(last, fit, stop) >= end:
+            consumed = min(last, fit, stop)
+        if stop <= last:
+            return consumed
+        end = last + 1
+    return consumed
+
+
 @dataclass(frozen=True, slots=True)
 class OutputPage:
     content: str
@@ -91,42 +165,26 @@ def fit_output_page(
     # Endpoint digits occur once in the header and twice more in the footer.
     header_ch, header_bytes = len(header(0)) - 1, len(header(0).encode()) - 1
     footer_ch, footer_bytes = len(footer(0, 0)) - 3, len(footer(0, 0).encode()) - 3
-    chars: list[str] = []
-    shown_bytes = 0
-    selected = consumed = 0
     live_tail = running and start + len(data) == total
-    offered = False
-    for end, token, width in _utf8_tokens(data, live_tail=live_tail):
-        offered = True
-        if end > raw_limit:
-            break
-        shown_bytes += width
-        chars.append(token)
-        cursor = start + end
-        left = total - cursor
-        digits = len(str(cursor))
-        overhead_chars, overhead_bytes = header_ch + digits, header_bytes + digits
-        if left:
-            extra = 2 * digits + len(str(left))
-            overhead_chars += footer_ch + extra
-            overhead_bytes += footer_bytes + extra
-        if shown_bytes + overhead_bytes <= wire and (
-            text_budget is None or len(chars) + overhead_chars <= text_budget
-        ):
-            consumed, selected = end, len(chars)
-        # A later EOF page can fit without a continuation footer, so only
-        # stop early once even the shorter form would overflow.
-        if shown_bytes + header_bytes + digits > wire or (
-            text_budget is not None and len(chars) + header_ch + digits > text_budget
-        ):
-            break
-    output = "".join(chars[:selected])
+    candidate = data[:raw_limit] if raw_limit > 0 else b""
+    if candidate.isascii() and candidate and start >= 0 and total >= start + len(candidate):
+        # Every token is one byte, so overheads are constant between digit-count changes.
+        consumed = _ascii_consumed(
+            len(candidate), start, total, wire, text_budget,
+            header_ch, header_bytes, footer_ch, footer_bytes,
+        )
+        output, offered = candidate[:consumed].decode("ascii"), True
+    else:
+        output, consumed, offered = _token_select(
+            data, start, total, raw_limit, wire, text_budget, live_tail,
+            header_ch, header_bytes, footer_ch, footer_bytes,
+        )
     cursor = start + consumed
     left = total - cursor
     # Incomplete live tails have no complete token yet. Do not suggest polling
     # the same cursor, but retain accounting for their pending raw bytes.
     no_new = running and not offered
-    if not selected and left and not no_new:
+    if not output and left and not no_new:
         raise OutputBudgetError("task_output budget too small for a complete page")
     prefix = header(cursor)
     suffix = f"\nNo new output. {COMPLETION_GUIDANCE}" if no_new else footer(cursor, left) if left else ""

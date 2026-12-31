@@ -87,6 +87,8 @@ UP = "\x1b[A"
 DOWN = "\x1b[B"
 PAGE_UP = "\x1b[5~"
 PAGE_DOWN = "\x1b[6~"
+HOME = "\x1b[H"
+CTRL_HOME = "\x1b[1;5H"
 END = "\x1b[F"
 CTRL_F = "\x06"
 CTRL_R = "\x12"
@@ -4170,3 +4172,88 @@ async def test_an_approval_row_cut_inside_a_color_code_shows_no_partial_code(
         row = next(line for line in _lines(driver) if "approval · approved bash" in line)
         # The cut drops the split code whole: no "\x1b[" eats the "..." that ends the row.
         assert row.endswith(" · " + "x" * 54 + "..."), f"the cut code garbled the row: {row!r}"
+
+
+@pytest.mark.asyncio
+async def test_home_with_empty_composer_reveals_first_entry(root_home: RootHome) -> None:
+    async with running_tui(root_home) as driver:
+        await driver.until(driver.idle, what="settled tail before Home")
+        assert _answer(TURNS - 1) in driver.screen()
+        assert driver.app._root_pager.can_load_older
+
+        await driver.send(HOME)
+        await driver.until(
+            lambda: _prompt(0) in driver.screen() and driver.idle(),
+            what="Home did not reveal the first entry",
+        )
+        assert not driver.app._root_pager.can_load_older
+        assert driver.app._transcript.at_resident_top
+        driver.assert_in_order("after Home")
+
+        await driver.send(END)
+        await driver.until(
+            lambda: _answer(TURNS - 1) in driver.screen() and driver.idle(),
+            what="End did not return to the tail",
+        )
+
+
+@pytest.mark.asyncio
+async def test_home_with_composer_text_moves_cursor_and_does_not_scroll(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        await driver.until(driver.idle, what="settled tail before typing")
+        tail_rows = driver.rows()
+        buf = driver.session.default_buffer
+
+        await driver.send("hello")
+        await driver.until(
+            lambda: buf.text == "hello" and buf.cursor_position == 5 and driver.idle(),
+            what="composer did not receive typed text",
+        )
+
+        # With text in the composer and cursor not at 0, Home moves the cursor and does not scroll.
+        await driver.send(HOME)
+        await driver.until(
+            lambda: buf.cursor_position == 0 and driver.idle(),
+            what="Home did not move the cursor to position 0",
+        )
+        assert buf.text == "hello"
+        assert driver.rows() == tail_rows
+        assert _answer(TURNS - 1) in driver.screen()
+        assert _prompt(0) not in driver.screen()
+
+        # Once the cursor is at position 0, Home jumps to the first entry.
+        await driver.send(HOME)
+        await driver.until(
+            lambda: _prompt(0) in driver.screen() and driver.idle(),
+            what="Home at cursor position 0 did not reveal the first entry",
+        )
+        assert buf.text == "hello"
+        assert not driver.app._root_pager.can_load_older
+        assert driver.app._transcript.at_resident_top
+
+
+@pytest.mark.asyncio
+async def test_ctrl_home_with_composer_text_always_reveals_first_entry(
+    root_home: RootHome,
+) -> None:
+    async with running_tui(root_home) as driver:
+        await driver.until(driver.idle, what="settled tail before Ctrl+Home")
+        buf = driver.session.default_buffer
+
+        await driver.send("hello")
+        await driver.until(
+            lambda: buf.text == "hello" and buf.cursor_position == 5 and driver.idle(),
+            what="composer did not receive typed text",
+        )
+
+        await driver.send(CTRL_HOME)
+        await driver.until(
+            lambda: _prompt(0) in driver.screen() and driver.idle(),
+            what="Ctrl+Home did not reveal the first entry",
+        )
+        assert buf.text == "hello"
+        assert buf.cursor_position == 5
+        assert not driver.app._root_pager.can_load_older
+        assert driver.app._transcript.at_resident_top

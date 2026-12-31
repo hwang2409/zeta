@@ -527,6 +527,7 @@ class TUIApp(
             on_telemetry_key=lambda key: app._telemetry_key(key),
             on_page_up=lambda: app._page_history_up(),
             on_page_down=lambda: app._page_history_down(),
+            on_history_top=lambda: app._history_top(),
             on_history_bottom=lambda: app._history_bottom(),
             on_finder_open=lambda: app._finder_open(),
             on_history_finder_open=lambda buffer: app._history_finder_open(buffer),
@@ -734,6 +735,38 @@ class TUIApp(
 
     def _scroll_history_down(self) -> None:
         self._move_history("newer", lambda: self._viewed_transcript().scroll_down())
+
+    def _history_top(self) -> None:
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            navigation.child_top()
+            return
+        navigation.transcript_control.cancel_finder_return()
+        transcript = self._viewed_transcript()
+        pager = navigation.transcript_control.history_pager
+        if transcript is self._transcript and pager.can_load_older:
+            asyncio.create_task(self._reveal_history_top())
+            return
+        transcript.scroll_to_top()
+        self._invalidate_prompt()
+
+    async def _reveal_history_top(self) -> None:
+        owner = self._agent_navigation.transcript_control
+        pager = owner.history_pager
+        path = self._viewed_session_path()
+        transcript = self._viewed_transcript()
+        target = await pager.reveal_first()
+        if (
+            target is None
+            or self._exit_requested
+            or path != self._viewed_session_path()
+            or pager is not owner.history_pager
+        ):
+            return
+        self._render_active_resident_history()
+        if not transcript.restore_durable_scroll_anchor((target, 0, 0)):
+            transcript.scroll_to_top()
+        self._invalidate_prompt()
 
     def _history_bottom(self) -> None:
         navigation = self._agent_navigation

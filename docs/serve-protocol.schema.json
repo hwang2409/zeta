@@ -93,6 +93,9 @@
             "wrong_scope"
           ]
         },
+        "child_count": {
+          "type": "integer"
+        },
         "current_step": {
           "type": "string"
         },
@@ -11966,6 +11969,12 @@
       "implies": [],
       "requires": []
     },
+    "attention_fyi_noted_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "child_recovery": {
       "implies": [],
       "requires": [
@@ -13979,6 +13988,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "parent_run_id": {
+            "type": "string"
+          },
           "session_id": {
             "minLength": 1,
             "type": "string"
@@ -13991,6 +14003,10 @@
       },
       "result": {
         "properties": {
+          "next_offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "runs": {
             "items": {
               "$ref": "#/$defs/ChildRun"

@@ -141,7 +141,7 @@ async def test_child_owner_lifetime(tmp_path, monkeypatch, action, point):
             monkeypatch.setattr(asyncio, "to_thread", to_thread)
         if point == "ensure_mcp":
             # test-contract: seam pause MCP setup before any child store is opened.
-            monkeypatch.setattr(loop, "_ensure_mcp_servers", pause)
+            monkeypatch.setattr(loop, "ensure_mcp_servers", pause)
         if point in {"open_child_store", "activate_runtime_lease"}:
             original_store_offload = ConversationStore._to_thread_store
 
