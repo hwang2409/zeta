@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import stat
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,7 +23,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_contract import ServeClient, ServeContract
 from tests.support.tui_render import render_full_screen
 from zeta import web_devices
@@ -30,6 +31,7 @@ from zeta.cli.main import main
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
+from zeta.server.transport import PAIRING_FAILURE_LIMIT, WebSocketServer
 from zeta.skills import SkillCatalog
 from zeta.storage_format import advance
 from zeta.web_devices import MAX_DEVICES, WebDevices, WebDevicesError
@@ -101,15 +103,15 @@ async def test_pairing_flow_rate_limit_revoke_and_restart(tmp_path, monkeypatch)
         assert await _status(home, ["zeta.v1", "zeta.pair.ZZZZ-ZZZZ"]) == 401
         assert await _status(home, ["zeta.v1", f"zeta.pair.{code}"]) == 401
 
-        # concurrent wrong codes do not escape the limit: the right code sent behind them is refused too
+        # concurrent wrong codes do not escape the limit: once they are all refused, the right code is too
+        # (the order inside one concurrent batch is checked in test_concurrent_pairing_guesses_are_serialized)
         code, _expires = await asyncio.to_thread(store.pair_start)
         secrets_seen.append(code)
         statuses = await await_or_fail(asyncio.gather(
             *[_status(home, ["zeta.v1", "zeta.pair.ZZZZ-ZZZZ"]) for _ in range(20)],
-            _status(home, ["zeta.v1", f"zeta.pair.{code}"]),
         ), what="concurrent pairing guesses")
-        assert statuses[-1] == 401, "the right code was accepted after 20 concurrent failures"
-        assert statuses[:-1] == [401] * 20
+        assert statuses == [401] * 20
+        assert await _status(home, ["zeta.v1", f"zeta.pair.{code}"]) == 401, "the right code survived 20 concurrent failures"
 
         # handshake table: one credential kind with a value, beside zeta.v1; Origin is still enforced
         code, _expires = await asyncio.to_thread(store.pair_start)
@@ -216,6 +218,89 @@ async def test_pairing_flow_rate_limit_revoke_and_restart(tmp_path, monkeypatch)
     output += contract.output.decode(errors="replace")
     for value in secrets_seen:
         assert value not in output and value.replace("-", "") not in output
+
+
+class _WatchedDevices(WebDevices):
+    """Records each pairing-code check and void in server order; the first check waits until every guess arrived."""
+
+    def __init__(self, home: Path) -> None:
+        super().__init__(home)
+        self.guard = threading.Lock()
+        self.all_arrived = threading.Event()
+        self.in_flight = self.max_in_flight = 0
+        self.events: list[tuple[str, bool]] = []
+        self.right = ""
+
+    def pending_code(self, supplied: object, now: datetime | None = None) -> str | None:
+        with self.guard:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            first = not self.events and self.in_flight == 1
+        if first:
+            # every other guess is now inside the server: unserialized, they read the code meanwhile
+            assert self.all_arrived.wait(hang_guard(10)), "the pairing guesses never all reached the server"
+        found = super().pending_code(supplied, now)
+        with self.guard:
+            self.in_flight -= 1
+            self.events.append(("right" if supplied == self.right else "wrong", found is not None))
+        return found
+
+    def void_codes(self) -> None:
+        super().void_codes()
+        with self.guard:
+            self.events.append(("void", True))
+
+
+class _CountingServer(WebSocketServer):
+    """Counts handshakes as they enter the server, before any pairing lock."""
+
+    arrived = 0
+    expected = 0
+
+    async def _authorize(self, connection, request):
+        self.arrived += 1
+        if self.arrived == self.expected:
+            self.devices.all_arrived.set()
+        return await super()._authorize(connection, request)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_pairing_guesses_are_serialized(tmp_path):
+    """20 wrong codes and the right one at once: the server checks them one at a time, in any order, and the
+    right code is accepted only when fewer than the limit of failures came before it."""
+    home = tmp_path / "home"
+    (home / "run").mkdir(mode=0o700, parents=True)
+    home.chmod(0o700)
+    devices = _WatchedDevices(home)
+    code, _expires = await asyncio.to_thread(devices.pair_start)
+    devices.right = code
+
+    async def accept(connection, _writer) -> None:
+        await connection.close()
+
+    server = _CountingServer(
+        port=0, origins=[], path=home / "run" / "serve.ws.json", lock_path=home / "run" / "serve.ws.lock",
+        secure_parent=False, accept=accept, instance_id="pairing-test", devices=devices,
+    )
+    server.expected = 21
+    await server.start()
+    try:
+        statuses = await await_or_fail(asyncio.gather(
+            *[_status(home, ["zeta.v1", "zeta.pair.ZZZZ-ZZZZ"]) for _ in range(20)],
+            _status(home, ["zeta.v1", f"zeta.pair.{code}"]),
+        ), what="concurrent pairing guesses")
+        assert devices.max_in_flight == 1, "pairing handshakes read the code concurrently"
+        events = devices.events
+        first_void = events.index(("void", True))
+        failures_before_void = sum(1 for kind, found in events[:first_void] if not found)
+        assert failures_before_void == PAIRING_FAILURE_LIMIT, events
+        right_at = next(index for index, (kind, _found) in enumerate(events) if kind == "right")
+        assert events[right_at][1] == (right_at < first_void), events
+        assert statuses[-1] == (101 if right_at < first_void else 401), (statuses[-1], events)
+        assert statuses[:-1] == [401] * 20
+        assert await _status(home, ["zeta.v1", f"zeta.pair.{code}"]) == 401, "the right code survived the batch"
+    finally:
+        await server.close()
 
 
 @pytest.mark.asyncio
