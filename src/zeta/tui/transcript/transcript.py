@@ -96,6 +96,13 @@ def _event_tool_lifecycle_key(event: StreamEvent) -> ToolLifecycleKey | None:
     return _tool_lifecycle_key(event.tool_call.id, event)
 
 
+@dataclass(frozen=True, eq=False)
+class DeferredRender:
+    """An update's render, built only when search reads it (the card shows the tail)."""
+
+    render: Callable[[], RenderableType]
+
+
 class _ToolUnit:
     def __init__(
         self,
@@ -111,23 +118,45 @@ class _ToolUnit:
         if start_event is not None:
             self.card.start(start_event)
         self.renderable = initial
-        self.search_renderable = initial
+        self._search_renderable = initial
+        self._deferred_search: Callable[[], RenderableType] | None = None
 
     @property
     def active_card(self) -> bool:
         return self.card.active
 
+    @property
+    def search_renderable(self) -> RenderableType:
+        if self._deferred_search is not None:
+            self._search_renderable = self._deferred_search()
+            self._deferred_search = None
+        return self._search_renderable
+
+    @search_renderable.setter
+    def search_renderable(self, value: RenderableType) -> None:
+        self._search_renderable = value
+        self._deferred_search = None
+
     def update(
-        self, rendered: RenderableType, event: StreamEvent | None = None
+        self,
+        rendered: RenderableType | DeferredRender,
+        event: StreamEvent | None = None,
     ) -> None:
         if event is not None and event.delta is not None:
             # Raw deltas: pipe chunks are not line aligned.
             self.output = (self.output + event.delta)[-MAX_TOOL_TAIL_CHARS:]
         if not self.finished:
-            self.search_renderable = rendered
-            self.renderable = self.card.update(rendered, event) or render_tool_progress(
-                self.call, self.output
-            )
+            if isinstance(rendered, DeferredRender) and not self.card.supported:
+                # Only the agent card reads the update's text; others show the tail.
+                self._deferred_search = rendered.render
+                self.renderable = render_tool_progress(self.call, self.output)
+            else:
+                if isinstance(rendered, DeferredRender):
+                    rendered = rendered.render()
+                self.search_renderable = rendered
+                self.renderable = self.card.update(
+                    rendered, event
+                ) or render_tool_progress(self.call, self.output)
         self.revision += 1
 
     def refresh(self) -> None:
@@ -462,7 +491,7 @@ class TranscriptWidget(
     def update_tool(
         self,
         call_id: str | ToolLifecycleKey,
-        rendered: RenderableType,
+        rendered: RenderableType | DeferredRender,
         event: StreamEvent | None = None,
     ) -> None:
         unit = self._tools.get(_tool_lifecycle_key(call_id, event))
