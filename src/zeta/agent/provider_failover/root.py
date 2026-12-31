@@ -107,11 +107,14 @@ class RootFailover:
         """A login can bring the refused account back: it is a pool account, and no model fallback is pending.
 
         A pending ``model_fallback`` (a model just chosen in serve) owns its refusal: the error restores the model.
+        A one-shot run (headless ``-p``) has no user to log in and resume: it ends with the refusal instead.
         """
         context = self._context
-        provider = _failover_provider(str(getattr(self._loop.backend, "model", "") or ""))
+        loop = self._loop
+        provider = _failover_provider(str(getattr(loop.backend, "model", "") or ""))
         return (
-            context is not None and provider is not None and context.snapshot().get(provider) is not None
+            not loop.one_shot
+            and context is not None and provider is not None and context.snapshot().get(provider) is not None
             and context.metadata.model_fallback is None
         )
 
