@@ -1476,31 +1476,32 @@ REPLACED = {"status": "completed", "run_attempt": 2, "conclusion": "cancelled"} 
 
 
 @pytest.mark.parametrize("case, run, shards, at_tip, reran, expected", [
-    ("0 run unreadable", None, [OK, NOT_TAKEN], True, False, "red"),
-    ("1 run or its rerun in progress", {"status": "in_progress", "run_attempt": 2}, [OK, NOT_TAKEN], True, True,
+    ("0 run unreadable", None, [OK, NOT_TAKEN], True, None, "red"),
+    ("1 run or its rerun in progress", {"status": "in_progress", "run_attempt": 2}, [OK, NOT_TAKEN], True, 1,
      "wait"),
-    ("2 jobs unreadable", FRESH, None, True, False, "red"),
-    ("2 failed shard, other not acquired, at the tip", FRESH, [FAIL, NOT_TAKEN], True, False, "red"),
-    ("2 failed shard, other not acquired, below the tip", FRESH, [FAIL, NOT_TAKEN], False, False, "red"),
-    ("2 failed shard in a replaced rerun", REPLACED, [FAIL, NOT_TAKEN], False, True, "red"),
-    ("2 timed-out shard is a hang, not a cancel", FRESH, [OK, shard("timed_out")], True, False, "red"),
+    ("2 jobs unreadable", FRESH, None, True, None, "red"),
+    ("2 failed shard, other not acquired, at the tip", FRESH, [FAIL, NOT_TAKEN], True, None, "red"),
+    ("2 failed shard, other not acquired, below the tip", FRESH, [FAIL, NOT_TAKEN], False, None, "red"),
+    ("2 failed shard in a replaced rerun", REPLACED, [FAIL, NOT_TAKEN], False, 1, "red"),
+    ("2 timed-out shard is a hang, not a cancel", FRESH, [OK, shard("timed_out")], True, None, "red"),
     ("3 every shard green, before the rerun's check is listed", USED | {"conclusion": "success"}, [OK, OK], True,
-     True, "green"),
-    ("4 fallback cancelled at the tip: the fallback reruns it", CANCELLED, [FELL_BACK, CANCEL], True, False, "wait"),
-    ("4 fallback cancelled below the tip", CANCELLED, [FELL_BACK, CANCEL], False, False, "no result"),
-    ("4 fallback cancelled beside a failed shard is red", CANCELLED, [FELL_BACK, FAIL], True, False, "red"),
-    ("4 plain cancel in attempt 1 is not a fallback", CANCELLED, [OK, CANCEL], True, False, "red no tests"),
-    ("5a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, False, "rerun"),
-    ("5a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, True, "wait"),
-    ("5a not acquired again on a rerun", USED, [OK, NOT_TAKEN], True, False, "rerun"),
-    ("5b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, False, "no result"),
-    ("5c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, True, "no result"),
-    ("5c replaced rerun lists no jobs", REPLACED, [], True, True, "no result"),
-    ("5d another cancel", FRESH, [OK, CANCEL], True, False, "red no tests"),
-    ("5d another cancel beside a shard no runner took", FRESH, [NOT_TAKEN, CANCEL], True, False, "red no tests"),
+     1, "green"),
+    ("4 fallback cancelled at the tip: the fallback reruns it", CANCELLED, [FELL_BACK, CANCEL], True, None, "wait"),
+    ("4 fallback cancelled below the tip", CANCELLED, [FELL_BACK, CANCEL], False, None, "no result"),
+    ("4 fallback cancelled beside a failed shard is red", CANCELLED, [FELL_BACK, FAIL], True, None, "red"),
+    ("4 plain cancel in attempt 1 is not a fallback", CANCELLED, [OK, CANCEL], True, None, "red no tests"),
+    ("5a not acquired at the tip", FRESH, [OK, NOT_TAKEN], True, None, "rerun"),
+    ("5a rerun marked, its attempt not listed yet", FRESH, [OK, NOT_TAKEN], True, 1, "wait"),
+    ("5a not acquired again on a rerun the gate did not make", USED, [OK, NOT_TAKEN], True, None, "rerun"),
+    ("5a not acquired again after the gate's one rerun", USED, [OK, NOT_TAKEN], True, 1, "no result"),
+    ("5b not acquired below the tip", FRESH, [OK, NOT_TAKEN], False, None, "no result"),
+    ("5c replaced rerun", REPLACED, [OK, NOT_TAKEN], False, 1, "no result"),
+    ("5c replaced rerun lists no jobs", REPLACED, [], True, 1, "no result"),
+    ("5d another cancel", FRESH, [OK, CANCEL], True, None, "red no tests"),
+    ("5d another cancel beside a shard no runner took", FRESH, [NOT_TAKEN, CANCEL], True, None, "red no tests"),
 ])
 def test_macos_decision_applies_its_rules_in_order(
-    case: str, run: dict | None, shards: list | None, at_tip: bool, reran: bool, expected: str
+    case: str, run: dict | None, shards: list | None, at_tip: bool, reran: int | None, expected: str
 ) -> None:
     assert load_gate_module().macos_decision(run, shards, at_tip, reran) == expected
 
@@ -1594,17 +1595,21 @@ def main_macos(gate: Harness, macs: list, run777: dict, shard1: str = "success")
      "success", False, 5, {"macos_reruns": [(777, 2, [972])]}),
     ("a marked rerun of this attempt waits", ["success", None, None, None, "not acquired"], 4, USED, "success",
      True, 5, {"macos_reruns": [(777, 2, [972])]}),
+    # one rerun per run: a rerun that again found no runner is no result (a later commit's run covers it), never
+    # another rerun into a backlogged hosted queue
+    ("not acquired again at the tip after a rerun is not rerun again", ["success", None, None, None, "not acquired"],
+     4, USED, "success", 1, 5, {"macos_reruns": [(777, 1, [972])]}),
 ])
 def test_main_macos_verify_settles_from_the_commit_that_ran_it(
-    gate: Harness, case: str, macs: list, target: int, run777: dict, shard1: str, marked: bool, code: int,
+    gate: Harness, case: str, macs: list, target: int, run777: dict, shard1: str, marked: bool | int, code: int,
     expect: dict,
 ) -> None:
     commits = main_macos(gate, macs, run777, shard1)
     sha = commits[target]
     put_receipt(gate, sha, "verifying", 21 + target)
-    if marked:  # its verifier reran this attempt: the receipt lists it
+    if marked:  # its verifier reran this attempt (True) or the given earlier attempt: the receipt lists it
         path = gate.state / "receipts" / f"{sha}.json"
-        done = {"run": 777, "attempt": run777["run_attempt"], "jobs": [972], "at": 0}
+        done = {"run": 777, "attempt": run777["run_attempt"] if marked is True else marked, "jobs": [972], "at": 0}
         path.write_text(json.dumps({**json.loads(path.read_text()), "macos_reruns": [done]}))
     got, output = gate.run("verify", sha, "--deadline-min", WAITS if code == 5 else SETTLES)
     receipt = gate.receipt(sha)
@@ -1676,19 +1681,20 @@ CONCURRENCY = [{**REAL_NOT_ACQUIRED_NOTES[0], "message": "Canceling since a high
 AGAIN, LATE = (REAL_NOT_ACQUIRED_NOTES, "success", WAITS), "0.3"  # LATE: below one 20 s poll, no time for a rerun
 
 
-@pytest.mark.parametrize("case, attempts, reruns, stopped", [
-    # each attempt of run 777 on the main tip: shard 1's annotations, shard 2's conclusion, verify --deadline-min
-    ("not acquired at attempts 1, 2, 3", [AGAIN, AGAIN, AGAIN], [1, 2, 3], False),
-    ("deadline reached", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "success", LATE)], [1], True),
-    ("a rerun after a deadline stop clears the stop", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "success", LATE), AGAIN],
-     [1, 3], False),
+@pytest.mark.parametrize("case, attempts, reruns, codes, stopped", [
+    # each attempt of run 777 on the main tip: shard 1's annotations, shard 2's conclusion, verify --deadline-min;
+    # the verify exit code per attempt (5 waits, 6 red) and the attempt whose rerun the deadline stopped
+    ("one rerun: not acquired again is no result", [AGAIN, AGAIN, AGAIN], [1], [5, 5, 5], None),
+    ("deadline reached", [(REAL_NOT_ACQUIRED_NOTES, "success", LATE)], [], [5], 1),
+    ("a rerun after a deadline stop clears the stop", [(REAL_NOT_ACQUIRED_NOTES, "success", LATE), AGAIN, AGAIN],
+     [2], [5, 5, 5], None),
     ("a test failure beside a shard no runner took", [AGAIN, (REAL_NOT_ACQUIRED_NOTES, "failure", SETTLES)], [1],
-     False),
-    ("a concurrency cancel", [AGAIN, (CONCURRENCY, "success", SETTLES)], [1], False),
-    ("a near-miss annotation", [(NEAR_MISS, "success", SETTLES)], [], False),
+     [5, 6], None),
+    ("a concurrency cancel", [AGAIN, (CONCURRENCY, "success", SETTLES)], [1], [5, 6], None),
+    ("a near-miss annotation", [(NEAR_MISS, "success", SETTLES)], [], [6], None),
 ])
-def test_main_tip_reruns_a_shard_no_runner_took_on_every_attempt_until_the_deadline(
-    gate: Harness, case: str, attempts: list, reruns: list[int], stopped: bool
+def test_main_tip_reruns_a_shard_no_runner_took_once_per_run(
+    gate: Harness, case: str, attempts: list, reruns: list[int], codes: list[int], stopped: int | None
 ) -> None:
     commits = main_macos(gate, ["success", None, None, None, "not acquired"], FRESH)
     tip = commits[4]
@@ -1704,15 +1710,16 @@ def test_main_tip_reruns_a_shard_no_runner_took_on_every_attempt_until_the_deadl
         before = len([call for call in gate.calls() if call["key"].startswith("rerun")])
         got, output = gate.run("verify", tip, "--deadline-min", deadline)
         made = [call["argv"] for call in gate.calls() if call["key"].startswith("rerun")][before:]
-        rerun = attempt in reruns
-        # a rerun waits for its result; a red that ran tests, or a cancel GitHub did not mark not-acquired, is red
-        assert got == (5 if rerun or deadline == LATE else 6), (attempt, output)
-        assert made == ([["run", "rerun", "777", "--failed"]] if rerun else []), (attempt, made)
+        # a rerun, or a rerun's not-acquired again (no result), waits; a red that ran tests, or a cancel GitHub did
+        # not mark not-acquired, is red
+        assert got == codes[attempt - 1], (attempt, output)
+        assert made == ([["run", "rerun", "777", "--failed"]] if attempt in reruns else []), (attempt, made)
     receipt = gate.receipt(tip)
     listed = [(entry["run"], entry["attempt"], entry["jobs"]) for entry in receipt.get("macos_reruns", [])]
     assert listed == [(777, attempt, [1000 + attempt]) for attempt in reruns], receipt
     assert all(isinstance(entry["at"], float) for entry in receipt.get("macos_reruns", [])), receipt
-    assert ("deadline reached: no rerun of run 777 attempt 2" == receipt.get("macos_rerun_stopped")) == stopped, receipt
+    stop = f"deadline reached: no rerun of run 777 attempt {stopped}" if stopped else None
+    assert receipt.get("macos_rerun_stopped") == stop, receipt
 
 
 def test_covered_commit_waits_for_the_covering_rerun(gate: Harness) -> None:

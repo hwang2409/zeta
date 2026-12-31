@@ -106,10 +106,10 @@ exit 1 (fail-closed). On main a cancelled check is red; nothing is cancelled
 there. One exception on main: a failed macOS run whose only unfinished
 shards GitHub never ran (cancelled, no runner, no step, and GitHub's exact
 annotation "The job was not acquired by Runner of type hosted even after
-multiple attempts") gets those jobs rerun, once per run attempt, on every
-attempt that again ends this way, until the gate deadline: a rerun the gate
-could not poll for before its deadline is not made, and the receipt names why
-(`macos_rerun_stopped`). A shard with a failed test, a timeout, or any other
+multiple attempts") gets those jobs rerun once per run, while its commit is
+the main tip: a rerun that again finds no runner is no result, and a later
+commit's run covers it. A rerun the gate could not poll for before its
+deadline is not made, and the receipt names why (`macos_rerun_stopped`). A shard with a failed test, a timeout, or any other
 cancel keeps the run red with no rerun. Each rerun is listed in the receipt
 (`macos_reruns`: run, attempt, jobs, at) of the merge commit, bounded by the
 verification deadline; main verification waits for the rerun's result.
@@ -592,10 +592,11 @@ def outcome(run: dict | None) -> str:
 # run steps
 
 
-def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, reran: bool) -> str:
+def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, reran: int | None) -> str:
     """Decide a red or cancelled macOS check from facts already loaded: its run (status, run_attempt, conclusion),
     the shard jobs of the run's latest attempt (conclusion, not_acquired, fallback), whether its commit is the
-    first-parent main tip (a commit off main counts as the tip), and whether its receipt lists a rerun of this attempt.
+    first-parent main tip (a commit off main counts as the tip), and the attempt its receipt lists a rerun of (None
+    when it lists none: the gate reruns a run at most once).
     Rule order is fixed:
     0. run unreadable: "red" (never hide a test failure)
     1. run not completed: "wait" (the aggregate check finishes about 1 s before the run, or a rerun runs)
@@ -605,9 +606,10 @@ def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, re
     4. no shard failed, attempt 1, a shard is one ci-macos-fallback cancelled (it waited for the self-hosted
        runner): "wait" at the tip (the fallback reruns it, never the gate), "no result" below the tip
     5. no shard failed, one did not finish:
-       a. every unfinished shard is one no runner took (any attempt), at the tip: "rerun"; "wait" once the
-          receipt lists a rerun of this attempt. A rerun that again finds no runner is a new attempt, rerun
-          again; the gate deadline bounds the loop (rerun_not_acquired)
+       a. every unfinished shard is one no runner took (any attempt), at the tip: "rerun" when the receipt lists
+          no rerun of this run; "wait" when it lists a rerun of this attempt (the rerun has not started yet);
+          "no result" when it lists a rerun of an earlier attempt (that rerun again found no runner: a later
+          commit's run covers it, as in b, so a backlogged hosted queue gets no second rerun)
        b. the same below the tip: "no result" (one macOS group: a later run replaces its rerun, and the later
           commit's run covers it)
        c. attempt >= 2, run cancelled: "no result" (a later push replaced the rerun)
@@ -624,7 +626,9 @@ def macos_decision(run: dict | None, shards: list[dict] | None, at_tip: bool, re
     if run.get("run_attempt") == 1 and any(job["fallback"] for job in shards):
         return "wait" if at_tip else "no result"
     if shards and all(job["conclusion"] == "success" or job["not_acquired"] for job in shards):
-        return ("wait" if reran else "rerun") if at_tip else "no result"
+        if not at_tip:
+            return "no result"
+        return "rerun" if reran is None else "wait" if reran == run.get("run_attempt") else "no result"
     if run.get("run_attempt") != 1 and run.get("conclusion") == "cancelled":
         return "no result"
     return "red no tests"
@@ -637,8 +641,8 @@ def run_id(check: dict | None) -> str | None:
 
 def macos_verdict(gate: Gate, sha: str, check: dict | None, receipt: dict | None = None) -> tuple[str, int | None]:
     """macos_decision for the macOS check of sha, and the run attempt it read (None when it read none): green,
-    wait while pending or missing, else loads the facts of its run; receipt's `macos_reruns` tell whether this
-    attempt was rerun. A cancelled check keeps only a "wait", "no result" or "green" decision (a fallback or a
+    wait while pending or missing, else loads the facts of its run; receipt's `macos_reruns` tell which attempt of
+    this run was rerun (the newest, by run id). A cancelled check keeps only a "wait", "no result" or "green" decision (a fallback or a
     rerun in progress, which leave the cancelled check listed); else it is "red no tests". The caller fetched
     origin/main (the tip fact reads it)."""
     state = outcome(check)
@@ -651,8 +655,9 @@ def macos_verdict(gate: Gate, sha: str, check: dict | None, receipt: dict | None
                "fallback": fallback(job)} for job in jobs] if jobs is not None else None
     run = run if run_status == 200 and isinstance(run, dict) else None
     attempt = run.get("run_attempt") if run else None
-    reran = any((done.get("run"), done.get("attempt")) == (int(run_number) if run_number else None, attempt)
-                for done in (receipt or {}).get("macos_reruns", []))
+    reran = max((done.get("attempt") for done in (receipt or {}).get("macos_reruns", [])
+                 if run_number and done.get("run") == int(run_number) and isinstance(done.get("attempt"), int)),
+                default=None)
     verdict = macos_decision(run, shards, not later_main(gate, sha), reran)
     if state == "cancelled" and verdict not in ("wait", "no result", "green"):
         return "red no tests", attempt
@@ -661,9 +666,10 @@ def macos_verdict(gate: Gate, sha: str, check: dict | None, receipt: dict | None
 
 def rerun_not_acquired(gate: Gate, key: str, receipt: dict, check: dict, attempt: int) -> str:
     """Rerun the failed jobs of check's run at attempt (macos_verdict said "rerun" and read attempt: only shards no
-    runner took are unfinished) and list the rerun in receipt, written under key. "rerun" when gh accepted it,
+    runner took are unfinished, and receipt lists no rerun of this run) and list the rerun in receipt, written under
+    key; that entry stops any later rerun of the run (macos_decision 5a). "rerun" when gh accepted it,
     "failed" when gh refused it, "stopped" when the gate cannot poll before its deadline: the deadline bounds the
-    reruns, and receipt names why until a later rerun or result replaces it."""
+    rerun, and receipt names why until a later rerun or result replaces it."""
     run_number = run_id(check)
     where = f"run {run_number} attempt {attempt}"
     if gate.remaining() <= gate.args.github_poll_seconds:
@@ -1646,7 +1652,7 @@ def reconcile(gate: Gate, number: int, pr: dict) -> tuple[str, int] | None:
 def macos_wait(gate: Gate, sha: str, receipt: dict, mac_sha: str, mac: dict | None, verdict: str,
                attempt: int | None, alone: bool) -> str:
     """The poll state of mac_sha's macOS check from its verdict. When macOS is the only red check, the verifier of
-    mac_sha reruns the shards no runner took, once per attempt until its deadline, and a commit it covers waits."""
+    mac_sha reruns the shards no runner took, once per run before its deadline, and a commit it covers waits."""
     if verdict == "rerun" and alone:
         if mac_sha != sha:
             return "pending"
