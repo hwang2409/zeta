@@ -51,7 +51,6 @@ class LoopShutdownMixin:
             task.cancel()
         await asyncio.gather(*tracked_tasks, return_exceptions=True)
         if self.hooks is not None:
-            self.hooks.stop()
             await self.hooks.close()
         if self._mcp_mount_task is not None and not self._mcp_mount_task.done():
             self._mcp_mount_task.cancel()

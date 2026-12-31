@@ -143,7 +143,11 @@ def session_owner_status(directory_fd: int) -> tuple[bool, int | None]:
 def execution_owner_state(
     directory_fd: int,
 ) -> Literal["owned", "recovery", "external"] | None:
-    """Inspect kernel-backed ownership without trusting a reusable pid."""
+    """Inspect kernel-backed ownership without trusting a reusable pid.
+
+    The probe takes a shared lock: only an owner's exclusive lock refuses it,
+    so overlapping observers never see each other as an external owner.
+    """
 
     stat = os.fstat(directory_fd)
     identity = (stat.st_dev, stat.st_ino)
@@ -161,7 +165,7 @@ def execution_owner_state(
         return None
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return "external"
         fcntl.flock(fd, fcntl.LOCK_UN)

@@ -226,13 +226,24 @@ def commit(db: sqlite3.Connection, home: Path, batch: Batch, cutoff: int, *, adm
         raise
 
 
-def prune(db: sqlite3.Connection, cutoff: int | None) -> int:
-    where, values = ('WHERE started_wall < ?', (cutoff,)) if cutoff is not None else ('', ())
+def last_operation_sequence(db: sqlite3.Connection) -> int:
+    return db.execute('SELECT COALESCE(MAX(operation_sequence), 0) FROM fact_operations').fetchone()[0]
+
+
+def prune(db: sqlite3.Connection, cutoff: int) -> int:
+    return _prune(db, 'started_wall < ?', cutoff)
+
+
+def prune_through(db: sqlite3.Connection, sequence: int) -> int:
+    return _prune(db, 'operation_sequence <= ?', sequence)
+
+
+def _prune(db: sqlite3.Connection, predicate: str, value: int) -> int:
     # Limit operation count as one operation can carry up to 256 records.
     with db:
         deleted = db.execute(f'''DELETE FROM fact_operations WHERE operation_id IN (
-            SELECT operation_id FROM fact_operations {where} ORDER BY operation_sequence LIMIT 16
-        )''', values).rowcount
+            SELECT operation_id FROM fact_operations WHERE {predicate} ORDER BY operation_sequence LIMIT 16
+        )''', (value,)).rowcount
         db.execute('''DELETE FROM fact_generations WHERE generation IN (
             SELECT g.generation FROM fact_generations g WHERE NOT EXISTS (
                 SELECT 1 FROM fact_operations o WHERE o.generation=g.generation

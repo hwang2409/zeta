@@ -1208,6 +1208,7 @@ BUILTIN_SUBJECTS = {
     "read": "path",
     "write": "path",
     "edit": "path",
+    "search": "path",
     "fetch": "url",
     "websearch": "query",
     "session_push": "host",

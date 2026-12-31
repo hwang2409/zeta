@@ -75,6 +75,7 @@ from zeta.project_inbox_sent import _v2
 from zeta.project_memory_history import ProjectMemoryHistoryMixin
 from zeta.project_registry import ProjectRegistry
 from zeta.project_schema import validate_project_record
+from zeta.protocol.terminal_error import read_provider_cause
 from zeta.protocol.types import (
     Message,
     MessageRole,
@@ -95,7 +96,7 @@ from zeta.remote_sync.project_publish import (
     _manifest_payloads,
     _validate_format_two_payload,
 )
-from zeta.session_retention._format import (
+from zeta.session_retention.record_format import (
     validate_retention_arm,
     validate_retention_history,
     validate_retention_manifest,
@@ -2040,6 +2041,12 @@ def test_strict_production_validators_are_bound_to_registry(
             },
             frozenset({"schema_version", "records"}),
         ),
+        ShapeCase(
+            "provider_cause",
+            lambda row: read_provider_cause(row) is not None,
+            {"code": "usage_limit", "resets_at": "2026-12-31T00:00:00Z"},
+            frozenset({"code"}),
+        ),
         *_watch_shape_cases(tmp_path),
     ]
 
@@ -2222,7 +2229,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 28  # CHILD_PARK and WATCH_INPUT
+    assert current["writer_epoch"] == 29  # CHILD_PARK and WATCH_INPUT
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2270,7 +2277,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 28  # CHILD_PARK and WATCH_INPUT
+    assert current["writer_epoch"] == 29  # CHILD_PARK and WATCH_INPUT
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

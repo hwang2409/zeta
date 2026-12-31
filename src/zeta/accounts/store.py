@@ -84,6 +84,7 @@ from .registry import (
     AccountError,
     AccountId,
     AccountRegistryBrokenError,
+    AccountUnavailableError,
     _account_label,
     _AccountRegistry,
     _publication_record,
@@ -381,7 +382,7 @@ class AccountStore(_AccountRegistry):
                 from .static import StaticCredentials
 
                 raise StaticCredentials(self, account).login_required_error()
-            raise AccountError(
+            raise AccountUnavailableError(
                 f"account {account} is unavailable: credentials missing; "
                 f"run 'zeta accounts login {account.provider} {account.name} --replace'"
             )

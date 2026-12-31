@@ -710,6 +710,8 @@ class SlashSession(Protocol):
 
     def slash_inbox(self, args: str) -> str: ...
 
+    async def slash_brief(self, args: str) -> str: ...
+
     async def slash_relay_authority(self, args: str) -> str: ...
 
     async def slash_resident_budget(self, args: str) -> str: ...
@@ -1373,6 +1375,8 @@ def _register_builtins(
             reason=native,
         )
     )
+    registry.register(safe("brief", delegate("slash_brief"), "show this session's children, their progress, and open attention; no model call",
+                           serve=ServeSlash(mutates=never, runs_while_busy=always), reason=native))
     for name, method, description, reason in (
         ("theme", "slash_theme", "list themes or switch the active theme", pending),
         ("runs", "slash_runs", "list live agent runs", pending),

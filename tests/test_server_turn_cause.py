@@ -277,3 +277,146 @@ async def test_inbox_arrival_while_finalizing_does_not_repeat_consumed_message(
             await close_serve(server, *([writer] if writer is not None else []))
         finally:
             registry._storage_lease.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["pre-ack", "after-start", "finalize", "mixed-input"])
+async def test_serve_inbox_failed_wake_does_not_spin_and_recovers_on_new_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    import zeta.project_inbox as project_inbox_module
+    from tests.support.branch_reads import resident_entries
+    from zeta.protocol.types import ErrorInfo, Message, MessageRole
+    from zeta.providers.completion import owned_completion
+
+    mixed_input = failure == "mixed-input"
+    dispatched: list[list[tuple[str, tuple[str, ...]]]] = []
+
+    class FailOnce(FakeBackend):
+        @owned_completion
+        async def complete(self, messages, tool_schemas):
+            del tool_schemas
+            # The live delivery suffix is last; prior batches can also be in history.
+            notifications = next(
+                (m.metadata["notifications"] for m in reversed(messages) if "notifications" in m.metadata),
+                [],
+            )
+            dispatched.append([(item["kind"], tuple(item.get("message_ids", ()))) for item in notifications])
+            if len(dispatched) == 1 and failure in {"pre-ack", "after-start"}:
+                if failure == "after-start":
+                    yield StreamEvent(StreamEventType.MESSAGE_START)
+                yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(
+                    "http_error", "unauthorized", status_code=401,
+                ))
+                return
+            yield StreamEvent(StreamEventType.MESSAGE_START)
+            yield StreamEvent(StreamEventType.MESSAGE_END, message=Message(
+                MessageRole.ASSISTANT, [TextContent("handled")],
+            ))
+
+    # test-contract: seam expire wake claims without waiting for the filesystem TTL.
+    monkeypatch.setattr(project_inbox_module, "_WAKE_CLAIM_SECONDS", 0)
+    registry = ProjectRegistry(tmp_path / "projects")
+    (tmp_path / "settings.toml").write_text("[memory]\nauto = false\n", encoding="utf-8")
+    backend = FailOnce([])
+    server = ZetaServer(
+        home=tmp_path, cwd=tmp_path, provider="codex", port=0,
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    writer = None
+    old, new = "1" * 32, "2" * 32
+    try:
+        project = await asyncio.to_thread(registry.create_project, "project", "test", tmp_path)
+        inbox = ProjectInbox(registry, sessions_root=tmp_path / "sessions")
+        await server.start()
+        reader, writer = await open_serve_tcp(server)
+        await request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
+        created = (await request(reader, writer, 2, "new_session"))[-1]
+        sid = created["result"]["session"]["session_id"]
+        attached = server.controllers.attached()
+        loop = attached.runtime.loop
+
+        async def publish(message_id: str) -> None:
+            await asyncio.to_thread(
+                inbox.send_user, from_project=project.project_id, from_session=sid,
+                to_project=project.project_id, to_session=sid, kind="info",
+                title="Update", body="hello", message_id=message_id,
+            )
+            loop.notify_project_inbox_publication()
+
+        acknowledged = failure in {"after-start", "finalize"}
+        if failure == "finalize":
+            append_end = loop.store.append_turn_end_async
+
+            async def fail_first_inbox_commit(turn_id, reason, *, inbox_message_ids=()):
+                if inbox_message_ids == (old,):
+                    raise OSError("synthetic turn-end write failure")
+                return await append_end(turn_id, reason, inbox_message_ids=inbox_message_ids)
+
+            # test-contract: seam fail the deferred write, after the provider returned successfully.
+            monkeypatch.setattr(loop.store, "append_turn_end_async", fail_first_inbox_commit)
+        if mixed_input:
+            task_entry = loop.store.append_task_notification(
+                task_id="mixed-task", command="synthetic", exit_code=1,
+            )
+            prepare = loop.context_assembler.prepare_context
+            first = True
+
+            async def fail_first_preparation(**kwargs):
+                nonlocal first
+                if first:
+                    first = False
+                    pending = loop.store.delivery_fold.active_notifications
+                    assert task_entry.id in pending
+                    assert any(e.data.get("message_ids") == [old] for e in pending.values())
+                    raise OSError("synthetic pre-provider failure")
+                return await prepare(**kwargs)
+
+            # test-contract: seam fail before provider dispatch with the mixed receipt pending.
+            monkeypatch.setattr(loop.context_assembler, "prepare_context", fail_first_preparation)
+
+        await publish(old)
+        frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="failed wake ends")
+        assert any(frame.get("params", {}).get("event") == "error" for frame in frames)
+        assert old not in loop.store.delivery_fold.completed_inbox_message_ids
+        assert dispatched == ([] if mixed_input else [[("project_inbox", (old,))]])
+        if acknowledged:
+            assert not any(
+                entry.data.get("message_ids") == [old]
+                for entry in loop.store.delivery_fold.active_notifications.values()
+            ), "the first inbox row was not acknowledged before finalization"
+        # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
+        loop._inbox_scanner.rescan_pending = True
+        await loop._poll_project_inbox_once()
+        if task := attached.control._turn_task:
+            await await_or_fail(task, what="rescan wake settles")
+        assert sum(
+            entry.type == "warning" and entry.data.get("kind") == "wake_start"
+            for entry in resident_entries(loop.store)
+        ) == 1, "unchanged inbox retried after a failed served wake"
+        assert loop.notification_system_message() is None
+        if acknowledged:
+            assert any(
+                entry.data.get("message_ids") == [old]
+                for entry in loop.store.delivery_fold.active_notifications.values()
+            ), "expired claim did not republish the same inbox ID"
+
+        await publish(new)
+        frames = await await_or_fail(frames_until_event(reader, "agent_end"), what="new work ends")
+        if mixed_input:
+            # The wake cause lists all pending input. Dispatch first reuses the
+            # surviving task from the staged receipt; inbox IDs belong to its successor.
+            assert dispatched[0] == [("task_exited", ())]
+            frames += await await_or_fail(
+                frames_until_event(reader, "agent_end"), what="inbox successor ends",
+            )
+        assert not any(frame.get("params", {}).get("event") == "error" for frame in frames)
+        assert dispatched[1:] == [[("project_inbox", (old, new))]]
+        assert loop.store.delivery_fold.completed_inbox_message_ids == {old, new}
+        if mixed_input:
+            assert task_entry.id not in loop.store.delivery_fold.active_notifications
+    finally:
+        try:
+            await close_serve(server, *([writer] if writer is not None else []))
+        finally:
+            registry._storage_lease.close()

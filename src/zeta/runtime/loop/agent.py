@@ -104,6 +104,7 @@ from ...telemetry.recorder import ObservationRecorder
 from ...tools import ToolHandler, ToolRegistry, ToolStreamPublisher
 from ...tools._shared.process import TaskExitInput
 from ...tools.agent import AgentModelPolicy, agent_model_policy
+from ...tools.bash import describe_bash
 from ...tools.registry import (
     ToolExecutionContext,
     ToolOrigin,
@@ -144,7 +145,7 @@ from .empty_turn import (
 from .idle_compaction import IdleCompaction
 from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
-from .nested_tools import LoopNestedToolExecutor, describe_code
+from .nested_tools import LoopNestedToolExecutor, authority_snapshot, describe_code
 from .plan_mode_runtime import PlanModeRuntimeMixin
 from .pre_dispatch import (
     DeliveryPreparation,
@@ -307,6 +308,7 @@ class AgentLoop(
             project_id=root_project_id,
             project_registry=project_registry,
         )
+        self.one_shot = False
         self._mcp_mount: MCPMount | None = None
         self._mcp_mount_attempted = skip_mcp_mount
         self._mcp_mount_task: asyncio.Task[None] | None = None
@@ -345,6 +347,9 @@ class AgentLoop(
             self.tool_registry.set_approval_policy(approval_policy)
         if self.tool_registry.approval_policy is not None:
             self.tool_registry.bind_approval_store(store)
+        root_policy = self.tool_registry.approval_policy
+        if self.agent_depth == 0 and isinstance(root_policy, ApprovalPolicy):
+            root_policy.on_operator_wait = partial(self._notify_operator, "approval")
         self.tool_schemas = tuple(
             tool_schemas if tool_schemas is not None else self.tool_registry.schemas
         )
@@ -384,6 +389,7 @@ class AgentLoop(
         self.hooks = hooks
         if self.hooks is not None:
             self.hooks.bind_session(store.session_id)
+            self.hooks.diagnostic_sink = self._publish_hook_diagnostic
             if self.tool_registry.pre_execute_hook is None:
                 self.tool_registry.set_pre_execute_hook(self.hooks.pre_tool)
         self._resource_notice = ResourceNotice()
@@ -431,8 +437,10 @@ class AgentLoop(
                     continue
                 schema["description"] = self.child_model_policy().provider_description
                 break
-        # The code description names only what this loop lets a script call.
-        return canonical_tool_schemas(describe_code(self.tool_registry, schemas, headless=getattr(self, "one_shot", False)))
+        # The bash and code descriptions name only what this loop lets a model or script call.
+        schemas = describe_bash(self.tool_registry, schemas)
+        authority = authority_snapshot(self.tool_registry, schemas, headless=self.one_shot)
+        return canonical_tool_schemas(describe_code(self.tool_registry, schemas, authority))
     async def _append_resource_notice(self) -> None:
         if (notice := await self._resource_notice.due(self)) is not None:
             await self._append_turn_message(notice)
@@ -538,10 +546,10 @@ class AgentLoop(
             execution_context=execution_context,
         )
 
-    def _nested_executor_for(self, call, abort, publish, environment, coordinator):
+    def _nested_executor_for(self, call, abort, publish, environment, coordinator, *, authority):
         return LoopNestedToolExecutor(
             self, call, abort or self.tool_registry.abort_signal, publish, environment,
-            coordinator=coordinator,
+            coordinator=coordinator, authority=authority,
         )
 
     def prepare_resume_pending_tool(self, tool_call: ToolCall) -> ToolBatchOutcome | None:
@@ -812,6 +820,7 @@ class AgentLoop(
             from ...durable_roles.lane_supervisor import flush_lane_notices
 
             await flush_lane_notices(self)
+        await self._begin_hook_turn()
         inbox_status_message = self._project_inbox_status_message()
         if inbox_status_message is not None:
             scanner = self._inbox_scanner
@@ -998,16 +1007,24 @@ class AgentLoop(
                         stream=True,
                         conversation_id=self.conversation_id,
                     ))
+                    # Request admission can await context work and steering.
+                    # Reapply live visibility/scope without adopting replacements.
+                    # A watch input froze the active, already-described schemas
+                    # at admission; its commit gate refuses any rewrite.
+                    schemas = admitted_request.tool_schemas
                     if prepared_delivery.watch is None and self.tool_registry.delivery_policy is not None:
-                        # Admission already reserved the earlier, no-narrower
-                        # schema. A steer may have committed during that await.
-                        from .nested_tools import describe_code
-
-                        admitted_request = replace(admitted_request, tool_schemas=tuple(describe_code(
-                            self.tool_registry,
-                            self.tool_registry.allowed_schemas(admitted_request.tool_schemas),
-                            headless=getattr(self, "one_shot", False),
-                        )))
+                        schemas = tuple(self.tool_registry.allowed_schemas(schemas))
+                    code_authority = {}
+                    if any(self.tool_registry.is_code_mode_call(schema["name"]) for schema in schemas):
+                        active_names = {schema["name"] for schema in self._active_tool_schemas()}
+                        code_authority = authority_snapshot(
+                            self.tool_registry, [schema for schema in schemas if schema["name"] in active_names],
+                            headless=self.one_shot, ceiling=prepared_delivery.code_authority,
+                        )
+                        if prepared_delivery.watch is None:
+                            schemas = tuple(describe_code(self.tool_registry, schemas, code_authority))
+                    if prepared_delivery.watch is None:
+                        admitted_request = replace(admitted_request, tool_schemas=schemas)
                     attempt_credentials = getattr(self.backend, "token_store", None)
                     limit_account = getattr(getattr(self, "account_context", None), "rate_limit_account", None)
                     rate_limit_account = None if limit_account is None else limit_account(attempt_credentials)
@@ -1440,6 +1457,8 @@ class AgentLoop(
                 batch,
                 abort_signal=turn_abort_signal,
                 host_environment=host_environment,
+                catalog_schemas=admitted_request.tool_schemas,
+                nested_factory=partial(self._nested_executor_for, authority=code_authority),
             )
             try:
                 if task_is_cancelling():
@@ -1473,6 +1492,7 @@ class AgentLoop(
                 self._schedule_transcript_index()
                 yield StreamEvent(StreamEventType.AGENT_END)
                 return
+            await self._apply_post_tool_feedback()
             await self._check_project_inbox()
             if self.child_turn_control is not None:
                 self.child_turn_control.finish_completion()

@@ -55,7 +55,7 @@ def validate_committed_input(entry: ConversationEntry, message: object) -> None:
 
 
 def _matches_stored_message(watch_id: str, result: dict[str, Any], message: Message) -> bool:
-    # Validate epoch-28 framing, including the original ASCII spelling. The
+    # Validate epoch-29 framing, including the original ASCII spelling. The
     # delivery fold always replays the stored message, never either rendering.
     for legacy_ascii in (False, True):
         try:

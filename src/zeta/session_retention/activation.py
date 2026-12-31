@@ -29,8 +29,8 @@ from . import (
     retention_result,
     same_retention_result,
 )
-from ._format import validate_retention_arm
 from .handshake import ensure_handshake_files, planner_active, planner_request_pending
+from .record_format import validate_retention_arm
 
 
 class Published:

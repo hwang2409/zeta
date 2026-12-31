@@ -343,5 +343,14 @@ def relay():
     return rc
 
 
+def _plan_only_exit(argv):
+    if "--plan" not in argv:
+        return None
+    import test_pr
+
+    return test_pr.main_plan_if_selected(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(relay())
+    plan_rc = _plan_only_exit(sys.argv[1:])
+    sys.exit(relay() if plan_rc is None else plan_rc)
