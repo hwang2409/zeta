@@ -8,7 +8,6 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from datetime import UTC, datetime
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -605,17 +604,20 @@ def child_run_rows(
 
 def stored_child_run_rows(
     directory_fd: int, session_dir: Path, session_id: str, *, limit: int,
-) -> list[dict[str, StructuredContentValue]]:
+) -> tuple[list[dict[str, StructuredContentValue]], bool]:
     """The public rows of a root's whole child tree (every depth), read from the child
     lifecycle files only: never a transcript, so the cost does not grow with log size.
-    For a root that this reader does not run, so no row accepts follow-ups. At most
-    ``limit`` slots, in tree order."""
+    For a root that this reader does not run, so no row accepts follow-ups. A slot with
+    no readable lifecycle yet (a child its owner is still creating) is skipped, as in
+    `state_agents`. At most ``limit`` runs, in tree order; the flag is true when the
+    tree has more."""
     rows: list[dict[str, StructuredContentValue]] = []
     with closing(read_child_run_metadata(directory_fd, session_dir, session_id)) as slots:
-        for run_id, lifecycle, _background in islice(slots, limit):
+        recorded = ((run_id, lifecycle) for run_id, lifecycle, _background in slots if lifecycle is not None)
+        for run_id, lifecycle in recorded:
+            if len(rows) == limit:
+                return sorted(rows, key=lambda row: str(row["started_at"])), True
             try:
-                if lifecycle is None:
-                    raise ValueError("missing lifecycle record")
                 item = project_agent_status(lifecycle, run_id, notifications=())
             except Exception as exc:  # noqa: BLE001 - every child needs a safe row
                 item = unreadable_agent_status(run_id, reason=_sanitize_status_reason(exc))
@@ -623,7 +625,7 @@ def stored_child_run_rows(
             rows.append(project_child_run_row(
                 item, session_id=row_session_id, parent_run_id=parent_run_id, accepts_follow_ups=False,
             ))
-    return sorted(rows, key=lambda row: str(row["started_at"]))
+    return sorted(rows, key=lambda row: str(row["started_at"])), False
 
 
 def child_run_directories(directory_fd: int) -> list[str]:

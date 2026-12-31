@@ -84,7 +84,7 @@ def stored_root(server: Any, session_id: str) -> Iterator[ChildRoot]:
         yield ChildRoot(session_id, manager.sessions_dir / session_id, directory_fd, manager._storage_lease)
 
 
-def _stored_rows(server: Any, session_id: str) -> list[dict[str, Any]]:
+def _stored_rows(server: Any, session_id: str) -> tuple[list[dict[str, Any]], bool]:
     with stored_root(server, session_id) as root:
         try:
             return stored_child_run_rows(root.directory_fd, root.session_dir, session_id, limit=STORED_RUN_LIMIT)
@@ -96,14 +96,16 @@ async def list_stored_runs(client: Any, params: dict[str, Any]) -> dict[str, obj
     """``child_run_list`` of a root that is not resident on this serve: read-only rows."""
     session_id = validation.required_string(params, "session_id")
     offset, limit = _page(params)
-    rows = await client.connections.run_blocking(lambda: _stored_rows(client.server, session_id))
+    rows, truncated = await client.connections.run_blocking(lambda: _stored_rows(client.server, session_id))
     page = [
         {**child_run_for_features(row, child_recovery="child_recovery" in client.features), "accepts_send": False}
         for row in rows[offset : offset + limit]
     ]
     result: dict[str, object] = {"runs": page}
-    if offset + len(page) < len(rows):
-        result["next_offset"] = offset + len(page)
+    end = offset + len(page)
+    # A cut tree points past its last listed run, so a client can say the list is partial.
+    if end < len(rows) or (truncated and page and end == len(rows)):
+        result["next_offset"] = end
     return result
 
 

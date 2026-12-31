@@ -20,6 +20,7 @@ from tests.support.serve_contract import ServeClient
 from tests.test_server_session_read import Harness, append_turn, out_of_scope
 from tests.test_state_sessions import _HOLD_LEASE
 from zeta.core.store import ConversationStore
+from zeta.server.handlers import child_runs as child_runs_handler
 
 FEATURES = ["serve_observers", "child_runs", "child_run_history", "multi_controller"]
 
@@ -45,6 +46,7 @@ def _root_with_children(harness: Harness, project_id: str | None) -> str:
     _child(first, "1", f"{session_id}:1:1", state="completed", text="nested")
     _child(root, "2", f"{session_id}:2", state="failed", text="second")
     _child(root, "3", f"{session_id}:3", state="running", text="third")
+    (root / "agents" / "4").mkdir()  # a child slot whose owner has not written its lifecycle yet
     return session_id
 
 
@@ -87,7 +89,9 @@ def _snapshot(root: Path) -> dict[str, tuple[int, int]]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", ["stored", "other_process"])
-async def test_non_resident_root_children_are_read_only_and_scoped(tmp_path: Path, owner: str) -> None:
+async def test_non_resident_root_children_are_read_only_and_scoped(
+    tmp_path: Path, owner: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
     sid = await asyncio.to_thread(_root_with_children, harness, harness.project)
     outside = await asyncio.to_thread(_root_with_children, harness, harness.other_project)
@@ -112,6 +116,13 @@ async def test_non_resident_root_children_are_read_only_and_scoped(tmp_path: Pat
         paged = await observer.request("page", "child_run_list", {"session_id": sid, "offset": 1, "limit": 2})
         assert [row["run_id"] for row in paged["result"]["runs"]] == [row["run_id"] for row in listed["result"]["runs"][1:3]]
         assert paged["result"]["next_offset"] == 3
+        # a tree cut at the cap says so: the last listed page still points past it
+        monkeypatch.setattr(child_runs_handler, "STORED_RUN_LIMIT", 3)
+        cut = await observer.request("cut", "child_run_list", {"session_id": sid})
+        assert (len(cut["result"]["runs"]), cut["result"].get("next_offset")) == (3, 3), cut
+        past = await observer.request("past", "child_run_list", {"session_id": sid, "offset": 3})
+        assert past["result"] == {"runs": []}, past
+        monkeypatch.undo()
 
         for run_id, text in ((f"{sid}:1", "first"), (f"{sid}:1:1", "nested")):
             history = await observer.request(f"history-{run_id}", "child_run_history", {"session_id": sid, "run_id": run_id})

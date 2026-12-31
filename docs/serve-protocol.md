@@ -2966,7 +2966,9 @@ differences:
   each with its `parent_run_id`. A resident root lists its direct children
   only, and clients discover nested runs from child history.
 - At most the first 1,000 runs, in tree order, are listed; the page is sorted
-  by `started_at` like a resident list.
+  by `started_at` like a resident list. When the tree has more, the page that
+  ends at the last listed run still has `next_offset` (`1000`), and a read
+  from there returns no runs.
 - `accepts_send` and `accepts_follow_ups` are `false` on every row, and no row
   has `delivery_tool_policy`. `child_run_send`, `child_run_spawn`,
   `child_run_cancel`, and `child_run_events` stay resident-only and return
@@ -2974,8 +2976,10 @@ differences:
 - `status` is the recorded lifecycle state. A run whose owner process exited
   can keep a running state until its parent is resumed, which projects it.
 
-A child row whose lifecycle record is missing or unreadable is listed as
-`failed` with `current_step` `unreadable`, as in a resident list.
+A child slot with no readable lifecycle record (for example a child that its
+owner is still creating) is not listed, as in `state_agents`. A recorded
+lifecycle that cannot be projected is listed as `failed` with `current_step`
+`unreadable`, as in a resident list.
 `child_run_history` of such a root keeps the paging, validator, and errors of
 a resident root. The first read of a child opens its log once, and serve keeps
 a bounded number of open child readers, so later pages read only what changed.

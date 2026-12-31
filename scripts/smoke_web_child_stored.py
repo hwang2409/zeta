@@ -91,4 +91,20 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
             assert page.locator("#child-tree .child-row button bdi").count() >= 3, "reopen cleared the tree"
             expect(tree.get_by_role("button", name="Stored nested child", exact=True)).to_be_visible(timeout=15000)
             assert not errors, errors
+    # a child deep link opens the stored root's child transcript in a fresh context
+    with browser.new_context(viewport={"width": 1440, "height": 900}) as ctx:
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
+        page.goto(f"{base}#session={sid}&panel=children&child={sid}:1:1")
+        field = page.get_by_label("Serve token")
+        field.fill(tokens["controller_token"])
+        field.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        expect(page.locator("#child-entries")).to_contain_text("nested child answer", timeout=15000)
+        expect(page.locator("#child-replay-status")).to_have_text(STORED_NOTICE)
+        page.locator("#child-tree").get_by_role("button", name="Stored first child", exact=True).click()
+        expect(page.locator("#child-entries")).to_contain_text("first child answer", timeout=15000)
+        assert page.url.endswith((f"child={sid}%3A1", f"child={sid}:1")), page.url
+        assert not errors, errors
     print("child-stored smoke: stored child tree and transcript passed")
