@@ -585,6 +585,60 @@ def test_a_train_fails_closed_and_merges_nothing(gate: Harness, failure: str) ->
         assert "gate train refused: required check failed: ruff" in queued[0]["solo"]
 
 
+def merging_receipts(gate: Harness) -> list[str]:
+    return [path.stem for path in (gate.state / "receipts").glob("*.json")
+            if json.loads(path.read_text()).get("state") == "merging"]
+
+
+def test_a_refused_train_merge_call_merges_nothing_and_blocks_no_rerun(gate: Harness) -> None:
+    heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13)}
+    train_scenario(gate, heads)
+    gate.set(f"merge {TRAIN}", {"exit": 1, "stderr": "GraphQL: Base branch was modified. Review and try the merge again."})
+    # the member's queue bound ends a wait on a merge that never settles
+    first, go, (a, b) = queue_behind_11(gate, heads, **{"13": ["--queue-max-min", "0.3"]})
+    go.touch()
+    assert first.finish() == 0, first.output
+    assert a.finish() == 3, a.output
+    assert b.finish() == 3, b.output
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
+    assert merging_receipts(gate) == []
+    assert {(r["pr"], r["state"]) for r in admissions(gate) if r["pr"] in (12, 13)} == {(12, "abandoned"),
+                                                                                        (13, "abandoned")}
+    code, output = gate.run("run", "13", "--lane", "l13", "--head", heads[13], queue_grace_seconds=0)
+    assert code == 0, output
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN), "13"]
+
+
+@pytest.mark.parametrize("rerun", [False, True])
+def test_a_train_member_killed_during_the_train_checks_still_rides_its_train(gate: Harness, rerun: bool) -> None:
+    heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13, 14)}
+    train_scenario(gate, heads)
+    go_train = gate.tmp / "go-train"
+    for pr in (12, 13, 14):  # the members' own heads are green; the train's checks wait for go_train
+        gate.set(f"GET commits/{heads[pr]}/check-runs", TRAIN_GREEN)
+    gate.set("GET commits/*/check-runs", {**PENDING, "until": str(go_train)}, TRAIN_GREEN)
+    first, go, (a, b, c) = queue_behind_11(gate, heads)
+    go.touch()
+    a.wait_for(f"gate train #{TRAIN}")
+    b.proc.kill()
+    b.proc.wait(timeout=GUARD)
+    again = None
+    if rerun:  # its caller re-runs with the same reviewed head while the train waits
+        again = gate.start("run", "13", "--lane", "l13", "--head", heads[13])
+        again.wait_for("#13 is #1 in the queue")
+    assert gate.run("status")[0] == 0  # a sweep while the train waits
+    go_train.touch()
+    assert a.finish() == 0, a.output
+    assert c.finish() == 0, c.output
+    if again:
+        assert again.finish() == 0, again.output
+        assert f"merged in gate train #{TRAIN}" in again.output
+    assert first.finish() == 0, first.output
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
+    members = gate.receipt(merge_sha(TRAIN))["members"]
+    assert [json.loads(admission_path(gate, m["admission_key"]).read_text())["state"] for m in members] == ["green"] * 3
+
+
 def test_a_member_whose_checks_are_not_done_stays_queued_and_no_train_forms(gate: Harness) -> None:
     heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13)}
     train_scenario(gate, heads)
@@ -2248,3 +2302,52 @@ def test_a_settled_admission_outlives_its_pruned_receipt_for_14_days(gate: Harne
     assert gate.run("status")[0] == 0
     assert first.read_bytes() == kept
     assert not second.exists()
+
+
+def test_an_admission_keeps_its_first_terminal_result_when_its_receipt_turns_green(gate: Harness) -> None:
+    head = gate.repo.pull(12, {"b.txt": "b"})
+    main = merge_sha(12)
+    gate.set("GET pulls/12", pr_reply(head))
+    gate.set(f"GET commits/{main}/check-runs", RED_MAC)
+    code, output = gate.run("run", "12", "--head", head)
+    assert code == 6, output
+    key = gate.receipt(main)["admission_key"]
+    red = admission_path(gate, key).read_bytes()
+    assert json.loads(red)["state"] == "red"
+    gate.set(f"GET commits/{main}/check-runs", GREEN)  # a newer macOS attempt passed
+    code, output = gate.run("verify", main)
+    assert code == 0, output
+    assert gate.receipt(main)["state"] == "green"  # the receipt may flip
+    assert admission_path(gate, key).read_bytes() == red  # the admission keeps its first terminal result
+
+
+def test_a_pr_merged_by_hand_while_queued_settles_its_admission_with_that_merge(gate: Harness) -> None:
+    h12 = gate.repo.pull(12, {"b.txt": "b"})
+    h13 = gate.repo.pull(13, {"c.txt": "c"})
+    gate.set("GET pulls/12", pr_reply(h12))
+    hand = gate.tmp / "merged-by-hand"
+    by_hand = merged_reply(13, h13)
+    by_hand["body"]["state"] = "closed"
+    gate.set("GET pulls/13", {**pr_reply(h13), "until": str(hand)}, by_hand)
+    go = hold_pending(gate, 12, h12)
+    a = gate.start("run", "12", "--lane", "a")
+    a.wait_for("#12 took the merge lock")
+    b = gate.start("run", "13", "--lane", "b", "--head", h13)
+    b.wait_for("#13 is #1 in the queue")
+    hand.touch()
+    go.touch()
+    assert a.finish() == 0, a.output
+    assert b.finish() == 0, b.output
+    assert [argv[2] for argv in gate.merges()] == ["12"]
+    [record] = [r for r in admissions(gate) if r["pr"] == 13]
+    assert (record["state"], record["merge_sha"], record["head"]) == ("green", merge_sha(13), h13)
+
+
+def test_prune_drops_leftover_outcome_files(gate: Harness) -> None:
+    gate.state.mkdir()
+    old, new = gate.state / "outcome-12.json", gate.state / "outcome-13.json"
+    for path in (old, new):
+        path.write_text(json.dumps({"pr": 12, "code": 0}))
+    os.utime(old, (0, 0))
+    assert gate.run("status")[0] == 0
+    assert not old.exists() and new.exists()
