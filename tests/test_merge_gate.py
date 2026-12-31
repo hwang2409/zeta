@@ -952,6 +952,36 @@ def test_a_hold_past_the_lock_hold_bound_gives_up_with_the_reason(gate: Harness)
     assert gate.lock_free("merge.lock") and gate.lock_free("pr-12.lock")
 
 
+# ZETA-643: required checks on backlogged GitHub Actions: shards and ruff queued with no runner, no aggregate yet;
+# a running advisory macOS shard (another runner pool) does not count
+QUEUED = runs_reply(*[(f"pytest (ubuntu-latest, py3.14, shard {n}/8)", "queued", None) for n in (1, 2)],
+                    ("ruff", "queued", None), ("pytest (macos-latest, shard 1/2)", "in_progress", None))
+
+
+def test_required_checks_waiting_for_a_runner_pause_the_lock_hold_bound(gate: Harness) -> None:
+    head = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(head))
+    # fake clock: ten 50 s polls queued (500 s, past the 3 min bound), one running poll, then green
+    gate.set(f"GET commits/{head}/check-runs", *[QUEUED] * 10, PENDING, GREEN)
+    code, output = gate.run("run", "12", "--lane", "a", "--deadline-min", "3", fake_clock=True,
+                            github_poll_seconds=50)
+    assert code == 0, output
+    assert [argv[5] for argv in gate.merges()] == [head]
+
+
+def test_required_checks_queued_past_the_hold_cap_give_up_naming_the_cap(gate: Harness) -> None:
+    head = gate.repo.pull(12, {"b.txt": "b"})
+    gate.set("GET pulls/12", pr_reply(head))
+    gate.set(f"GET commits/{head}/check-runs", QUEUED)
+    code, output = gate.run("run", "12", "--lane", "a", "--deadline-min", "3", "--hold-cap-min", "10",
+                            fake_clock=True, github_poll_seconds=50)
+    assert code == 3, output
+    assert "lock-hold cap reached (10 min since #12 took the merge lock" in output, output
+    assert "pytest (ubuntu-latest, py3.14, shard 1/8)" in output.split("lock-hold cap reached")[1], output
+    assert gate.merges() == []
+    assert gate.lock_free("merge.lock") and gate.lock_free("pr-12.lock")
+
+
 def test_update_branch_conflict_exits_4(gate: Harness) -> None:
     old = gate.repo.pull(12, {"b.txt": "b"})
     gate.repo.advance_main({"c.txt": "c"})
