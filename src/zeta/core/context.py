@@ -317,8 +317,7 @@ class ContextAssembler(ContextMarkerMixin):
 
     async def dispatch_admitted_request(
         self, backend: CompletionBackend, request: AdmittedSessionRequest, *,
-        control: Any, purpose: BudgetPurpose = "foreground",
-        commit_input: Callable[[], Awaitable[None]] | None = None,
+        control: Any, purpose: BudgetPurpose = "foreground", commit_input: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
         """Dispatch a request previously admitted for the current session."""
 

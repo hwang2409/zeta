@@ -1377,26 +1377,10 @@ def _main(
     if args.command == "otel" and args.otel_action == "reclaim":
         from ..telemetry.receiver.reclaim import run_reclaim
         return run_reclaim(env_home())
-    if args.command == "session":
-        from .session import run as _run_session
+    if args.command in {"session", "usage", "project", "inbox", "fleet"}:
+        from importlib import import_module
 
-        return _run_session(args)
-    if args.command == "usage":
-        from .usage import run as _run_usage
-
-        return _run_usage(args)
-    if args.command == "project":
-        from .project import run as _run_project
-
-        return _run_project(args)
-    if args.command == "inbox":
-        from .inbox import run as _run_inbox
-
-        return _run_inbox(args)
-    if args.command == "fleet":
-        from .fleet import run as _run_fleet
-
-        return _run_fleet(args)
+        return import_module(f".{args.command}", __package__).run(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
         from .process_name import ensure_darwin_process_name_after_admission
