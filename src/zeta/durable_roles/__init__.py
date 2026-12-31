@@ -36,7 +36,14 @@ from ..project_schema import validate_project_id
 from ..storage_format import StorageFeature, feature_enabled
 from ..watch.effects import WatchEffects
 from ..watch.polling import RateLimited
-from ._validation import RoleConflict, RoleError, check_id, check_revision
+from ._validation import (
+    RoleConflict,
+    RoleError,
+    check_id,
+    check_revision,
+    resolve_role,
+    role_name_id,
+)
 from .lane_commands import (
     CreateLane,
     EditQueue,
@@ -89,6 +96,7 @@ __all__ = [
     "hosting_key",
     "mutate_lane",
     "read_roles",
+    "resolve_role",
 ]
 
 _NAME = "durable_roles.json"
@@ -167,11 +175,19 @@ def _read_document(fd: int, project_id: str) -> dict[str, RoleRecord]:
 
 
 @contextmanager
-def claim_role(registry: ProjectRegistry, project_id: str, role_id: str) -> Iterator[RoleClaim]:
-    """Keep one role flock for the entire context; independent contenders fail immediately."""
+def claim_role(
+    registry: ProjectRegistry, project_id: str, role_id: str, *, name: str | None = None,
+) -> Iterator[RoleClaim]:
+    """Keep one role flock for the entire context; independent contenders fail immediately.
+
+    `name` (from `resolve_role`) is stored when this claim's switch creates or
+    names the role.
+    """
     require_off_loop_lock("durable role claim", RoleError)
     validate_project_id(project_id)
     check_id(role_id)
+    if name is not None and role_name_id(name) != role_id:
+        raise RoleError("role name does not match its id")
     lock_name = f".durable-role-{role_id}.lock"
     with ExitStack() as lifetime:
         with format_lock():
@@ -203,7 +219,7 @@ def claim_role(registry: ProjectRegistry, project_id: str, role_id: str) -> Iter
                 except BlockingIOError as exc:
                     raise RoleBusy("role_busy") from exc
                 # Never unlink the lock file. Closing releases the kernel claim.
-                claim = RoleClaim(registry, project_id, role_id, identity, lock_name, lock_fd, writer.home)
+                claim = RoleClaim(registry, project_id, role_id, identity, lock_name, lock_fd, writer.home, name)
                 try:
                     yield claim
                 finally:
@@ -218,11 +234,12 @@ def claim_role(registry: ProjectRegistry, project_id: str, role_id: str) -> Iter
 class RoleClaim:
     def __init__(
         self, registry: ProjectRegistry, project_id: str, role_id: str,
-        identity: tuple[int, int], lock_name: str, lock_fd: int, home: Path,
+        identity: tuple[int, int], lock_name: str, lock_fd: int, home: Path, name: str | None = None,
     ) -> None:
         self._registry = registry
         self._project_id = project_id
         self._role_id = role_id
+        self._name = name
         self._identity = identity
         self._lock_name = lock_name
         self._lock_identity = _identity(os.fstat(lock_fd))
@@ -309,6 +326,7 @@ class RoleClaim:
             Handoff(switch_id, previous or new_root, previous, canonical),
             revision=expected.revision + 1 if expected else 1,
             lanes=expected.lanes if expected else (),
+            name=expected.name if expected is not None and expected.name is not None else self._name,
         )
 
     def bind_successor(

@@ -42,6 +42,8 @@ class RoleSwitch:
     expected: RoleRecord | None
     switch_id: str
     refs: tuple[RoleRef, ...]
+    # The name a switch stores when the role has none yet (`resolve_role`).
+    name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +68,9 @@ class RoleResume:
         if registry is None:
             raise RoleError("role project registry unavailable")
         with ExitStack() as lifetime:
-            claim = lifetime.enter_context(claim_role(registry, self.project_id, self.role_id))
+            claim = lifetime.enter_context(claim_role(
+                registry, self.project_id, self.role_id, name=self.switch.name if self.switch is not None else None,
+            ))
             if self.switch is None:
                 record = claim.read()
                 if record is None or record.current_root != self.root_id:

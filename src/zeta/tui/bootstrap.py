@@ -302,7 +302,7 @@ def _open_root(
 def _open_role_root(
     manager: SessionManager, args: argparse.Namespace, cwd: Path, foreground: bool, homes: AccountHomes | None,
 ) -> OpenedSession:
-    """`zeta --role <id> [--new]`: the role's project comes from this directory."""
+    """`zeta --role <name or id> [--new]`: the role's project comes from this directory."""
     registry = manager.project_registry
     if registry is None:
         raise SessionError("--role needs the project registry")
@@ -324,7 +324,7 @@ def _open_role_root(
 def _role_notices(manager: SessionManager, opened: OpenedSession | None, project_id: str | None) -> tuple[str, ...]:
     took_over = getattr(opened, "took_over", None)
     record = getattr(opened, "record", None)
-    own = (took_over.notice(record.role_id),) if took_over is not None and record is not None else ()
+    own = (took_over.notice(record.label),) if took_over is not None and record is not None else ()
     root = opened.metadata.session_id if opened is not None else None
     return own + unhosted_role_notices(manager, project_id, root)
 

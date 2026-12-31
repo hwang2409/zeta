@@ -19,6 +19,7 @@ from ._validation import (
     RoleError,
     check_id,
     check_revision,
+    role_name_id,
 )
 from .lanes import (
     MAX_TICKETS,
@@ -34,7 +35,7 @@ MAX_RECORD_BYTES = 256 * 1024
 MAX_ROLES = 64
 MAX_REFS = 128
 MAX_LANES = 32  # Per role; the document byte limit also applies.
-_VERSION = 2
+_VERSION = 3  # 2 added revision and lanes; 3 adds the role name
 
 
 @dataclass(frozen=True, order=True, slots=True)
@@ -124,9 +125,17 @@ class RoleRecord:
     revision: int
     lanes: tuple[LaneState, ...] = ()
     lane_receipt: LaneMutationReceipt | None = None
+    # Set when the role was created by name; the id always derives from it.
+    name: str | None = None
+
+    @property
+    def label(self) -> str:
+        return self.name or self.role_id[:8]
 
     def __post_init__(self) -> None:
         check_id(self.role_id)
+        if self.name is not None and role_name_id(self.name) != self.role_id:
+            raise RoleError("role name does not match its id")
         check_id(self.current_root)
         if type(self.generation) is not int or not 1 <= self.generation <= MAX_GENERATION:
             raise RoleError("invalid role generation")
@@ -178,6 +187,10 @@ def _encode(project_id: str, roles: dict[str, RoleRecord], *, version: int) -> b
                 del ref["incarnation"]
             if ref["row_seq"] is None:
                 del ref["row_seq"]
+        if version < 3:
+            if record["name"] is not None:
+                raise RoleError("role name needs role document version 3")
+            del record["name"]
         if version == 1:
             for field in ("revision", "lanes", "lane_receipt"):
                 del record[field]
@@ -226,7 +239,7 @@ def decode(project_id: str, raw: bytes) -> dict[str, RoleRecord]:
         if type(doc) is not dict or type(doc.get("roles")) is not dict:
             raise RoleError("invalid role document")
         version = doc.get("version")
-        if type(version) is not int or version not in (1, _VERSION):
+        if type(version) is not int or version not in (1, 2, _VERSION):
             raise RoleError("unsupported role document version")
         if doc.get("project_id") != project_id or len(doc["roles"]) > MAX_ROLES:
             raise RoleError("invalid role document identity or count")
@@ -248,6 +261,8 @@ def decode(project_id: str, raw: bytes) -> dict[str, RoleRecord]:
                 receipt = record["lane_receipt"]
                 fields["lanes"] = tuple(_decode_lane(lane) for lane in lanes)
                 fields["lane_receipt"] = None if receipt is None else LaneMutationReceipt(**receipt)
+            if version < 3:
+                fields["name"] = None
             roles[key] = RoleRecord(**fields)
         # Exact encoding also rejects duplicate/unknown keys and noncanonical scalars.
         if _encode(project_id, roles, version=version) != raw:

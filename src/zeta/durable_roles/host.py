@@ -26,7 +26,7 @@ from ..core.session_files import SessionError, require_off_loop_lock, session_di
 from ..project_errors import ProjectRegistryBusyError, ProjectRegistryError
 from ..storage_format import StorageFeature, feature_enabled
 from . import RoleBusy, RoleConflict, RoleError, RoleRecord, read_roles
-from ._validation import check_id
+from ._validation import check_id, resolve_role
 from .records import RoleRef
 
 if TYPE_CHECKING:
@@ -142,7 +142,7 @@ def unhosted_role_notices(manager: SessionManager, project_id: str | None, own_r
         # A best-effort notice: a missing project or an unavailable registry shows none.
         return ()
     return tuple(
-        f"role {record.role_id} has live lanes and no host: zeta --role {record.role_id}"
+        f"role {record.label} has live lanes and no host: zeta --role {record.name or record.role_id}"
         for record in live_lane_roles(roles)
         if record.current_root != own_root and not root_owned(manager.sessions_dir, record.current_root)
     )
@@ -239,10 +239,12 @@ def open_root(
 
 
 def role_target(
-    manager: SessionManager, project_id: str, role_id: str, *, new: bool, cwd: str | None = None,
+    manager: SessionManager, project_id: str, role: str, *, new: bool, cwd: str | None = None,
     switch_id: str | None = None, launch: tuple[str | None, str | None] = (None, None),
 ) -> RoleTarget:
     """Resolve a role open: its current root, or (`new`) stage a fresh root that takes it over.
+
+    `role` is a role name or a 32-hex id (`resolve_role`); a `new` open by name stores the name.
 
     `new` is not idempotent: a replay after a lane commit returns `role_conflict`.
     An unknown role with `new` adopts the fresh root, on the host's `launch`
@@ -251,14 +253,14 @@ def role_target(
     from ..runtime.role_resume import RoleSwitch
 
     require_off_loop_lock("role open", RoleError)
-    check_id(role_id)
+    role_id, name = resolve_role(role)
     registry = manager.project_registry
     if registry is None:
         raise RoleError("role project registry unavailable")
     expected = read_roles(registry, project_id).get(role_id)
     if not new:
         if expected is None:
-            raise RoleError(f"role {role_id} does not exist; start it with --new")
+            raise RoleError(f"role {role} does not exist; start it with --new")
         return RoleTarget(project_id, role_id, expected.current_root, None)
     if switch_id is None:
         switch_id = _hex(project_id, role_id, str(0 if expected is None else expected.generation))
@@ -269,7 +271,7 @@ def role_target(
         return RoleTarget(project_id, role_id, root, None)
     _stage_root(manager, root, project_id, expected, cwd, launch)
     refs = () if expected is None else _carried_refs(manager, expected)
-    return RoleTarget(project_id, role_id, root, RoleSwitch(expected, switch_id, refs))
+    return RoleTarget(project_id, role_id, root, RoleSwitch(expected, switch_id, refs, name))
 
 
 def _hex(*parts: str) -> str:

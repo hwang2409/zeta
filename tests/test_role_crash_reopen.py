@@ -329,7 +329,7 @@ async def test_tui_start_names_the_unhosted_role_and_hosts_nothing(role_home):
     async with AsyncExitStack() as stack:
         app = await asyncio.to_thread(create_app, args)
         await stack.enter_async_context(owned_app(app))
-        assert f"role {ROLE} has live lanes and no host: zeta --role {ROLE}" in app._startup_notices
+        assert f"role {ROLE[:8]} has live lanes and no host: zeta --role {ROLE}" in app._startup_notices
         assert app.loop._lane_supervisor is None
         assert not await asyncio.to_thread(root_owned, env.manager.sessions_dir, env.root)
 

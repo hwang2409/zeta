@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -38,7 +39,9 @@ from zeta.durable_roles import (
     SwitchAck,
     claim_role,
     digest_publish,
+    resolve_role,
 )
+from zeta.durable_roles._validation import role_name_id
 from zeta.durable_roles.digest_publish import LaneDigestUnavailable, refresh_lane_digest
 from zeta.durable_roles.lane_commands import (
     ConfirmLead,
@@ -377,13 +380,13 @@ def test_corrupt_document_is_never_treated_as_absent(authority, change):
         raw = document.read_bytes()
         match change:
             case "unknown":
-                bad = raw.replace(b'"version":2', b'"unknown":null,"version":2')
+                bad = raw.replace(b'"version":3', b'"unknown":null,"version":3')
             case "duplicate":
-                bad = raw.replace(b'"version":2', b'"version":2,"version":2')
+                bad = raw.replace(b'"version":3', b'"version":3,"version":3')
             case "generation":
                 bad = raw.replace(b'"generation":1', b'"generation":true')
             case "version":
-                bad = raw.replace(b'"version":2', b'"version":3')
+                bad = raw.replace(b'"version":3', b'"version":4')
             case "root":
                 bad = raw.replace(SOURCE.encode(), b"../outside")
             case "handoff":
@@ -518,7 +521,7 @@ def test_v1_role_reads_without_rewrite_and_first_lane_command_upgrades(authority
         assert (ack.role_id, ack.lane_id, ack.revision) == (ROLE, LANE, original.revision + 1)
         assert committed.generation == original.generation
         assert committed.handoff == original.handoff
-    assert json.loads(document.read_bytes())["version"] == 2
+    assert json.loads(document.read_bytes())["version"] == 3
     with claim_role(registry, project, ROLE) as claim:
         assert claim.read() == committed
 
@@ -1428,3 +1431,59 @@ def test_edit_queue_conflict_returns_the_fresh_queue_and_is_not_retried(authorit
             role_module.mutate_lane(registry, project, ROLE, **_mutation(before, EditQueue((FIRST,)), nonce="3"))
         assert (caught.value.revision, caught.value.queue) == (current.revision, (SECOND,))
         assert claim.read() == current
+
+
+_INVALID = object()
+
+
+@pytest.mark.parametrize(("value", "name"), [
+    (ROLE, None),
+    ("A" * 32, _INVALID),
+    ("orchestrator", "orchestrator"),
+    ("a", "a"),
+    ("a" * 31, "a" * 31),
+    ("r" + "-" * 63, "r" + "-" * 63),
+    ("r" + "-" * 64, _INVALID),
+    ("Orchestrator", _INVALID),
+    ("9lives", _INVALID),
+    ("-x", _INVALID),
+    ("a_b", _INVALID),
+    ("", _INVALID),
+    (None, _INVALID),
+])
+def test_resolve_role_takes_a_name_or_a_hex_id(value, name):
+    if name is _INVALID:
+        expected = r"invalid role: expected a name \(\[a-z\]\[a-z0-9-\], up to 64\) or a 32-hex role id"
+        with pytest.raises(RoleError, match=expected):
+            resolve_role(value)
+        return
+    role_id = hashlib.sha256(b"zeta-role\0" + name.encode()).hexdigest()[:32] if name else value
+    assert resolve_role(value) == (role_id, name)
+    if name:
+        assert role_name_id(name) == role_id
+    with pytest.raises(RoleError, match="invalid role name"):
+        role_name_id("c" * 32)
+
+
+def test_named_role_stores_its_name_and_a_mismatched_name_fails_closed(authority):
+    registry, project, _ = authority
+    document = registry.root / project / "durable_roles.json"
+    named = role_name_id("orchestrator")
+    with pytest.raises(RoleError, match="does not match"), claim_role(registry, project, ROLE, name="orchestrator"):
+        pass
+    with claim_role(registry, project, named, name="orchestrator") as claim:
+        claim.switch(expected=None, switch_id=ADOPT, new_root=SOURCE, refs=(), permit=allow)
+        record = claim.read()
+    assert (record.name, record.label) == ("orchestrator", "orchestrator")
+    # A later claim by id keeps the stored name across a replacement.
+    with claim_role(registry, project, named) as claim:
+        claim.switch(expected=record, switch_id=REPLACE, new_root=TARGET, refs=(), permit=allow)
+        assert claim.read().name == "orchestrator"
+    raw = document.read_bytes()
+    assert json.loads(raw)["version"] == 3
+    with claim_role(registry, project, named) as claim:
+        for bad in (raw.replace(b'"name":"orchestrator"', b'"name":"other"'),
+                    raw.replace(b'"version":3', b'"version":2')):
+            document.write_bytes(bad)
+            with pytest.raises(RoleError):
+                claim.read()

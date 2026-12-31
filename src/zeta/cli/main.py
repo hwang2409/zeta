@@ -192,8 +192,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     session_group.add_argument(
         "--role",
-        metavar="ROLE_ID",
-        help="host a durable role: open its current root and take it over from a releasable host",
+        metavar="NAME",
+        help="host a durable role by name ([a-z][a-z0-9-], up to 64) or 32-hex id; take it over if releasable",
     )
     session_group.add_argument(
         "--no-session",
@@ -1184,12 +1184,12 @@ def _resume_opener(args: argparse.Namespace) -> Callable[[str], object]:
 
 
 def _role_opener(args: argparse.Namespace) -> Callable[[str], object]:
-    """Open `/role <id>` through the ``--role`` bootstrap (a foreground open), off the event loop."""
+    """Open `/role <name>` through the ``--role`` bootstrap (a foreground open), off the event loop."""
     from ..tui.bootstrap import create_app
 
-    def open_role(role_id: str) -> object:
+    def open_role(role: str) -> object:
         role_args = copy.copy(args)
-        role_args.resume, role_args.continue_session, role_args.role, role_args.new = None, False, role_id, False
+        role_args.resume, role_args.continue_session, role_args.role, role_args.new = None, False, role, False
         return create_app(role_args)
 
     return open_role

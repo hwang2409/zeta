@@ -31,6 +31,7 @@ from zeta.core.session_execution import (
 )
 from zeta.core.session_files import SessionError, session_directory
 from zeta.durable_roles import claim_role, host
+from zeta.durable_roles._validation import role_name_id
 from zeta.durable_roles.host import RoleHeld, open_root
 from zeta.runtime.loop.resume_notice import resume_line
 from zeta.server.handlers import roles as serve_roles
@@ -149,7 +150,7 @@ async def test_tui_takes_the_role_over_from_serve(role_home, tmp_path, monkeypat
         args = build_parser().parse_args(["--resume", root, "--provider", "codex"])
         app = await asyncio.to_thread(create_app, args)
         await stack.enter_async_context(owned_app(app))
-        assert f"took over role {ROLE} from serve pid {os.getpid()}" in app._startup_notices
+        assert f"took over role {ROLE[:8]} from serve pid {os.getpid()}" in app._startup_notices
         assert record.close_task is not None and record.close_task.done()
         assert server.controllers.resident(root) is None
         assert app.loop.store.session_id == root
@@ -380,10 +381,12 @@ async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, mon
         await stack.enter_async_context(owned_app(app))
         listing = await app.slash_role("")
         assert listing.splitlines() == [
-            f"role {ROLE} · generation 1 · root {root[:8]} · 0 live lanes · no host",
-            "take one over: /role <role-id>",
+            f"role {ROLE[:8]} · generation 1 · root {root[:8]} · 0 live lanes · no host",
+            "take one over: /role <name>",
         ]
-        assert await app.slash_role("orchestrator") == "role unchanged: /role takes a 32-character role id"
+        assert await app.slash_role("Orchestrator") == (
+            "role unchanged: invalid role: expected a name ([a-z][a-z0-9-], up to 64) or a 32-hex role id"
+        )
         app.resume_choices.role_opener = _role_opener(args)
         exits = []
         # test-contract: seam the window swap; the role opens through the real --role bootstrap.
@@ -394,6 +397,46 @@ async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, mon
         assert exits == [True]
         assert opened.loop.store.session_id == root
         assert opened.loop._role_opened.record.role_id == ROLE
+
+
+async def test_role_opens_by_name_from_the_command_line_the_role_panel_and_serve(role_home, tmp_path, monkeypatch):
+    from zeta.cli.main import _role_opener
+
+    home, _, _, _, _, create, _ = role_home
+    named = role_name_id("orchestrator")
+    other = await create()
+    async with AsyncExitStack() as stack:
+        # `zeta --role orchestrator --new` creates the role by name through the real bootstrap.
+        created = await asyncio.to_thread(
+            create_app, build_parser().parse_args(["--role", "orchestrator", "--new", "--provider", "codex", "--model", MODEL]),
+        )
+        async with owned_app(created):
+            record = created.loop._role_opened.record
+            assert (record.role_id, record.name, record.generation) == (named, "orchestrator", 1)
+            root = created.loop.store.session_id
+        args = build_parser().parse_args(["--resume", other, "--provider", "codex"])
+        app = await asyncio.to_thread(create_app, args)
+        await stack.enter_async_context(owned_app(app))
+        listing = (await app.slash_role("")).splitlines()
+        assert f"role orchestrator · generation 1 · root {root[:8]} · 0 live lanes · no host" in listing
+        app.resume_choices.role_opener = _role_opener(args)
+        # test-contract: seam the window swap; the role opens through the real --role bootstrap.
+        monkeypatch.setattr(app, "request_exit", lambda: None)
+        assert await app.slash_role("orchestrator") == "opening role orchestrator..."
+        opened = app.resume_choices.take_opened()
+        async with owned_app(opened):
+            assert (opened.loop.store.session_id, opened.loop._role_opened.record.role_id) == (root, named)
+        server = await _serve(stack, home, tmp_path)
+        client = await _client(stack, server)
+        reply = await await_or_fail(client.request(2, "role_open", {"role_id": "orchestrator"}), what="open by name")
+        assert "error" not in reply, reply
+        assert (reply["result"]["session"]["session_id"], reply["result"]["role_id"], reply["result"]["name"]) == (
+            root, named, "orchestrator",
+        )
+        roles = {row["role_id"]: row for row in (await client.request(3, "state_roles", {}))["result"]["roles"]}
+        assert (roles[named]["name"], roles[ROLE]["name"]) == ("orchestrator", None)
+        bad = await client.request(4, "role_open", {"role_id": "Orchestrator"})
+        assert bad["error"]["code"] == -32602, bad
 
 
 async def test_serve_role_open_new_stages_a_successor_and_adopts_an_unknown_role(role_home, tmp_path):
