@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from ...accounts import AccountCredentials
-from ...accounts.model_admission import serving_refusal, wake_on_provider_refusal
+from ...accounts.model_admission import wake_on_provider_refusal
 from ...accounts.static import StaticCredentials
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
@@ -69,7 +69,6 @@ from ...core.tool_dispatch import (
 from ...mcp import MCPManagementService, MCPMount
 from ...memory.auto import AutoMemoryReconciler
 from ...prompts import load_identity
-from ...protocol.terminal_error import MODEL_NOT_FOUND
 from ...protocol.types import (
     ASSISTANT_RESPONSE_COMPLETED,
     ASSISTANT_RESPONSE_STATE,
@@ -809,15 +808,10 @@ class AgentLoop(
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
-        if (refusal := serving_refusal(self.backend)) is not None:
-            # the serving account cannot use the model: no hook, user row, ack, reservation, or TURN_START
-            yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(MODEL_NOT_FOUND, refusal.message()))
-            if self.agent_instance_id is None:
-                await step_delivery.admit_terminal("foreground_end")
-            yield StreamEvent(StreamEventType.AGENT_END)
-            return
-        while self._model_notices:
-            yield self._model_notices.pop(0)
+        async for event in self._model_gate(step_delivery):
+            yield event
+            if event.type is StreamEventType.AGENT_END:
+                return  # the serving account cannot use the model
         foreground = self.tool_registry.delivery_policy
         self._viewed_delivery_binding = foreground
         cause = step_delivery.wake_turn_cause() if notification_turn else None
