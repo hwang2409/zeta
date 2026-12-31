@@ -77,6 +77,9 @@
         "agent_type": {
           "type": "string"
         },
+        "child_count": {
+          "type": "integer"
+        },
         "current_step": {
           "type": "string"
         },
@@ -13588,6 +13591,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "parent_run_id": {
+            "type": "string"
+          },
           "session_id": {
             "minLength": 1,
             "type": "string"
@@ -13600,6 +13606,10 @@
       },
       "result": {
         "properties": {
+          "next_offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "runs": {
             "items": {
               "$ref": "#/$defs/ChildRun"

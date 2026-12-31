@@ -209,6 +209,17 @@
       <div class="children-layout">
         <section class="child-tree-pane" aria-label="Child agent tree">
           <button type="button" id="child-refresh">Refresh child agents</button>
+          <div class="child-filters">
+            <label for="child-filter">Filter runs</label>
+            <input id="child-filter" type="search" placeholder="Name or run id…" autocomplete="off" spellcheck="false"
+                   aria-describedby="child-filter-help">
+            <label for="child-state-filter">State</label>
+            <select id="child-state-filter">
+              <option value="">All</option><option value="running">Running</option>
+              <option value="failed">Failed</option><option value="done">Done</option>
+            </select>
+            <p class="help" id="child-filter-help">Filters the branches read so far.</p>
+          </div>
           <p id="child-list-status" class="help" role="status"></p>
           <ul id="child-tree" aria-label="Child runs"></ul>
         </section>

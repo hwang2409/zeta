@@ -268,7 +268,8 @@ function sameRow(a, b) {
   return a.text === b.text && Boolean(a.midStream) === Boolean(b.midStream) && Boolean(a.followup) === Boolean(b.followup);
 }
 
-export function childTranscript(onLoadEarlier = null) {
+// sentHere(text): this tab sent that follow-up (others came from the parent).
+export function childTranscript(onLoadEarlier = null, sentHere = () => false) {
   const scroll = $("child-scroll"), list = $("child-entries");
   const nodes = new Map();
   let model, queued = false, follow = true, resetPending = false, hasEarlier = false, canLoadEarlier = false;
@@ -310,7 +311,8 @@ export function childTranscript(onLoadEarlier = null) {
           renderMarkdown(li.lastChild, row.text);
         } else {
           if (!prior) li.append(element("p", "entry-label", ""), element("p", "entry-text"));
-          li.firstChild.textContent = row.kind === "user" ? (row.followup ? "Your follow-up" : "Child prompt") : "Child event";
+          li.firstChild.textContent = row.kind === "user" ?
+            (row.followup ? (sentHere(row.text) ? "Your follow-up" : "Parent follow-up") : "Child prompt") : "Child event";
           li.lastChild.textContent = row.text;
         }
       }

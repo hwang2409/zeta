@@ -2862,8 +2862,17 @@ the current state.
 
 `child_run_list` lets a controller or observer inspect child runs owned by the
 active session, or read-only those of a root that is not resident on this serve
-(see "roots not resident on this serve" below). Params are `session_id` plus optional nonnegative `offset` and `limit`
-from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
+(see "roots not resident on this serve" below). Params are `session_id` plus optional
+`parent_run_id`, nonnegative `offset`, and `limit` from 1 to 100. The list is one level
+of the tree: the root's direct children, or with `parent_run_id` (a run of this root)
+that run's direct children. A `parent_run_id` that is not a run id of this root returns
+`-32602`; a well-formed id with no recorded run returns `-32012 child_run_not_found`.
+Nested rows are read from the child lifecycle files, as for a root that is not
+resident, so a client loads any branch of a tree of any size one level at a time.
+A finished row read from those files includes its bounded `final_result`.
+The result is `runs` and, when more rows remain, `next_offset`.
+Every `child_run_list` row has `child_count`, the number of child slots under that
+run (a slot whose lifecycle is not written yet counts, but is not listed).
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
 `accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
@@ -2962,13 +2971,6 @@ scope returns `-32602 session_out_of_scope`, and unreadable stored state
 returns `-32005 state_unavailable`. The rows have the same shape, with these
 differences:
 
-- The list has the whole tree: direct children and nested runs of every depth,
-  each with its `parent_run_id`. A resident root lists its direct children
-  only, and clients discover nested runs from child history.
-- At most the first 1,000 runs, in tree order, are listed; the page is sorted
-  by `started_at` like a resident list. When the tree has more, the page that
-  ends at the last listed run still has `next_offset` (`1000`), and a read
-  from there returns no runs.
 - `accepts_send` and `accepts_follow_ups` are `false` on every row, and no row
   has `delivery_tool_policy`. `child_run_send`, `child_run_spawn`,
   `child_run_cancel`, and `child_run_events` stay resident-only and return
