@@ -22,6 +22,7 @@ from ...fleet.spool import (
 )
 from ...session_incarnation import SessionOwner, current_owner
 from ...storage_format import StorageFeature, feature_enabled
+from .fleet_presence import FleetPresenceMixin
 
 if TYPE_CHECKING:
     from ...agent.pending_delivery import StepDeliveryFlow
@@ -93,7 +94,7 @@ class _FleetReceiver:
             await self.poll()
 
 
-class FleetDeliveryMixin:
+class FleetDeliveryMixin(FleetPresenceMixin):
     _fleet_receiver_task: asyncio.Task[None] | None = None
     _fleet_receiver_failed = False
 
@@ -128,6 +129,10 @@ class FleetDeliveryMixin:
         finally:
             self._fleet_receiver_failed = True
             await self._deactivate_fleet_presence()
+
+    async def _close_fleet(self) -> None:
+        await self._deactivate_fleet_presence()
+        await self._close_fleet_receiver()
 
     async def _close_fleet_receiver(self) -> None:
         task = self._fleet_receiver_task

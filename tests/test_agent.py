@@ -23844,14 +23844,19 @@ async def test_lead_finishes_past_worker_routine_note_and_note_reaches_root(
         await channel.drain_terminal(lead_store)
 
         # The routine note is not lost: it moves to the live ancestor's history,
-        # still as an ordinary update that wakes nobody.
+        # where root admits it board-only, so it wakes nobody.
         assert note.id not in lead_store.delivery_fold.active_notifications
         rerouted = [
-            entry for entry in root_store.delivery_fold.active_notifications.values()
+            entry for entry in root_store.agent_notifications(pending_only=False)
             if "tests green on branch" in str(entry.data.get("text"))
         ]
-        assert len(rerouted) == 1, root_store.delivery_fold.active_notifications
+        assert len(rerouted) == 1, root_store.agent_notifications(pending_only=False)
         assert rerouted[0].data.get("display_only") is True
+        assert rerouted[0].data["child_disposition"] == "board_only"
+        fold = root_store.delivery_fold
+        assert rerouted[0].id in fold.notification_ids
+        assert rerouted[0].id not in fold.active_notifications
+        assert rerouted[0].id not in fold.active_ordinary_updates
     finally:
         await registry.close()
         lead_store.close()

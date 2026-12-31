@@ -116,6 +116,7 @@ from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
     ObservedCompletion,
+    ProviderRecoveryMixin,
     _error_info,
     account_generation,
     account_safe_message,
@@ -142,7 +143,6 @@ from .empty_turn import (
     toolless_transition,
 )
 from .fleet_delivery import FleetDeliveryMixin
-from .fleet_presence import FleetPresenceMixin
 from .idle_compaction import IdleCompaction
 from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
@@ -176,8 +176,8 @@ class AgentLoop(
     AgentNotificationMixin,
     ProjectInboxNotificationMixin,
     RelayMixin,
-    FleetPresenceMixin,
     FleetDeliveryMixin,
+    ProviderRecoveryMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
     SessionStartupMixin,
@@ -604,8 +604,7 @@ class AgentLoop(
         """Close owned resources and return task ids killed during close."""
         self._closed = True
         killed: tuple[str, ...] = ()
-        await self._deactivate_fleet_presence()
-        await self._close_fleet_receiver()
+        await self._close_fleet()
         await self.idle_compaction.close()
         try:
             # A failed child close must not strand hooks or MCP servers in a long-lived serve process.
@@ -779,19 +778,6 @@ class AgentLoop(
         return self._finalize_tool_results([tool_call], [None])[0]
     def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None:
         return self.store.tool_result(tool_call_id)
-    @staticmethod
-    def _can_recover_provider(owner, budget: CompletionRetryBudget | None) -> bool:
-        return (
-            owner is not None and owner.provider_recovery_enabled and budget is not None
-            and budget.exhausted and budget.first_failure_retryable and not budget.committed
-        )
-
-    @staticmethod
-    async def _suspend_for_provider(owner, budget: CompletionRetryBudget, *, reset: bool) -> AsyncIterator[StreamEvent]:
-        if reset:
-            yield StreamEvent(StreamEventType.ASSISTANT_RESET)
-        await owner.provider_suspend(budget.first_failure_code, budget.failure_elapsed)
-
     async def _run_turn_impl(
         self,
         user_text: str,
