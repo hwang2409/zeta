@@ -72,6 +72,7 @@ async def test_web_assets_and_printed_locations(tmp_path: Path, capsys) -> None:
             ("/", "text/html"), ("/web/style.css", "text/css"),
             ("/web/approvals.js", "text/javascript"), ("/web/inbox.js", "text/javascript"),
             ("/web/app.js", "text/javascript"), ("/web/rpc.js", "text/javascript"),
+            ("/web/diff.js", "text/javascript"),
         ):
             status, fields, body = await _fetch(port, path, headers=host)
             assert status == 200 and fields["content-type"] == f"{mime}; charset=utf-8" and body
