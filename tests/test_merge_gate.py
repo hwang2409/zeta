@@ -2392,3 +2392,163 @@ def test_prune_drops_leftover_outcome_files(gate: Harness) -> None:
     os.utime(old, (0, 0))
     assert gate.run("status")[0] == 0
     assert not old.exists() and new.exists()
+
+
+# ZETA-643: queue places, in process on a tmp state dir with a fake clock. Every gate is this pid, so a live run is
+# a test-held flock on its pr lock (flock locks are per open file, so the gate's own try_flock sees them held).
+
+
+class GateClock:
+    """time for the module under test: time() and monotonic() are one virtual clock that only sleep moves."""
+
+    def __init__(self, now: float, on_sleep: Callable[[], None] = lambda: None) -> None:
+        self.now, self.on_sleep = now, on_sleep
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+    def time(self) -> float:
+        return self.now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.on_sleep()
+
+
+class QueueGates:
+    def __init__(self, tmp_path: Path) -> None:
+        self.module = load_gate_module()
+        self.clock = self.module.time = GateClock(1_000_000.0)
+        self.state = tmp_path / "state"
+        self.fds: list[int] = []
+
+    def gate(self, *argv: str):
+        gate = self.module.Gate(self.module.parse_args(["--state-dir", str(self.state), *argv]))
+        gate.read_pr = lambda number=None: {"head": {"sha": argv[argv.index("--head") + 1]}, "state": "open"}
+        return gate
+
+    def hold(self, name: str) -> None:
+        """Hold a pr lock (a live run of that PR) or the merge lock (another PR holds it) until the test ends."""
+        fd = self.module.try_flock(self.state / name)
+        assert fd is not None, name
+        self.fds.append(fd)
+
+    def join(self, gate) -> None:
+        with gate.state.locked():
+            self.module.join_queue(gate, None, gate.args.head)
+
+    def queue(self) -> list[int]:
+        return [e["pr"] for e in json.loads((self.state / "queue.json").read_text())]
+
+    def entries(self) -> list[dict]:
+        return json.loads((self.state / "queue.json").read_text())
+
+    def admissions(self) -> list[dict]:
+        return [json.loads(p.read_text()) for p in sorted((self.state / "receipts/admissions").glob("*.json"))]
+
+    def close(self) -> None:
+        for fd in self.fds:
+            os.close(fd)
+
+
+@pytest.fixture
+def gates(tmp_path: Path):
+    gates = QueueGates(tmp_path)
+    try:
+        yield gates
+    finally:
+        gates.close()
+
+
+def test_a_malformed_or_foreign_version_entry_does_not_erase_the_other_queue_entries(gates: QueueGates) -> None:
+    gates.gate("run", "15", "--head", "f" * 40)  # creates the state dir
+    now = gates.clock.now
+    gates.hold("pr-12.lock")
+    gates.hold("pr-13.lock")
+    gates.hold("pr-15.lock")
+    gates.hold("merge.lock")
+    (gates.state / "queue.json").write_text(json.dumps([
+        {"pr": 12, "lane": "a", "joined_at": now - 300, "seen_at": now - 5000},  # live, not seen for long
+        {"pr": 13, "joined_at": now - 200},  # a foreign gate version's entry: no seen_at, no admission_key
+        {"lane": "torn"},  # no pr: unusable
+        {"pr": 14, "lane": "c", "joined_at": now - 100, "seen_at": now - 5000},  # its run is gone
+    ]))
+    gate = gates.gate("run", "15", "--head", "f" * 40)
+    gates.join(gate)
+    assert gates.queue() == [12, 13, 14, 15], "one malformed entry erased the queue"
+    with gate.state.locked():
+        waiting = gates.module.turn_once(gate)
+    assert waiting == "#15 is #3 in the queue; lock owner #?"
+    assert gates.queue() == [12, 13, 15], "a turn dropped a live run's entry, or kept a gone one"
+    assert (gates.state / "queue.json").exists() and not list(gates.state.glob("queue.json.corrupt-*"))
+
+
+def test_a_live_member_dropped_from_a_train_leaves_the_queue_only_by_its_own_run(gates: QueueGates) -> None:
+    gates.gate("run", "12", "--head", "a" * 40)
+    gates.hold("pr-13.lock")
+    gates.hold("merge.lock")
+    member = gates.gate("run", "13", "--head", "b" * 40)
+    gates.join(member)
+    captain = gates.gate("run", "12", "--head", "a" * 40)
+    gates.join(captain)
+    captain.git = lambda *args: (1, "") if args[0] == "merge-tree" else (0, "")
+    entry = next(e for e in captain.state.queue() if e["pr"] == 13)
+    gates.module.drop_conflict(captain, entry, [])
+    assert gates.queue() == [13, 12], "the captain removed a live member's queue entry"
+    with pytest.raises(gates.module.GateExit) as exit_:
+        gates.module.wait_turn(member, "b" * 40)
+    assert exit_.value.code == 4 and "conflicts with main" in str(exit_.value)
+    assert gates.queue() == [12]
+    [record] = [r for r in gates.admissions() if r["pr"] == 13]
+    assert (record["state"], record["exit_code"]) == ("abandoned", 4)
+
+
+def test_an_entry_of_a_gate_before_admissions_never_rides_a_train(gates: QueueGates) -> None:
+    module = gates.module
+    captain = gates.gate("run", "12", "--head", "a" * 40)
+    gates.hold("pr-13.lock")
+    gates.join(captain)
+    queue = captain.state.queue()
+    queue.append({"pr": 13, "lane": "b", "joined_at": gates.clock.now, "seen_at": gates.clock.now, "head": "b" * 40})
+    captain.state.write_queue(queue)
+    captain.entry = next(e for e in queue if e["pr"] == 12)
+    module.required_checks = lambda gate: []
+    module.macos_red_tests = lambda gate: None
+    module.not_ready = lambda gate, entry, required, red: None
+    assert module.train_candidates(captain) == [], "a keyless entry rode a train nobody could tell it about"
+
+
+def test_a_rerun_after_a_queue_bound_exit_3_takes_back_its_original_place(gates: QueueGates) -> None:
+    module = gates.module
+    module.macos_hold = lambda *args, **kwargs: None
+    gates.gate("run", "13", "--head", "c" * 40)
+    gates.hold("merge.lock")
+    later = [gates.gate("run", str(pr), "--head", str(pr % 10) * 40) for pr in (14, 15)]
+
+    def others_join() -> None:  # 14 and 15 queue behind 13 while it waits
+        gates.clock.on_sleep = lambda: None
+        for gate in later:
+            gates.hold(f"pr-{gate.pr}.lock")
+            gates.join(gate)
+
+    gates.clock.on_sleep = others_join
+    first = gates.gate("run", "13", "--head", "c" * 40, "--queue-max-min", "1")
+    with pytest.raises(module.GateExit) as exit_:
+        module.run(first)
+    assert exit_.value.code == 3 and "queue bound reached" in str(exit_.value)
+    assert gates.queue() == [13, 14, 15]
+    gates.clock.now += 3600  # past --queue-grace-seconds, inside the kept-place window
+    with later[0].state.locked():
+        module.turn_once(later[0])
+    assert gates.queue() == [14, 15]
+    rerun = gates.gate("run", "13", "--head", "c" * 40)
+    gates.join(rerun)
+    assert gates.queue() == [13, 14, 15], "a re-run after a non-fault exit 3 lost its queue place"
+    assert gates.entries()[0]["joined_at"] == first.joined_at
+    with rerun.state.locked():
+        assert rerun.state.take_place(13) is None  # one use
+    [gone] = [r for r in gates.admissions() if r["pr"] == 13 and r["state"] == "abandoned" and "queue_removed" in r]
+    assert gone["queue_removed"]["pr"] == 14 and "not seen" in gone["queue_removed"]["reason"]
