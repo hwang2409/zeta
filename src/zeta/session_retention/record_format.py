@@ -1,7 +1,4 @@
-"""Validators for stored session-retention records (arm, preview, history, reservation, manifest, state).
-
-The accepted key sets and closed variants they check stay registered in ``storage_format``.
-"""
+"""Stored retention record validators: each checks its registered key shape first."""
 
 from __future__ import annotations
 

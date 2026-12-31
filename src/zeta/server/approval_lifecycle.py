@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..core.approval import ApprovalPolicy, ApprovalRequest, child_instance_in_subtree
+from ..core.context_parts.code_audit import nested_call_data
 from ..core.store import ConversationStore
 from ..protocol.types import StreamEvent, StreamEventType, ToolCall
 from ..storage_format import APPROVAL_RESOLUTION_REASONS
@@ -402,8 +403,9 @@ class ApprovalLifecycle:
         request: ApprovalRequest,
         *,
         fields: dict[str, object] | None = None,
+        live: bool = True,
     ) -> dict[str, object]:
-        """Return the live wire projection for one tracked request."""
+        """Return the wire projection for one tracked request."""
         record = self._state.records.get(request.key)
         request_id = record.wire_id if record is not None else self.wire_id(request.key)
         return {
@@ -417,6 +419,9 @@ class ApprovalLifecycle:
             ),
             **({"harness": request.harness} if request.harness else {}),
             **({"label": request.label} if request.label is not None else {}),
+            **({"warning": request.warning} if live and request.warning is not None else {}),
+            **(nested_call_data(request.tool_call.id, record.code_parent_id)
+               if live and record is not None and record.code_parent_id is not None else {}),
             **(fields or {}),
         }
 
@@ -1184,6 +1189,8 @@ class ApprovalLifecycle:
         if current is not None and current.token == record.token:
             record = current
         if payload is not None and record.published:
+            if record.code_parent_id is not None:
+                payload.update(nested_call_data(record.target.store_request_id, record.code_parent_id))
             if isinstance(record.target.key, tuple):
                 terminal = record.terminal
                 session_id = self._session_id()
@@ -1239,7 +1246,11 @@ class ApprovalLifecycle:
             record = self._new_record(
                 _ApprovalTarget(key, policy.store, raw_request_id)
             )
-        record = self._change(record, settlement=asyncio.current_task())
+        code_parent_id = event.data.get("code_parent_id")
+        record = self._change(
+            record, settlement=asyncio.current_task(),
+            code_parent_id=code_parent_id if isinstance(code_parent_id, str) else None,
+        )
         token = record.token
         generation = record.generation
         target = record.target
@@ -1303,7 +1314,7 @@ class ApprovalLifecycle:
         if isinstance(target.key, tuple) and target.history_store is not None:
             try:
                 await target.history_store.append_approval_history_async(
-                    {"event": "approval_request", **payload}
+                    {"event": "approval_request", **self.observe(request, fields=approval_display_fields(request), live=False)}
                 )
             except OSError:
                 if (settlement := self._end_start(target.key, token)) is not None:

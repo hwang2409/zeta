@@ -207,6 +207,7 @@ _LIVE_KINDS = (
     EventDescriptor.ASSISTANT_DELTA,
     EventDescriptor.RETRY,
     EventDescriptor.ASSISTANT_RESET,
+    EventDescriptor.ATTENTION_FORMS_CHANGED,
     EventDescriptor.TOOL_START,
     EventDescriptor.TOOL_OUTPUT,
     EventDescriptor.CHILD_MESSAGE_DELIVERED,

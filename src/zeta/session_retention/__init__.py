@@ -48,7 +48,7 @@ from ..storage_format import (
 )
 from .handshake import planner_request_pending
 from .pin import is_retention_pinned
-from .shapes import (
+from .record_format import (
     validate_retention_arm,
     validate_retention_history,
     validate_retention_state,

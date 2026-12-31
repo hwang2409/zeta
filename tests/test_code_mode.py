@@ -5,6 +5,7 @@ import functools
 import inspect
 import io
 import json
+import os
 import re
 import sys
 from contextlib import asynccontextmanager
@@ -127,25 +128,207 @@ async def test_output_keeps_non_bmp_character_on_frame_boundary(tmp_path):
     assert json.loads(result.content) == "a" * 8190 + "\U0001F600"
 
 
-async def test_uncaught_bash_nonzero_preserves_exit_diagnostic(tmp_path):
+async def test_bash_nonzero_resolves_with_exit_code_while_genuine_failures_reject(tmp_path):
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            decision = "deny" if "deny-me" in str(event.tool_call.arguments) else "allow"
+            assert policy.resolve(event.tool_call.id, decision)
+
+    result, _, _ = await run_script(
+        tmp_path, '''
+        const ok = await tools.bash({command: 'printf fine'});
+        const nonzero = await tools.bash({command: 'printf hello; printf oops >&2; exit 23'});
+        const rejected = {};
+        for (const [label, args] of [
+            ['invalid', {}],
+            ['bad_cwd', {command: 'pwd', cwd: 'missing-subdir'}],
+            ['denied', {command: 'echo deny-me'}],
+            ['timeout', {command: 'sleep 5', timeout: 0.1}],
+        ]) {
+            try { await tools.bash(args); rejected[label] = {ok: true}; }
+            catch (e) {
+                rejected[label] = {
+                    ok: false, name: e.name, message: e.message,
+                    timedOut: e.structuredContent?.timed_out ?? false,
+                };
+            }
+        }
+        output({
+            okExit: ok.exit_code,
+            okStructuredExit: ok.structuredContent.exit_code,
+            nonzeroExit: nonzero.exit_code,
+            nonzeroStructuredExit: nonzero.structuredContent.exit_code,
+            stdout: nonzero.structuredContent.stdout,
+            stderr: nonzero.structuredContent.stderr,
+            rejected,
+        });
+        ''',
+        policy=policy, on_event=approve,
+    )
+    assert not result.is_error, result.content
+    seen = json.loads(result.content)
+    assert seen["okExit"] == 0 and seen["okStructuredExit"] == 0
+    assert seen["nonzeroExit"] == 23 and seen["nonzeroStructuredExit"] == 23
+    assert seen["stdout"] == "hello" and seen["stderr"] == "oops"
+    assert seen["rejected"]["invalid"]["ok"] is False and seen["rejected"]["invalid"]["name"] == "ToolError"
+    assert seen["rejected"]["bad_cwd"]["ok"] is False and seen["rejected"]["bad_cwd"]["name"] == "ToolError"
+    assert seen["rejected"]["denied"]["ok"] is False and seen["rejected"]["denied"]["name"] == "ToolDenied"
+    assert seen["rejected"]["timeout"]["ok"] is False
+    assert seen["rejected"]["timeout"]["name"] == "ToolError"
+    assert seen["rejected"]["timeout"]["timedOut"] is True
+    calls = result.structured_content["code_mode"]["calls"]
+    assert (calls[0]["name"], calls[0]["state"], calls[0]["exit_code"]) == ("bash", "completed", 0)
+    assert (calls[1]["name"], calls[1]["state"], calls[1]["exit_code"]) == ("bash", "completed", 23)
+    assert "error" not in calls[1]
+
+    # A resolved nonzero bash followed by an uncaught genuine failure attributes the failing call.
+    failed, _, _ = await run_script(
+        tmp_path, '''
+        await tools.bash({command: 'printf hello; exit 23'});
+        await tools.read({path: 'missing-after-bash'});
+        ''',
+        policy=policy, on_event=approve, session_id="test-after-bash",
+    )
+    assert failed.is_error
+    assert "missing-after-bash" in failed.content
+    assert "Nested call 2: read (error)." in failed.content
+    assert "Nested call 1:" not in failed.content
+    first, second = failed.structured_content["code_mode"]["calls"]
+    assert (first["name"], first["state"], first["exit_code"]) == ("bash", "completed", 23)
+    assert "error" not in first
+    assert (second["name"], second["state"]) == ("read", "error")
+    assert second.get("error") == {"class": "ToolError", "kind": "error"}
+
+    # An aborted bash call still rejects as AbortError (canceled), never as exit_nonzero.
+    aborted_registry = None
+    abort_policy = ApprovalPolicy()
+
+    def capture_registry(reg):
+        nonlocal aborted_registry
+        aborted_registry = reg
+
+    def abort_on_start(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert abort_policy.resolve(event.tool_call.id, "allow")
+        elif event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call.name == "bash":
+            aborted_registry.abort()
+
+    canceled, canceled_events, _ = await run_script(
+        tmp_path, "await tools.bash({command: 'sleep 30'});",
+        policy=abort_policy, configure=capture_registry, on_event=abort_on_start, session_id="test-abort",
+    )
+    assert canceled.is_error and canceled.is_canceled
+    bash_canceled, = (event for event in canceled_events if event.type is StreamEventType.TOOL_EXECUTION_END
+                      and event.tool_call.name == "bash")
+    assert bash_canceled.tool_result.is_canceled
+
+
+@pytest.mark.platform
+async def test_bash_user_exit_and_exec_126_127_resolve_in_code_mode(tmp_path):
+    result, _, _ = await run_script(tmp_path, """
+        const calls = [];
+        for (const n of [126, 127]) {
+            for (const end of [`exit ${n}`, `exec /bin/sh -c 'exit ${n}'`]) {
+                const result = await tools.bash({command: `printf out; printf err >&2; ${end}`});
+                calls.push([result.exit_code, result.structuredContent.stdout, result.structuredContent.stderr]);
+            }
+        }
+        output(calls);
+    """)
+    assert not result.is_error, result.content
+    assert json.loads(result.content) == [[126, "out", "err"]] * 2 + [[127, "out", "err"]] * 2
+    calls = result.structured_content["code_mode"]["calls"]
+    assert [(c["state"], c["exit_code"]) for c in calls] == [
+        ("completed", 126), ("completed", 126), ("completed", 127), ("completed", 127),
+    ]
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("failure", ["signal", "output_pipe", "blocked_output_pipe"])
+async def test_bash_process_failure_rejects_even_with_exit_status(tmp_path, monkeypatch, failure):
+    from zeta.tools import bash
+
+    if failure != "signal":
+        read_pipe = bash._read_pipe
+
+        async def broken_reader(pipe, capture, name, *args):
+            if name != "stdout" or failure == "output_pipe":
+                await read_pipe(pipe, capture, name, *args)
+            if name == "stdout":
+                raise OSError("reader fixture failure")
+
+        # test-contract: seam inject an output reader fault behind the real bash process.
+        monkeypatch.setattr(bash, "_read_pipe", broken_reader)
+    command = {
+        "signal": "kill -TERM $$",
+        "output_pipe": "exit 23",
+        "blocked_output_pipe": "head -c 2000000 /dev/zero; exit 23",
+    }[failure]
     policy = ApprovalPolicy()
 
     def approve(event):
         if event.type is StreamEventType.TOOL_APPROVAL_START:
             assert policy.resolve(event.tool_call.id, "allow")
 
-    result, _, _ = await run_script(
-        tmp_path, "await tools.bash({command: 'printf hello; exit 23'});",
-        policy=policy, on_event=approve,
-    )
+    result, _, _ = await run_script(tmp_path, f'''
+        try {{ await tools.bash({{command: {json.dumps(command)}, timeout: 1}}); output("resolved"); }}
+        catch (e) {{ output(e.name); }}
+    ''', policy=policy, on_event=approve)
+    assert json.loads(result.content) == "ToolError", "abnormal bash must reject, not resolve"
+    call, = result.structured_content["code_mode"]["calls"]
+    assert call["error"]["kind"] == ("signal" if failure == "signal" else "output_pipe")
+
+
+@pytest.mark.parametrize("later", ["tool", "javascript"])
+async def test_uncaught_error_attributes_only_the_actual_failure(tmp_path, later):
+    policy = ApprovalPolicy()
+
+    def approve(event):
+        if event.type is StreamEventType.TOOL_APPROVAL_START:
+            assert policy.resolve(event.tool_call.id, "allow")
+
+    script = "try { await tools.bash({command: 'sleep 5', timeout: 0.2}); } catch (_) {}\n"
+    script += "await tools.read({path: 'missing-after-timeout'});" if later == "tool" else "null.x;"
+    result, _, _ = await run_script(tmp_path, script, policy=policy, on_event=approve)
     assert result.is_error
-    calls = result.structured_content["code_mode"]["calls"]
-    assert len(calls) == 1, result.content
-    call, = calls
-    assert (call["name"], call["index"], call["state"]) == ("bash", 1, "error")
-    assert call.get("error") == {
-        "class": "ToolError", "kind": "exit_nonzero", "exit_code": 23,
-    }, f"nested exit diagnostic lost; outer text was {result.content!r}"
+    assert "Nested call 1:" not in result.content, "caught timeout must not be reported as uncaught"
+    if later == "tool":
+        assert "missing-after-timeout" in result.content
+        assert "Nested call 2: read (error)." in result.content
+    else:
+        assert result.content.startswith("uncaught TypeError (line 2:1):")
+        assert "Nested call" not in result.content
+    assert result.structured_content["code_mode"]["calls"][0]["error"]["timed_out"] is True
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit-diagnostic", "no-diagnostic"])
+async def test_registry_keeps_retry_excerpt_out_of_uncaught_diagnostics(tmp_path, monkeypatch, explicit):
+    from zeta.tools import read
+    from zeta.tools._results import text_block
+
+    async def read_miss(registry, arguments, abort_signal, *, execution_context):
+        structured = {"current_excerpt": "private-excerpt-canary"}
+        if explicit:
+            structured["error"] = {"kind": "error", "message": "the requested text did not match"}
+        return {
+            "content": [text_block("retry with private-excerpt-canary")],
+            "isError": True,
+            "structuredContent": structured,
+        }
+
+    # test-contract: seam return a retry-bearing result from the packaged read handler.
+    monkeypatch.setattr(read, "_read", read_miss)
+    caught, _, _ = await run_script(tmp_path, """
+        try { await tools.read({path: 'missing'}); }
+        catch (e) { output([e.content, e.structuredContent.current_excerpt]); }
+    """)
+    assert json.loads(caught.content) == ["retry with private-excerpt-canary", "private-excerpt-canary"]
+    uncaught, _, _ = await run_script(tmp_path, "await tools.read({path: 'missing'});", session_id="test-uncaught")
+    assert uncaught.is_error
+    assert "private-excerpt-canary" not in json.dumps(uncaught.to_dict())
+    assert ("the requested text did not match" in uncaught.content) is explicit
 
 
 async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_path):
@@ -155,8 +338,9 @@ async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_
     model_result, = (m.tool_result for m in messages if m.tool_result is not None)
     text = model_result.content
     assert "wasm" not in text.lower() and "backtrace" not in text.lower(), text
+    assert text.startswith("uncaught ToolError (line 1:13): ")
+    assert "missing-code-input" in text
     assert "Nested call 1: read (error)." in text
-    assert "missing-code-input" not in text
 
     outer_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
                   and event.tool_call.id == "outer")
@@ -170,7 +354,8 @@ async def test_uncaught_tool_rejection_reaches_model_without_wasm_backtrace(tmp_
     widget.create_content(100, 40)
     assert not widget.toggle_fold_in_view(), "a failed code cell and its failed call stay open"
     rendered = widget.render(100)
-    assert "Nested call 1: read (error)." in rendered and "wasm backtrace" not in rendered, rendered
+    assert "missing-code-input" in rendered and "Nested call 1: read (error)." in rendered
+    assert "wasm backtrace" not in rendered, rendered
 
 
 async def test_trap_does_not_copy_private_tool_output_or_spill_path(tmp_path):
@@ -184,8 +369,9 @@ async def test_trap_does_not_copy_private_tool_output_or_spill_path(tmp_path):
             assert policy.resolve(event.tool_call.id, "allow")
 
     result, events, _ = await run_script(private_dir, '''
-        try { await tools.bash({command: 'cat payload; echo credential-canary >&2; exit 31'}); }
-        catch (_) { throw new Error((await tools.read({path: 'payload', limit: 20})).content); }
+        const bash = await tools.bash({command: 'cat payload; echo credential-canary >&2; exit 31'});
+        if (bash.exit_code !== 31) throw new Error('unexpected exit');
+        throw new Error((await tools.read({path: 'payload', limit: 20})).content);
     ''', policy=policy, on_event=approve)
     assert result.is_error
     bash_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
@@ -199,12 +385,25 @@ async def test_trap_does_not_copy_private_tool_output_or_spill_path(tmp_path):
     for token in ("private-body-canary", "credential-canary", "private-cwd-canary", spill_path):
         assert token not in json.dumps(served), f"private value survived the outer tool-end projection: {token}"
         assert token not in json.dumps(result.to_dict())
-    failed, completed = served["structured_content"]["code_mode"]["calls"]
-    assert failed["error"] == {
-        "class": "ToolError", "kind": "exit_nonzero", "exit_code": 31,
-        "spill_id": spill_path.rsplit("-", 1)[1].removesuffix(".txt"),
-    }
-    assert completed["state"] == "completed" and "error" not in completed
+    bash_call, read_call = served["structured_content"]["code_mode"]["calls"]
+    assert bash_call["state"] == "completed" and bash_call["exit_code"] == 31 and "error" not in bash_call
+    assert read_call["state"] == "completed" and "error" not in read_call
+
+    # A genuinely failing spilled bash call (timeout) keeps spill_id in error metadata without leaking spill_path.
+    timed, timed_events, _ = await run_script(private_dir, '''
+        try { await tools.bash({command: 'cat payload; sleep 5', timeout: 0.2}); }
+        catch (_) { throw new Error('timed out'); }
+    ''', policy=policy, on_event=approve, session_id="test-timeout")
+    assert timed.is_error
+    timed_bash_end, = (event for event in timed_events if event.type is StreamEventType.TOOL_EXECUTION_END
+                       and event.tool_call.name == "bash")
+    timed_spill = timed_bash_end.tool_result.content_blocks[0]["spill_path"]
+    assert timed_spill not in json.dumps(timed.to_dict())
+    timed_call, = timed.structured_content["code_mode"]["calls"]
+    assert timed_call["error"]["class"] == "ToolError"
+    assert timed_call["error"]["kind"] == "timeout"
+    assert timed_call["error"]["timed_out"] is True
+    assert timed_call["error"]["spill_id"] == timed_spill.rsplit("-", 1)[1].removesuffix(".txt")
 
 
 @pytest.mark.parametrize(("script", "expected"), [
@@ -224,22 +423,26 @@ async def test_uncaught_script_error_names_cause_and_script_line(tmp_path, monke
     assert result.content == expected
 
 
-@pytest.mark.parametrize(("handler", "expected"), [
-    ("throw e;", "uncaught ToolError (line 2:15); its message is tool output and is not shown"),
-    ("throw new Error(e.message);", "uncaught Error (line 4:13); its message repeats tool output and is not shown"),
-], ids=["rethrow", "copied-message"])
-async def test_uncaught_error_never_adds_tool_text(tmp_path, handler, expected):
-    policy = ApprovalPolicy()
-
-    def approve(event):
-        if event.type is StreamEventType.TOOL_APPROVAL_START:
-            assert policy.resolve(event.tool_call.id, "allow")
-
-    script = "try {\n  await tools.bash({command: \"printf 'sk-%s' live-canary-7f3a; exit 3\"});\n} catch (e) {\n  "
-    result, _, _ = await run_script(tmp_path, script + handler + "\n}", policy=policy, on_event=approve)
+@pytest.mark.parametrize("case", ["copied-read", "mutated-rethrow"])
+async def test_uncaught_error_shows_tool_error_without_leaking_unselected_read(tmp_path, case):
+    (tmp_path / "secret.txt").write_text("sk-live-canary-7f3a")
+    if case == "copied-read":
+        script = "const s = await tools.read({path: 'secret.txt'});\nthrow new Error(s.content);"
+    else:
+        script = (
+            "const s = await tools.read({path: 'secret.txt'});\n"
+            "try {\n  await tools.read({path: 'missing-target'});\n} catch (e) {\n"
+            "  e.message = s.content;\n  throw e;\n}"
+        )
+    result, _, _ = await run_script(tmp_path, script)
     assert result.is_error
     assert "live-canary" not in json.dumps(result.to_dict())
-    assert result.content == expected + "\nNested call 1: bash (exit_nonzero, exit 3)."
+    if case == "copied-read":
+        assert result.content == "uncaught Error (line 2:11); its message repeats tool output and is not shown"
+    else:
+        assert result.content.startswith("uncaught ToolError (line 3:15): ")
+        assert "missing-target" in result.content
+        assert result.content.endswith("\nNested call 2: read (error).")
 
 
 async def test_trapped_call_projection_respects_frame_budget(tmp_path):
@@ -400,7 +603,7 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
     # Budget the actual HTTP JSON bytes, with no tokenizer asset download in CI.
     url = "https://example.invalid"
     delta = len(httpx.Request("POST", url, json=on).content) - len(httpx.Request("POST", url, json=off).content)
-    assert 0 < delta <= 1310, f"code adds {delta} bytes to the Responses tool list"
+    assert 0 < delta <= 1318, f"code adds {delta} bytes to the Responses tool list"
     full, = (tool for tool in on if tool["name"] == "code")
     # `wait` is code-only: the script can call it, the model's top-level list never has it.
     assert "wait" not in {tool["name"] for tool in on}
@@ -409,7 +612,7 @@ async def test_code_responses_tool_size_and_exposure(tmp_path):
 
     limited = await wire_tools(True, allow=["code", "read", "mcp_discover"])
     restricted, = (tool for tool in limited if tool["name"] == "code")
-    assert restricted["description"].endswith("`await tools.<name>(args)` with read; call `output(value)` once.")
+    assert restricted["description"].endswith("`await tools.<name>(args)` with read; call `output(value)`.")
 
 
 @pytest.mark.parametrize("inject_snapshot", [False, True], ids=["production", "executor"])
@@ -424,7 +627,7 @@ async def test_builtin_origin_check(tmp_path, monkeypatch, inject_snapshot):
         registry.register("bash", replacement)
 
     if inject_snapshot:
-        monkeypatch.setattr(nested_tools, "authority_snapshot", lambda registry, _: {
+        monkeypatch.setattr(nested_tools, "authority_snapshot", lambda registry, _, **__: {
             "bash": registry.definition_reference("bash"),
         })
     result, events, _ = await run_script(tmp_path, '''
@@ -1016,7 +1219,8 @@ async def test_nested_grants(tmp_path, mode, ordinary_id):
         if mode == "parent-grant":
             policy.remember_allow(ApprovalRequest("prior", ToolCall("prior", "write", {"path": "other"})))
         execute = nested_tools.LoopNestedToolExecutor(loop, outer, registry.abort_signal, publish, None,
-                                                      coordinator=ToolDispatchCoordinator(8))
+                                                      coordinator=ToolDispatchCoordinator(8),
+                                                      authority=nested_tools.authority_snapshot(registry, loop._active_tool_schemas()))
         call = ToolCall(ordinary_id or "outer:code:1", "write", {"path": "first", "content": "written"})
 
         async def run_call():
@@ -1097,7 +1301,8 @@ async def test_nested_overlap(tmp_path, monkeypatch, case):
 
         registry.set_pre_execute_hook(hook)
         execute = nested_tools.LoopNestedToolExecutor(loop, outer, registry.abort_signal, publish, None,
-                                                      coordinator=ToolDispatchCoordinator(8))
+                                                      coordinator=ToolDispatchCoordinator(8),
+                                                      authority=nested_tools.authority_snapshot(registry, loop._active_tool_schemas()))
         first = ToolCall("outer:code:1", "write", {"path": "first", "content": "written"})
         second = ToolCall("outer:code:2", "write", {"path": "second", "content": "written"})
 
@@ -1182,7 +1387,8 @@ async def test_nested_publication_failure(tmp_path, failure):
                 raise RuntimeError("later failure must not replace the first")
 
         execute = nested_tools.LoopNestedToolExecutor(loop, outer, registry.abort_signal, publish, None,
-                                                      coordinator=ToolDispatchCoordinator(8))
+                                                      coordinator=ToolDispatchCoordinator(8),
+                                                      authority=nested_tools.authority_snapshot(registry, loop._active_tool_schemas()))
         task = asyncio.create_task(execute(call, NestedToolParent(outer.id, 1)))
         try:
             await await_or_fail(asked.wait(), what="approval was published before the injected error")
@@ -1543,3 +1749,404 @@ async def test_nested_result_over_frame_degrades_with_spill_path(tmp_path):
     assert seen["structured"]["exit_code"] == 0
     assert "stdout" not in seen["structured"]
     assert "stdout" in seen["structured"]["omitted_keys"]
+
+
+def _plain_render(widget: TranscriptWidget, width: int = 120) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", widget.render(width))
+
+
+def _replay_store_to_widget(store: ConversationStore, width: int = 120) -> TranscriptWidget:
+    console = Console(file=io.StringIO(), width=width, no_color=True, force_terminal=False)
+    widget = TranscriptWidget()
+    replay = TranscriptPresenter(widget, console, lambda: True, widget.append)
+    tool_calls: dict[str, ToolCall] = {}
+    for ref in store.branch_refs():
+        entry = store.entry(ref)
+        if entry.type == "message":
+            render_replayed_message(
+                Message.from_dict(entry.data["message"]),
+                presenter=replay,
+                print_unit=replay.print_unit,
+                tool_calls=tool_calls,
+                entry_id=None,
+            )
+    return widget
+
+
+async def test_code_js_undefined_and_last_output_through_tui_and_serve(tmp_path):
+    from tests.support.serve_close import close_serve
+    from tests.test_server import _connect, _request
+    from zeta.server import ZetaServer
+    from zeta.server.event_contract import tool_start
+
+    (tmp_path / "note.txt").write_text("hello-js")
+    (tmp_path / "settings.toml").write_text("[code_mode]\nenabled = true\n")
+    script = '''
+        output({ignored: "first-" + "output", extra: "x".repeat(400)});
+        const doc = await tools.read({path: "note.txt", offset: undefined, limit: undefined});
+        output({
+            text: doc.content,
+            dropped: undefined,
+            list: [1, undefined, 3],
+            nested: {keep: "ok", drop: undefined},
+        });
+    '''
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("outer", "code", {"script": script})]),
+        ScriptedTurn(content=[TextContent("finished")]),
+    ])
+    server = ZetaServer(
+        home=tmp_path, port=0, provider="codex",
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": [
+            "session_history_fidelity", "session_history_backward", "session_cwd",
+        ]})
+        session = (await _request(reader, writer, 2, "new_session", {"provider": "codex", "cwd": str(tmp_path)}))[-1]["result"]["session"]
+        loop = server.controllers.attached().runtime.loop
+        store = loop.store
+        policy = loop.tool_registry.approval_policy
+        events = []
+
+        async def run():
+            async for event in loop.run_turn("run js ergonomics", origin=MessageOrigin.USER):
+                events.append(event)
+                if event.type is StreamEventType.TOOL_APPROVAL_START:
+                    assert policy.resolve(event.tool_call.id, "allow")
+
+        await await_or_fail(run(), what="undefined and last-output turn settles")
+        outer = store.tool_result("outer")
+        assert outer is not None and not outer.is_error, outer.content if outer else None
+        expected = {"text": "hello-js", "list": [1, None, 3], "nested": {"keep": "ok"}}
+        assert json.loads(outer.content) == expected
+        expected_bytes = len(outer.content.encode("utf-8"))
+        assert outer.structured_content["code_mode"]["output_bytes"] == expected_bytes
+
+        # Live serve mapping: undefined args dropped before tool_start; final output on tool_end.
+        read_start, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_START
+                       and event.tool_call.id == "outer:code:1")
+        assert tool_start(read_start, fidelity=True)["tool_call"]["arguments"] == {"path": "note.txt"}
+        outer_end, = (event for event in events if event.type is StreamEventType.TOOL_EXECUTION_END
+                      and event.tool_call.id == "outer")
+        served_end = tool_end(outer_end, fidelity=True)["tool_result"]
+        assert served_end["content"] == outer.content
+        assert served_end["structured_content"]["code_mode"]["output_bytes"] == expected_bytes
+
+        # Serve history RPC reuses the same mapping.
+        page = (await _request(reader, writer, 3, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
+        results = {row["tool_result"]["tool_call_id"]: row for row in page["messages"] if row.get("tool_result")}
+        assert results["outer"]["tool_result"]["content"] == outer.content
+        assert results["outer"]["tool_result"]["structured_content"]["code_mode"]["output_bytes"] == expected_bytes
+
+        # TUI live & replay render paths show the winning output size and reveal the winning output.
+        live_console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
+        live_widget = TranscriptWidget()
+        live_presenter = TranscriptPresenter(live_widget, live_console, lambda: True, live_console.print)
+        for event in events:
+            live_presenter.handle_tool_event(event, aborted=False)
+        replay_widget = _replay_store_to_widget(store, width=120)
+        for widget in (live_widget, replay_widget):
+            collapsed = _plain_render(widget)
+            assert f"code · 1 calls · emitted {expected_bytes} bytes" in collapsed, collapsed
+            assert "first-output" not in collapsed
+            assert widget.toggle_all_folds()
+            opened = _plain_render(widget)
+            assert '"text":"hello-js"' in opened and '"list":[1,null,3]' in opened
+            assert "first-output" not in opened
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("caught", [False, True], ids=["uncaught", "caught"])
+async def test_code_bash_timeout_through_connected_serve_and_tui_replay(tmp_path, caught):
+    from tests.support.serve_close import close_serve
+    from tests.test_server import _connect, _frames_until_event, _named_events, _request
+    from zeta.server import ZetaServer
+
+    (tmp_path / "settings.toml").write_text("yolo = true\n[code_mode]\nenabled = true\n")
+    command = "printf stdout-timeout-canary; printf stderr-timeout-canary >&2; head -c 100000 /dev/zero | tr '\\0' E; sleep 5"
+    script = f"await tools.bash({{command: {json.dumps(command)}, timeout: 1}});"
+    if caught:
+        script = (
+            f"try {{ {script} output(false); }} catch (e) {{ "
+            "output(e.content.includes('stdout-timeout-canary') && "
+            "e.structuredContent.stderr.includes('stderr-timeout-canary')); }"
+        )
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("outer", "code", {"script": script})]),
+        ScriptedTurn(content=[TextContent("finished")]),
+    ])
+    server = ZetaServer(
+        home=tmp_path, port=0, provider="codex",
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": [
+            "session_history_fidelity", "session_history_backward", "session_cwd",
+        ]})
+        session = (await _request(reader, writer, 2, "new_session", {"provider": "codex", "cwd": str(tmp_path)}))[-1]["result"]["session"]
+        store = server.controllers.attached().runtime.loop.store
+        frames = await _request(reader, writer, 3, "send", {"text": "run bash timeout in code"})
+        assert frames[-1]["result"]["accepted"]
+        if not _named_events(frames, "turn_end"):
+            frames += await _frames_until_event(reader, "turn_end")
+        ends = {end["tool_result"]["tool_call_id"]: end["tool_result"] for end in _named_events(frames, "tool_end")}
+        inner = ends["outer:code:1"]
+        spill_path = inner["content_blocks"][0]["spill_path"]
+        saved_output = Path(spill_path).read_text()
+        assert "stdout-timeout-canary" in saved_output
+        assert "stderr-timeout-canary" in saved_output
+        outer = store.tool_result("outer")
+        assert outer is not None and outer.is_error is not caught
+        page = (await _request(reader, writer, 4, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
+        results = {row["tool_result"]["tool_call_id"]: row["tool_result"] for row in page["messages"] if row.get("tool_result")}
+        assert "outer:code:1" not in results, "yolo run should replay from the outer projection only"
+        for receipt in (outer.to_dict(), ends["outer"], results["outer"]):
+            assert receipt["content"] == outer.content
+            for private in ("stdout-timeout-canary", "stderr-timeout-canary", spill_path):
+                assert private not in json.dumps(receipt), "outer receipt copied private bash output"
+            diagnostic = receipt["structured_content"]["code_mode"]["calls"][0].get("error", {})
+            assert diagnostic.get("timed_out") is True, "caught timeout lost its process facts"
+            assert diagnostic["kind"] == "timeout"
+            assert diagnostic["exit_code"] == inner["structured_content"]["exit_code"]
+        rendered = _plain_render(_replay_store_to_widget(store, width=120))
+        assert "timed out" in rendered
+        if caught:
+            assert outer.content == "true", "catch retains the original content and structured payload"
+        else:
+            assert outer.content.startswith("uncaught ToolError (line 1:13): [timed out after 1s")
+            assert "Nested call 1: bash (timeout" in rendered
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("exit_code", [127, 126], ids=["missing-bash", "nonexecutable-bash"])
+async def test_code_bash_exec_failure_through_connected_serve_and_tui(tmp_path, monkeypatch, exit_code):
+    from tests.support.serve_close import close_serve
+    from tests.test_server import _connect, _frames_until_event, _named_events, _request
+    from zeta.core.process import shell as tool_spawn
+    from zeta.server import ZetaServer
+    from zeta.tools import bash
+    from zeta.tools._shared.tool_process_record import ToolProcessRecord
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    if exit_code == 126:
+        executable = bin_dir / "bash"
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o644)
+    env = bash.tool_subprocess_env
+    # test-contract: seam change only this tool's PATH; run the real POSIX exec.
+    monkeypatch.setattr(bash, "tool_subprocess_env", lambda overrides: {**env(overrides), "PATH": str(bin_dir)})
+    started = []
+    set_pgid = ToolProcessRecord.set_pgid
+
+    def record_owner(record, pgid):
+        started.append((pgid, record.path))
+        set_pgid(record, pgid)
+
+    # test-contract: seam observe owned pids and record paths before the real launch.
+    monkeypatch.setattr(ToolProcessRecord, "set_pgid", record_owner)
+    spawned = {}
+    posix_spawn = tool_spawn._posix_spawn
+
+    def capture_streams(*args, **kwargs):
+        owner = posix_spawn(*args, **kwargs)
+        if kwargs["report_exec_error"]:
+            spawned[owner.pid] = {"ready": owner.ready, "stdout": owner.stdout, "stderr": owner.stderr}
+        return owner
+
+    # test-contract: seam keep the real Bash parent's streams alive to check explicit cleanup.
+    monkeypatch.setattr(tool_spawn, "_posix_spawn", capture_streams)
+    (tmp_path / "settings.toml").write_text("yolo = true\n[code_mode]\nenabled = true\n")
+    script = "await tools.bash({command: 'printf should-not-run'}); output('unexpected success');"
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("outer", "code", {"script": script})]),
+        ScriptedTurn(content=[TextContent("finished")]),
+    ])
+    server = ZetaServer(
+        home=tmp_path, port=0, provider="codex",
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": [
+            "session_history_fidelity", "session_history_backward", "session_cwd",
+        ]})
+        session = (await _request(reader, writer, 2, "new_session", {"provider": "codex", "cwd": str(tmp_path)}))[-1]["result"]["session"]
+        controller = server.controllers.attached()
+        store = controller.runtime.loop.store
+        forward = controller.control._event
+        events = []
+
+        async def observe(event, **kwargs):
+            events.append(event)
+            await forward(event, **kwargs)
+
+        # test-contract: seam tap the live TUI events without bypassing serve forwarding.
+        monkeypatch.setattr(controller.control, "_event", observe)
+        frames = await _request(reader, writer, 3, "send", {"text": "run bash in code"})
+        assert frames[-1]["result"]["accepted"]
+        if not _named_events(frames, "turn_end"):
+            frames += await _frames_until_event(reader, "turn_end")
+        outer = store.tool_result("outer")
+        assert outer is not None and outer.is_error, f"Bash exec failure {exit_code} must reject, not resolve"
+        ends = {end["tool_result"]["tool_call_id"]: end for end in _named_events(frames, "tool_end")}
+        inner = ends["outer:code:1"]
+        assert inner["data"] == {"code_parent_id": "outer", "code_call_index": 1}
+        assert inner["tool_result"]["is_error"]
+        structured = inner["tool_result"]["structured_content"]
+        assert structured["exit_code"] == exit_code
+        diagnostic = structured["error"]["message"]
+        assert "could not launch Bash" in diagnostic
+        assert diagnostic in outer.content
+        assert "should-not-run" not in outer.content
+        note = f"Nested call 1: bash (launch, exit {exit_code})."
+        assert note in outer.content
+        page = (await _request(reader, writer, 4, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
+        results = {row["tool_result"]["tool_call_id"]: row["tool_result"] for row in page["messages"] if row.get("tool_result")}
+        assert "outer:code:1" not in results
+        for receipt in (outer.to_dict(), ends["outer"]["tool_result"], results["outer"]):
+            assert receipt["content"] == outer.content
+            call, = receipt["structured_content"]["code_mode"]["calls"]
+            assert call["state"] == "error"
+            assert call["error"] == {"class": "ToolError", "kind": "launch", "exit_code": exit_code}
+
+        console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
+        live_widget = TranscriptWidget()
+        presenter = TranscriptPresenter(live_widget, console, lambda: True, console.print)
+        for event in events:
+            presenter.handle_tool_event(event, aborted=False)
+        for widget in (live_widget, _replay_store_to_widget(store, width=120)):
+            rendered = _plain_render(widget)
+            assert diagnostic in rendered
+            assert note in rendered
+
+        (pgid, record_path), = started
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pgid, os.WNOHANG)  # noqa: ASYNC222 - nonblocking reap probe
+        assert not record_path.exists()
+        assert spawned.keys() == {pgid}
+        for name, stream in spawned[pgid].items():
+            assert stream is not None and stream.closed, f"Bash exec failure left its {name} stream open"
+    finally:
+        try:
+            await close_serve(server, writer)
+        finally:
+            for streams in spawned.values():
+                for stream in streams.values():
+                    if stream is not None:
+                        stream.close()
+
+
+@pytest.mark.parametrize("approved_audit", [True, False], ids=["approved-audit", "projection-replay"])
+async def test_code_js_bash_nonzero_through_tui_live_replay_and_serve(tmp_path, monkeypatch, approved_audit):
+    from tests.support.serve_close import close_serve
+    from tests.test_server import (
+        _connect,
+        _event,
+        _frames_until_event,
+        _named_events,
+        _request,
+    )
+    from zeta.server import ZetaServer
+
+    approval_toml = "" if approved_audit else "yolo = true\n"
+    (tmp_path / "settings.toml").write_text(f"{approval_toml}[code_mode]\nenabled = true\n")
+    script = '''
+        const r = await tools.bash({command: 'printf out-ok; printf err-note >&2; exit 23'});
+        output({
+            exit_code: r.exit_code,
+            structured_exit: r.structuredContent.exit_code,
+            stdout: r.structuredContent.stdout,
+            stderr: r.structuredContent.stderr,
+        });
+    '''
+    backend = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("outer", "code", {"script": script})]),
+        ScriptedTurn(content=[TextContent("finished")]),
+    ])
+    server = ZetaServer(
+        home=tmp_path, port=0, provider="codex",
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": [
+            "session_history_fidelity", "session_history_backward", "session_cwd",
+        ]})
+        session = (await _request(reader, writer, 2, "new_session", {"provider": "codex", "cwd": str(tmp_path)}))[-1]["result"]["session"]
+        controller = server.controllers.attached()
+        store = controller.runtime.loop.store
+        control = controller.control
+        events = []
+        forward = control._event
+
+        async def observe(event, **kwargs):
+            events.append(event)
+            await forward(event, **kwargs)
+
+        # test-contract: seam observe the same live events without bypassing serve forwarding.
+        monkeypatch.setattr(control, "_event", observe)
+        frames = await _request(reader, writer, 3, "send", {"text": "run nonzero bash in code"})
+        assert frames[-1]["result"]["accepted"]
+        if approved_audit:
+            requests = _named_events(frames, "approval_request")
+            approval = requests[0] if requests else await _event(reader, "approval_request")
+            frames += await _request(reader, writer, 4, "approve", {"request_id": approval["request_id"]})
+        if not _named_events(frames, "turn_end"):
+            frames += await _frames_until_event(reader, "turn_end")
+        outer = store.tool_result("outer")
+        assert outer is not None and not outer.is_error, outer.content if outer else None
+        assert json.loads(outer.content) == {
+            "exit_code": 23, "structured_exit": 23, "stdout": "out-ok", "stderr": "err-note",
+        }
+        call_summary, = outer.structured_content["code_mode"]["calls"]
+        assert call_summary["state"] == "completed" and call_summary["exit_code"] == 23
+        assert "error" not in call_summary
+
+        # Live serve mapping: inner bash carries exit_code 23; outer code succeeds cleanly.
+        ends = {end["tool_result"]["tool_call_id"]: end for end in _named_events(frames, "tool_end")}
+        served_inner = ends["outer:code:1"]
+        assert served_inner["data"] == {"code_parent_id": "outer", "code_call_index": 1}
+        assert served_inner["tool_result"]["structured_content"]["exit_code"] == 23
+        served_outer = ends["outer"]["tool_result"]
+        assert served_outer["is_error"] is False
+        assert served_outer["content"] == outer.content
+        assert served_outer["structured_content"]["code_mode"]["calls"][0]["exit_code"] == 23
+
+        # Serve session_history RPC matches.
+        page = (await _request(reader, writer, 5, "session_history", {"session_id": session["session_id"], "before": None}))[-1]["result"]
+        results = {row["tool_result"]["tool_call_id"]: row for row in page["messages"] if row.get("tool_result")}
+        assert results["outer"]["tool_result"]["is_error"] is False
+        assert results["outer"]["tool_result"]["structured_content"]["code_mode"]["calls"][0]["exit_code"] == 23
+        if approved_audit:
+            assert results["outer:code:1"]["code_parent_id"] == "outer"
+            assert results["outer:code:1"]["code_call_index"] == 1
+            assert results["outer:code:1"]["tool_result"]["structured_content"]["exit_code"] == 23
+        else:
+            assert "outer:code:1" not in results
+
+        # TUI live & replay render paths reuse shared bash_tool_card + tool_stays_open + code_tool_card.
+        live_console = Console(file=io.StringIO(), width=120, no_color=True, force_terminal=False)
+        live_widget = TranscriptWidget()
+        live_presenter = TranscriptPresenter(live_widget, live_console, lambda: True, live_console.print)
+        for event in events:
+            live_presenter.handle_tool_event(event, aborted=False)
+        replay_widget = _replay_store_to_widget(store, width=120)
+        for widget in (live_widget, replay_widget):
+            rendered = _plain_render(widget)
+            assert "exit 23" in rendered, rendered
+            assert f"code · 1 calls · emitted {len(outer.content.encode())} bytes" in rendered, rendered
+            assert "structured_exit" not in rendered, "succeeded outer code cell must start folded"
+            widget.create_content(120, 40)
+            assert widget.toggle_fold_in_view()
+            opened = _plain_render(widget)
+            assert "structured_exit" in opened and '"exit_code":23' in opened
+    finally:
+        await close_serve(server, writer)

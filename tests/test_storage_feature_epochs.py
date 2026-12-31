@@ -196,9 +196,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # SESSION_TREE_BUDGET_MUTATION; epoch 24 (port + 7) owns EVICTION_VIEW_ZLIB;
     # epoch 25 (port + 8) owns OPENAI_ACCOUNTS; epoch 26 (port + 9) owns
     # SESSION_TREE_BUDGET_RESIDENT_CEILINGS; epoch 27 (port + 10) owns MODEL_CATALOG_TERMINAL_ERROR;
-    # development epoch 28 (port + 11) owns CATALOG_LOGIN_ID and development epoch 29 (port + 12)
-    # owns MODEL_LISTING until their port renumbers both.
-    assert storage_format.writer_epoch() == port + 12
+    # epoch 28 (port + 11) owns REPLY_CAUSE; development epoch 29 (port + 12) owns CATALOG_LOGIN_ID
+    # and development epoch 30 (port + 13) owns MODEL_LISTING until their port renumbers both.
+    assert storage_format.writer_epoch() == port + 13
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -229,8 +229,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.OPENAI_ACCOUNTS: port + 8,
         feature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: port + 9,
         feature.MODEL_CATALOG_TERMINAL_ERROR: port + 10,
-        feature.CATALOG_LOGIN_ID: port + 11,
-        feature.MODEL_LISTING: port + 12,
+        feature.REPLY_CAUSE: port + 11,
+        feature.CATALOG_LOGIN_ID: port + 12,
+        feature.MODEL_LISTING: port + 13,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -469,6 +470,7 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
         storage_format.StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         storage_format.StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+        storage_format.StorageFeature.REPLY_CAUSE,
         storage_format.StorageFeature.EVICTION_VIEW_ZLIB,
         storage_format.StorageFeature.OPENAI_ACCOUNTS,
         storage_format.StorageFeature.CATALOG_LOGIN_ID,

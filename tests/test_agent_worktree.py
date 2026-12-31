@@ -235,3 +235,78 @@ async def test_failed_child_setup_removes_its_new_worktree(tmp_path: Path, repo:
     assert result.is_error is True and "child setup failed" in result.content, result.content
     assert not (repo / ".worktrees/w1").exists() and not receipts(repo)
     assert git(repo, "branch", "--list", "w1"), "the branch always stays"
+
+
+def _git_config_get(cwd: Path, key: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "config", "--get", key],
+        cwd=cwd,
+        check=False,
+        timeout=GUARD,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def test_create_sets_upstream_from_base_remote_or_sole_remote(tmp_path: Path, repo: Path) -> None:
+    # Base on upstream/main in a multi-remote repo selects upstream.
+    upstream = tmp_path / "upstream.git"
+    git(tmp_path, "init", "-q", "--bare", str(upstream))
+    git(repo, "remote", "add", "upstream", str(upstream))
+    git(repo, "push", "-q", "upstream", "main")
+    git(repo, "fetch", "-q", "upstream")
+
+    child_worktree.create_worktree(child_worktree.WorktreeRequest("w-up", "upstream/main", "feat/up"), repo, "parent:1")
+    assert _git_config_get(repo, "branch.feat/up.remote") == "upstream"
+    assert _git_config_get(repo, "branch.feat/up.merge") == "refs/heads/feat/up"
+
+    # Base as a SHA in a multi-remote repo is ambiguous: no upstream, no error.
+    head_sha = git(repo, "rev-parse", "HEAD").strip()
+    child_worktree.create_worktree(child_worktree.WorktreeRequest("w-ambig", head_sha, "feat/ambig"), repo, "parent:1")
+    assert _git_config_get(repo, "branch.feat/ambig.remote") is None
+    assert _git_config_get(repo, "branch.feat/ambig.merge") is None
+
+    # Base as a SHA in a single-remote repo selects that sole remote.
+    git(repo, "remote", "remove", "upstream")
+    child_worktree.create_worktree(child_worktree.WorktreeRequest("w-sha", head_sha, "feat/sha"), repo, "parent:1")
+    assert _git_config_get(repo, "branch.feat/sha.remote") == "origin"
+    assert _git_config_get(repo, "branch.feat/sha.merge") == "refs/heads/feat/sha"
+
+    # Repo with no remote sets no upstream and raises no error.
+    no_remote = tmp_path / "no-remote"
+    git(tmp_path, "init", "-q", "-b", "main", str(no_remote))
+    (no_remote / "README").write_text("base\n")
+    git(no_remote, "add", ".")
+    git(no_remote, "commit", "-qm", "base")
+    child_worktree.create_worktree(child_worktree.WorktreeRequest("w-none", "main", "feat/none"), no_remote, "parent:1")
+    assert _git_config_get(no_remote, "branch.feat/none.remote") is None
+    assert _git_config_get(no_remote, "branch.feat/none.merge") is None
+
+
+def test_create_allows_plain_git_push_without_u(tmp_path: Path, repo: Path) -> None:
+    record = child_worktree.create_worktree(child_worktree.WorktreeRequest("w-push", "main", "feat/push"), repo, "parent:1")
+    wt = Path(record["path"])
+    commit(wt, "pushed.txt")
+    pushed_sha = git(wt, "rev-parse", "HEAD").strip()
+
+    git(wt, "-c", "push.autoSetupRemote=false", "push", "-q")
+
+    remote_sha = git(tmp_path / "remote.git", "rev-parse", "refs/heads/feat/push").strip()
+    assert remote_sha == pushed_sha
+
+
+def test_create_succeeds_without_upstream_when_config_lock_is_held(repo: Path) -> None:
+    lock_file = repo / ".git" / "config.lock"
+    lock_file.write_text("")
+    try:
+        record = child_worktree.create_worktree(
+            child_worktree.WorktreeRequest("w-locked", "main", "feat/locked"), repo, "parent:1"
+        )
+    finally:
+        lock_file.unlink(missing_ok=True)
+
+    assert Path(record["path"]).is_dir()
+    assert (repo / ".git/worktree-receipts/w-locked.json").is_file()
+    assert _git_config_get(repo, "branch.feat/locked.remote") is None
+    assert _git_config_get(repo, "branch.feat/locked.merge") is None
