@@ -510,6 +510,20 @@ def test_red_member_changing_a_pytest_plugin_or_fixture_import_reaches_every_tes
     assert reverted(gate, main) == [changed]
 
 
+def test_red_member_changing_a_module_of_a_namespace_package_reaches_the_test_importing_it(gate: Harness) -> None:
+    # src/zeta/remote has no __init__.py: zeta.remote.transport still loads, and so does its relative import
+    base = {"src/zeta/remote/transport.py": "from .wire import W\n", "src/zeta/remote/wire.py": "W = 1\n"}
+    (gate.repo.work / "src/zeta/remote").mkdir(parents=True)
+    main = Reach(gate, {"src/zeta/remote/wire.py": "W = 2\n"}, {"src/zeta/other.py": "X = 2\n"}, base=base,
+                 test="from zeta.remote.transport import W\n\n\ndef test_a():\n    assert W == 1\n")
+    output = confirmed(gate, main)
+    state = intent(gate, main.red)
+    assert state["phase"] == "proposed", output
+    assert [(m["pr"], m["matched"]) for m in state["attribution"]["members"]] == [
+        (22, ["src/zeta/remote/wire.py"]), (23, [])]
+    assert reverted(gate, main) == ["src/zeta/remote/wire.py"]
+
+
 def test_unattributed_red_with_no_test_owner_tells_every_pr_of_the_range(gate: Harness) -> None:
     # the failing test file's last change is no PR merge: someone must still be told to fix forward
     main = Reach(gate, {"src/zeta/other.py": "X = 2\n"}, {"pr23.txt": "x"}, owned=False)
