@@ -429,7 +429,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         hellos = []
         held = False
         opened = False
-        late_list_key = None
+        late_list_keys = set()
         late_lists = []
 
         def route(client):
@@ -439,11 +439,11 @@ def check_replay(browser, base, tokens, release, artifacts):
             root = None
 
             def request(raw):
-                nonlocal send_id, root, opened, late_list_key
+                nonlocal send_id, root, opened
                 frame = json.loads(raw)
                 opened = opened or frame["method"] == "new_session"
-                if opened and late_list_key is None and frame["method"] == "list_sessions":
-                    late_list_key = (client, frame["id"])
+                if opened and not held and frame["method"] == "list_sessions":
+                    late_list_keys.add((client, frame["id"]))
                 if frame["method"] == "hello":
                     hellos.append(frame["params"].get("session_id"))
                 if frame["method"] == "send":
@@ -456,12 +456,11 @@ def check_replay(browser, base, tokens, release, artifacts):
                 nonlocal held
                 frame = json.loads(raw)
                 if (
-                    late_list_key is not None
-                    and not held
-                    and (client, frame.get("id")) == late_list_key
+                    not held
+                    and (client, frame.get("id")) in late_list_keys
                     and "sessions" in (frame.get("result") or {})
                 ):
-                    late_lists.append((client, raw))  # the first catalog page after new_session lands late
+                    late_lists.append((client, raw))  # post-new_session catalog pages land during reclaim
                     return
                 if root and not held and frame.get("method") == "event" and (
                     frame["params"]["event"] == "user_message"
@@ -499,9 +498,10 @@ def check_replay(browser, base, tokens, release, artifacts):
         page.clock.pause_at(page.evaluate("Date.now()") + 1)
         draft.press("Control+Enter")
         expect(page.locator("#access")).to_have_text("Interrupted")
-        assert len(late_lists) == 1
-        catalog_client, catalog_raw = late_lists.pop()
-        catalog_client.send(catalog_raw)
+        assert len(late_lists) >= 1
+        for catalog_client, catalog_raw in late_lists:
+            catalog_client.send(catalog_raw)
+        late_lists.clear()
         expect(page.locator("#refresh")).to_have_attribute("aria-disabled", "false")
         page.get_by_role("button", name="Refresh", exact=True).click()
         expect(page.locator("#list-status")).to_contain_text("Showing")
