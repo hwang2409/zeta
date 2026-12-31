@@ -269,7 +269,7 @@ def test_logout_while_a_listing_write_is_in_flight_removes_the_account(
         go.set()
         writer.join(hang_guard())
 
-    assert outcome == "logged out codex:work1"
+    assert outcome == "logged out codex:work1; cleared codex default"
     assert not listing_file(tmp_path).parent.exists()
     assert written == [True]
 
