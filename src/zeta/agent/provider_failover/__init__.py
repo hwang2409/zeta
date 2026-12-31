@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...accounts.pins import account_provider
 from ...accounts.pool import pool_wake_stamp
+from ...accounts.pool_alert import class_exhausted
 from ...accounts.registry import AccountId
 from ...accounts.session import SessionAccountContext, api_key_mode
 from ...accounts.store import AccountError
@@ -186,6 +187,8 @@ class ChildFailover:
             if isinstance(step, Exhausted) and detail is not None:
                 break
             if isinstance(step, Exhausted):
+                # S6: the one host-wide attention item for the spent accounts (idempotent per episode)
+                await await_joined_offload(class_exhausted, store, self._parent.store.session_dir, class_name or from_model, walk)
                 return self._not_switched(
                     base, "exhausted", f"no account has room for any model of {class_name or from_model}; "
                     "this child waits for a reset or a login.",

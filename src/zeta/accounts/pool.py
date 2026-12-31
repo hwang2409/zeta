@@ -28,7 +28,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -314,10 +314,13 @@ class AccountPool:
                     key = str(choice.account)
                     picks = (*state.picks.get(key, ()), Pick(time.time(), choice.model))
                     self._write(accounts_fd, replace(state, picks={**state.picks, key: picks[-MAX_PICKS_PER_ACCOUNT:]}))
-                return choice
         except PoolLockTimeout:
             logger.warning("account pool lock busy; ranking by cached usage only")
             return self._rank(options, displays, PoolState(), exclude, credentials)
+        if choice is not None and state.alert is not None and str(choice.account) in state.alert["accounts"]:
+            # an exhausted account serves again: the alert's next reader closes or narrows its item
+            self._review_alert()
+        return choice
 
     def _rank(self, options, displays, state: PoolState, exclude, credentials) -> Choice | None:
         from .status import failover_target_blocked, pick_child_account
@@ -361,7 +364,11 @@ class AccountPool:
     # -- writes --------------------------------------------------------------
 
     def commit(self, facts: Sequence[PoolFact]) -> bool:
-        """Apply ``facts`` under the lock; False when below the epoch or nothing changed."""
+        """Apply ``facts`` under the lock; False when below the epoch or nothing changed.
+
+        A usable-again fact with an open class-exhausted alert then reviews that alert,
+        after the lock is released.
+        """
         with self._locked() as accounts_fd:
             if accounts_fd is None:
                 return False
@@ -379,7 +386,29 @@ class AccountPool:
                     seq = 0
                 atomic_publish(accounts_fd, POOL_WAKE, json.dumps({"version": 1, "seq": seq + 1}).encode())
                 fsync_directory(accounts_fd)
-            return True
+        if woke and after.alert is not None:
+            self._review_alert()
+        return True
+
+    def update_alert[T](self, decide: Callable[[PoolState], tuple[Mapping[str, object] | None, T]]) -> T | None:
+        """Replace the alert with ``decide``'s under the lock; None below the epoch.
+
+        ``decide`` is pure: it sees the pruned state and returns the new alert and a result.
+        Attention I/O happens only after this returns, with the lock free.
+        """
+        with self._locked() as accounts_fd:
+            if accounts_fd is None:
+                return None
+            state = prune(self._read(accounts_fd), time.time())
+            alert, result = decide(state)
+            if alert != state.alert:
+                self._write(accounts_fd, replace(state, alert=alert))
+            return result
+
+    def _review_alert(self) -> None:
+        from .pool_alert import review
+
+        review(self._store)
 
     @contextmanager
     def _locked(self) -> Iterator[int | None]:
