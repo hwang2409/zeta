@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
+from ...accounts.model_admission import wake_listing_refresh
 from ...config.settings import load_settings
 from ...models.catalog import (
     PROVIDER_MODELS,
     OpenAIModelMetadata,
     OpenAIModelName,
     known_model_names,
+    live_model_names,
 )
 from ...providers.openai_catalog import refresh_openai_catalog
 from ..runtime import ServerRuntime
@@ -60,17 +62,19 @@ def settings(
 
 
 def catalog(runtime: ServerRuntime, *, include_openai_metadata: bool = False) -> dict:
-    result = {
-        "models": known_model_names(),
-        "providers": {
-            model: provider
-            for model, provider in sorted(
-                (model, provider)
-                for provider, models in PROVIDER_MODELS.items()
-                for model in models
-            )
-        },
-    }
+    """Static and published model names with their providers; a static name keeps its provider.
+
+    A catalog read is a client opening its model picker, so it wakes the listing refresh.
+    """
+    if runtime.loop is not None:
+        wake_listing_refresh(runtime.loop.backend)
+    providers: dict[str, str] = {}
+    for provider, models in PROVIDER_MODELS.items():
+        providers.update(dict.fromkeys(models, provider))
+    for provider in PROVIDER_MODELS:  # openai-compatible names come with their metadata below
+        for model in live_model_names(provider):
+            providers.setdefault(model, provider)
+    result = {"models": known_model_names(), "providers": dict(sorted(providers.items()))}
     if include_openai_metadata:
         endpoints = load_settings(home=runtime.home).settings.openai_endpoints
         metadata = refresh_openai_catalog(runtime.home, endpoints)

@@ -23,6 +23,7 @@ import pytest
 
 import zeta.transcript_search.index as index_module
 import zeta.transcript_search.refresh as refresh_module
+import zeta.transcript_search.source as source_module
 from tests.support.branch_reads import branch_entries
 from tests.support.owned import await_or_fail
 from tests.support.processes import SPAWN_DEADLINE_SECONDS, reap_process, wait_readable
@@ -2995,3 +2996,267 @@ def test_other_process_append_without_receipt_rereads(
     assert observed[0].full is False
     assert observed[0].bytes_read < source.conversation_path.stat().st_size
     assert index.search("external question")
+
+
+def _append_rows(source: TranscriptSource, rows: list[dict]) -> None:
+    with source.conversation_path.open("a", encoding="utf-8") as handle:
+        handle.write("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _index_units(index: TranscriptIndex, session_id: str = "one") -> list[tuple]:
+    with closing(sqlite3.connect(index.path)) as connection:
+        return connection.execute(
+            "SELECT unit_id, seq_start, seq_end, text FROM units"
+            " WHERE session_id = ? ORDER BY unit_id",
+            (session_id,),
+        ).fetchall()
+
+
+def _index_cursor(index: TranscriptIndex, session_id: str = "one") -> tuple | None:
+    with closing(sqlite3.connect(index.path)) as connection:
+        return connection.execute(
+            "SELECT * FROM session_cursors WHERE session_id = ?", (session_id,)
+        ).fetchone()
+
+
+def _writer_turn(rows: list[dict], text: str) -> list[dict]:
+    seq = rows[-1]["seq"] + 1
+    turn = [
+        _row(seq, "user", f"{text} question"),
+        *_tool_step(seq + 1, f"{text} work"),
+        _row(seq + 3, "assistant", f"{text} answer", state="completed"),
+    ]
+    rows.extend(turn)
+    return turn
+
+
+def _grow_during_every_read(
+    monkeypatch: pytest.MonkeyPatch, source: TranscriptSource, rows: list[dict]
+) -> list[int]:
+    """Append one completed turn while each prepared read renders, like a busy writer."""
+
+    renders: list[int] = []
+    original = index_module.render_transcript
+
+    def growing(project_id, session_id, read_rows):
+        renders.append(len(read_rows))
+        _append_rows(source, _writer_turn(rows, f"writer{len(renders)}"))
+        return original(project_id, session_id, read_rows)
+
+    monkeypatch.setattr(index_module, "render_transcript", growing)
+    return renders
+
+
+def _assert_equals_clean_rebuild(tmp_path: Path, index: TranscriptIndex, source) -> None:
+    rebuilt = TranscriptIndex(tmp_path / "rebuilt", PROJECT_A)
+    rebuilt.rebuild((source,))
+    assert _index_units(index) == _index_units(rebuilt)
+    assert _index_cursor(index) == _index_cursor(rebuilt)
+    for query in ("question", "answer", "writer1", "bash"):
+        assert _result_ids(index, query) == _result_ids(rebuilt, query), query
+
+
+@pytest.mark.parametrize("cold", [True, False], ids=["full-read", "incremental"])
+def test_append_commits_a_read_that_a_busy_writer_outgrew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cold: bool
+) -> None:
+    rows = [_row(1, "user", "seed question"), _row(2, "assistant", "seed answer", state="completed")]
+    for turn in range(40):
+        _writer_turn(rows, f"history{turn}")
+    source = _source(tmp_path / "sessions", "one", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    if not cold:
+        index.append(source)
+        _append_rows(source, _writer_turn(rows, "pending"))
+    renders = _grow_during_every_read(monkeypatch, source, rows)
+    try:
+        index.append(source)
+    except index_module.TranscriptIndexError as exc:
+        pytest.fail(f"append under a busy writer never committed: {exc}")
+    assert len(renders) == 1, "a read the writer only appended to was discarded and re-read"
+    committed = _index_cursor(index)
+    assert committed is not None and committed[1] < source.conversation_path.stat().st_size
+
+    monkeypatch.undo()
+    index.append(source)
+    _assert_equals_clean_rebuild(tmp_path, index, source)
+
+
+def test_rebuild_commits_a_read_that_a_busy_writer_outgrew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [_row(1, "user", "seed question"), _row(2, "assistant", "seed answer", state="completed")]
+    for turn in range(40):
+        _writer_turn(rows, f"history{turn}")
+    source = _source(tmp_path / "sessions", "one", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    renders = _grow_during_every_read(monkeypatch, source, rows)
+    try:
+        index.rebuild((source,))
+    except index_module.TranscriptIndexError as exc:
+        pytest.fail(f"rebuild under a busy writer never committed: {exc}")
+    assert len(renders) == 1, "a read the writer only appended to was discarded and re-read"
+
+    monkeypatch.undo()
+    index.append(source)
+    _assert_equals_clean_rebuild(tmp_path, index, source)
+
+
+def _rewrite_last_read_row(source: TranscriptSource, rows: list[dict], read: int) -> None:
+    rows[read - 1]["data"]["message"]["content"][0]["text"] = "rewritten answer"
+    _write_rows(source, rows)
+
+
+def _rewrite_prefix(source: TranscriptSource, rows: list[dict], read: int) -> None:
+    rows[0]["data"]["message"]["content"][0]["text"] = "rewritten seed"
+    _write_rows(source, rows)
+
+
+def _rewrite_last_read_row_in_place(source: TranscriptSource, rows: list[dict], read: int) -> None:
+    old = json.dumps(rows[read - 1]) + "\n"
+    text = rows[read - 1]["data"]["message"]["content"][0]["text"]
+    rows[read - 1]["data"]["message"]["content"][0]["text"] = text.upper()
+    new = json.dumps(rows[read - 1]) + "\n"
+    assert len(new) == len(old)
+    content = source.conversation_path.read_bytes()
+    start = content.index(old.encode())
+    assert start > source_module.PREFIX_DIGEST_BYTES, "the rewrite must lie past the prefix digest"
+    with source.conversation_path.open("r+b") as handle:
+        handle.seek(start)
+        handle.write(new.encode())
+    _append_rows(source, rows[read:])
+
+
+def _replace_file(source: TranscriptSource, rows: list[dict], read: int) -> None:
+    replacement = source.conversation_path.with_name("replacement.jsonl")
+    replacement.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    os.replace(replacement, source.conversation_path)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [_rewrite_last_read_row, _rewrite_last_read_row_in_place, _rewrite_prefix, _replace_file],
+    ids=lambda f: f.__name__,
+)
+def test_growth_that_is_not_a_pure_append_rereads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change
+) -> None:
+    rows = [_row(1, "user", "seed question"), _row(2, "assistant", "seed answer", state="completed")]
+    for turn in range(10):
+        _writer_turn(rows, f"history{turn} " + "padding " * 1000)
+    source = _source(tmp_path / "sessions", "one", rows)
+    assert source.conversation_path.stat().st_size > source_module.PREFIX_DIGEST_BYTES
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    renders: list[int] = []
+    original = index_module.render_transcript
+
+    def changing(project_id, session_id, read_rows):
+        renders.append(len(read_rows))
+        if len(renders) == 1:
+            _writer_turn(rows, "grown")
+            change(source, rows, len(read_rows))
+        return original(project_id, session_id, read_rows)
+
+    monkeypatch.setattr(index_module, "render_transcript", changing)
+    index.append(source)
+    assert len(renders) == 2
+    monkeypatch.undo()
+    _assert_equals_clean_rebuild(tmp_path, index, source)
+
+
+def test_torn_read_end_keeps_the_unchanged_source_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [_row(1, "user", "seed question"), _row(2, "assistant", "seed answer", state="completed")]
+    source = _source(tmp_path / "sessions", "one", rows)
+    torn = _writer_turn(rows, "torn")
+    line = "".join(json.dumps(row) + "\n" for row in torn)
+    with source.conversation_path.open("a", encoding="utf-8") as handle:
+        handle.write(line[:-7])
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    renders: list[int] = []
+    original = index_module.render_transcript
+
+    def finishing(project_id, session_id, read_rows):
+        renders.append(len(read_rows))
+        if len(renders) == 1:
+            with source.conversation_path.open("a", encoding="utf-8") as handle:
+                handle.write(line[-7:])
+        return original(project_id, session_id, read_rows)
+
+    monkeypatch.setattr(index_module, "render_transcript", finishing)
+    index.append(source)
+    assert len(renders) == 2
+    monkeypatch.undo()
+    _assert_equals_clean_rebuild(tmp_path, index, source)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_seeded_busy_writer_appends_equal_a_clean_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed: int
+) -> None:
+    """Long tool turns, open turns, non-message rows, forks, skipped refreshes.
+
+    After every commit the units equal a clean index of the bytes the cursor
+    covers; at rest the units, cursor, and results equal a clean rebuild.
+    """
+
+    rng = random.Random(seed)
+    rows = [_row(1, "user", "seed question"), _row(2, "assistant", "seed answer", state="completed")]
+    source = _source(tmp_path / "sessions", "one", rows)
+    index = TranscriptIndex(tmp_path / "project", PROJECT_A)
+    original = index_module.render_transcript
+
+    def next_rows() -> list[dict]:
+        seq = rows[-1]["seq"] + 1
+        kind = rng.random()
+        if kind < 0.15 and len(rows) > 4:
+            fork = _row(seq, "user", f"fork{seq} question")
+            fork["parent_id"] = rng.choice(rows[:-2])["id"]
+            new = [fork, _row(seq + 1, "assistant", f"fork{seq} answer", state="completed")]
+        elif kind < 0.3:
+            warning = {
+                "seq": seq,
+                "id": f"r-{seq}",
+                "parent_id": f"r-{seq - 1}",
+                "lane": "main",
+                "type": "warning",
+                "data": {"message": f"compaction{seq}"},
+            }
+            new = [warning]
+        else:
+            new = [_row(seq, "user", f"turn{seq} question")]
+            for step in range(rng.choice((0, 1, 3, 20))):
+                new.extend(_tool_step(seq + 1 + 2 * step, f"turn{seq} step{step}"))
+            if rng.random() < 0.8:
+                new.append(
+                    _row(seq + len(new), "assistant", f"turn{seq} answer", state="completed")
+                )
+        rows.extend(new)
+        return new
+
+    def maybe_growing(project_id, session_id, read_rows):
+        if rng.random() < 0.5:
+            _append_rows(source, next_rows())
+        return original(project_id, session_id, read_rows)
+
+    monkeypatch.setattr(index_module, "render_transcript", maybe_growing)
+    for step in range(25):
+        for _ in range(rng.randrange(1, 4)):
+            _append_rows(source, next_rows())
+        if rng.random() < 0.2:
+            continue  # the writer crashed before its refresh ran
+        index.append(source)
+        cursor = _index_cursor(index)
+        assert cursor is not None
+        prefix_root = tmp_path / f"prefix{step}"
+        _source(prefix_root, "one", []).conversation_path.write_bytes(
+            source.conversation_path.read_bytes()[: cursor[1]]
+        )
+        clean = TranscriptIndex(tmp_path / f"clean{step}", PROJECT_A)
+        clean.rebuild((TranscriptSource("one", prefix_root / "one"),))
+        assert _index_units(index) == _index_units(clean), step
+
+    monkeypatch.undo()
+    index.append(source)
+    _assert_equals_clean_rebuild(tmp_path, index, source)

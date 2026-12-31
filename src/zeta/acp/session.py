@@ -13,6 +13,7 @@ from typing import cast
 import acp
 from acp.schema import (
     AgentMessageChunk,
+    AgentThoughtChunk,
     AllowedOutcome,
     ClientCapabilities,
     ClientSessionCapabilities,
@@ -40,6 +41,7 @@ from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision
 from ..core.process.shell import ToolProcess, create_tool_subprocess_exec
 from ..core.process_env import external_subprocess_env
+from ..memory.safety import redact_secrets
 from ..runtime.cleanup import DeferredCancellation
 from ..runtime.offload import await_joined_offload
 from ..telemetry.attempt_output import observe_record
@@ -55,8 +57,8 @@ from ..tools.agent.approval import offered_option_id
 from . import client
 from .client import ACPError, BoundedACPTransport
 from .config import ACPAgentConfig
+from .output import PromptOutput, PromptReply
 
-OUTPUT_BYTES = 10_000
 # After stdin EOF, how long an agent may take to exit on its own before SIGTERM.
 EXIT_GRACE_SECONDS = 1.0
 _STOP_GRACE_SECONDS = 0.1  # SIGTERM to SIGKILL
@@ -97,8 +99,8 @@ class ACPSession:
         self.process: ToolProcess | None = None
         self._close_task: asyncio.Task[None] | None = None
         self.connection: acp.ClientSideConnection | None = None
-        self.text: list[str] = []
-        self.remaining = OUTPUT_BYTES
+        self._output = PromptOutput()
+        self._idle: asyncio.Timeout | None = None
         self.tools: set[str] = set()
         self._on_tool: Callable[[str], None] | None = None
         self._on_text: Callable[[str], None] | None = None
@@ -162,7 +164,7 @@ class ACPSession:
 
     async def prompt(
         self, text: str, on_tool: Callable[[str], None], on_text: Callable[[str], None], *, sequence: int = 1,
-    ) -> str:
+    ) -> PromptReply:
         """Run one prompt; ``on_tool`` gets each vendor operation's title once and ``on_text`` each kept text chunk, live."""
         assert self.connection is not None
         with Activity(self._recorder, SeriesJoin("acp_prompt", child_run_id=self._identity["child_run_id"]), {
@@ -171,21 +173,22 @@ class ACPSession:
             try:
                 return await self._prompt(text, on_tool, on_text, activity)
             except ACPError as exc:
+                exc.partial_report = self._output.partial_report()
                 activity.observe("error_kind", exc.kind)
                 if exc.reason == "agent exited":
                     activity.outcome = "process_exit"
                 raise
             finally:
+                self._output = PromptOutput()
                 if self.transport.activity is activity.output:
                     self.transport.activity = None
 
     async def _prompt(self, text: str, on_tool: Callable[[str], None], on_text: Callable[[str], None],
-                      activity: Activity) -> str:
+                      activity: Activity) -> PromptReply:
         if not 1 <= len(text) <= 100_000:
             raise ACPError("acp_limit", "invalid prompt size")
         self.question = None
         self._mixed_output = False
-        self.remaining = OUTPUT_BYTES
         self.transport.prompt_settled.clear()
         self.transport.prompting = True
         self._on_tool = on_tool
@@ -193,22 +196,31 @@ class ACPSession:
         self.transport.activity = activity.output
         try:
             activity.digest("session_id_hash", self.transport.session_id or "")
-            async with asyncio.timeout(client.PROMPT_SECONDS):
+            async with (
+                asyncio.timeout(client.PROMPT_SECONDS) as outer,
+                asyncio.timeout(client.PROMPT_IDLE_SECONDS) as idle,
+            ):
+                self._idle = idle
                 assert self.connection is not None
-                response = await self._exchange(self.connection.prompt(
-                    session_id=self.transport.session_id, prompt=[TextContentBlock(type="text", text=text)],
-                ))
+                try:
+                    response = await self._exchange(self.connection.prompt(
+                        session_id=self.transport.session_id, prompt=[TextContentBlock(type="text", text=text)],
+                    ))
+                except ValidationError:
+                    raise ACPError("acp_protocol", "invalid prompt response") from None
                 activity.observe("stop_reason", response.stop_reason)
                 if response.stop_reason in {"cancelled", "refusal"}:
                     activity.outcome = "cancelled" if response.stop_reason == "cancelled" else "refused"
                     raise ACPError("acp_canceled" if response.stop_reason == "cancelled" else "acp_protocol")
-            result = "".join(self.text)
-            if response.stop_reason == "end_turn" and not self._mixed_output:
-                self.question = _final_question(result)
+                if response.stop_reason != "end_turn":
+                    raise ACPError("acp_limit", f"agent stopped: {response.stop_reason}")
+            result = self._output.reply()
+            if not self._mixed_output and not result.truncated:
+                self.question = _final_question(result.text)
             return result
         except TimeoutError:
             activity.outcome = "timeout"
-            raise ACPError("acp_timeout") from None
+            raise ACPError("acp_timeout", "prompt deadline" if outer.expired() else "prompt inactivity") from None
         except acp.RequestError as exc:
             if exc.code in {-32000, -32800}:
                 activity.outcome = "refused" if exc.code == -32000 else "cancelled"
@@ -217,8 +229,8 @@ class ACPSession:
             raise ACPError("acp_agent_error", _error_text(exc)) from None
         finally:
             self.transport.prompting = False
-            activity.digest("final_text_hash", "".join(self.text))
-            self.text.clear()
+            self._idle = None
+            activity.digest("final_text_hash", self._output.display_text())
             self.tools.clear()
             self._on_tool = None
             self._on_text = None
@@ -371,23 +383,31 @@ class ACPSession:
                 return
             raw = update.content.text
             text = _safe_text(raw)
-            size = len(text.encode())
-            if size > self.remaining:
-                self.transport.fail("acp_limit", "normalized output")
-                return
             if (activity := self.transport.activity) is not None:
                 activity.scalar_delta(("agent_message_chunk",), raw)
             self._mixed_output |= text != raw
             if text:
-                self.text.append(text)
-                self.remaining -= size
-                if self._on_text is not None:
-                    self._on_text(text)
+                if text.strip():
+                    self._made_progress()
+                delta = self._output.append(text)
+                if delta and self._on_text is not None:
+                    self._on_text(delta)
         elif isinstance(update, ToolCallStart):
+            if update.tool_call_id not in self.tools:
+                self._made_progress()
             self._tool_seen(update.tool_call_id, update.title)
-            self._mixed_output |= bool(self.text)
+            self._mixed_output |= self._output.has_text
         elif isinstance(update, ToolCallProgress):
-            self._mixed_output |= bool(self.text)
+            if update.model_fields_set - {"session_update", "tool_call_id"}:
+                self._made_progress()
+            self._mixed_output |= self._output.has_text
+        elif isinstance(update, AgentThoughtChunk):
+            if isinstance(update.content, TextContentBlock) and _safe_text(update.content.text).strip():
+                self._made_progress()
+
+    def _made_progress(self) -> None:
+        if self._idle is not None and not self._idle.expired():
+            self._idle.reschedule(asyncio.get_running_loop().time() + client.PROMPT_IDLE_SECONDS)
 
     def _tool_seen(self, tool_call_id: str, title: str | None) -> None:
         if tool_call_id not in self.tools and self._on_tool is not None:
@@ -406,7 +426,7 @@ class ACPSession:
         cancelled = RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
         if self._request_approval is None or not self._live_prompt(session_id):
             return cancelled
-        self._mixed_output |= bool(self.text)
+        self._mixed_output |= self._output.has_text
         signal = AbortSignal()
         operation = {
             "title": _title(tool_call.title),
@@ -499,7 +519,7 @@ def _error_text(error: acp.RequestError) -> str:
     """An agent error's code and message (plus string data) as one bounded printable line."""
     message = error.args[0] if error.args else ""
     data = error.data if isinstance(error.data, str) else ""
-    text = " ".join(_safe_text(f"code {error.code}: {message} {data}").split()).removesuffix(":")
+    text = " ".join(redact_secrets(_safe_text(f"code {error.code}: {message} {data}")).split()).removesuffix(":")
     return text if len(text) <= _ERROR_CHARS else text[:_ERROR_CHARS - 3] + "..."
 
 

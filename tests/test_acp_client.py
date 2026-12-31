@@ -56,7 +56,8 @@ class Agent:
         tools: list[str] = []
         try:
             await self.start(commit, **kwargs)
-            return await self.session.prompt("world", tools.append, lambda _text: None), tools
+            reply = await self.session.prompt("world", tools.append, lambda _text: None)
+            return reply.text, tools
         finally:
             await self.session.close()
 
@@ -115,7 +116,8 @@ async def test_exec_waits_for_commit_and_sends_no_mcp(agent, monkeypatch):
         release.set()
         await asyncio.wait_for(task, 10)
         tools, text = [], []
-        assert await fake.session.prompt("world", tools.append, text.append) == "hello world"
+        reply = await fake.session.prompt("world", tools.append, text.append)
+        assert reply.text == "hello world"
         assert tools == ["inspect"]
         assert "".join(text) == "hello world"
         assert fake.methods() == ["initialize", "session/new", "session/prompt"]
@@ -427,9 +429,27 @@ async def test_cancelled_close_still_kills_the_agent(agent, monkeypatch):
         os.killpg(process.pid, 0)
 
 
+@pytest.mark.parametrize(("scenario", "outer", "reason"), [
+    ("active-prompt", 3, None),
+    ("active-prompt", 0.65, "prompt deadline"),
+    ("idle-prompt", 3, "prompt inactivity"),
+])
+async def test_prompt_activity_never_extends_outer_deadline(agent, monkeypatch, scenario, outer, reason):
+    monkeypatch.setattr(client, "PROMPT_SECONDS", outer)
+    monkeypatch.setattr(client, "PROMPT_IDLE_SECONDS", 0.4)
+    fake = agent(scenario)
+    if reason is None:
+        reply, _ = await fake.run()
+        assert reply.endswith("done")
+    else:
+        with pytest.raises(ACPError, match=f"^acp_timeout: {reason}$"):
+            await fake.run()
+    assert not (fake.cwd / "external-process.lock").exists()
+
+
 @pytest.mark.parametrize(("scenario", "reason"), [
     ("stderr-0", None), ("stderr-1", "aggregate stderr"),
-    ("output-0", None), ("output-1", "normalized output"),
+    ("output-0", None), ("output-1", None),
     ("recover-load", None), ("recover-count", "replay frames"), ("recover-bytes", "replay bytes"),
 ])
 async def test_child_buffer_limits(agent, scenario, reason):
@@ -439,10 +459,12 @@ async def test_child_buffer_limits(agent, scenario, reason):
     if reason is not None:
         with pytest.raises(ACPError, match=f"^acp_limit: {reason}$"):
             await fake.run(**params)
-        assert not fake.session.text
     else:
         result, _ = await fake.run(**params)
-        expected = {"output-0": "é" * 5000, "recover-load": "first live answer"}
+        expected = {
+            "output-0": "é" * 5000, "output-1": "é" * 5000 + "\n[ACP reply truncated]",
+            "recover-load": "first live answer",
+        }
         assert result == expected.get(scenario, "hello world")
     assert not (fake.cwd / "external-process.lock").exists()
     assert not (fake.cwd / "external-process.lock").exists()
