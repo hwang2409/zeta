@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
+from rich.text import Text
 
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import FakeBackend
@@ -182,6 +183,35 @@ async def test_resume_line_once_per_restarted_incarnation(tmp_path, monkeypatch,
     finally:
         await loop.close()
         reopened.store.close()
+
+
+async def test_tui_startup_shows_a_stored_resume_line_once(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    initialize_storage_home(home)
+    # test-contract: seam pin the build identity the line reports.
+    monkeypatch.setattr(health, "build_identity", lambda: ("0.0", SHA))
+    manager, session_id = await _root_with_history(home)
+    # The re-exec path names the root it resumes.
+    monkeypatch.setenv(RESTARTED_SESSION_ENV, session_id)
+    expected = f"[zeta] session: resumed on {SHA[:7]}, 0 children re-attached, 0 watches re-armed"
+    opened = await asyncio.to_thread(manager.open, session_id)
+    with opened.store as store:
+        loop = AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+        output = StringIO()
+        app = TUIApp(
+            loop, provider="codex", model="offline", zeta_home=home,
+            console=Console(file=output, force_terminal=False, width=200),
+        )
+        async with owned_app(app):
+            # The TUI start order: replay gate, activation, then the history rebuild
+            # shows the stored row before the deferred live notice reaches the screen.
+            app._begin_startup_replay()
+            activation, _, _ = await start_prompt_during_activation(app, SimpleNamespace(), None)
+            await await_or_fail(activation, what="activate restarted root")
+            assert await await_or_fail(app._prepare_prompt(resume_ui=False), what="first paint")
+            shown = Text.from_ansi(app._transcript.render(200)).plain + "\n" + output.getvalue()
+            assert _resume_lines(store) == [expected]
+            assert shown.count(expected) == 1, shown
 
 
 async def test_new_session_gets_no_resume_line(tmp_path):
