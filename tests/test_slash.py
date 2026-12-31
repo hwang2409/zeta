@@ -55,7 +55,7 @@ from zeta.tui.composer import ComposerCompleter, DollarSkillCompleter, SlashComp
 from zeta.tui.user import displayed_user_text
 from zeta.memory.user_authorization import MemoryMutationAuthorization
 from zeta.project_memory_commands import run_memory_command
-from tests.test_auto_memory import _proposal, _runner
+from tests.test_auto_memory import _proposal, _runner, _write_transcript
 from zeta.protocol.types import (
     with_message_origin,
     MESSAGE_ORIGIN_METADATA,
@@ -944,10 +944,7 @@ async def test_memory_retry_refused_while_scanner_blocked(tmp_path: Path) -> Non
 
     path = runner.session_dir / "conversation.jsonl"
     path.unlink()
-    path.write_text(
-        json.dumps({"seq": 1, "id": "m1", "parent_id": None, "type": "message", "data": {}}) + "\n",
-        encoding="utf-8",
-    )
+    _write_transcript(runner.session_dir, 1)
     runner.activity(1)
     await runner.drain()
     queued = await asyncio.to_thread(
