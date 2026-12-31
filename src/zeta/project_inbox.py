@@ -36,6 +36,7 @@ from .project_inbox_provenance import (
     is_trusted,
     read_delegations,
 )
+from .project_inbox_retirement import disposition, logical_buckets, retired_label
 from .project_inbox_sent import SentLedgerOutcome, SentMessageTracker
 from .project_inbox_sent.delivery import SentDelivery
 from .project_inbox_sent.generation import InboxGeneration
@@ -62,9 +63,6 @@ SENT_PAGE_LIMIT = 100
 _SENT_TRACKING_FILE = "project-inbox-sent.json"
 SENT_STATUS_EVENT = "project_inbox_sent_status"
 KINDS = frozenset(str(value) for value in CLOSED_VARIANTS["inbox.kind"])
-# An operator-retired row is terminal without a consumer: it stays in done as the
-# replay fence for its id, so a retry with the same id is never delivered again.
-DISPOSITIONS = frozenset(str(value) for value in CLOSED_VARIANTS["inbox.disposition"])
 AGENT_ORIGIN = "agent"
 USER_ORIGIN = "user"
 LEGACY_LOCAL_ORIGIN = "local"
@@ -77,7 +75,6 @@ _MAX_INVALID_REASON_BYTES = 512
 _MAX_INVALID_REPORTS_PER_STATUS = 100
 _MAX_LOGGED_INVALID = 1_000
 _WAKE_CLAIM_SECONDS = 10
-_SNAPSHOT_ATTEMPTS = 3
 _LOG = logging.getLogger(__name__)
 _LOGGED_INVALID: OrderedDict[
     tuple[str, int, int, str, str, str, int, int, int], None
@@ -114,16 +111,6 @@ class InboxDeliveryRetiredError(InboxError):
         self.message_id = message_id
         self.disposition = disposition
         super().__init__(f"not delivered: inbox delivery was {retired_label(disposition)}")
-
-
-def retired_label(disposition: str) -> str:
-    return "discarded" if disposition == "discarded" else "retired"
-
-
-def disposition(record: Mapping[str, Any]) -> str | None:
-    """The operator disposition of a retired row, or None for an ordinary row."""
-    value = record.get("disposition")
-    return value if isinstance(value, str) else None
 
 
 class InboxReplyCloseError(InboxError):
@@ -324,14 +311,6 @@ def _remove_terminal_body(bodies_fd: int, message_id: str) -> None:
     if not stat.S_ISREG(body_info.st_mode) or body_info.st_nlink != 1:
         raise InboxError("unsafe done history body")
     os.unlink(body_name, dir_fd=bodies_fd)
-
-
-def _logical_buckets(result: dict[str, list[dict[str, Any]]]) -> None:
-    """A retired row whose move to done was interrupted is already logically done."""
-    staged = [record for record in result["new"] if disposition(record) is not None]
-    if staged:
-        result["new"] = [record for record in result["new"] if disposition(record) is None]
-        result["done"].extend(staged)
 
 
 class InboxSender(TypedDict):
@@ -665,26 +644,6 @@ class ProjectInbox:
         self._publish_record(new_fd, name, record)
         return "imported"
 
-    def _retired_match(
-        self, dirs: tuple[int, int, int, int, int, int], message_id: str, record: dict[str, Any],
-    ) -> str | None:
-        """The disposition when ``message_id`` names a retired row with this content.
-
-        A different message under the same id still raises the conflict error.
-        """
-        name = f"{message_id}.json"
-        for directory_fd in dirs[:3]:
-            try:
-                existing = self._read_record(directory_fd, name, dirs[3])
-            except FileNotFoundError:
-                continue
-            value = disposition(existing)
-            if value is not None:
-                self._check_duplicate(existing, record)
-            return value
-        return None
-
-    @staticmethod
     def _check_duplicate(existing: dict[str, Any], expected: dict[str, Any]) -> None:
         fields = (
             "schema_version", "id", "from", "to_project", "to_session", "kind",
@@ -717,7 +676,7 @@ class ProjectInbox:
                 ),
                 "invalid": invalid,
             }
-        _logical_buckets(result)
+        logical_buckets(result)
         if session_id is not None:
             session_id = _id(session_id, "session id")
             for status in ("new", "claimed", "done"):
@@ -773,70 +732,10 @@ class ProjectInbox:
     def snapshot(
         self, project_id: str, *, bodies: bool = True
     ) -> dict[str, list[dict[str, Any]]]:
-        """Read ``list()``'s view of one canonical project without creating storage.
+        """Read ``list()``'s view of one canonical project without creating storage."""
+        from .project_inbox_view import snapshot
 
-        No lock, inbox directory, or session metadata lock is created, and no claim
-        is recovered. The read retries while the inbox changes, like the serve state
-        readers, and reports busy instead of a torn view.
-        """
-        with _storage_errors():
-            for _ in range(_SNAPSHOT_ATTEMPTS):
-                before = self._inbox_stamp(project_id)
-                try:
-                    result = self._snapshot_once(project_id, bodies=bodies)
-                except (InboxError, OSError):
-                    if self._inbox_stamp(project_id) == before:
-                        raise
-                    continue
-                if self._inbox_stamp(project_id) == before:
-                    break
-            else:
-                raise InboxBusyError("inbox changed during read; retry")
-        return result
-
-    def _inbox_stamp(self, project_id: str) -> object:
-        """What a snapshot depends on. Unlike ``state_generation`` it ignores the
-        project directory's own mtime, which other domains' lock and link files
-        change all the time while a session runs."""
-        from .state_snapshot import stamps
-
-        project = self.registry.root / project_id
-        inbox = project / "inbox"
-        try:
-            identity = os.stat(project, follow_symlinks=False).st_ino
-        except FileNotFoundError:
-            identity = None
-        return (
-            self.generation.project_generation(project_id),
-            identity,
-            stamps([project / "project.json", inbox, inbox / "delegations.json",
-                    *(inbox / status for status in ("new", "claimed", "done", "bodies"))]),
-        )
-
-    def _snapshot_once(self, project_id: str, *, bodies: bool) -> dict[str, list[dict[str, Any]]]:
-        invalid: list[dict[str, str]] = []
-        with self.registry.state_project_fd(project_id) as project_fd:
-            try:
-                with self._directory_handles(project_fd, create=False) as dirs:
-                    result = {
-                        status: self._read_directory(
-                            dirs[index], dirs[3], status=status, invalid=invalid,
-                            resolve_body=bodies,
-                        )
-                        for index, status in enumerate(("new", "claimed", "done"))
-                    }
-            except _InboxNotFound:
-                return {"new": [], "claimed": [], "done": [], "invalid": []}
-        _logical_buckets(result)
-        result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
-        delegations = self._delegations(project_id)
-        for status in ("new", "claimed", "done"):
-            result[status] = [
-                decorate(self.registry, project_id, item, delegations, self.sessions_root, snapshot=True)
-                for item in result[status]
-            ]
-        result["invalid"] = invalid
-        return result
+        return snapshot(self, project_id, bodies=bodies)
 
     def state_generation(self, project_id: str) -> object:
         from .state_snapshot import stamps

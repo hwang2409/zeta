@@ -39,6 +39,7 @@ class SentDelivery:
             InboxError,
             InboxReplyCloseError,
         )
+        from ..project_inbox_retirement import retired_match
 
         inbox = self._inbox
         session, target, message_id, to_session, body, record = inbox._outgoing(**kwargs)
@@ -68,7 +69,7 @@ class SentDelivery:
             with inbox._directories(target, create=True) as dirs:
                 # A retry of a message the operator retired is not delivered and
                 # wakes no one; check before any new intent exists.
-                retired = inbox._retired_match(dirs, message_id, record)
+                retired = retired_match(inbox, dirs, message_id, record)
                 if retired is not None:
                     tracker.settle_retired(message_id, target, _storage_lease=lease)
                     raise InboxDeliveryRetiredError(message_id, retired)
@@ -270,7 +271,8 @@ class SentDelivery:
         source_session: str,
         receipt_map: dict[str, set[str]],
     ) -> list[dict[str, Any]]:
-        from ..project_inbox import _InboxNotFound, disposition
+        from ..project_inbox import _InboxNotFound
+        from ..project_inbox_retirement import disposition
 
         inbox = self._inbox
         invalid: list[dict[str, str]] = []
@@ -344,7 +346,7 @@ class SentDelivery:
         source_session: str,
         tracked: tuple[dict[str, Any], ...],
     ) -> list[dict[str, Any]]:
-        from ..project_inbox import disposition
+        from ..project_inbox_retirement import disposition
 
         inbox = self._inbox
         sent: list[dict[str, Any]] = []

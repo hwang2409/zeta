@@ -20,7 +20,7 @@ import time
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from .project_inbox import (
+from ..project_inbox import (
     AGENT_ORIGIN,
     LEGACY_LOCAL_ORIGIN,
     RELAY_ORIGIN,
@@ -29,14 +29,14 @@ from .project_inbox import (
     _id,
     _now,
     _text,
-    disposition,
 )
-from .project_inbox_provenance import decorate, is_trusted
-from .state_snapshot import timestamp_ns
-from .storage_format import FEATURE_EPOCHS, StorageFeature, feature_enabled
+from ..project_inbox_provenance import decorate, is_trusted
+from ..state_snapshot import timestamp_ns
+from ..storage_format import FEATURE_EPOCHS, StorageFeature, feature_enabled
+from . import disposition
 
 if TYPE_CHECKING:
-    from .project_inbox import ProjectInbox
+    from ..project_inbox import ProjectInbox
 
 PREVIEW_PAGE = 50
 APPLY_LIMIT = 20

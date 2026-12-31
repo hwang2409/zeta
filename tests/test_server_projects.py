@@ -19,6 +19,7 @@ from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
+from zeta import project_inbox_view
 from zeta.project_inbox import ProjectInbox, ProjectInboxScanner
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import Message, MessageRole, TextContent
@@ -954,7 +955,7 @@ async def test_project_request_error_classification(
         }
 
         # test-contract: seam an inbox that changes during every lockless read
-        monkeypatch.setattr(ProjectInbox, "_inbox_stamp", lambda *_args: object())
+        monkeypatch.setattr(project_inbox_view, "_stamp", lambda *_args: object())
         busy = await _request(
             reader, writer, 6, "project_inbox", {"project_id": project.project_id}
         )

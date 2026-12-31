@@ -575,7 +575,7 @@ async def test_inbox_send_saved_for_retry_tells_the_client_not_to_resend(
 
 @pytest.mark.asyncio
 async def test_inbox_send_retry_of_a_retired_delivery_is_not_delivered(tmp_path: Path) -> None:
-    from zeta.project_inbox_maintenance import apply, preview
+    from zeta.project_inbox_retirement.maintenance import apply, preview
 
     _alpha, beta = await _off_loop(_projects, tmp_path)
     server = _server(tmp_path)

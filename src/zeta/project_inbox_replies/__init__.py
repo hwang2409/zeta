@@ -8,8 +8,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ..project_inbox import RELAY_ORIGIN, InboxError, _id, disposition
+from ..project_inbox import RELAY_ORIGIN, InboxError, _id
 from ..project_inbox_provenance import decorate
+from ..project_inbox_retirement import disposition
 from ..relay.message import is_timestamp
 from ..state_snapshot import timestamp_ns
 

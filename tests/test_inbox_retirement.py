@@ -234,7 +234,7 @@ def test_apply_refuses_below_the_retirement_epoch(
     stranded = _send(inbox, alpha, beta, to_session=GONE)
     token = _preview("beta")[stranded]["token"]
     inbox.observed_epoch = registry.observed_storage_epoch - 1
-    from zeta.project_inbox_maintenance import apply
+    from zeta.project_inbox_retirement.maintenance import apply
 
     with pytest.raises(InboxError, match="stored-format epoch"):
         apply(

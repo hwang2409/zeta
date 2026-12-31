@@ -65,7 +65,7 @@ def run(
 
 
 def _read(home: Path, args: argparse.Namespace) -> dict[str, object]:
-    from ..project_inbox_maintenance import preview
+    from ..project_inbox_retirement.maintenance import preview
 
     # A reader: validate the existing home without a writer lease, and select and
     # read without creating any lock, directory, or file.
@@ -80,7 +80,7 @@ def _read(home: Path, args: argparse.Namespace) -> dict[str, object]:
 
 
 def _apply(home: Path, args: argparse.Namespace) -> dict[str, object]:
-    from ..project_inbox_maintenance import apply
+    from ..project_inbox_retirement.maintenance import apply
     from ..runtime.project_registry_state import project_registry
 
     items = []
