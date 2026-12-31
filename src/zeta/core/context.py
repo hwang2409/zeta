@@ -75,9 +75,18 @@ from ..protocol.types import (
     StreamEvent,
     TextContent,
     ToolUseContent,
+    harness_notice,
 )
 
 SummaryCompletionError = _SummaryCompletionError
+
+
+def working_directory_notice(cwd: str) -> Message:
+    """The session's absolute working directory, sent after the cached system prompt."""
+
+    return harness_notice(
+        "session", f"working directory: {cwd}", event="session_cwd", visible=False
+    )
 SummaryInputTooLarge = _SummaryInputTooLarge
 
 logger = logging.getLogger(__name__)
@@ -217,12 +226,8 @@ class ContextAssembler(ContextMarkerMixin):
             branch, active_source_seqs=self.store.context_source_seqs(),
             pinned_source_seqs={row.id: self.store.pinned_source_seq(row) for row in branch if row.type == "compaction"},
         )
-        system_prompt = self._system_prompt_message()
         return self._count(
-            [
-                *([] if system_prompt is None else [system_prompt]),
-                *(item.message for item in items),
-            ]
+            [*self._system_messages(), *(item.message for item in items)]
         )
 
     def update_system_prompt(self, system_prompt: Message) -> None:
@@ -757,8 +762,7 @@ class ContextAssembler(ContextMarkerMixin):
             if item.entry is not None and item.message.tool_result is not None
         }
         boundary = self._tail_boundary(items)
-        system_prompt = self._system_prompt_message(system_append, system_prompt)
-        system_messages = [] if system_prompt is None else [system_prompt]
+        system_messages = self._system_messages(system_append, system_prompt)
         latest_user = self._latest_user_index(items)
         committed_messages = self._committed_messages(
             items, boundary, system_messages, latest_user
@@ -1321,16 +1325,26 @@ class ContextAssembler(ContextMarkerMixin):
             if item.count_source is not None
         )
 
-    def _system_prompt_message(
+    def _system_messages(
         self, system_append: str = "", system_prompt: Message | None = None
-    ) -> Message | None:
+    ) -> list[Message]:
+        """The system prompt, then the session working directory as harness data.
+
+        The prompt names instruction files relative to the checkout root, so
+        sibling worktrees share its cached prefix. The absolute directory is
+        sent after the prompt, which every provider sends as a marked user
+        turn after the cached system block.
+        """
         prompt = self.system_prompt if system_prompt is None else system_prompt
         base = "".join(block.text for block in prompt.content if isinstance(block, TextContent))
         has_base = bool(base.strip())
         if not system_append:
-            return prompt if has_base else None
-        combined = f"{base}\n\n{system_append}" if has_base else system_append
-        return Message(MessageRole.SYSTEM, [TextContent(combined)])
+            if not has_base:
+                return []
+        else:
+            combined = f"{base}\n\n{system_append}" if has_base else system_append
+            prompt = Message(MessageRole.SYSTEM, [TextContent(combined)])
+        return [prompt, working_directory_notice(self.store.cwd)]
 
     def _total_tokens(self, messages: Sequence[Message]) -> int:
         return self._request_budget.calibrated_tokens(self._count(messages))
