@@ -29,7 +29,9 @@ _ASSETS = {
     "/web/tool-summary.js": ("tool-summary.js", "text/javascript"),
     "/web/approvals.js": ("approvals.js", "text/javascript"),
     "/web/inbox.js": ("inbox.js", "text/javascript"),
+    "/web/resume.js": ("resume.js", "text/javascript"),
     "/web/delivery.js": ("delivery.js", "text/javascript"),
+    "/web/notify.js": ("notify.js", "text/javascript"),
 }
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _TAILNET = re.compile(rf"(?:{_LABEL}\.)+ts\.net")

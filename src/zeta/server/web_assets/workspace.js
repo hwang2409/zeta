@@ -72,7 +72,7 @@ const failed = (error) => {
   }[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
 };
 
-export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged, projectChanged, navChanged) {
+export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged, projectChanged, navChanged, onNotice = null) {
   const view = transcriptView(() => saveReading(selected), (text) => {
     const s = selected;
     if (!s?.session_id || !controller()) return;
@@ -323,6 +323,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       readOnly: Boolean(s?.live && !s.authority),
       observer: catalog?.role === "observer",
       disconnected: Boolean(s?.interrupted && !s?.live),
+      inUseElsewhere: Boolean(s && !s.live && !s.interrupted && s.row?.in_use === true),
       pending: showPending ? s.pendingApprovals : null,
       truncated: showPending && s.approvalsTruncated,
       resolutions: s?.approvalResolutions,
@@ -825,7 +826,15 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     close();
     s.live = false;
     const target = connection.open((closed) => lost(s, closed, kind), (frame, source) => {
-      if (link === source && active(s)) receiver?.(frame);
+      if (link === source && active(s)) {
+        if (frame?.event === "operator_notification") {
+          if (hasFeature(source, "operator_notification_v1") && frame.session_id === s.session_id) {
+            onNotice?.(frame, s);
+          }
+          return;
+        }
+        receiver?.(frame);
+      }
     }, reclaim?.id);
     link = target;
     let upgraded = false;
@@ -852,7 +861,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (method === "new_session" && s.session_id && !inCatalog) {
         navChanged?.({session: s.session_id, panel: null});
       }
-      catalogChanged(true);
+      catalogChanged(true, method);
     }
     await join(s, target, kind, true, {restore});
   }
@@ -1345,6 +1354,21 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       const s = initialize(row, tryReclaim ? "Reconnecting to your session…" : "Loading transcript…", {reclaiming: tryReclaim});
       if (!fromHistory && row.session_id) navChanged?.({session: row.session_id, panel: null});
       void lock(s, () => read(s, {tryReclaim}));
+    },
+    resume(row) {
+      if (!catalog || busy || !row?.session_id) return;
+      if (row.resident === true || row.in_use === true || row.in_scope === false ||
+          !controller() || !has(catalog, "resume") || !canReplay(catalog) || !reclaimable(catalog)) {
+        this.select(row);
+        return;
+      }
+      if (row.session_id === selected?.session_id && selected.authority && selected.live) {
+        this.select({...row, resident: true});
+        return;
+      }
+      const s = initialize(row, "Acquiring the selected session…");
+      navChanged?.({session: row.session_id, panel: null});
+      acquire(s, "owner", "resume", {focusComposer: true});
     },
   };
 }

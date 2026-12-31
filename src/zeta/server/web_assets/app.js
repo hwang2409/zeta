@@ -2,10 +2,12 @@ import {openSocket} from "./rpc.js";
 import {cwdBasename, sessionTitle} from "./transcript.js";
 import {workspace, workFeatures} from "./workspace.js";
 import {inboxView, inboxFeatures} from "./inbox.js";
+import {resumeView, resumeFeatures} from "./resume.js";
 import {childrenView} from "./children.js";
+import {notifyView, notifyFeatures} from "./notify.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures];
+const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 const sessionIdPattern = /^[a-f0-9]{32}$/;
@@ -64,16 +66,30 @@ const inbox = inboxView((panel) => {
 const children = childrenView((panel, child, options) => {
   pushNav({session: work.viewingSession ? work.id : null, panel, child}, options);
 });
-const work = workspace((reload) => {
+const resume = resumeView(async (candidate) => {
+  if (!current?.connected || work.busy) return;
+  const state = current;
+  const fresh = await findSessionRow(state, candidate.session_id);
+  if (state !== current || !state.connected || work.busy) return;
+  children.close(false, {fromHistory: true});
+  work.resume(fresh ? {...candidate, ...fresh} : candidate);
+});
+const notify = notifyView((sessionId) => openSessionRoute(sessionId));
+const work = workspace((reload, method) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
   }
-  if (reload && current) void loadSessions(current, [0]);
+  if (reload && current) {
+    void loadSessions(current, [0]);
+    if (method === "resume") resume.refresh();
+  }
 }, (reclaiming) => {
   if (!current?.connected) return;
   setConnection(reclaiming ? "Session reconnecting…" : "Connected", reclaiming ? "pending" : "online");
 }, inbox.access, children.update, inbox.setProject, (route) => {
   pushNav(route);
+}, (frame, session) => {
+  notify.receive(frame, session);
 });
 
 async function findSessionRow(state, sessionId) {
@@ -140,9 +156,11 @@ async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
   let shown;
   try {
     if (!route.session) {
+      children.close(false, {fromHistory: true});
       work.showCatalog({fromHistory: true});
     } else if (work.id === route.session) {
-      work.revealSelected();
+      if (route.panel !== "children") children.close(false, {fromHistory: true});
+      if (!work.viewingSession || route.panel !== "children") work.revealSelected();
     } else {
       children.close(false, {fromHistory: true});
       work.select(row, {fromHistory: true});
@@ -151,7 +169,19 @@ async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
   } finally {
     suppressHistory = false;
   }
-  if (shown.panel !== route.panel) pushNav(shown, {replace: true});
+  if (shown.panel !== route.panel || shown.child !== route.child) pushNav(shown, {replace: true});
+  return shown;
+}
+
+async function openSessionRoute(sessionId) {
+  if (typeof sessionId !== "string" || !sessionIdPattern.test(sessionId)) return null;
+  const shown = await applyRoute({session: sessionId, panel: null, child: null});
+  if (shown) {
+    const hash = buildHash(shown);
+    if (location.hash !== hash) {
+      history.pushState({zetaNav: true, ...shown}, "", location.pathname + location.search + hash);
+    }
+  }
   return shown;
 }
 
@@ -258,9 +288,13 @@ function offline(message = "", focus = false, keepRows = false) {
   current = undefined;
   previous?.rpc.close();
   inbox.attach(null);
+  resume.attach(null);
+  notify.attach(null);
   work.offline();
   setConnection("Offline", "offline");
   $("role").textContent = "Not connected";
+  $("masthead-role").textContent = "";
+  $("masthead-meta").hidden = true;
   $("connection-error").textContent = message;
   $("connect-form").hidden = false;
   $("credentials").disabled = false;
@@ -268,6 +302,7 @@ function offline(message = "", focus = false, keepRows = false) {
   $("disconnect").hidden = true;
   $("masthead-disconnect").hidden = true;
   $("refresh").disabled = true;
+  hideRetry();
   $("catalog-filters").hidden = true;
   $("projects").hidden = true;
   $("session-filter").value = "";
@@ -294,6 +329,11 @@ function hidePagination() {
   $("pagination").hidden = true;
 }
 
+function hideRetry() {
+  if (document.activeElement === $("list-retry")) $("refresh").focus();
+  $("list-retry").hidden = true;
+}
+
 function catalogControls(state) {
   $("refresh").setAttribute("aria-disabled", state.loading);
   $("previous").setAttribute("aria-disabled", state.loading || state.offsets.length < 2);
@@ -307,7 +347,7 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
   state.loading = true;
   const offset = offsets.at(-1);
   const project = $("project").value;
-  state.project = project;
+  hideRetry();
   catalogControls(state);
   $("list-status").textContent = "Loading sessions…";
   if ($("rows").childElementCount) $("rows").setAttribute("aria-busy", "true");
@@ -320,7 +360,9 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
         (Number.isSafeInteger(page.next_offset) && page.next_offset > offset))) {
       throw new Error("Invalid catalog page");
     }
+    state.project = project;
     state.offsets = offsets;
+    state.failedOffsets = null;
     state.next = page.next_offset;
     state.pageSessions = page.sessions;
     state.pageOffset = offset;
@@ -344,13 +386,20 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
     if (scrollTop) $("list-status").scrollIntoView({block: "nearest"});
   } catch {
     if (state !== current || seq !== state.loadSeq) return;
-    state.pageSessions = [];
-    delete $("rows").dataset.stale;
-    $("rows").replaceChildren();
-    $("rows").hidden = true;
-    $("scope-legend").hidden = true;
-    hidePagination();
-    $("list-status").textContent = "Could not load sessions. Refresh to try again.";
+    state.failedOffsets = offsets;
+    if ($("rows").childElementCount) {
+      $("rows").dataset.stale = "true";
+      $("list-status").textContent = "Could not load sessions · showing last loaded sessions (stale).";
+    } else {
+      state.pageSessions = [];
+      delete $("rows").dataset.stale;
+      $("rows").replaceChildren();
+      $("rows").hidden = true;
+      $("scope-legend").hidden = true;
+      hidePagination();
+      $("list-status").textContent = "Could not load sessions. Refresh or retry to try again.";
+    }
+    $("list-retry").hidden = false;
   } finally {
     if (state === current && seq === state.loadSeq) {
       state.loading = false;
@@ -424,6 +473,7 @@ function startConnection() {
       if (current !== state || state.rpc !== rpc || !state.connected) return;
       state.connected = false;
       inbox.attach(null);
+      resume.attach(null);
       setConnection("Reconnecting…", "pending");
       $("refresh").disabled = true;
       if ($("rows").childElementCount) {
@@ -479,11 +529,16 @@ async function negotiate(state, role, restoring = false) {
     state.connected = true;
     work.attach(state);
     inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role});
+    notify.attach({features: state.features});
     setConnection("Connected", "online");
-    $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
+    const roleLabel = role === "observer" ? "Observer · read-only" : "Controller";
+    $("role").textContent = roleLabel;
+    $("masthead-role").textContent = roleLabel;
+    $("masthead-meta").hidden = false;
     $("refresh").disabled = false;
     $("catalog-filters").hidden = false;
     await loadSessions(state, [0]);
+    if (state === current) resume.attach(state);
     if (!restoring && state === current) {
       let openedDeepLink = false;
       if (pendingRoute) {
@@ -522,6 +577,8 @@ async function negotiate(state, role, restoring = false) {
 }
 
 $("endpoint").textContent = location.host;
+$("masthead-endpoint").textContent = location.host;
+$("masthead-endpoint").title = location.host;
 $("credentials").disabled = false;
 $("connect-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -532,7 +589,8 @@ $("masthead-disconnect").addEventListener("click", () => offline("", true));
 $("session-filter").addEventListener("input", () => {
   if (current && !current.loading) renderLoadedRows(current);
 });
-$("refresh").addEventListener("click", () => { if (current) loadSessions(current, [0]); });
+$("refresh").addEventListener("click", () => { if (current) { loadSessions(current, [0]); resume.refresh(); } });
+$("list-retry").addEventListener("click", () => { if (current) loadSessions(current, current.failedOffsets ?? current.offsets); });
 $("project").addEventListener("change", () => {
   if (!current) return;
   loadSessions(current, [0]);

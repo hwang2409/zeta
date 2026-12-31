@@ -97,7 +97,7 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
             assert page.locator("#child-tree .child-row button bdi").count() >= 3, "reopen cleared the tree"
             expect(tree.get_by_role("button", name="Stored nested child", exact=True)).to_be_visible(timeout=15000)
             assert not errors, errors
-    # a child deep link opens the stored root's child transcript in a fresh context
+    # a child deep link opens the stored root's child transcript in a fresh context and keeps child in the hash (N2)
     with browser.new_context(viewport={"width": 1440, "height": 900}) as ctx:
         page = ctx.new_page()
         errors = []
@@ -109,9 +109,64 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         expect(page.locator("#child-entries")).to_contain_text("nested child answer", timeout=15000)
         expect(page.locator("#child-replay-status")).to_have_text(STORED_NOTICE)
+        assert "panel=children" in page.url and (
+            f"child={sid}%3A1%3A1" in page.url or f"child={sid}:1:1" in page.url
+        ), f"N2: deep link lost panel/child in hash: {page.url!r}"
         page.locator("#child-tree").get_by_role("button", name="Stored first child", exact=True).click()
         expect(page.locator("#child-entries")).to_contain_text("first child answer", timeout=15000)
         assert page.url.endswith((f"child={sid}%3A1", f"child={sid}:1")), page.url
+        # N2: Back then Forward replays child selection with matching URL
+        page.go_back()
+        expect(page.locator("#child-entries")).to_contain_text("nested child answer", timeout=15000)
+        assert "panel=children" in page.url and (
+            f"child={sid}%3A1%3A1" in page.url or f"child={sid}:1:1" in page.url
+        ), f"N2: Back lost child in hash: {page.url!r}"
+        page.go_forward()
+        expect(page.locator("#child-entries")).to_contain_text("first child answer", timeout=15000)
+        assert page.url.endswith((f"child={sid}%3A1", f"child={sid}:1")), f"N2: Forward lost child: {page.url!r}"
+        assert not errors, errors
+    # N2: 390 narrow Back/Forward through Child agents -> child -> Child tree -> Back -> Forward
+    with browser.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark") as ctx:
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
+        page.goto(base)
+        field = page.get_by_label("Serve token")
+        field.fill(tokens["controller_token"])
+        field.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.locator(f'.session-select[data-session="{sid}"]').click()
+        page.get_by_role("button", name="Child agents").click()
+        tree = page.locator("#child-tree")
+        expect(tree.get_by_role("button", name="Stored first child", exact=True)).to_be_visible(timeout=15000)
+        tree.get_by_role("button", name="Stored first child", exact=True).click()
+        expect(page.locator("#child-entries")).to_contain_text("first child answer", timeout=15000)
+        assert "panel=children" in page.url and (
+            f"child={sid}%3A1" in page.url or f"child={sid}:1" in page.url
+        ), page.url
+        page.locator("#child-back-tree").click()
+        expect(tree.get_by_role("button", name="Stored first child", exact=True)).to_be_visible(timeout=15000)
+        assert "panel=children" in page.url and "child=" not in page.url, f"N2: Child tree kept child in hash: {page.url!r}"
+        # Back returns to child detail; Forward returns to tree; Back 3x -> Forward 2x replays panel + child
+        page.go_back()
+        expect(page.locator("#child-entries")).to_contain_text("first child answer", timeout=15000)
+        assert "panel=children" in page.url and (
+            f"child={sid}%3A1" in page.url or f"child={sid}:1" in page.url
+        ), f"N2: Back after Child tree disagreed with URL: {page.url!r}"
+        page.go_back()
+        expect(tree.get_by_role("button", name="Stored first child", exact=True)).to_be_visible(timeout=15000)
+        assert "panel=children" in page.url and "child=" not in page.url, page.url
+        page.go_back()
+        expect(page.locator("#children")).to_be_hidden(timeout=15000)
+        assert "panel=" not in page.url, page.url
+        page.go_forward()
+        expect(page.locator("#children")).to_be_visible(timeout=15000)
+        assert "panel=children" in page.url and "child=" not in page.url, f"N2: Forward 1 failed: {page.url!r}"
+        page.go_forward()
+        expect(page.locator("#child-entries")).to_contain_text("first child answer", timeout=15000)
+        assert "panel=children" in page.url and (
+            f"child={sid}%3A1" in page.url or f"child={sid}:1" in page.url
+        ), f"N2: Forward 2 failed: {page.url!r}"
         assert not errors, errors
     check_tree_scale(browser, base, tokens, home, artifacts)
     check_open_branch_rotation(browser, base, tokens, home)
@@ -269,6 +324,38 @@ def check_tree_scale(browser, base: str, tokens: dict, home: Path, artifacts: Pa
             expect(page.locator("#child-detail")).to_be_hidden()
             assert "child=" not in page.url, page.url
             assert not errors, errors
+    # N2: after a reload, Forward replays the panel, then a nested child whose branches this page has not read
+    with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
+        _connect(page, base, tokens, f"{base}#session={sid}")
+        expect(page.locator("#session-title")).to_have_text("Large tree fixture", timeout=15000)
+        page.get_by_role("button", name="Child agents").click()
+        tree = page.locator("#child-tree")
+        tree.get_by_role("button", name="Nested runs under Done branch").click()
+        tree.get_by_role("button", name="Nested runs under Done reviewer").click(timeout=15000)
+        tree.get_by_role("button", name="Deep target", exact=True).click(timeout=15000)
+        expect(page.locator("#child-entries")).to_contain_text("deep child answer", timeout=15000)
+        page.go_back()
+        expect(page.locator("#child-detail")).to_be_hidden(timeout=15000)
+        page.go_back()
+        expect(page.locator("#children")).to_be_hidden(timeout=15000)
+        page.reload()
+        field = page.get_by_label("Serve token")
+        field.fill(tokens["controller_token"])
+        field.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        expect(page.locator("#session-title")).to_have_text("Large tree fixture", timeout=15000)
+        page.go_forward()
+        expect(tree.get_by_role("button", name="Done branch", exact=True)).to_be_visible(timeout=15000)
+        assert "panel=children" in page.url and "child=" not in page.url, f"N2: Forward 1 failed: {page.url!r}"
+        page.go_forward()
+        expect(page.locator("#child-entries")).to_contain_text("deep child answer", timeout=15000)
+        expect(page.locator("#child-title")).to_have_text("Deep target")
+        assert f"child={sid}%3A50%3A2%3A1" in page.url or f"child={sid}:50:2:1" in page.url, (
+            f"N2: Forward lost the nested child: {page.url!r}")
+        assert not errors, errors
     print("child tree scale smoke: every direct child, lazy branches, deep links, filter, arrow keys passed")
 
 

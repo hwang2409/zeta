@@ -170,20 +170,37 @@ export function childrenView(onNavChange = null) {
     if (selection?.live && selection.stream?.hasPendingApprovals()) runs.add(selection.id);
     return runs;
   }
+  function clearSelection() {
+    if (!selection) return;
+    selection.receiver = null;
+    selection.stream = null;
+    selection.live = false;
+    selection.joining = false;
+    selection.paging = false;
+    selection.syncing = false;
+    selection.syncAgain = false;
+    selection = undefined;
+  }
   function open({fromHistory = false, childId = null} = {}) {
     if (!root) return false;
-    if (childId) pendingChildId = childId;
+    pendingChildId = childId || null;
     if (paneOpen()) {
-      if (childId && selection?.id !== childId && known(childId)) {
+      if (childId && known(childId)) {
         pendingChildId = null;
         select(childId, {fromHistory: true});
-      } else if (childId && selection?.id !== childId && scope?.listed) {
+      } else if (childId && scope?.listed) {
         void revealPending(scope);
-      } else if (!childId && panel.dataset.narrow === "detail") {
+      } else if (!childId) {
+        const priorId = selection?.id;
+        clearSelection();
         panel.dataset.narrow = "tree";
+        paint();
+        if (priorId) tree.focus(priorId);
+        else $("children-title").focus();
       }
       return true;
     }
+    if (fromHistory && (!childId || (selection && selection.id !== childId))) clearSelection();
     const layout = document.querySelector(".layout");
     if (layout?.dataset.panel) {
       delete layout.dataset.panel;
@@ -196,7 +213,7 @@ export function childrenView(onNavChange = null) {
     panel.hidden = false;
     updateBackRoot();
     note("children-root", [`Parent: ${root.name || sessionTitle(root.row)}`, root.id].filter(Boolean).join(" · "));
-    if (!fromHistory) onNavChange?.("children", childId || null);
+    if (!fromHistory) onNavChange?.("children", childId || selection?.id || null);
     $("children-title").focus();
     void refresh();
     return true;
@@ -698,9 +715,12 @@ export function childrenView(onNavChange = null) {
     }
   };
   $("child-back-tree").onclick = () => {
+    const priorId = selection?.id;
+    clearSelection();
     panel.dataset.narrow = "tree";
     onNavChange?.("children", null);
-    tree.focus(selection?.id);
+    paint();
+    tree.focus(priorId);
   };
   $("child-refresh").onclick = () => {
     if ($("child-refresh").getAttribute("aria-disabled") === "true") return;
@@ -712,8 +732,12 @@ export function childrenView(onNavChange = null) {
     if (ev.target === draft && draft.value) return;
     ev.preventDefault();
     if (window.matchMedia?.("(max-width: 64rem)")?.matches && panel.dataset.narrow === "detail") {
+      const priorId = selection?.id;
+      clearSelection();
       panel.dataset.narrow = "tree";
-      tree.focus(selection?.id);
+      onNavChange?.("children", null);
+      paint();
+      tree.focus(priorId);
       return;
     }
     close(true);
@@ -745,7 +769,7 @@ export function childrenView(onNavChange = null) {
     if (!$("child-compose").hidden && !draft.disabled && !draft.readOnly) draft.focus();
   };
   return {
-    open(opts) { open(opts); },
+    open(opts) { return open(opts); },
     close(focus = false, opts) { close(focus, opts); },
     isOpen() { return paneOpen(); },
     update(next) {

@@ -211,6 +211,39 @@ def offline_model():
                     else:
                         self.frame({"content": "Diff live fixture complete"}, True)
                     return
+                if "DIFF_EXPAND_FIXTURE" in utext:
+                    last_exp_idx = max(
+                        i for i, item in enumerate(msgs)
+                        if item.get("role") == "user" and "DIFF_EXPAND_FIXTURE" in (item.get("content") or "")
+                    )
+                    after_exp = msgs[last_exp_idx + 1 :]
+                    exp_tools = sum(1 for item in after_exp if item.get("role") == "tool")
+                    write_128 = "\n".join(
+                        f"line_{i:03d} = {'x' * 260 if i == 5 else '<img onerror=1>' if i == 128 else f'val_{i}'}"
+                        for i in range(1, 129)
+                    ) + "\n"
+                    pure_ins_old = "def helper_1():\n    return 1\n\ndef a(x):\n    return x + 1\n"
+                    pure_ins_new = (
+                        "def helper_1():\n    return 1\n\n"
+                        + "\n".join(f"def b_{i}(x): return x + {i}" for i in range(1, 24))
+                        + "\ndef a(x):\n    return x + 1\n"
+                    )
+                    exp_calls = [
+                        {"function": {"name": "write", "arguments": {
+                            "path": "expand_demo.py",
+                            "content": write_128,
+                        }}},
+                        {"function": {"name": "edit", "arguments": {
+                            "path": "pure_ins.py",
+                            "old_string": pure_ins_old,
+                            "new_string": pure_ins_new,
+                        }}},
+                    ]
+                    if exp_tools < len(exp_calls):
+                        self.frame({"tool_calls": [exp_calls[exp_tools]]}, True)
+                    else:
+                        self.frame({"content": "Diff expand fixture complete"}, True)
+                    return
                 if "SPAWN_CHILD_DIFF" in utext:
                     last_spawn_idx = max(
                         i for i, item in enumerate(msgs)
@@ -337,6 +370,89 @@ def take_explicitly(page):
     acquire.click()
 
 
+def retire_resident_sessions(
+    base: str,
+    tokens: dict,
+    *,
+    keep_ids: tuple[str, ...] = (),
+    keep_names: tuple[str, ...] = (),
+) -> None:
+    """Retire idle resident sessions by swapping through them on one non-parking controller socket.
+
+    Serve keeps closed tabs' sessions resident for the 90 s reconnect grace, capped at 20.
+    Swapping across resident sessions without ``session_park`` retires each outgoing session
+    immediately, leaving only the kept session(s) (or one keeper) resident.
+    """
+    from urllib.parse import urlsplit
+
+    from websockets.sync.client import connect as ws_connect
+
+    parsed = urlsplit(base)
+    ws_url = f"ws://{parsed.netloc}/web/socket"
+    origin = f"http://{parsed.netloc}"
+    req_id = 0
+
+    def call(ws, method: str, params: dict) -> dict:
+        nonlocal req_id
+        req_id += 1
+        cid = req_id
+        ws.send(json.dumps({"jsonrpc": "2.0", "id": cid, "method": method, "params": params}))
+        while True:
+            frame = json.loads(ws.recv(timeout=15))
+            if frame.get("id") == cid:
+                return frame
+
+    with ws_connect(
+        ws_url,
+        subprotocols=["zeta.v1", f"zeta.bearer.{tokens['controller_token']}"],
+        origin=origin,
+        open_timeout=15,
+        close_timeout=10,
+    ) as ws:
+        hello = call(ws, "hello", {
+            "protocol_version": "1.1",
+            "role": "controller",
+            "features": ["multi_controller", "list_sessions_paging", "resume_attach"],
+        })
+        if "error" in hello:
+            raise AssertionError(f"retire hello failed: {hello!r}")
+
+        resident: list[dict] = []
+        offset = 0
+        while True:
+            page = call(ws, "list_sessions", {"offset": offset, "limit": 50})
+            if "error" in page:
+                raise AssertionError(f"retire list_sessions failed: {page!r}")
+            result = page.get("result") or {}
+            for row in result.get("sessions") or []:
+                if row.get("resident"):
+                    resident.append(row)
+            nxt = result.get("next_offset")
+            if nxt is None:
+                break
+            offset = nxt
+
+        if len(resident) <= 1:
+            return
+
+        keep_id_set = set(keep_ids)
+        keep_name_set = set(keep_names)
+        kept = [
+            row["session_id"] for row in resident
+            if row["session_id"] in keep_id_set or row.get("name") in keep_name_set
+        ]
+        kept_set = set(kept)
+        to_retire = [row["session_id"] for row in resident if row["session_id"] not in kept_set]
+        if not to_retire:
+            return
+        if not kept:
+            kept = [to_retire.pop()]
+        for sid in [*to_retire, kept[0]]:
+            resp = call(ws, "resume", {"session_id": sid})
+            if "error" in resp:
+                raise AssertionError(f"retire resume({sid}) failed: {resp!r}")
+
+
 def check_replay(browser, base, tokens, release, artifacts):
     from playwright.sync_api import expect
 
@@ -346,6 +462,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         hellos = []
         held = False
         opened = False
+        late_list_keys = set()
         late_lists = []
 
         def route(client):
@@ -358,6 +475,8 @@ def check_replay(browser, base, tokens, release, artifacts):
                 nonlocal send_id, root, opened
                 frame = json.loads(raw)
                 opened = opened or frame["method"] == "new_session"
+                if opened and not held and frame["method"] == "list_sessions":
+                    late_list_keys.add((client, frame["id"]))
                 if frame["method"] == "hello":
                     hellos.append(frame["params"].get("session_id"))
                 if frame["method"] == "send":
@@ -369,8 +488,12 @@ def check_replay(browser, base, tokens, release, artifacts):
             def response(raw):
                 nonlocal held
                 frame = json.loads(raw)
-                if opened and not held and "sessions" in (frame.get("result") or {}):
-                    late_lists.append((client, raw))  # the first catalog page after new_session lands late
+                if (
+                    not held
+                    and (client, frame.get("id")) in late_list_keys
+                    and "sessions" in (frame.get("result") or {})
+                ):
+                    late_lists.append((client, raw))  # post-new_session catalog pages land during reclaim
                     return
                 if root and not held and frame.get("method") == "event" and (
                     frame["params"]["event"] == "user_message"
@@ -393,6 +516,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         token = page.get_by_label("Serve token")
         token.fill(tokens["controller_token"])
         token.press("Enter")
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         root = page.locator("#session-meta").inner_text().split(" · ")[0]
@@ -408,9 +532,10 @@ def check_replay(browser, base, tokens, release, artifacts):
         page.clock.pause_at(page.evaluate("Date.now()") + 1)
         draft.press("Control+Enter")
         expect(page.locator("#access")).to_have_text("Interrupted")
-        assert len(late_lists) == 1
-        catalog_client, catalog_raw = late_lists.pop()
-        catalog_client.send(catalog_raw)
+        assert len(late_lists) >= 1
+        for catalog_client, catalog_raw in late_lists:
+            catalog_client.send(catalog_raw)
+        late_lists.clear()
         expect(page.locator("#refresh")).to_have_attribute("aria-disabled", "false")
         page.get_by_role("button", name="Refresh", exact=True).click()
         expect(page.locator("#list-status")).to_contain_text("Showing")
@@ -905,6 +1030,7 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
         token = page.get_by_label("Serve token")
         token.fill(tokens["controller_token"])
         token.press("Enter")
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
 
@@ -1731,6 +1857,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
             f"item 1: activeElement after last Earlier page must be #transcript-scroll, not BODY: {active_info!r}"
         )
         expect(page.locator("#transcript-scroll")).to_be_focused(timeout=5000)
+    retire_resident_sessions(base, tokens)
 
     # --- M3: landscape phone 844x390 with touch emulation + 844x200 keyboard ---
     with browser.new_context(
@@ -1789,6 +1916,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
             f"M3: Send off screen at 844x200: {kbd_send!r}"
         )
         page.screenshot(path=artifacts / "12-landscape-kbd-844x200-dark.png")
+    retire_resident_sessions(base, tokens)
 
     # --- m-A: short desktop/fine-pointer window (844x390 without touch emulation) pins composer in view ---
     with browser.new_context(viewport={"width": 844, "height": 390}, color_scheme="dark") as ctx:
@@ -1816,6 +1944,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         assert fine_draft and fine_draft["y"] + fine_draft["height"] + 5.0 <= 390.0, (
             f"m-A/n-C: #draft focus ring clipped at 844x390 fine: {fine_draft!r}"
         )
+    retire_resident_sessions(base, tokens)
 
     # --- B1: settledWithoutResult cleared after turn end / eviction (bounded cap, no fixed sleeps) ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -1909,6 +2038,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         assert not cap_check["hasOldest"] and cap_check["hasNewest"] and cap_check["afterClear"] == 0, (
             f"B1 cap eviction/clear failed: {cap_check!r}"
         )
+    retire_resident_sessions(base, tokens)
 
     # --- B2: first live Older page with partial group at 256-entry boundary (no gap, no duplicate) ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -1936,6 +2066,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
         page.locator("#older").click()
         expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+    retire_resident_sessions(base, tokens, keep_names=("Partial group fixture",))
 
     # --- B3 (M4/M5): split tool resolves name on FIRST OPEN with real serve rows; older page never says Running ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -2154,6 +2285,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
           const sc = document.getElementById('transcript-scroll');
           return sc.scrollHeight > sc.clientHeight && sc.scrollHeight - sc.scrollTop - sc.clientHeight < 32;
         }""", timeout=5000)
+    retire_resident_sessions(base, tokens, keep_names=("Live split tool fixture",))
 
     # --- B5: dropped steer without delivery_id shows notice without marking any row ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -2205,6 +2337,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         page.get_by_role("button", name="Reload transcript").click()
         expect(page.locator("#entries")).to_contain_text("Steering dropped · abort", timeout=15000)
         expect(page.locator('#entries li[data-dropped="true"]')).to_have_count(0)
+    retire_resident_sessions(base, tokens, keep_names=("Live split tool fixture",))
 
     # --- B6: refused Send and Steer return focus to #draft and never drop to <body> ---
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
@@ -2274,6 +2407,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         assert not saw_body_steer, "B6: refused Steer dropped focus to <body>"
         release.set()
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+    retire_resident_sessions(base, tokens, keep_names=("Live split tool fixture",))
 
     print("followup smoke: 390px phone layout/panels and B1-B6 transcript invariants passed")
 
@@ -2285,6 +2419,11 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
 
     release.set()
     (home / "big_diff.txt").write_text("header_old\n" + _DIFF_BIG_PAD, encoding="utf-8")
+    (home / "pure_ins.py").write_text(
+        "".join(f"# pad {i}\n" for i in range(1, 51))
+        + "def helper_1():\n    return 1\n\ndef a(x):\n    return x + 1\n",
+        encoding="utf-8",
+    )
 
     def assert_five_diff_cards(page, phase):
         cards = page.locator("#entries details.tool")
@@ -2416,6 +2555,12 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
                     {"path": "src/b\x1b[31m.py", "edits": [{"old_string": "y = 1\n", "new_string": "y = 2\nz = 3\n"}]},
                 ],
             },
+            {
+                "files": [
+                    {"path": f"src/f_{i}.py", "edits": [{"old_string": f"v = {i}\n", "new_string": f"v = {i + 100}\n"}]}
+                    for i in range(18)
+                ],
+            },
         ]
         js_parity = page.evaluate(
             """async (cases) => {
@@ -2516,6 +2661,239 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
             f"renderToolCard rebuilt unchanged summary: {count_check!r}"
         )
 
+        # Full diff expansion unit checks: 128-line write, pure-insertion edit (n1), 5000-line cap, long-line-only edit.
+        expand_unit = page.evaluate(
+            """async () => {
+              const mod = await import("/web/diff.js");
+              const write128 = Array.from({length: 128}, (_, i) => {
+                const n = i + 1;
+                if (n === 5) return `line_005 = ${"x".repeat(260)}`;
+                if (n === 128) return "line_128 = <img onerror=1>";
+                return `line_${String(n).padStart(3, "0")} = val_${n}`;
+              }).join("\\n") + "\\n";
+              const wDiff = mod.buildToolDiff({
+                name: "write",
+                args: {path: "big_128.py", content: write128},
+                structured: {was_overwritten: false},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dWrite = document.createElement("details");
+              dWrite.open = true;
+              document.body.append(dWrite);
+              mod.renderToolCard(dWrite, {name: "write", state: "Done", diff: wDiff, text: ""});
+              const wPreviewCount = dWrite.querySelectorAll(".diff-line").length;
+              const wPreviewBtn = dWrite.querySelector("button.diff-expand");
+              const wPreviewLabel = wPreviewBtn?.textContent ?? "";
+              wPreviewBtn.click();
+              const wFullAdd = dWrite.querySelectorAll(".diff-line.diff-add").length;
+              const wFullRem = dWrite.querySelectorAll(".diff-line.diff-remove").length;
+              const wFullCodes = [...dWrite.querySelectorAll(".diff-code")].map((n) => n.textContent);
+              const wFullNums = [...dWrite.querySelectorAll(".diff-ln")].map((n) => n.textContent);
+              const wFullBtnLabel = dWrite.querySelector("button.diff-expand")?.textContent ?? "";
+              const wInjected = dWrite.querySelectorAll("img, script").length;
+              dWrite.querySelector("button.diff-expand").click();
+              const wCollapsedBack = dWrite.querySelectorAll(".diff-line").length;
+              dWrite.remove();
+
+              const pureOld = "def helper_1():\\n    return 1\\n\\ndef a(x):\\n    return x + 1\\n";
+              const pureNew = "def helper_1():\\n    return 1\\n\\n" +
+                Array.from({length: 23}, (_, i) => `def b_${i + 1}(x): return x + ${i + 1}`).join("\\n") +
+                "\\ndef a(x):\\n    return x + 1\\n";
+              const eDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "child_runs.py", old_string: pureOld, new_string: pureNew},
+                structured: {start_line: 602},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dEdit = document.createElement("details");
+              dEdit.open = true;
+              document.body.append(dEdit);
+              mod.renderToolCard(dEdit, {name: "edit", state: "Done", diff: eDiff, text: ""});
+              const ePreviewHasArtifact = [...dEdit.querySelectorAll(".diff-line.diff-remove")].length > 0;
+              dEdit.querySelector("button.diff-expand").click();
+              const eFullAdd = dEdit.querySelectorAll(".diff-line.diff-add").length;
+              const eFullRem = dEdit.querySelectorAll(".diff-line.diff-remove").length;
+              const eFullCodes = [...dEdit.querySelectorAll(".diff-code")].map((n) => n.textContent);
+              const eFullNums = [...dEdit.querySelectorAll(".diff-ln")].map((n) => n.textContent);
+              dEdit.remove();
+
+              const hugeWrite = Array.from({length: 5050}, (_, i) => `row_${i + 1}`).join("\\n") + "\\n";
+              const hDiff = mod.buildToolDiff({
+                name: "write",
+                args: {path: "huge.txt", content: hugeWrite},
+                structured: {was_overwritten: false},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dHuge = document.createElement("details");
+              dHuge.open = true;
+              document.body.append(dHuge);
+              mod.renderToolCard(dHuge, {name: "write", state: "Done", diff: hDiff, text: ""});
+              dHuge.querySelector("button.diff-expand").click();
+              const hFullLines = dHuge.querySelectorAll(".diff-line").length;
+              const hCapNote = dHuge.querySelector(".diff-omitted")?.textContent ?? "";
+              dHuge.remove();
+
+              const longLine = "z".repeat(275);
+              const lDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "long.txt", old_string: "a\\n" + longLine + "OLD\\n", new_string: "a\\n" + longLine + "NEW\\n"},
+                structured: {start_line: 1},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dLong = document.createElement("details");
+              dLong.open = true;
+              document.body.append(dLong);
+              mod.renderToolCard(dLong, {name: "edit", state: "Done", diff: lDiff, text: ""});
+              const lCanExpand = Boolean(dLong.querySelector("button.diff-expand"));
+              dLong.querySelector("button.diff-expand").click();
+              const lFullAdd = dLong.querySelectorAll(".diff-line.diff-add").length;
+              const lFullRem = dLong.querySelectorAll(".diff-line.diff-remove").length;
+              const lFullCodes = [...dLong.querySelectorAll(".diff-code")].map((n) => n.textContent);
+              dLong.remove();
+
+              // Change starting more than 3 lines into old_string (ctxStart > 0) with start_line set.
+              const ctxPrefix = Array.from({length: 10}, (_, i) => `prefix_${i}`);
+              const ctxSuffix = Array.from({length: 5}, (_, i) => `suffix_${i}`);
+              const ctxDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {
+                  path: "offset.py",
+                  old_string: [...ctxPrefix, "old_mid", ...ctxSuffix].join("\\n") + "\\n",
+                  new_string: [...ctxPrefix, "new_mid_1", "new_mid_2", ...ctxSuffix].join("\\n") + "\\n",
+                },
+                structured: {start_line: 100},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dCtx = document.createElement("details");
+              dCtx.open = true;
+              document.body.append(dCtx);
+              mod.renderToolCard(dCtx, {name: "edit", state: "Done", diff: ctxDiff, text: ""});
+              const ctxCanExpand = Boolean(dCtx.querySelector("button.diff-expand"));
+              dCtx.querySelector("button.diff-expand").click();
+              const ctxFullCodes = [...dCtx.querySelectorAll(".diff-code")].map((n) => n.textContent);
+              const ctxFullNums = [...dCtx.querySelectorAll(".diff-ln")].map((n) => n.textContent);
+              dCtx.remove();
+
+              // Multi-file edit with >16 files: summary counts cover all files, matching the full view.
+              const files18 = Array.from({length: 18}, (_, i) => ({
+                path: `multi/file_${i}.py`,
+                edits: [{old_string: `v = ${i}\\n`, new_string: `v = ${i + 100}\\n`}],
+              }));
+              const mfDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {files: files18},
+                structured: {},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dMf = document.createElement("details");
+              dMf.open = true;
+              document.body.append(dMf);
+              mod.renderToolCard(dMf, {name: "edit", state: "Done", diff: mfDiff, text: ""});
+              const mfCanExpand = Boolean(dMf.querySelector("button.diff-expand"));
+              dMf.querySelector("button.diff-expand").click();
+              const mfFullAdd = dMf.querySelectorAll(".diff-line.diff-add").length;
+              const mfFullRem = dMf.querySelectorAll(".diff-line.diff-remove").length;
+              dMf.remove();
+
+              // Autojunk parity: 250-line region of mostly blank and "}" lines matches CPython SequenceMatcher(autojunk=True).
+              const ajOld = ["// head old"];
+              const ajNew = ["// head new"];
+              for (let i = 1; i < 249; i++) {
+                ajOld.push(i % 3 === 0 ? "}" : "");
+                ajNew.push(i % 3 === 0 ? "" : "}");
+              }
+              ajOld.push("// tail old");
+              ajNew.push("// tail new");
+              const ajDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "autojunk.js", old_string: ajOld.join("\\n") + "\\n", new_string: ajNew.join("\\n") + "\\n"},
+                structured: {start_line: 1},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const ajFull = ajDiff.buildFull();
+
+              return {
+                wPreviewCount, wPreviewLabel, wFullAdd, wFullRem,
+                wLine5Len: wFullCodes.find((l) => l.startsWith("+line_005"))?.length ?? 0,
+                wLastCode: wFullCodes.at(-1) ?? "",
+                wLastNum: wFullNums.at(-1) ?? "",
+                wFullBtnLabel, wInjected, wCollapsedBack,
+                eCounts: [eDiff.added, eDiff.removed],
+                ePreviewHasArtifact, eFullAdd, eFullRem,
+                eHunk: eFullCodes[0] ?? "",
+                eHasContextDefA: eFullCodes.includes(" def a(x):"),
+                eLastNum: eFullNums.at(-1) ?? "",
+                hFullLines, hCapNote,
+                lCanExpand,
+                lCounts: [lDiff.added, lDiff.removed],
+                lFullAdd, lFullRem,
+                lHasFullNew: lFullCodes.includes("+" + longLine + "NEW"),
+                ctxCanExpand,
+                ctxCounts: [ctxDiff.added, ctxDiff.removed],
+                ctxHunk: ctxFullCodes[0] ?? "",
+                ctxFirstNum: ctxFullNums[1] ?? "",
+                ctxLastNum: ctxFullNums.at(-1) ?? "",
+                mfCanExpand,
+                mfCounts: [mfDiff.added, mfDiff.removed],
+                mfFullAdd, mfFullRem,
+                ajCounts: [ajDiff.added, ajDiff.removed],
+                ajFullAdd: ajFull.lines.filter((l) => l.startsWith("+") && !l.startsWith("+++ ")).length,
+                ajFullRem: ajFull.lines.filter((l) => l.startsWith("-") && !l.startsWith("--- ")).length,
+              };
+            }""",
+        )
+        assert (
+            expand_unit["wPreviewCount"] == 15
+            and expand_unit["wPreviewLabel"] == "Show full diff"
+            and expand_unit["wFullAdd"] == 128
+            and expand_unit["wFullRem"] == 0
+            and expand_unit["wLine5Len"] > 260
+            and expand_unit["wLastCode"] == "+line_128 = <img onerror=1>"
+            and expand_unit["wLastNum"] == "128"
+            and expand_unit["wFullBtnLabel"] == "Show preview"
+            and expand_unit["wInjected"] == 0
+            and expand_unit["wCollapsedBack"] == 15
+        ), f"128-line write expand unit check failed: {expand_unit!r}"
+        assert (
+            expand_unit["eCounts"] == [23, 0]
+            and expand_unit["ePreviewHasArtifact"]
+            and expand_unit["eFullAdd"] == 23
+            and expand_unit["eFullRem"] == 0
+            and expand_unit["eHunk"] == "@@ -602,5 +602,28 @@"
+            and expand_unit["eHasContextDefA"]
+            and expand_unit["eLastNum"] == "629"
+        ), f"pure-insertion edit expand unit check failed: {expand_unit!r}"
+        assert (
+            expand_unit["hFullLines"] == 5000
+            and "5000-line display limit" in expand_unit["hCapNote"]
+            and "53 more omitted" in expand_unit["hCapNote"]
+        ), f"5000-line cap check failed: {expand_unit!r}"
+        assert (
+            expand_unit["lCanExpand"]
+            and expand_unit["lCounts"] == [1, 1]
+            and expand_unit["lFullAdd"] == 1
+            and expand_unit["lFullRem"] == 1
+            and expand_unit["lHasFullNew"]
+        ), f"long-line-only expand check failed: {expand_unit!r}"
+        assert (
+            expand_unit["ctxCanExpand"]
+            and expand_unit["ctxCounts"] == [2, 1]
+            and expand_unit["ctxHunk"] == "@@ -107,7 +107,8 @@"
+            and expand_unit["ctxFirstNum"] == "107"
+            and expand_unit["ctxLastNum"] == "114"
+        ), f"ctxStart > 0 hunk header offset check failed: {expand_unit!r}"
+        assert (
+            expand_unit["mfCanExpand"]
+            and expand_unit["mfCounts"] == [18, 18]
+            and expand_unit["mfFullAdd"] == 18
+            and expand_unit["mfFullRem"] == 18
+        ), f"multi-file >16 counts check failed: {expand_unit!r}"
+        assert (
+            expand_unit["ajCounts"] == [250, 250]
+            and expand_unit["ajFullAdd"] == 250
+            and expand_unit["ajFullRem"] == 250
+        ), f"autojunk popular-element parity check failed: {expand_unit!r}"
+
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         root_id = page.locator("#session-meta").inner_text().split(" · ")[0]
@@ -2549,6 +2927,48 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.get_by_text("Diff live fixture complete", exact=True)).to_be_visible(timeout=15000)
         assert_five_diff_cards(page, "reload")
+
+        # Live 128-line write and pure-insertion edit full-diff expansion check (reusing the same session).
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("DIFF_EXPAND_FIXTURE")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.get_by_text("Diff expand fixture complete", exact=True)).to_be_visible(timeout=20000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        exp_cards = page.locator("#entries details.tool")
+        expect(exp_cards).to_have_count(7, timeout=15000)
+
+        w128 = exp_cards.nth(5)
+        expect(w128.locator("summary .diff-path")).to_have_text("expand_demo.py")
+        expect(w128.locator("summary .diff-counts")).to_have_text("+128/-0")
+        w128.locator("summary").click()
+        expect(w128.locator(".diff-omitted")).to_have_text("… +116 diff lines")
+        w128.get_by_role("button", name="Show full diff").click()
+        expect(w128.get_by_role("button", name="Show preview")).to_be_visible()
+        expect(w128.locator(".diff-line.diff-add")).to_have_count(128)
+        expect(w128.locator(".diff-line.diff-remove")).to_have_count(0)
+        w128_codes = w128.locator(".diff-code").all_text_contents()
+        assert w128_codes[-1] == "+line_128 = <img onerror=1>", f"128-line write tail: {w128_codes[-3:]!r}"
+        assert any(code.startswith("+line_005 = ") and len(code) > 260 for code in w128_codes), "long line truncated in full view"
+
+        pins = exp_cards.nth(6)
+        expect(pins.locator("summary .diff-path")).to_have_text("pure_ins.py:54-76")
+        expect(pins.locator("summary .diff-counts")).to_have_text("+23/-0")
+        pins.locator("summary").click()
+        pins.get_by_role("button", name="Show full diff").click()
+        expect(pins.get_by_role("button", name="Show preview")).to_be_visible()
+        expect(pins.locator(".diff-line.diff-add")).to_have_count(23)
+        expect(pins.locator(".diff-line.diff-remove")).to_have_count(0)
+        pins_codes = pins.locator(".diff-code").all_text_contents()
+        assert pins_codes[0] == "@@ -51,5 +51,28 @@", f"pure-insertion hunk: {pins_codes[:5]!r}"
+        assert " def a(x):" in pins_codes, f"pure-insertion missing trailing context: {pins_codes[-5:]!r}"
+        assert page.evaluate("() => document.querySelectorAll('#entries img, #entries script').length") == 0
+
+        # Verify no horizontal viewport overflow at 390px dark with full diffs expanded.
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.emulate_media(color_scheme="dark")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "expanded full diff overflowed 390px viewport"
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.emulate_media(color_scheme="light")
 
         # Child pane inline diff check.
         draft = page.get_by_role("textbox", name="Message")
@@ -2951,27 +3371,41 @@ def check_browser(
         expect(token).to_have_value("")
         page.close()
         check_replay(browser, base, tokens, release, artifacts)
+        retire_resident_sessions(base, tokens)
         check_ux_regressions(browser, base, tokens, release)
+        retire_resident_sessions(base, tokens)
         check_approval_reclaim_and_rejoin(browser, base, tokens)
+        retire_resident_sessions(base, tokens)
         attention = runpy.run_path(str(Path(__file__).with_name("smoke_web_attention.py")))
         attention["check_attention"](browser, base, tokens, home, artifacts)
+        retire_resident_sessions(base, tokens)
         check_children(
             browser, base, tokens, release, child_release, nested_release,
             outer_resume_release, gamma_release, beta_release, artifacts,
         )
+        retire_resident_sessions(base, tokens)
         check_followups(browser, base, tokens, home, release, artifacts)
+        retire_resident_sessions(base, tokens)
         child_stored = runpy.run_path(str(Path(__file__).with_name("smoke_web_child_stored.py")))
         child_stored["check_child_stored"](browser, base, tokens, home, artifacts)
         read_render = runpy.run_path(str(Path(__file__).with_name("smoke_web_read_render.py")))
         read_render["check_read_render"](browser, base, tokens, home)
         check_diffs(browser, base, tokens, home, release, artifacts)
+        retire_resident_sessions(base, tokens)
         steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
         steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
+        retire_resident_sessions(base, tokens)
         # Each closed tab keeps its session resident for the 90 s reconnect grace, near serve's
         # resident cap: nav-inbox reuses the M-1 root rather than starting another session.
         aborted_root = check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
+        retire_resident_sessions(base, tokens, keep_ids=(aborted_root,))
         nav_inbox = runpy.run_path(str(Path(__file__).with_name("smoke_web_nav_inbox.py")))
         nav_inbox["check_nav_and_m1"](browser, base, tokens, release, live_sid=aborted_root)
+        # N1 notify reclaims the same M-1 root, so keep it resident through nav-inbox.
+        retire_resident_sessions(base, tokens, keep_ids=(aborted_root,))
+        notify = runpy.run_path(str(Path(__file__).with_name("smoke_web_notify.py")))
+        notify["check_notifications"](browser, base, tokens, artifacts, live_sid=aborted_root)
+        retire_resident_sessions(base, tokens)
 
 
 def main(artifacts: Path) -> None:
@@ -3016,6 +3450,8 @@ def main(artifacts: Path) -> None:
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait(timeout=5)
+        resume_smoke = runpy.run_path(str(Path(__file__).with_name("smoke_web_resume.py")))
+        resume_smoke["check_resume"](endpoint, artifacts)
     print("installed-wheel Chromium smoke passed")
 
 

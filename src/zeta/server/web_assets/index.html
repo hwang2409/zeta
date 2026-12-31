@@ -14,6 +14,11 @@
   <header class="masthead">
     <div class="bar"><span class="brand">zeta<span class="mark">/</span><span class="workspace">web client</span></span>
       <span class="masthead-connection">
+        <span class="masthead-meta" id="masthead-meta" hidden>
+          <span class="masthead-endpoint" id="masthead-endpoint"></span>
+          <span class="masthead-sep" aria-hidden="true">·</span>
+          <span class="masthead-role" id="masthead-role"></span>
+        </span>
         <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
         <button type="button" id="masthead-disconnect" class="masthead-disconnect" hidden>Disconnect</button>
       </span>
@@ -60,6 +65,17 @@
         </div>
       </div>
       <p role="status" id="project-status" class="help"></p>
+      <div class="alerts-control" id="alerts-control" hidden>
+        <button type="button" id="enable-alerts">Enable alerts</button>
+        <p id="alerts-status" class="help" role="status"></p>
+      </div>
+      <section id="live-notices" class="live-notices" aria-label="Live notices" hidden>
+        <div class="live-notices-head">
+          <h3>Recent notices</h3>
+          <button type="button" id="clear-notices">Clear</button>
+        </div>
+        <ul id="live-notices-rows" aria-label="Recent session notices"></ul>
+      </section>
       <details id="project-inbox" hidden>
         <summary>Project attention and inbox</summary>
         <div class="panel-head" id="inbox-panel-head">
@@ -113,7 +129,11 @@
         <ul id="inbox-rows" aria-label="Project items"></ul>
         <button type="button" id="inbox-more" hidden>More items</button>
       </details>
-      <p role="status" id="list-status" class="list-status">Connect to load sessions.</p>
+      <section id="resume-panel" class="resume-panel" aria-labelledby="resume-title" hidden></section>
+      <div class="list-status-bar">
+        <p role="status" id="list-status" class="list-status">Connect to load sessions.</p>
+        <button type="button" id="list-retry" hidden>Retry</button>
+      </div>
       <p id="scope-legend" class="help scope-legend" hidden>Outside scope: this server cannot open sessions from other projects.</p>
       <ol id="rows" class="rows" aria-label="Sessions on this page" hidden></ol>
       <nav aria-label="Session pages" id="pagination" class="pagination" hidden>

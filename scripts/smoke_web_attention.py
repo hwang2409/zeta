@@ -119,7 +119,8 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     pick_li = rows.locator("> li", has=pick_btn)
     pick_btn.click()
     expect(pick_li.locator("#inbox-compose")).to_be_visible()
-    # M3 + W-card: decision card shows title ask, options (default marked), recommendation, why literally.
+    # M3 + W-card + m4: decision card shows title once (in row), options (default marked), recommendation, why literally.
+    expect(page.locator("#inbox-compose-title")).to_be_hidden()
     expect(page.locator("#inbox-compose-title")).to_have_text("Pick a route")
     question = page.locator("#inbox-question")
     expect(question).to_be_visible()
@@ -158,6 +159,7 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     fyi_meta = rows.locator("> li .meta").first.inner_text()
     assert "FYI" in fyi_meta and "answer" not in fyi_meta and not _HEX32.search(fyi_meta), fyi_meta
     page.get_by_role("button", name="Review actions: Read this FYI").click()
+    expect(page.locator("#inbox-compose-title")).to_be_hidden()
     expect(page.locator("#inbox-compose-title")).to_have_text("Read this FYI")
     expect(page.locator("#inbox-question .entry-label").first).to_have_text("Details")
     expect(page.locator("#inbox-write-status")).to_have_text("")
@@ -183,15 +185,21 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     expect(rows.get_by_text("Read this FYI", exact=True)).to_be_visible()
     expect(rows.get_by_text("Closed by message", exact=False)).to_have_count(1)
     assert not _HEX32.search(rows.inner_text()), f"raw id in done rows: {rows.inner_text()!r}"
-    # m5: Done items get a read view with title, kind, status, and body (no reply text).
+    # m5 + m4: Done items get a read view with kind, status, and body (no duplicate title, no reply text).
     done_view_btn = page.get_by_role("button", name="View: Pick a route")
     done_view_btn.click()
     done_detail = page.locator("#inbox-detail")
     expect(done_detail).to_be_visible()
     expect(done_detail.locator(".question-why")).to_have_text(_WHY)
-    expect(done_detail.locator("h4")).to_have_text("Pick a route")
+    expect(done_detail.locator("h4")).to_have_count(0)
     expect(done_detail.locator(".meta")).to_contain_text("Decision")
     expect(done_detail.locator(".question-reply")).to_have_count(0)
+    done_why_style = done_detail.locator(".question-why").evaluate(
+        "el => ({overflowY: getComputedStyle(el).overflowY, maxHeight: getComputedStyle(el).maxHeight})"
+    )
+    assert done_why_style["maxHeight"] == "none" and done_why_style["overflowY"] == "visible", (
+        f"m4: Done read view should flow without an inner scroller: {done_why_style!r}"
+    )
     done_detail.get_by_role("button", name="Close", exact=True).click()
     expect(done_detail).to_be_hidden()
     assert [call for method, call in writes if method == "slash_run"] == [
@@ -279,12 +287,16 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     expect(observer.locator("#inbox-detail")).to_have_text("Message bodies require controller access.")
     observer.get_by_role("button", name="New project message").click()
     expect(observer.get_by_role("button", name="Send message", exact=True)).to_be_disabled()
+    expect(observer.locator("#inbox-body")).to_be_disabled()
+    expect(observer.locator("#inbox-body")).not_to_be_focused()
     expect(observer.locator("#inbox-write-help")).to_contain_text("Observers")
     observer.get_by_label("View", exact=True).select_option("fyi")
     obs_btn = observer.locator("#inbox-rows > li button").first
     expect(obs_btn).to_have_text("View")
     obs_btn.click()
     expect(observer.locator("#inbox-question")).to_have_text("Question details require controller access.")
+    expect(observer.locator("#inbox-body")).to_be_disabled()
+    expect(observer.locator("#inbox-body")).not_to_be_focused()
 
 
 def check_missing_card_feature(context, base, tokens, project):
