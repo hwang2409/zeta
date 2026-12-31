@@ -16,10 +16,13 @@ from typing import Literal
 from ...locking import execution_lock
 from ...storage_format import (
     RegistryLock,
+    StorageFeature,
     StorageFormatError,
     WriterLease,
     drain_releases,
+    feature_enabled,
     reject_unknown_keys,
+    verify,
 )
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
@@ -107,11 +110,15 @@ def _control_address(value: object) -> str | None:
     return value if len(value.encode("utf-8", "surrogatepass")) <= _CONTROL_MAX_BYTES else None
 
 
-def publish_serve_control(path: Path | None) -> None:
+def publish_serve_control(path: Path | None, *, expected: Path | None = None) -> None:
     """Name the Unix socket this process's serve leases record, or clear it with None."""
 
     global _SERVE_CONTROL
-    _SERVE_CONTROL = None if path is None else _control_address(str(path))
+    if path is None:
+        if expected is None or _SERVE_CONTROL == _control_address(str(expected)):
+            _SERVE_CONTROL = None
+        return
+    _SERVE_CONTROL = _control_address(str(path))
 
 
 def _owner_record(fd: int) -> dict[str, object] | None:
@@ -228,14 +235,24 @@ def _consume_restart(session_id: str) -> bool:
     return True
 
 
-def _publish_owner(fd: int, owner: OwnerHint, epoch: str) -> None:
+def _serve_control_enabled(home: Path | None) -> bool:
+    if home is None:
+        return False
+    try:
+        epoch = verify(home).writer_epoch
+    except (FileNotFoundError, OSError, ValueError):
+        return False
+    return feature_enabled(epoch, StorageFeature.CHILD_PARK)
+
+
+def _publish_owner(fd: int, owner: OwnerHint, epoch: str, *, home: Path | None = None) -> None:
     fields: dict[str, object] = {
         "execution_epoch": epoch,
         "pid": owner.pid,
         "process_start": None,
         "surface": owner.surface,
     }
-    if owner.surface == "serve" and _SERVE_CONTROL is not None:
+    if owner.surface == "serve" and _SERVE_CONTROL is not None and _serve_control_enabled(home):
         fields["control"] = _SERVE_CONTROL
     record = json.dumps(
         fields,
@@ -342,7 +359,7 @@ class SessionExecutionLease:
                 restarted = _consume_restart(session_id)
                 # A clean close truncates the lease; any record left is an unclean end.
                 resume_pending = os.fstat(fd).st_size > 0 or restarted
-                _publish_owner(fd, owner, epoch)
+                _publish_owner(fd, owner, epoch, home=home)
             except BaseException:
                 os.close(fd)
                 raise

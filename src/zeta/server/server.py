@@ -606,7 +606,7 @@ class ZetaServer:
             if self._websocket is not None:
                 await attempt(self._websocket.close())
             if self._unix_listener is not None:
-                publish_serve_control(None)
+                publish_serve_control(None, expected=self.socket_path)
                 await attempt(self._unix_listener.close())
             elif self._server is not None:
                 self._server.close()
