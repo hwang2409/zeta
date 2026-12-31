@@ -2066,7 +2066,4 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
     )
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == []
-    upgrade_29 = storage_upgrade(29)
-    assert upgrade_29 is not None and upgrade_29.features == (StorageFeature.MODEL_LISTING,)
-    assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == []
-    assert storage_upgrade(30) is None
+    assert storage_upgrade(29) is None
