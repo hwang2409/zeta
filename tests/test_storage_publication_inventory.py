@@ -90,6 +90,8 @@ _RAW_PUBLICATION = {
     ("memory/reconciliation_state.py", "_publish_bytes", "os.replace"),
     ("memory/auto.py", "_append_diagnostic_record", "os.replace"),
     ("server/transport.py", "write_connection_file", "os.replace"),
+    # Hash-only web-device file, under its leaf flock and the home's WEB_DEVICES epoch gate.
+    ("web_devices/__init__.py", "_publish", "os.replace"),
     # Redacted transient process status, visible only under the active lease.
     ("subscription_proxy/status.py", "_publish", "os.replace"),
     # Lease-checked diagnostic projection, not authoritative session or budget state.
