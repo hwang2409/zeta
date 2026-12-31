@@ -15,7 +15,14 @@ from ...protocol.types import (
 )
 from ...runtime.execution import NestedToolParent, ToolExecutionContext
 from .._results import _ERROR_KINDS, text_block
-from ._guest import FRAME, GuestError, _json_bytes, run_guest
+from ._guest import (
+    FRAME,
+    NESTED_TOOL_ERROR_LIMIT,
+    GuestError,
+    _bound_utf8,
+    _json_bytes,
+    run_guest,
+)
 
 if TYPE_CHECKING:
     from ..registry import ToolRegistry
@@ -103,11 +110,9 @@ def _nested_error(result: ToolResult, error_class: str) -> dict[str, str | int |
 
 def _finalize_result(
     source: str, content: str, output_bytes: int, summaries: list[dict[str, Any]], *, error: bool,
-    started: list[str],
+    started: list[str], uncaught_call: int | None,
 ) -> StructuredToolResult:
     calls = sorted(summaries, key=lambda summary: summary["index"])
-    if not error:
-        calls = [{key: value for key, value in row.items() if key != "error"} for row in calls]
     projection = {
         "version": 1, "state": "error" if error else "completed",
         "source_sha256": hashlib.sha256(source.encode(errors="surrogatepass")).hexdigest(),
@@ -116,16 +121,30 @@ def _finalize_result(
     while calls and len(json.dumps(projection).encode()) > FRAME:
         calls.pop()
         projection["omitted_calls"] += 1
-    failed = next(filter(lambda row: row.get("error") is not None, calls), {})
-    diagnostic = failed.get("error", {})
-    exit_suffix = f", exit {diagnostic['exit_code']}" if "exit_code" in diagnostic else ""
-    if failed:
+    failed = next((row for row in calls if row["index"] == uncaught_call and "error" in row), None)
+    if failed is not None:
+        diagnostic = failed["error"]
+        exit_suffix = f", exit {diagnostic['exit_code']}" if "exit_code" in diagnostic else ""
         content += f"\nNested call {failed['index']}: {failed['name']} ({diagnostic['kind']}{exit_suffix})."
     if error and started:
         # The children keep running after a failed script; the model must know their handles.
         content += f"\nStarted background agents: {', '.join(started)}."
     return {"content": [text_block(content)], "isError": error,
             "structuredContent": {"code_mode": projection}}
+
+
+def _is_bash_exit_nonzero(name: str, result: ToolResult) -> bool:
+    """True when bash ran to completion with a nonzero exit code rather than failing."""
+    if name != "bash" or not result.is_error or result.is_canceled:
+        return False
+    structured = result.structured_content
+    if not isinstance(structured, dict) or structured.get("timed_out") is True:
+        return False
+    error = structured.get("error")
+    if not isinstance(error, dict) or error.get("kind") != "exit_nonzero":
+        return False
+    exit_code = structured.get("exit_code")
+    return type(exit_code) is int and exit_code > 0
 
 
 async def _code(arguments, abort_signal, *, execution_context: ToolExecutionContext):
@@ -144,42 +163,59 @@ async def _code(arguments, abort_signal, *, execution_context: ToolExecutionCont
         error = structured.get("error") or {}
         if name == "agent" and not result.is_error and isinstance(handle := structured.get("child_instance_id"), str):
             started.append(handle)
-        state = "canceled" if result.is_canceled else "error" if result.is_error else "completed"
+        bash_nonzero = _is_bash_exit_nonzero(name, result)
+        rejected = (result.is_error or result.is_canceled) and not bash_nonzero
+        state = "canceled" if result.is_canceled else "error" if rejected else "completed"
         error_class = (
             "AbortError" if result.is_canceled else "ToolDenied"
             if isinstance(error, dict) and error.get("kind") == "denied" else "ToolError"
         )
         unexposed = result.content.startswith(f"tool {name!r} is not exposed to code mode")
         if name in execute.exposed_names and not unexposed:
-            summary = f"{name}: {state} ({len(result.content.encode(errors='surrogatepass'))} bytes)"
-            row = {"id": inner_id, "name": name, "index": index, "state": state, "summary": summary}
+            exit_code = structured.get("exit_code") if name == "bash" else None
+            exit_note = f", exit {exit_code}" if bash_nonzero and type(exit_code) is int else ""
+            summary = f"{name}: {state} ({len(result.content.encode(errors='surrogatepass'))} bytes{exit_note})"
+            row: dict[str, Any] = {"id": inner_id, "name": name, "index": index, "state": state, "summary": summary}
+            if name == "bash" and type(exit_code) is int and not rejected:
+                row["exit_code"] = exit_code
             if state != "completed":
                 row["summary"] += f" [{error_class}]"
                 row["error"] = _nested_error(result, error_class)
             summaries.append(row)
-        if result.is_error or result.is_canceled:
+        if rejected:
             holder = {
                 "name": error_class,
                 "tool": name, "callId": index, "content": result.content,
                 "structuredContent": result.structured_content, "canceled": result.is_canceled,
             }
-            return _fit_frame({"ok": False, "error": holder}, holder)
+            # Catch gets the whole retry payload. Uncaught reporting gets only text
+            # deliberately supplied as a diagnostic by the tool or its gate.
+            message = error.get("message") if isinstance(error, dict) else None
+            diagnostic = _bound_utf8(message, NESTED_TOOL_ERROR_LIMIT) if isinstance(message, str) else ""
+            return _fit_frame({"ok": False, "error": holder, "diagnostic": diagnostic}, holder)
         holder = {
             "content": result.content, "structuredContent": result.structured_content,
             "isCanceled": result.is_canceled,
         }
+        if name == "bash" and type(structured.get("exit_code")) is int:
+            holder["exit_code"] = structured["exit_code"]
         return _fit_frame({"ok": True, "value": holder}, holder)
 
     source = arguments["script"]
     error = False
     emitted = b""
+    uncaught_call = None
     try:
         emitted = await run_guest(source, sorted(execute.exposed_names), dispatch)
         content = _bounded_output(emitted)
     except (GuestError, TimeoutError, UnicodeError) as exc:
         error = True
         content = str(exc) or "code mode wall deadline exceeded"
-    return _finalize_result(source, content, len(emitted), summaries, error=error, started=started)
+        if isinstance(exc, GuestError):
+            uncaught_call = exc.call_index
+    return _finalize_result(
+        source, content, len(emitted), summaries, error=error, started=started, uncaught_call=uncaught_call,
+    )
 
 
 def register(registry: ToolRegistry) -> None:

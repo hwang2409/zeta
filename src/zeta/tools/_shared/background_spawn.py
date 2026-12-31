@@ -34,21 +34,6 @@ async def _terminate_processes(
     await (finish(stops) if finish is not None else stops)
 
 
-async def _terminate_process(
-    process: ToolProcess,
-    term_grace: float,
-    close_stdin: Callable[[], Awaitable[object]] | None = None,
-) -> None:
-    cancellation = DeferredCancellation()
-    if close_stdin is not None:
-        await cancellation.finish(close_stdin())
-    await _terminate_processes(
-        (process,), term_grace, finish=cancellation.finish
-    )
-    if cancellation.cancelled:
-        raise asyncio.CancelledError
-
-
 class BackgroundSpawnCleanupError(RuntimeError):
     """An unregistered process could not be confirmed terminated and reaped."""
 

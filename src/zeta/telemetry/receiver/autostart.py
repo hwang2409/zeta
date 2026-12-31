@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 from dataclasses import replace
+from enum import Enum, auto
 from pathlib import Path
 from subprocess import DEVNULL, Popen, TimeoutExpired
 from typing import Any
@@ -40,7 +41,7 @@ from ...core.process_env import subprocess_env
 from .. import HOST, OTLP_URL, PORT, ReceiverState, TelemetryError
 from ..capture_client import retire_receiver
 from ..health import receiver_health
-from . import process
+from . import process, write_guard
 from .paths import STARTUP_PROGRESS, startup_progress_mark
 from .process import MISMATCH, ReceiverBusy, _home_id, _read_home_id, receiver_lock
 
@@ -68,7 +69,8 @@ def supervisor_for(home: Path, endpoint: str) -> ReceiverSupervisor | None:
     try:
         while True:
             try:
-                home_id = _read_home_id(directory / "home-id")
+                with write_guard.open_directory(directory):  # refuse an unsafe directory before reading
+                    home_id = _read_home_id(directory / "home-id")
             except FileNotFoundError:
                 try:
                     with receiver_lock(directory, create_directory=True):
@@ -105,6 +107,12 @@ FOREIGN_HOME = "port 4323 held by another zeta home"
 # an older protocol is this process's own build, so a second RETIRE would only loop.
 _replaced_homes: set[str] = set()
 _replaced_lock = threading.Lock()
+
+
+class _Launch(Enum):
+    STARTED = auto()
+    FAILED = auto()
+    BLOCKED = auto()
 
 
 class ReceiverSupervisor:
@@ -151,6 +159,10 @@ class ReceiverSupervisor:
                     continue  # a replacement receiver was launched: check it at once
                 self._stopped.wait(POLL_SECONDS)
                 continue
+            if self._show_write_stop():
+                failures = 0
+                self._stopped.wait(POLL_SECONDS)
+                continue
             if failures >= MAX_LAUNCHES:
                 self._state = ReceiverState("error", f"it did not start after {MAX_LAUNCHES} tries; run `zeta otel receiver` to see why")
                 self._stopped.wait(POLL_SECONDS)
@@ -162,11 +174,24 @@ class ReceiverSupervisor:
             if self._stopped.is_set():  # stopped during the health check: launch nothing
                 return
             self._state = ReceiverState("starting")
-            if not self._launch_once():
+            result = self._launch_once()
+            if result is _Launch.FAILED:
                 failures += 1
+            elif result is _Launch.BLOCKED:
+                failures = 0
+                self._stopped.wait(POLL_SECONDS)
+
+    def _show_write_stop(self) -> bool:
+        detail = write_guard.blocked_detail(self._home / "telemetry")
+        if detail is None:
+            return False
+        self._state = ReceiverState("error", detail)
+        return True
 
     def _check_version(self, running: dict[str, Any]) -> bool:
         """Publish this home's receiver state; True after it replaced a stale receiver."""
+        if self._show_write_stop():
+            return False
         health, storage, capture = receiver_health(running)
         version = process.receiver_version(running, self._home)
 
@@ -201,26 +226,30 @@ class ReceiverSupervisor:
             result = "stopping"
         self._state = ReceiverState("starting", health=health, storage=storage, capture=capture,
                                     version={**version, "state": "replacing", "action": None})
-        if self._replace():
+        replacement = self._replace()
+        if replacement is _Launch.STARTED:
             return True
-        if not self._stopped.is_set():
+        if replacement is _Launch.FAILED and not self._stopped.is_set():
             # a receiver that agreed and did not exit needs a manual stop; any other one may
             # still be serving a capture we did not see: wait and ask again
             show("stop_receiver" if result == "complete" else "wait_idle")
         return False
 
-    def _replace(self) -> bool:
-        """Launch ours once the stale receiver exited; False when it did not exit in time or on stop()."""
+    def _replace(self) -> _Launch:
+        """Launch ours once the stale receiver exits, unless the guard blocks replacement."""
         deadline = time.monotonic() + RETIRE_EXIT_SECONDS
         while not self._receiver_exited():
+            if self._show_write_stop():
+                return _Launch.BLOCKED
             if time.monotonic() >= deadline or self._stopped.wait(STARTUP_POLL_SECONDS):
-                return False
+                return _Launch.FAILED
         if self._stopped.is_set():
-            return False
-        self._launch_once()
-        with _replaced_lock:
-            _replaced_homes.add(self.home_id)
-        return True
+            return _Launch.FAILED
+        result = self._launch_once()
+        if result is _Launch.STARTED:
+            with _replaced_lock:
+                _replaced_homes.add(self.home_id)
+        return result
 
     def _receiver_exited(self) -> bool:
         """The old receiver released the home's receiver lock (this probe frees it at once)."""
@@ -230,12 +259,14 @@ class ReceiverSupervisor:
         except (OSError, RuntimeError):
             return False
 
-    def _launch_once(self) -> bool:
+    def _launch_once(self) -> _Launch:
         """Launch one receiver and wait until some receiver of this home answers."""
+        if self._show_write_stop():
+            return _Launch.BLOCKED
         try:
             child = _launch(self._home)
         except OSError:
-            return False
+            return _Launch.BLOCKED if self._show_write_stop() else _Launch.FAILED
         # the child outlives this call and maybe this process; while this process lives, reap it when it exits
         threading.Thread(target=child.wait, name="zeta-otel-reaper", daemon=True).start()
         launched = progressed = time.monotonic()
@@ -243,21 +274,25 @@ class ReceiverSupervisor:
         marker = self._home / "telemetry" / STARTUP_PROGRESS
         mark = startup_progress_mark(marker)
         while not self._stopped.is_set():
+            if self._show_write_stop():
+                return _Launch.BLOCKED
             if _health() is not None:  # this home's receiver, or another home's that the next check reports
-                return True
+                return _Launch.STARTED
+            if self._show_write_stop():  # the child could have refused while health was in flight
+                return _Launch.BLOCKED
             now = time.monotonic()
             if child.poll() is not None:
                 # A launch that lost the lock exits at once; watch until the deadline, the winner may still be starting.
                 if now >= deadline:
-                    return False
+                    return _Launch.FAILED
             elif (seen := startup_progress_mark(marker)) != mark:
                 mark, progressed = seen, now
             elif now - progressed >= STARTUP_STALL_SECONDS:
                 _kill(child)  # a live child that stopped progressing is hung; a slow one keeps touching the mark
-                return False
+                return _Launch.FAILED
             self._state = replace(self._state, error=f"for {now - launched:.0f}s, last progress {now - progressed:.0f}s ago")
             self._stopped.wait(STARTUP_POLL_SECONDS)
-        return False
+        return _Launch.FAILED
 
 
 def _kill(child: Popen) -> None:

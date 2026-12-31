@@ -51,7 +51,7 @@ class FixtureInstall(Install):
         pass  # the fixture's origin/main is a local ref
 
     def worker(self, home, *, expected_epoch, target_epoch):
-        entry = f"from zeta import _upgrade_backup as backup\n{self.setup}\nraise SystemExit(backup.main(__import__('sys').argv[1:]))"
+        entry = f"from zeta.upgrade import _backup as backup\n{self.setup}\nraise SystemExit(backup.main(__import__('sys').argv[1:]))"
         return [sys.executable, "-c", entry, "--home", str(home), "--expected-epoch", str(expected_epoch),
                 "--target-epoch", str(target_epoch)]
 
@@ -269,6 +269,31 @@ class Host:
         # test-contract: seam the relaunch inherits this handoff without a real exec.
         self.monkeypatch.setattr(life, "_handoff", handoff)
         return life.pending_reopens(home=self.home, surface="serve")
+
+
+@pytest.mark.asyncio
+async def test_a_watch_started_after_its_announce_waits_a_poll_before_it_announces_again(world, monkeypatch):
+    home, repo = world
+    host = Host(home, repo, monkeypatch)
+    published = await watch.announce(home, "serve", host)
+    calls = []
+
+    async def announce(*args):
+        calls.append(args)
+        return published
+
+    # test-contract: seam count later announces; a busy start (a request in flight) must not republish at once.
+    monkeypatch.setattr(watch, "announce", announce)
+    monkeypatch.setattr(watch, "POLL_SECONDS", 10.0**9)
+    watcher = asyncio.create_task(watch.watch(home=home, surface="serve", fence=host, drain_host=host.drain,
+                                              published=published))
+    try:
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert calls == []
+    finally:
+        watcher.cancel()
+        await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), hang_guard(10))
 
 
 async def run_with_host(host: Host, apply, before=lambda: None):

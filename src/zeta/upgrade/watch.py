@@ -109,6 +109,10 @@ async def watch(
     """
     seen: set[str] = set()
     try:
+        if published is not None:
+            # The startup announce just ran: the first poll waits its turn, or a request in flight during startup
+            # (hello, a read) would rewrite presence at once.
+            await asyncio.sleep(POLL_SECONDS)
         while True:
             try:
                 published = await announce(home, surface, fence, published)

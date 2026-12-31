@@ -56,6 +56,8 @@ class _ReadResult:
     full: bool
     bytes_read: int
     prefix_digest: str
+    # Start offset and sha256 of the last complete row read, or None without rows.
+    last_row: tuple[int, str] | None
 
 
 def _bounded_text(value: str, max_chars: int) -> str:
@@ -198,6 +200,7 @@ def _read_transcript(
         last_entry_id = None if full else cursor.last_entry_id
         bytes_read = 0
         physical_row = 0
+        last_line = b""
 
         def corrupt(
             reason_code: str, *, kind: str = "invalid_row"
@@ -263,6 +266,7 @@ def _read_transcript(
                     raise corrupt("invalid_sequence")
                 rows.append(_project_entry(entry))
                 row_offsets.append(start)
+                last_line = line
                 last_seq = entry.seq
                 last_entry_id = entry.id
         return _ReadResult(
@@ -279,6 +283,7 @@ def _read_transcript(
             full,
             bytes_read,
             prefix_digest,
+            (row_offsets[-1], hashlib.sha256(last_line).hexdigest()) if rows else None,
         )
     finally:
         os.close(fd)

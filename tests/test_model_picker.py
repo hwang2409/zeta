@@ -18,10 +18,11 @@ from rich.console import Console
 from rich.panel import Panel
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import hang_guard, owned_app
+from tests.support.owned import owned_app
 from zeta.core.slash import create_slash_registry
 from zeta.core.store import ConversationStore
-from zeta.models.catalog import PROVIDER_MODELS
+from zeta.models import catalog
+from zeta.models.catalog import PROVIDER_MODELS, ModelListing, publish_listing
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.tui.app import TUIApp
@@ -62,7 +63,6 @@ def _app(
     *,
     provider: str = "claude",
     model: str = "claude-sonnet-4-6",
-    loader: Callable[[str], frozenset[str] | None] | None = None,
     full_screen: bool = False,
 ) -> tuple[TUIApp, StringIO]:
     output = StringIO()
@@ -76,15 +76,21 @@ def _app(
         model=model,
         on_model_change=_accept_model_change,
         console=Console(file=output, force_terminal=False, width=100),
-        model_catalog_loader=loader or (lambda provider: None),
     )
     if full_screen:
         app._active_session = app._make_session()
     return app, output
 
 
+@pytest.fixture(autouse=True)
+def _listings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # test-contract: seam isolate the process-wide listings from other tests
+    monkeypatch.setattr(catalog, "_LISTINGS", {})
+
+
 def test_known_models_merges_static_table_and_live_catalog() -> None:
-    merged = known_models("claude", frozenset({"claude-opus-4-1-20250805"}))
+    publish_listing(ModelListing("claude", frozenset({"claude-opus-4-1-20250805"})))
+    merged = known_models("claude")
 
     assert merged == tuple(
         sorted({*PROVIDER_MODELS["claude"], "claude-opus-4-1-20250805"})
@@ -95,7 +101,7 @@ def test_known_models_merges_static_table_and_live_catalog() -> None:
 
 def test_match_models_is_a_case_insensitive_substring_filter() -> None:
     assert match_models("OPUS", known_models("claude")) == OPUS_MODELS
-    assert match_models(" sol ", known_models("codex")) == ("gpt-5.6-sol",)
+    assert match_models(" RESERVE ", known_models("codex")) == ("gpt-reserve",)
     assert match_models("nope", known_models("claude")) == ()
 
 
@@ -154,10 +160,10 @@ async def test_model_unique_substring_switches_directly(tmp_path: Path) -> None:
 
     assert (
         await create_slash_registry(skill_catalog=SkillCatalog.empty()).dispatch_async(
-            app, "/model terra"
+            app, "/model reserve"
         )
-    ).startswith("model: gpt-5.6-terra")
-    assert app.model == "gpt-5.6-terra"
+    ).startswith("model: gpt-reserve")
+    assert app.model == "gpt-reserve"
     assert app._model_picker is None
 
 
@@ -222,17 +228,17 @@ async def test_picker_navigation_wraps_and_select_switches_the_model(
     assert picker is not None and picker.selected == "gpt-5.6-luna"
 
     app.model_picker_move(1)
-    assert picker.selected == "gpt-5.6-sol"
+    assert picker.selected == "gpt-reserve"
     app.model_picker_move(-1)
     assert picker.selected == "gpt-5.6-luna"
     app.model_picker_move(1)
-    assert picker.selected == "gpt-5.6-sol"
+    assert picker.selected == "gpt-reserve"
 
     app.model_picker_select()
     assert app._model_picker is None
     try:
-        await wait_until(lambda: app.model == "gpt-5.6-sol")
-        await wait_until(lambda: "model: gpt-5.6-sol" in output.getvalue())
+        await wait_until(lambda: app.model == "gpt-reserve")
+        await wait_until(lambda: "model: gpt-reserve" in output.getvalue())
     finally:
         await app.loop.close()
 
@@ -251,7 +257,7 @@ async def test_the_picker_card_follows_the_picker_and_never_enters_the_transcrip
         assert "❯ gpt-5.6-luna" in _plain(app._picker_card())
 
         app.model_picker_move(1)
-        assert "❯ gpt-5.6-sol" in _plain(app._picker_card())
+        assert "❯ gpt-reserve" in _plain(app._picker_card())
 
         app.model_picker_cancel()
         assert app._picker_card() is None
@@ -261,7 +267,7 @@ async def test_the_picker_card_follows_the_picker_and_never_enters_the_transcrip
 @pytest.mark.asyncio
 async def test_open_picker_folds_in_the_catalog_when_it_arrives(tmp_path: Path) -> None:
     dated = "claude-opus-4-1-20250805"
-    app, _ = _app(tmp_path, loader=lambda provider: frozenset({dated}))
+    app, _ = _app(tmp_path)
 
     await create_slash_registry(skill_catalog=SkillCatalog.empty()).dispatch_async(
         app, "/model opus"
@@ -269,7 +275,8 @@ async def test_open_picker_folds_in_the_catalog_when_it_arrives(tmp_path: Path) 
     picker = app._model_picker
     assert picker is not None and dated not in picker.choices
 
-    await wait_until(lambda: app._model_catalog_loaded)
+    publish_listing(ModelListing("claude", frozenset({dated})))  # as the listing refresher does
+    assert "claude-opus-4-1-20250805" in _plain(app._picker_card()), "the next paint shows it"
 
     refreshed = app._model_picker
     assert refreshed is not None
@@ -429,17 +436,12 @@ def test_session_completes_models_and_paths(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_openai_picker_renders_metadata_and_selects_canonical_model(tmp_path, monkeypatch):
-    from threading import Event
-
     from tests.support.tui_render import render_full_screen
-    from zeta.models import catalog
 
     current = "openai:local/custom"
     paid = "openai:router/vendor/paid"
     free = "openai:router/vendor/free"
     long_id = "openai:router/" + "long-id-" * 60
-    release = Event()
-    started = Event()
     metadata = {
         current: catalog.OpenAIModelMetadata(),
         paid: catalog.OpenAIModelMetadata(131072, tools=True, input_price="0.000002", output_price="0.000006"),
@@ -449,23 +451,13 @@ async def test_openai_picker_renders_metadata_and_selects_canonical_model(tmp_pa
     # test-contract: seam seed and restore the published catalog snapshot
     monkeypatch.setattr(catalog, "_OPENAI_METADATA", metadata)
 
-    def load(_provider):
-        started.set()
-        assert release.wait(hang_guard(10)), "catalog loader blocked the loop"
-        return frozenset(metadata)
-
-    # test-contract: seam construct the runtime with a fake nonblocking catalog owner
-    app, _ = _app(tmp_path, provider="openai", model=current, loader=load, full_screen=True)
+    publish_listing(ModelListing("openai", frozenset(metadata)))  # as the listing refresher does
+    app, _ = _app(tmp_path, provider="openai", model=current, full_screen=True)
     async with owned_app(app):
         session = app._active_session
         app._install_full_screen_layout(session)
-        try:
-            app._open_model_command()
-            await wait_until(started.is_set)
-            assert app._model_picker is None
-        finally:
-            release.set()
-        await wait_until(lambda: app._model_picker is not None)
+        app._open_model_command()
+        assert app._model_picker is not None
         for width, height in ((80, 24), (120, 40)):
             screen = render_full_screen(session, width, height)
             lines = ["".join(screen.data_buffer[y][x].char for x in range(width)) for y in range(height)]

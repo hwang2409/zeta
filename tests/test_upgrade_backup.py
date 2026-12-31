@@ -45,7 +45,7 @@ def _worker(home: Path, *, target=19, expected=18, setup=''):
     if setup:
         cmd = [sys.executable, '-c', setup + '\nraise SystemExit(backup.main())', *args]
     else:
-        cmd = [sys.executable, '-m', 'zeta._upgrade_backup', *args]
+        cmd = [sys.executable, '-m', 'zeta.upgrade._backup', *args]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=hang_guard(30), check=False)
 
 
@@ -110,7 +110,7 @@ def test_locks_span_snapshot_publication_mutation_and_postflight(home):
     result = _worker(home, setup='''
 from pathlib import Path
 import subprocess, sys
-from zeta import _upgrade_backup as backup
+from zeta.upgrade import _backup as backup
 from zeta import storage_format as storage
 from zeta.session_incarnation import SIDECAR
 home = Path(sys.argv[2])
@@ -155,7 +155,7 @@ def test_backup_budget_for_large_logical_home(home, platform, expected):
     result = _worker(home, setup=f'''
 from dataclasses import replace
 from types import SimpleNamespace
-from zeta import _upgrade_backup as backup
+from zeta.upgrade import _backup as backup
 backup.sys = SimpleNamespace(platform={platform!r}, stderr=backup.sys.stderr)
 backup.os.fstatvfs = lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=(27 << 30) // 4096)
 walk = backup._tree
@@ -177,12 +177,12 @@ backup.os.mkdir = stop_at_staging
 
 @pytest.mark.parametrize(('setup', 'error'), [
     ('''import os
-from zeta import _upgrade_backup as backup
+from zeta.upgrade import _backup as backup
 from types import SimpleNamespace
 backup.os.fstatvfs = lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=(20 << 30) // 4096)
 ''', '20 GiB'),
     ('''import os
-from zeta import _upgrade_backup as backup
+from zeta.upgrade import _backup as backup
 copy = backup._copy_file
 def corrupt(source, destination, name):
     copy(source, destination, name)
@@ -260,7 +260,7 @@ autostart.supervisor_for(Path(os.environ['ZETA_HOME']), OTLP_URL)
 
 def test_post_publication_failure_keeps_verified_backup(home):
     result = _worker(home, setup='''
-from zeta import _upgrade_backup as backup
+from zeta.upgrade import _backup as backup
 from zeta import storage_format as storage
 
 def fail(*args, **kwargs):

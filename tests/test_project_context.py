@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 import subprocess
@@ -45,6 +46,22 @@ def test_project_agents_md_loads_after_repo_agents(tmp_path: Path) -> None:
     context = load_project_context(cwd=root, repo_root=root, zeta_home=home, session_project=project, cwd_project=project, catalog=SkillCatalog.empty())
     assert context.system_prompt.index("repo rule") < context.system_prompt.index("private rule")
     assert private.resolve() in context.files
+
+
+def test_directory_project_extends_instruction_walk_past_cwd_fallback(tmp_path: Path) -> None:
+    root = tmp_path / "directory-project"
+    cwd = root / "subdir"
+    cwd.mkdir(parents=True)
+    (root / "AGENTS.md").write_text("directory project rules", encoding="utf-8")
+    home, project_id = _private_project(tmp_path, root)
+    project = ProjectRegistry(home / "projects").show_project(project_id)
+
+    context = load_project_context(
+        cwd=cwd, repo_root=cwd, zeta_home=home, cwd_project=project, catalog=SkillCatalog.empty(),
+    )
+
+    assert f"Checked root: {root.resolve()}" in context.system_prompt.splitlines()
+    assert "directory project rules" in context.system_prompt
 
 
 def test_repo_agents_ignore_mode_skips_repo_files_and_warns(tmp_path: Path) -> None:
@@ -304,9 +321,10 @@ def test_project_context_falls_back_when_home_identity_seed_fails(
         catalog=SkillCatalog.empty(),
     )
 
-    assert context.system_prompt == _with_runtime_guidance(
-        load_identity(catalog=SkillCatalog.empty())
+    assert context.system_prompt.startswith(
+        _with_runtime_guidance(load_identity(catalog=SkillCatalog.empty()))
     )
+    assert "<zeta-root-instructions " in context.system_prompt
     assert any(message in notice for notice in context.notices)
     assert not (zeta_home / "AGENTS.md").exists()
     assert not list(zeta_home.glob(f".{project_context.AGENTS_FILENAME}.*"))
@@ -341,9 +359,10 @@ def test_project_context_reports_home_identity_cleanup_failure(
         catalog=SkillCatalog.empty(),
     )
 
-    assert context.system_prompt == _with_runtime_guidance(
-        load_identity(catalog=SkillCatalog.empty())
+    assert context.system_prompt.startswith(
+        _with_runtime_guidance(load_identity(catalog=SkillCatalog.empty()))
     )
+    assert "<zeta-root-instructions " in context.system_prompt
     assert any("publish failed" in notice for notice in context.notices)
     assert len(context.notices) == 1
     assert not (zeta_home / "AGENTS.md").exists()
@@ -1232,3 +1251,358 @@ def test_project_memory_envelope_boundary(tmp_path: Path, cap_kind: str) -> None
         assert context.memory_length is None
         assert context.memory_digest is None
         assert empty_envelope not in context.system_prompt
+
+
+def test_injected_context_names_instruction_file_presence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    home = tmp_path / "zeta-home"
+    home.mkdir()
+
+    # 1. Neither present at root; nested AGENTS.md exists in an unwalked subtree.
+    repo_none = tmp_path / "repo-none"
+    unwalked = repo_none / "unwalked-pkg"
+    unwalked.mkdir(parents=True)
+    (unwalked / "AGENTS.md").write_text("nested secret", encoding="utf-8")
+    ctx_none = load_project_context(
+        cwd=repo_none, repo_root=repo_none, zeta_home=home, catalog=SkillCatalog.empty()
+    )
+    resolved_none = repo_none.resolve()
+    assert f'<zeta-root-instructions root="{resolved_none}">' in ctx_none.system_prompt
+    assert f"Checked root: {resolved_none}" in ctx_none.system_prompt
+    assert "- AGENTS.md: present=no, loaded=no" in ctx_none.system_prompt
+    assert "- CLAUDE.md: present=no, loaded=no" in ctx_none.system_prompt
+    assert "unwalked-pkg" not in ctx_none.system_prompt
+    assert str(unwalked.resolve()) not in ctx_none.system_prompt
+    assert "nested secret" not in ctx_none.system_prompt
+    assert "uncovered subtree" in ctx_none.system_prompt
+    assert "switching roots" in ctx_none.system_prompt
+
+    # 2. Only AGENTS.md present and loaded.
+    repo_agents = tmp_path / "repo-agents"
+    repo_agents.mkdir()
+    (repo_agents / "AGENTS.md").write_text("agents rules", encoding="utf-8")
+    ctx_agents = load_project_context(
+        cwd=repo_agents,
+        repo_root=repo_agents,
+        zeta_home=home,
+        catalog=SkillCatalog.empty(),
+    )
+    assert f"Checked root: {repo_agents.resolve()}" in ctx_agents.system_prompt
+    assert "- AGENTS.md: present=yes, loaded=yes" in ctx_agents.system_prompt
+    assert "- CLAUDE.md: present=no, loaded=no" in ctx_agents.system_prompt
+    assert "agents rules" in ctx_agents.system_prompt
+
+    # 3. Only CLAUDE.md present (fallback loaded).
+    repo_claude = tmp_path / "repo-claude"
+    repo_claude.mkdir()
+    (repo_claude / "CLAUDE.md").write_text("claude fallback rules", encoding="utf-8")
+    ctx_claude = load_project_context(
+        cwd=repo_claude,
+        repo_root=repo_claude,
+        zeta_home=home,
+        catalog=SkillCatalog.empty(),
+    )
+    assert f"Checked root: {repo_claude.resolve()}" in ctx_claude.system_prompt
+    assert "- AGENTS.md: present=no, loaded=no" in ctx_claude.system_prompt
+    assert "- CLAUDE.md: present=yes, loaded=yes" in ctx_claude.system_prompt
+    assert "claude fallback rules" in ctx_claude.system_prompt
+
+    # 4. Both present: AGENTS.md takes precedence, CLAUDE.md is present but not loaded or read.
+    repo_both = tmp_path / "repo-both"
+    repo_both.mkdir()
+    (repo_both / "AGENTS.md").write_text("both agents rules", encoding="utf-8")
+    claude_both = repo_both / "CLAUDE.md"
+    claude_both.write_text("both claude hidden", encoding="utf-8")
+    read_paths: list[Path] = []
+    real_read_text = Path.read_text
+
+    def spy_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        read_paths.append(self.resolve())
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    ctx_both = load_project_context(
+        cwd=repo_both, repo_root=repo_both, zeta_home=home, catalog=SkillCatalog.empty()
+    )
+    assert "- AGENTS.md: present=yes, loaded=yes" in ctx_both.system_prompt
+    assert (
+        "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)"
+        in ctx_both.system_prompt
+    )
+    assert "both agents rules" in ctx_both.system_prompt
+    assert "both claude hidden" not in ctx_both.system_prompt
+    assert claude_both.resolve() not in read_paths
+
+    # 5. Ignored by project settings: present=yes, loaded=no, neither read nor injected.
+    repo_ignored = tmp_path / "repo-ignored"
+    repo_ignored.mkdir()
+    ign_agents = repo_ignored / "AGENTS.md"
+    ign_claude = repo_ignored / "CLAUDE.md"
+    ign_agents.write_text("ignored agents secret", encoding="utf-8")
+    ign_claude.write_text("ignored claude secret", encoding="utf-8")
+    ign_root = tmp_path / "ign"
+    ign_root.mkdir()
+    ign_home, project_id = _private_project(ign_root, repo_ignored)
+    record = ign_home / "projects" / project_id / "project.json"
+    value = json.loads(record.read_text(encoding="utf-8"))
+    value["repo_agents"] = "ignore"
+    record.write_text(json.dumps(value) + "\n", encoding="utf-8")
+    project = ProjectRegistry(ign_home / "projects").show_project(project_id)
+    read_paths.clear()
+    ctx_ignored = load_project_context(
+        cwd=repo_ignored,
+        repo_root=repo_ignored,
+        zeta_home=ign_home,
+        session_project=project,
+        cwd_project=project,
+        catalog=SkillCatalog.empty(),
+    )
+    assert (
+        "- AGENTS.md: present=yes, loaded=no (ignored by project settings)"
+        in ctx_ignored.system_prompt
+    )
+    assert (
+        "- CLAUDE.md: present=yes, loaded=no (ignored by project settings)"
+        in ctx_ignored.system_prompt
+    )
+    assert "ignored agents secret" not in ctx_ignored.system_prompt
+    assert "ignored claude secret" not in ctx_ignored.system_prompt
+    assert ign_agents.resolve() not in read_paths
+    assert ign_claude.resolve() not in read_paths
+    monkeypatch.undo()
+
+    # 6. Byte-capped root AGENTS.md: present=yes, loaded=no (skipped: byte cap).
+    repo_capped = tmp_path / "repo-capped"
+    repo_capped.mkdir()
+    (repo_capped / "AGENTS.md").write_text("z" * 200, encoding="utf-8")
+    ctx_capped = load_project_context(
+        cwd=repo_capped,
+        repo_root=repo_capped,
+        zeta_home=home,
+        byte_cap=50,
+        catalog=SkillCatalog.empty(),
+    )
+    assert (
+        "- AGENTS.md: present=yes, loaded=no (skipped: byte cap)"
+        in ctx_capped.system_prompt
+    )
+    assert "- CLAUDE.md: present=no, loaded=no" in ctx_capped.system_prompt
+    assert "z" * 200 not in ctx_capped.system_prompt
+
+    # 7. Directory named AGENTS.md is not present; CLAUDE.md fallback loads.
+    repo_dir = tmp_path / "repo-dir"
+    (repo_dir / "AGENTS.md").mkdir(parents=True)
+    (repo_dir / "CLAUDE.md").write_text("dir fallback", encoding="utf-8")
+    ctx_dir = load_project_context(
+        cwd=repo_dir, repo_root=repo_dir, zeta_home=home, catalog=SkillCatalog.empty()
+    )
+    assert "- AGENTS.md: present=no, loaded=no" in ctx_dir.system_prompt
+    assert "- CLAUDE.md: present=yes, loaded=yes" in ctx_dir.system_prompt
+    assert "dir fallback" in ctx_dir.system_prompt
+
+    # 8. Nested cwd inside repo_root reports root path and does not fabricate sibling paths.
+    repo_nested = tmp_path / "repo-nested"
+    inner = repo_nested / "sub" / "pkg"
+    sibling = repo_nested / "other"
+    inner.mkdir(parents=True)
+    sibling.mkdir(parents=True)
+    (inner / "AGENTS.md").write_text("inner pkg rules", encoding="utf-8")
+    (sibling / "AGENTS.md").write_text("sibling hidden", encoding="utf-8")
+    ctx_nested = load_project_context(
+        cwd=inner, repo_root=repo_nested, zeta_home=home, catalog=SkillCatalog.empty()
+    )
+    assert f"Checked root: {repo_nested.resolve()}" in ctx_nested.system_prompt
+    assert "- AGENTS.md: present=no, loaded=no" in ctx_nested.system_prompt
+    assert "- CLAUDE.md: present=no, loaded=no" in ctx_nested.system_prompt
+    assert "inner pkg rules" in ctx_nested.system_prompt
+    assert "sibling hidden" not in ctx_nested.system_prompt
+    assert str(sibling) not in ctx_nested.system_prompt
+
+    # 9. Explicit system_override suppresses root instruction presence injection.
+    ctx_override = load_project_context(
+        cwd=repo_agents,
+        repo_root=repo_agents,
+        zeta_home=home,
+        system_override="custom override",
+        catalog=SkillCatalog.empty(),
+    )
+    assert "<zeta-root-instructions" not in ctx_override.system_prompt
+
+
+@pytest.fixture(params=[
+    "repository", "outside-git", "linked-worktree", "nested-registered-worktree",
+    "nested-registered-worktree-separate-git-dir",
+    "nested-registered-worktree-unreadable-primary-pointer",
+    "nested-registered-worktree-malformed-primary-pointer",
+    "directory-project", "directory-project-inner-git",
+])
+def instruction_checkout(
+    request: pytest.FixtureRequest, tmp_path: Path,
+) -> tuple[Path, Path, Path | None]:
+    case = request.param
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    (primary / "AGENTS.md").write_text("primary agents content", encoding="utf-8")
+    (primary / "CLAUDE.md").write_text("primary claude shadowed", encoding="utf-8")
+
+    def git(*args: str, directory: Path = primary) -> None:
+        subprocess.run(["git", "-C", str(directory), *args], check=True, capture_output=True)
+
+    def nested_cwd(root: Path) -> Path:
+        cwd = root / "package" / "nested"
+        cwd.mkdir(parents=True)
+        (cwd.parent / "AGENTS.md").write_text("package agents content", encoding="utf-8")
+        (cwd / "AGENTS.md").write_text("nested agents content", encoding="utf-8")
+        return cwd
+
+    if case.startswith("directory-project"):
+        cwd = nested_cwd(primary)
+        if case == "directory-project-inner-git":
+            git("init", directory=cwd.parent)
+        return primary, cwd, primary
+
+    separate_git_dir = case.endswith(("separate-git-dir", "primary-pointer"))
+    if separate_git_dir:
+        # The linked checkout still has a working pointer into this Git directory
+        # even when the registered primary's own pointer is broken.
+        git_dirs = tmp_path / "worktrees"
+        git_dirs.mkdir()
+        git("init", "--separate-git-dir", str(git_dirs / "main.git"))
+    elif case != "outside-git":
+        git("init")
+    if case in {"repository", "outside-git"}:
+        return primary, primary, None
+
+    git(
+        "-c", "user.name=test", "-c", "user.email=test@example.com",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+        "commit", "--allow-empty", "-m", "init",
+    )
+    registered_primary = primary if case.startswith("nested-registered-worktree") else None
+    checkout = tmp_path / "linked"
+    if registered_primary is not None:
+        worktrees = primary / ".worktrees"
+        worktrees.mkdir()
+        (worktrees / "AGENTS.md").write_text("intervening worktrees content", encoding="utf-8")
+        checkout = worktrees / "linked"
+    git("worktree", "add", "--detach", str(checkout), "HEAD")
+    pointer = primary / ".git"
+    if case.endswith("unreadable-primary-pointer"):
+        pointer.unlink()
+        pointer.symlink_to(tmp_path / "missing-git-pointer")  # unreadable even as root
+    elif case.endswith("malformed-primary-pointer"):
+        pointer.write_bytes(b"gitdir: \xff\n")  # invalid UTF-8 must not abort association
+    (checkout / "AGENTS.md").write_text("linked agents content", encoding="utf-8")
+    return checkout, nested_cwd(checkout), registered_primary
+
+
+def _assert_checkout_instruction_prompt(prompt: str, root: Path, cwd: Path) -> None:
+    linked = root.name == "linked"
+    if linked:
+        assert "primary agents content" not in prompt, "linked checkout loaded primary AGENTS.md"
+        assert "intervening worktrees content" not in prompt, "linked checkout loaded ancestor AGENTS.md"
+    assert f"Checked root: {root.resolve()}" in prompt.splitlines()
+    assert prompt.count("<zeta-root-instructions ") == 1
+    assert "primary claude shadowed" not in prompt
+    assert "- AGENTS.md: present=yes, loaded=yes" in prompt
+    if linked:
+        assert "- CLAUDE.md: present=no, loaded=no" in prompt
+        contents = ["linked agents content"]
+    else:
+        assert "- CLAUDE.md: present=yes, loaded=no (shadowed by AGENTS.md)" in prompt
+        contents = ["primary agents content"]
+    if cwd != root:
+        contents.extend(("package agents content", "nested agents content"))
+    assert all(prompt.count(content) == 1 for content in contents)
+    offsets = [prompt.index(content) for content in contents]
+    assert offsets == sorted(offsets), "instruction files must load outermost first"
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_tui_prompt_reports_active_checkout_instructions(
+    tmp_path: Path, instruction_checkout: tuple[Path, Path, Path | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.support.owned import owned_app
+    from zeta.cli.main import build_parser
+    from zeta.tui.app import create_app
+
+    root, cwd, registered_primary = instruction_checkout
+    tui_home = tmp_path / "tui-home"
+    tui_home.mkdir(mode=0o700)
+    monkeypatch.setenv("ZETA_HOME", str(tui_home))
+    if registered_primary is not None:
+        await asyncio.to_thread(
+            ProjectRegistry(tui_home / "projects").create_project,
+            "primary", "manual" if registered_primary == root else "git", registered_primary
+        )
+    monkeypatch.chdir(cwd)
+    args = build_parser().parse_args(["--provider", "codex"])
+    app = await asyncio.to_thread(create_app, args)
+    async with owned_app(app):
+        _assert_checkout_instruction_prompt(app.loop.context_assembler.system_prompt.content[0].text, root, cwd)
+        tui_status = _format_status(app.slash_status())
+        if cwd == root:
+            assert str((root / "AGENTS.md").resolve()) in tui_status
+            assert str((root / "CLAUDE.md").resolve()) not in tui_status
+        else:
+            assert str((root / "AGENTS.md").resolve()) in tui_status
+            assert str((cwd.parent / "AGENTS.md").resolve()) in tui_status
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_serve_prompt_reports_active_checkout_instructions(
+    tmp_path: Path, instruction_checkout: tuple[Path, Path, Path | None],
+) -> None:
+    from tests.support.fake_backend import FakeBackend
+    from tests.support.serve_close import close_serve
+    from tests.support.sockets import short_socket_path
+    from tests.test_server import _connect, _request
+    from zeta.server import ZetaServer
+
+    root, cwd, registered_primary = instruction_checkout
+    serve_home = tmp_path / "serve-home"
+    serve_home.mkdir(mode=0o700)
+    if registered_primary is not None:
+        await asyncio.to_thread(
+            ProjectRegistry(serve_home / "projects").create_project,
+            "primary", "manual" if registered_primary == root else "git", registered_primary
+        )
+    server = ZetaServer(
+        provider="codex",
+        home=serve_home,
+        socket_path=short_socket_path(tmp_path),
+        backend_factory=lambda provider, model, home: (FakeBackend([]), model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        hello = (
+            await _request(
+                reader,
+                writer,
+                "hello",
+                "hello",
+                {"protocol_version": "1.2", "features": ["session_cwd"]},
+            )
+        )[-1]
+        assert "session_cwd" in hello["result"]["capabilities"]["features"]
+        created = (
+            await _request(
+                reader,
+                writer,
+                "new",
+                "new_session",
+                {"provider": "codex", "cwd": str(cwd)},
+            )
+        )[-1]
+        assert "result" in created, created
+        state = server.controllers.attached().runtime.state
+        assert state is not None
+        _assert_checkout_instruction_prompt(state.loop.context_assembler.system_prompt.content[0].text, root, cwd)
+    finally:
+        await close_serve(server, writer)

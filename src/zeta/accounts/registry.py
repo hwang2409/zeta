@@ -13,6 +13,7 @@ from enum import Enum
 from typing import Any, cast
 
 from ..core.session_files import child_directory
+from ..models.catalog import CATALOG_LOGIN_ID
 from ..oauth import raise_if_out_of_files
 from ..storage_format import (
     CLOSED_VARIANTS,
@@ -93,12 +94,30 @@ def _registry_reference_index(
     return references
 
 
+def _catalog_login_ids(value: object, accounts: Mapping[str, Any]) -> dict[str, str]:
+    """Keep each well-formed ID of a registered account; anything else is an unknown login.
+
+    The IDs live beside the account entries, not in them: releases before the
+    stored-format gate read every entry as exactly provider and name.
+    """
+    if not isinstance(value, Mapping):
+        return {}
+    return {
+        key: login_id for key, login_id in value.items()
+        if key in accounts and type(login_id) is str and CATALOG_LOGIN_ID.fullmatch(login_id)
+    }
+
+
 def _retired_key(key: object) -> bool:
     return isinstance(key, str) and key.split(":", 1)[0] in _RETIRED_PROVIDERS
 
 
 class AccountError(RuntimeError):
     """A credential-safe account-store error."""
+
+
+class AccountUnavailableError(AccountError):
+    """The account has no usable credential: the operator must sign in again."""
 
 
 class AccountRegistryMissingError(AccountError):
@@ -143,8 +162,14 @@ def credential_filename(provider: str) -> str:
     return "api-key.json" if provider == "openai" else "oauth.json"
 
 
+MODEL_LISTING_FILE = "models.json"
+MODEL_LISTING_LOCK = "models.lock"
+# The closed file set of account-locks/<provider>/<name>/, for logout and the orphan sweep.
+ACCOUNT_LOCK_FILES = frozenset({"lifecycle.lock", "usage.lock", MODEL_LISTING_LOCK})
+
+
 def credential_files(provider: str) -> set[str]:
-    return {credential_filename(provider), "usage.json", "publish-pending.json"}
+    return {credential_filename(provider), "usage.json", "publish-pending.json", MODEL_LISTING_FILE}
 
 
 def _publication_record(account: AccountId, credential: bytes) -> dict[str, str]:
@@ -208,7 +233,7 @@ class _AccountRegistry:
                         except FileNotFoundError:
                             continue
                         allowed = (credential_files(provider) if root == "accounts"
-                                   else {"lifecycle.lock", "usage.lock"})
+                                   else set(ACCOUNT_LOCK_FILES))
                         orphans.extend(
                             (root, provider, name, allowed)
                             for name, is_directory in names
@@ -319,6 +344,7 @@ class _AccountRegistry:
             "accounts": {},
             "defaults": {},
             "labels": {},
+            "catalog_login_ids": {},
         }
         try:
             raw = _read_optional(home_fd, "accounts.json")
@@ -349,6 +375,7 @@ class _AccountRegistry:
                 "accounts": accounts,
                 "defaults": defaults,
                 "labels": labels,
+                "catalog_login_ids": _catalog_login_ids(value.get("catalog_login_ids"), accounts),
             }
             _registry_reference_index(normalized)
             for provider, key in defaults.items():

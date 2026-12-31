@@ -22,9 +22,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import storage_format as storage
-from ._unix_permissions import Absent, private_dir
-from .telemetry.receiver.process import ReceiverBusy, receiver_lock
+from .. import storage_format as storage
+from .._unix_permissions import Absent, private_dir
+from ..telemetry.receiver.process import ReceiverBusy, receiver_lock
 
 _FREE_FLOOR = 20 << 30
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

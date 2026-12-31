@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 from zeta import context_accounting
@@ -18,12 +20,14 @@ class _Clock:
         self.now += self.sleep_cost
 
 
-@pytest.mark.parametrize(
-    ("sleep_cost", "work_quantum"), [(0.0002, 0.0002), (0.005, 0.001)]
-)
-def test_cooperative_pause_sleeps_after_min_of_pause_cost_and_1ms_of_work(
-    monkeypatch: pytest.MonkeyPatch, sleep_cost: float, work_quantum: float
+@pytest.mark.parametrize("sleep_cost", [0.0002, 0.003, 0.02])
+def test_cooperative_pause_works_as_long_as_it_slept_up_to_the_switch_interval(
+    monkeypatch: pytest.MonkeyPatch, sleep_cost: float
 ) -> None:
+    # A slow pause buys the same work after it (capped by the GIL switch
+    # interval), so pauses never take much more than half of a loaded job.
+    monkeypatch.setattr(sys, "getswitchinterval", lambda: 0.005)
+    work_quantum = min(sleep_cost, 0.005)
     clock = _Clock(sleep_cost)
     monkeypatch.setattr(context_accounting, "time", clock)
     step = work_quantum / 10

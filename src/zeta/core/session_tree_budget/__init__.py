@@ -10,7 +10,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol, get_args
@@ -211,6 +211,19 @@ class BudgetRefusal(BudgetError):
         self.provider_error = False
         self.reason = reason
         self.snapshot = snapshot
+
+    def operator_message(self) -> str:
+        """Exhausted-budget refusal text: which metric is used up, and how the operator can continue."""
+        snapshot = self.snapshot
+        usage = ", ".join(
+            f"{metric.replace('_', ' ')} {getattr(snapshot.used, metric):,}/{getattr(snapshot.limits, metric):,}"
+            for metric in snapshot.exhausted
+        )
+        next_step = (
+            f"wait for the UTC reset at {snapshot.ends_at}"
+            if isinstance(snapshot, BudgetWindowSnapshot) else "raise or clear the session budget"
+        )
+        return f"session tree usage budget exhausted ({usage}); check /status or {next_step}"
 
 
 class BudgetCapacityRefusal(BudgetError):
@@ -713,7 +726,8 @@ def _is_resident(ledger: _BudgetLedger | None) -> bool:
     return isinstance(ledger, _WindowLedger) and ledger.version == 3
 
 
-def _observed_tokens(usage: Mapping[str, Any]) -> int:
+def observed_tokens(usage: Mapping[str, Any]) -> int:
+    """Validate a normalized usage observation and total its charged counts."""
     # The provider boundary supplies already-normalized usage. Normalizing again
     # can subtract cached input twice. Input/output are required; cache and
     # reasoning details are optional, and reasoning is already in output.
@@ -1209,7 +1223,7 @@ class SessionTreeBudget:
         tokens, error = 0, None
         if usage is not None:
             try:
-                tokens = _observed_tokens(usage)
+                tokens = observed_tokens(usage)
             except BudgetUsageError as exc:
                 error = exc
 
@@ -1402,11 +1416,14 @@ class SessionTreeBudget:
         self, reason: ResidentReplyReason, envelopes: Mapping[str, RelayEnvelope],
     ) -> dict[str, ReplyIntent]:
         """Stage immutable terminal intents together, before any remote send."""
-        def stage(_epoch: int, _fd: int, box: _LedgerBox):
+        def stage(epoch: int, _fd: int, box: _LedgerBox):
             ledger = box.ledger
+            # A home below the reply-cause epoch keeps today's rows and request bytes.
+            with_cause = feature_enabled(epoch, StorageFeature.REPLY_CAUSE)
             return {
                 aid: apply_stage_terminal_reply(
-                    ledger, aid, reason, envelope, is_timestamp=_timestamp, error_factory=BudgetError,
+                    ledger, aid, reason, envelope if with_cause else replace(envelope, cause=None),
+                    is_timestamp=_timestamp, error_factory=BudgetError,
                 )
                 for aid, envelope in envelopes.items()
             }, ledger.snapshot() if ledger is not None else None
