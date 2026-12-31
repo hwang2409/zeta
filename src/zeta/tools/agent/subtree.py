@@ -721,7 +721,7 @@ def read_status_result(
     max_bytes: int,
     running_handles: frozenset[str] | None = None,
     account_context: SessionAccountContext | None = None,
-    sandbox_states: Mapping[str, Mapping[str, str | None]] | None = None,
+    sandbox_states: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     from . import (
         _AGENT_STATES_REQUIRING_OWNER,
