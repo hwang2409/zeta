@@ -154,9 +154,13 @@ class LaneSupervisor:
                 logger.exception("lane supervisor lock-order error for role %s", self._role_id)
                 if not lock_order_noticed:
                     lock_order_noticed = True
-                    await publish_lane_notice(
-                        self._loop, "lane supervisor hit a child-spawn lock-order error; lanes are not advancing",
-                    )
+                    try:
+                        await publish_lane_notice(
+                            self._loop, "lane supervisor hit a child-spawn lock-order error; lanes are not advancing",
+                        )
+                    except SessionError:
+                        # The notice is best effort; losing it must not end the supervisor.
+                        logger.exception("lane supervisor lock-order notice failed for role %s", self._role_id)
             self.settled.set()
             while True:
                 try:

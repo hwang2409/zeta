@@ -19,18 +19,20 @@ import pytest
 
 from tests.support.account_homes import build_account_home
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountId
 from zeta.agent import run_consumer
 from zeta.agent.runner import spawn_child as real_spawn_child
 from zeta.cli.main import build_parser
 from zeta.core.child_spawn_operation import (
+    ChildSpawnLockOrderError,
     ChildSpawnOperation,
     ChildSpawnOperationIdentity,
     ParentGeneration,
 )
 from zeta.core.session import SessionManager
+from zeta.core.session_files import SessionError
 from zeta.durable_roles import LaneConflict, RoleConflict, claim_role, host, read_roles
 from zeta.durable_roles.lane_commands import (
     EditQueue,
@@ -52,6 +54,7 @@ from zeta.protocol.types import (
     ToolCall,
     ToolResult,
 )
+from zeta.tools.agent.approval import ChildApprovalPolicy
 from zeta.tui.bootstrap import create_app
 from zeta.tui.render import tool_summary
 from zeta.worktrees import Repo
@@ -421,6 +424,45 @@ async def test_a_paused_host_starts_nothing_until_resume(lanes):
     assert lane.lead.run_id == f"{env.root}:1"
 
 
+async def test_a_failed_lock_order_notice_does_not_end_the_supervisor(lanes, monkeypatch, caplog):
+    env = lanes
+    await asyncio.to_thread(_create, env, ["ZETA-1"])
+    loop = _RootLoop(env)
+
+    async def refused(_message):
+        raise SessionError("root store refused the notice")
+
+    loop._append_turn_message = refused
+    supervisor = LaneSupervisor(loop, env.project, ROLE)
+    real_rescan, rescans = supervisor._rescan, []
+
+    async def rescan():
+        rescans.append(len(rescans))
+        if len(rescans) == 1:
+            raise ChildSpawnLockOrderError("fixture lock-order error")
+        await real_rescan()
+
+    # test-contract: seam the first rescan hits a lock-order error; later rescans are real.
+    monkeypatch.setattr(supervisor, "_rescan", rescan)
+    caplog.set_level("ERROR", logger="zeta.durable_roles.lane_supervisor")
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(supervisor.close)
+        supervisor.start()
+        settled = asyncio.ensure_future(asyncio.wait_for(supervisor.settled.wait(), hang_guard(10)))
+        stack.callback(settled.cancel)
+        await await_or_fail(
+            asyncio.wait({settled, supervisor._task}, return_when=asyncio.FIRST_COMPLETED), what="first rescan",
+        )
+        assert not supervisor._task.done(), "the supervisor ended on a failed lock-order notice"
+        assert [record.getMessage() for record in caplog.records if record.exc_info] == [
+            f"lane supervisor lock-order error for role {ROLE}",
+            f"lane supervisor lock-order notice failed for role {ROLE}",
+        ]
+        await _settle(supervisor, "the next rescan runs")
+        _, lane = await asyncio.to_thread(_lane, env)
+    assert rescans == [0, 1] and lane.lead.run_id == f"{env.root}:1"
+
+
 @pytest.mark.parametrize(("blocker", "profile"), [("worktree-unavailable", "lead"), ("policy-unavailable", "missing")])
 async def test_an_unavailable_worktree_or_profile_holds_the_lane(lanes, blocker, profile):
     env = lanes
@@ -581,11 +623,13 @@ async def test_tui_lane_command_lists_and_steers_through_the_role_root(lanes, mo
         assert await app.slash_lane("skip nothere") == "lane nothere: no such lane"
 
 
-async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lanes, monkeypatch):
+@pytest.mark.parametrize("host_enforces", [False, True])
+async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lanes, monkeypatch, host_enforces):
     """Root A starts the lead; `zeta --role --new` moves the role to B; the lead finishes on A's store.
 
     The recovered lead runs real tool calls through its source registry and approval path:
     a gated write still denies, and `finish` reports done so the lane starts its next ticket.
+    Its approval enforcement is root B's, even when settings.toml changes after B starts.
     """
     env = lanes
     home = env.registry.root.parent
@@ -593,7 +637,9 @@ async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lan
     monkeypatch.chdir(env.tmp_path)
     account = AccountId("codex", "fixture")
     await asyncio.to_thread(build_account_home, home, [account], defaults=[account], available=[account])
-    (home / "settings.toml").write_text("[agents]\nexplicit_finish = true\n")
+    # An enforcing host asks for every call, and a recovered source denies an ask: allow its `finish`.
+    settings = '[agents]\nexplicit_finish = true\n[approval]\nallow = ["finish"]\n'
+    (home / "settings.toml").write_text(f"enforce_approvals = {str(host_enforces).lower()}\n{settings}")
     (home / "agents").mkdir(exist_ok=True)
     (home / "agents" / "lead.md").write_text(
         "---\nname: lead\ndescription: lane lead\naccepts_follow_ups: true\nexplicit_finish: true\n---\nCarry the ticket.\n"
@@ -634,6 +680,15 @@ async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lan
     ])
     recovered.model, recovered.provider = MODEL, "codex"
     monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda *a, **kw: (recovered, None))
+    authorized: list[str] = []
+    real_authorize = ChildApprovalPolicy.authorize
+
+    async def authorize(policy, tool_call, *args, **kwargs):
+        authorized.append(tool_call.id)
+        return await real_authorize(policy, tool_call, *args, **kwargs)
+
+    # test-contract: seam observe which calls reach the approval policy; the decision is real.
+    monkeypatch.setattr(ChildApprovalPolicy, "authorize", authorize)
 
     async def lane_until(supervisor, what, predicate, rescans=200):
         for _ in range(rescans):
@@ -658,6 +713,9 @@ async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lan
         args = build_parser().parse_args(["--role", ROLE, "--new", "--provider", "codex"])
         app = await asyncio.to_thread(create_app, args)
         await stack.enter_async_context(owned_app(app))
+        assert app.loop.tool_registry.enforce_approvals is host_enforces
+        # The file changes while B runs: the recovered lead keeps B's enforcement, not a re-read.
+        (home / "settings.toml").write_text(f"enforce_approvals = {str(not host_enforces).lower()}\n{settings}")
         successor = app.loop.store.session_id
         assert successor != env.root
         await await_or_fail(app.loop.activate(), what="activate root B")
@@ -675,6 +733,8 @@ async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lan
         # The gated write has no operator path from a recovered source: it still denies.
         gated = results["gated"]
         assert (gated.is_error, gated.content, denied.exists()) == (True, "tool execution denied", False), gated
+        # `finish` needs no approval, yet it goes through the policy when the host enforces approvals.
+        assert ("done" in authorized) is host_enforces, authorized
         # `finish` ended the run: no third provider turn was needed.
         assert len(recovered.calls) == 2, results
         for event in parked.values():
