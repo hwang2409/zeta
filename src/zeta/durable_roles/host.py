@@ -305,6 +305,12 @@ def _holder(sessions: Path, root: str) -> tuple[str, int] | None:
     return owner[0], owner[1]
 
 
+def role_holder(manager: SessionManager, root: str) -> str | None:
+    """`<surface> pid <N>` of another process hosting `root`, or None. Call off-loop."""
+    holder = _holder(manager.sessions_dir, root)
+    return None if holder is None else f"{holder[0]} pid {holder[1]}"
+
+
 def _take_over(home: Path, role_id: str, root: str, holder: tuple[str, int], timeout: float) -> TookOver:
     surface, pid = holder
     if surface == "serve":
@@ -395,5 +401,5 @@ def _rpc(client: socket.socket, reader, request_id: int, method: str, params: di
 
 __all__ = [
     "ROLE_RELEASE_TIMEOUT", "RoleHeld", "RoleRootSuperseded", "RoleTarget", "TookOver", "host_permit",
-    "open_root", "role_of_root", "role_target", "unhosted_role_notices",
+    "open_root", "role_holder", "role_of_root", "role_target", "unhosted_role_notices",
 ]

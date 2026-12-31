@@ -633,6 +633,9 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
 | `watch` | `1.2` | `watch_v1` | `controller_write` | no |
 | `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
+| `role_open` | `1.2` | `durable_roles_v1` | `controller_write` | no |
+| `state_roles` | `1.2` | `durable_roles_v1` | `read` | no |
+| `role_release` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -4741,6 +4744,53 @@ transcript:
 - A row is a hint, not a reservation: `resume` takes the execution lease, and another
   process may claim the session first.
 
+### durable roles (`durable_roles_v1` feature)
+
+A durable role (for example a project's orchestrator) names one current root session
+in the project's role document. Exactly one process hosts a role: it holds the role
+claim and the current root's execution lease. These methods need protocol 1.2 and a
+home epoch with named project locks.
+
+`role_open {role_id, new?, switch_id?}` opens the role's current root on this
+connection, as `resume` does for a session id, and returns the `resume` result plus
+`role_id` and `took_over`. With `new: true` it first stages a fresh root
+(`sha256(project, role, switch_id)[:32]`; `switch_id` defaults to one derived from the
+role's generation) that takes the role over and inherits its references (children,
+attention, watches). An unknown role with `new` adopts the fresh root. `new` is not
+idempotent: a replay after a lane commit returns `role_conflict`. The role is found in
+serve's launch project.
+
+`role_open` is a foreground open. When another process hosts the role, serve takes it
+over once: from another serve through that serve's Unix socket (`role_release`), or
+from a resident whose health record proves its pid (SIGTERM, then up to 30 s for the
+lease). A TUI, a `zeta -p` run, a child or a recovery opener is never signalled.
+`took_over` is then `{"surface":"serve","pid":4242}`, otherwise `null`. Any other
+holder returns `-32004` `role_busy` with `data.holder` (`"tui pid N"`,
+`"headless pid N"`, `"serve client"`, `"serve pid N"`). A root that handed its role on
+returns `-32005` `role_root_superseded` with `data.role_id` and `data.current_root`;
+its history stays readable with `zeta session export <id>` or `session_history_read`.
+`resume` of a role's current root hosts the role too, but never takes it over.
+
+`state_roles {}` lists the launch project's roles:
+
+```json
+{"roles":[{"role_id":"0123456789abcdef0123456789abcdef","current_root":"fedcba9876543210fedcba9876543210","generation":3,"brief":"role ... · generation 3\n...","hosted_by":"this serve"}]}
+```
+
+`brief` is the bounded (4 KiB) role brief, or `null` when its references cannot be
+read now. `hosted_by` is `"this serve"`, `"<surface> pid N"` for another process, or
+`null` when no process hosts it.
+
+`role_release {role_id, root_id}` (Unix socket only) asks this serve to retire its
+host of that role root. A record attached to a client (or in an interaction) returns
+`role_busy` with `holder: "serve client"`. Otherwise serve retires that root only
+(other roles keep running) and waits up to 30 s for its close without cancelling it:
+the close always runs to completion, approval publishers included, and only the
+runtime close releases the lease. A finished close returns `{"released": true}`; a
+close still running returns `role_busy` with `holder: "serve pid N"` and
+`retry_after_ms`, and the requester retries its claim once after that delay. A root
+this serve does not host returns `{"released": true}`.
+
 ### idle-time compaction (`session_compact_v1` feature)
 
 A root session can compact its context between turns, with no model call.
@@ -4827,6 +4877,9 @@ Error descriptors are:
 | `session_tree_budget_set_operation_limit` | `-32005` | `session_tree_budget_set_operation_limit` | session tree budget operation limit reached |
 | `session_tree_budget_storage_error` | `-32603` | `session_tree_budget_storage_error` | session tree budget storage failure |
 | `watch_access_refused` | `-32012` | `watch_access_refused` | watch is unavailable to this caller |
+| `role_busy` | `-32004` | `role_busy` | another process hosts the role and cannot be taken over now |
+| `role_conflict` | `-32005` | `role_conflict` | the role changed; reread it and decide again |
+| `role_root_superseded` | `-32005` | `role_root_superseded` | this root handed its role to a newer root |
 | `notification_context_invalid` | `-32602` | `notification_context_invalid` | invalid notification context registration |
 | `notification_context_too_large` | `-32602` | `notification_context_too_large` | notification context is too large |
 | `notification_context_work_not_found` | `-32012` | `notification_context_work_not_found` | notification context work was not found |
@@ -6016,6 +6069,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
+| `durable_roles_v1` | none | none | protocol 1.2: enables [durable roles](#durable-roles-durable_roles_v1-feature): `role_open`, `state_roles`, and the Unix-only `role_release` takeover |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

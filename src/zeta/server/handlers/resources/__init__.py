@@ -19,6 +19,7 @@ from . import (
     project_writes,
     resident_health,
     resume_candidates,
+    roles,
     session_compact,
     session_read,
     session_tree_budget,
@@ -50,4 +51,5 @@ FAMILIES = (
     session_compact,
     watch,
     resume_candidates,
+    roles,
 )

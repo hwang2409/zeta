@@ -100,6 +100,7 @@ _EXPECTED_OWNERSHIP = {
         session_tree_budget_set_v1:session_tree_budget_set
         session_compact_v1:session_compact
         watch_v1:watch
+        durable_roles_v1:role_open durable_roles_v1:role_release
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -133,6 +134,7 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health resume_candidates_v1:resume_candidates
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
+        durable_roles_v1:state_roles
     """,
 }
 
@@ -312,6 +314,9 @@ _OWNER_FAILURE_CASES = {
     ),
     "watch": ("zeta.watch.reader.list_watches", {"session_id": "test-session", "action": "list"}),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
+    "role_open": ("zeta.server.handlers.resources.roles._launch_project", {"role_id": "a" * 32}),
+    "state_roles": ("zeta.server.handlers.resources.roles._hosted_roots", {}),
+    "role_release": ("zeta.server.handlers.resources.roles._role_id", {"role_id": "a" * 32, "root_id": "b" * 32}),
 }
 
 
@@ -1775,6 +1780,23 @@ STRUCTURED_ERROR_FIXTURES = (
         "watch is unavailable to this caller",
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32012,"message":"watch is unavailable to this caller","data":{"code":"watch_access_refused"}}}\n',
+    ),    (
+        ErrorDescriptor.ROLE_BUSY,
+        'role_busy: role a is hosted by tui pid 7',
+        {'role_id': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'holder': 'tui pid 7'},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"role_busy: role a is hosted by tui pid 7","data":{"code":"role_busy","role_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","holder":"tui pid 7"}}}\n',
+    ),
+    (
+        ErrorDescriptor.ROLE_CONFLICT,
+        'the role changed; reread it and decide again',
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"the role changed; reread it and decide again","data":{"code":"role_conflict"}}}\n',
+    ),
+    (
+        ErrorDescriptor.ROLE_ROOT_SUPERSEDED,
+        'this root handed its role to a newer root',
+        {'role_id': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'current_root': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"this root handed its role to a newer root","data":{"code":"role_root_superseded","role_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","current_root":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}\n',
     ),
 )
 
