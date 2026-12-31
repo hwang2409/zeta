@@ -165,6 +165,22 @@ async def test_new_session_settings_apply_before_first_turn(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_new_session_accepts_routable_model_absent_from_static_table(tmp_path: Path) -> None:
+    # a provider can serve a model before the static table lists it; only the
+    # serving account's fresh model list may refuse it, never the table
+    server = _server(tmp_path, FakeBackend([]), _launch(tmp_path))
+    reader, writer = await _connect(server)
+    try:
+        await _hello(reader, writer, ["new_session_settings"])
+        created = (await _request(
+            reader, writer, 2, "new_session", {"model": "gpt-6.2-sol", "approval_mode": "ask"},
+        ))[-1]
+        assert created.get("result", {}).get("session", {}).get("model") == "gpt-6.2-sol", created
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 async def test_new_session_settings_invalid_does_not_create_session(
     tmp_path: Path,
 ) -> None:

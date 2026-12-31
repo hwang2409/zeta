@@ -73,6 +73,8 @@ def test_read_provider_cause_accepts_only_the_closed_shape() -> None:
     pytest.param(ErrorInfo("server_error", "x", status_code=503, provider_error=True),
                  {"code": "provider_error"}, id="turn-5xx"),
     pytest.param(ErrorInfo("model_not_found", "x", provider_error=True), {"code": "provider_error"}, id="model"),
+    # the runtime's local listing refusal (feature/model-registry) is no provider response but still a provider cause
+    pytest.param(ErrorInfo("model_not_found", "x"), {"code": "provider_error"}, id="local-model-refusal"),
     pytest.param(ErrorInfo("subscription_limit", "x", provider_error=True), {"code": "usage_limit"}, id="limit"),
     pytest.param(ErrorInfo("harness_error", "x"), None, id="harness"),
 ])

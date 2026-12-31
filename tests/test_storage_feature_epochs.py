@@ -197,7 +197,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # epoch 25 (port + 8) owns OPENAI_ACCOUNTS; epoch 26 (port + 9) owns
     # SESSION_TREE_BUDGET_RESIDENT_CEILINGS; epoch 27 (port + 10) owns MODEL_CATALOG_TERMINAL_ERROR;
     # epoch 28 (port + 11) owns REPLY_CAUSE; epoch 29 (port + 12) owns ATTENTION_DEFAULT;
-    # epoch 32 (port + 15) owns INBOX_RETIREMENT (30 and 31 are claimed by open PRs).
+    # epoch 30 (port + 13) owns CATALOG_LOGIN_ID and MODEL_LISTING;
+    # epoch 32 (port + 15) owns INBOX_RETIREMENT (31 is claimed by open PRs #2728 and #2733).
     assert storage_format.writer_epoch() == port + 15
     feature = storage_format.StorageFeature
     shipped = {
@@ -231,6 +232,8 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.MODEL_CATALOG_TERMINAL_ERROR: port + 10,
         feature.REPLY_CAUSE: port + 11,
         feature.ATTENTION_DEFAULT: port + 12,
+        feature.CATALOG_LOGIN_ID: port + 13,
+        feature.MODEL_LISTING: port + 13,
         feature.INBOX_RETIREMENT: port + 15,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
@@ -474,6 +477,8 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.EVICTION_VIEW_ZLIB,
         storage_format.StorageFeature.OPENAI_ACCOUNTS,
         storage_format.StorageFeature.ATTENTION_DEFAULT,
+        storage_format.StorageFeature.CATALOG_LOGIN_ID,
+        storage_format.StorageFeature.MODEL_LISTING,
         storage_format.StorageFeature.INBOX_RETIREMENT,
     } == set(upgrade.features)
 

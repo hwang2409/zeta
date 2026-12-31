@@ -9,12 +9,17 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.notification_fixtures import seed_completion
+from zeta.core.delivery_tool_policy import PolicyRequest, PolicyRevision
 from zeta.core.store import ConversationEntry, ConversationStore
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
     MessageRole,
     TextContent,
+    ThinkingContent,
+    ToolCall,
+    ToolResult,
+    ToolUseContent,
     with_message_origin,
 )
 from zeta.server.connections import ConnectionRegistry
@@ -854,3 +859,247 @@ def test_legacy_join_key_mismatch_fits_full_prefix(monkeypatch, small_history_fr
     assert result == _legacy_join(store, **{**options, "legacy_caller": None})
     if change in {"child", "unknown"}:
         assert _legacy_join(store) is warm
+
+
+def test_changed_generation_join_reads_only_appended_payloads(tmp_path, monkeypatch):
+    # test-contract: seam qualify a real store without writing a 32 MiB transcript
+    monkeypatch.setattr(history, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    store = ConversationStore(tmp_path)
+    try:
+        for _ in range(100):
+            store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent("history")]), MessageOrigin.USER
+            ))
+        _legacy_join(store)
+        for role in (MessageRole.USER, MessageRole.ASSISTANT):
+            message = Message(role, [TextContent("new")])
+            store.append_message(with_message_origin(message, MessageOrigin.USER))
+        reads = 0
+        entry = store.entry
+
+        def count(ref):
+            nonlocal reads
+            reads += 1
+            return entry(ref)
+
+        # test-contract: complexity count payload reads through a real join
+        monkeypatch.setattr(store, "entry", count)
+        result = _legacy_join(store)
+        assert len(result[0]["messages"]) == 102
+        assert reads == 2, "changed-generation join must read only the two appended payloads"
+    finally:
+        store.close()
+
+
+_HOSTED_DELIVERY = {"approval_origin": True, "include_delivery_id": True, "delivery_policy": True}
+
+
+@pytest.mark.parametrize(("seed", "options"), [
+    (17, {"approval_origin": True}),
+    (89, {"approval_origin": True}),
+    (625, {"approval_origin": True}),
+    (17, _HOSTED_DELIVERY),
+    (89, _HOSTED_DELIVERY),
+    (625, {**_HOSTED_DELIVERY, "served_turn_end": False}),
+])
+def test_changed_generation_join_matches_full_projection(tmp_path, monkeypatch, small_history_frame, seed, options):
+    # test-contract: seam force the same projection budget on the optimized read and oracle
+    monkeypatch.setattr(history, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    # test-contract: seam prevent a retained forward projection from substituting for a rebuild
+    monkeypatch.setattr(history_projection, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    rng = random.Random(seed)
+    codec = FrameCodec()
+    sends = iter(range(10**6))
+    with ConversationStore(tmp_path) as store:
+        def text(role, *, size):
+            return store.append_message(with_message_origin(
+                Message(role, [TextContent(rng.choice(['x', '日', '"']) * size)]),
+                MessageOrigin.USER,
+            ))
+
+        def tool_call(call_id):
+            return store.append_message(Message(MessageRole.ASSISTANT, [
+                ToolUseContent(ToolCall(call_id, "read", {"path": "unit-test"})),
+            ]))
+
+        def tool_result(call_id):
+            return store.append_message(Message(
+                MessageRole.TOOL_RESULT, [], tool_result=ToolResult(call_id, "ok"),
+                metadata={"zeta.approval_origin": "user"},
+            ))
+
+        # The rows one hosted turn writes: the accepted send and its message,
+        # an optional wake start, the reply with provider metadata, an
+        # optional inbox warning, and the turn end.
+        def send(*, policy):
+            number = next(sends)
+            outcome = {"accepted": True, "session_id": store.session_id}
+            bound = {}
+            if policy:
+                request = PolicyRequest.from_wire({"tools": rng.sample(["read", "write", "bash"], 2)})
+                revision = PolicyRevision(f"{number:032x}", store.session_id, 1, 0, request.admit_send(), request.digest())
+                outcome["delivery_tool_policy"] = revision.overlay.stored_outcome_summary()
+                bound = {"policy_request_digest": revision.policy_request_digest, "delivery_tool_policy": revision}
+            store.append_client_delivery(f"send-{number}", "send", "delivered", outcome, message=Message(
+                MessageRole.USER, [TextContent("s" * rng.randint(1, 3000))],
+                metadata={"zeta.origin": MessageOrigin.USER.value, "zeta.user_display_text": "hosted"},
+            ), **bound)
+
+        def reply():
+            content = [TextContent(rng.choice(["x", "日"]) * rng.randint(1, 6000))]
+            if rng.random() < 0.5:
+                content.insert(0, ThinkingContent("plan", signature="sig"))
+            store.append_message(Message(MessageRole.ASSISTANT, content, metadata={
+                "model": "stub", "stop_reason": "end_turn", "output_tokens": 7,
+                "provider_usage": {"input_tokens": 11, "output_tokens": 7},
+            }))
+
+        def turn_end():
+            turn_id = f"{next(sends):032x}"
+            rows = [("turn_end", {"turn_id": turn_id, "reason": rng.choice(["completed", "user_stop"])})]
+            if rng.random() < 0.3:
+                rows.insert(0, ("warning", {
+                    "kind": "turn_inbox_delivery", "message": "inbox delivery completed by this turn",
+                    "turn_id": turn_id, "message_ids": ["inbox-1"],
+                }))
+            store.append_many(rows)
+
+        def wake_start():
+            store.append_many([("warning", {
+                "kind": "wake_start", "message": "turn started by a wake",
+                "cause": [{"kind": "agent_completion", "notification_id": note.id}],
+            })])
+
+        def recovery():
+            store.append_many([("warning", {
+                "message": "recovered transcript prefix after corrupt persisted data",
+                "kind": "transcript_recovery", "visible": True, "quarantine_id": "q",
+                "source_digest": "0" * 64, "first_bad_row": 3, "retained_last_sequence": 2,
+                "session_id": store.session_id,
+            })])
+
+        def hosted_turn():
+            yield wake_start if rng.random() < 0.3 else lambda: send(policy=rng.random() < 0.4)
+            if rng.random() < 0.15:
+                yield recovery
+            for _ in range(rng.randint(1, 2)):
+                yield reply
+            yield turn_end
+
+        for _ in range(24):
+            text(MessageRole.USER, size=rng.randint(1, 8000))
+        note = store.append_task_notification(task_id="finished", command="true", exit_code=0)
+        start = text(MessageRole.USER, size=10)
+        store.append_compaction_marker("summary", start.seq, start.seq)
+        store.append_message_fork(start.id)
+        _legacy_join(store, **options)
+        rebuilds = 0
+        project = history.history_projection
+
+        def count(*args, **kwargs):
+            nonlocal rebuilds
+            rebuilds += 1
+            return project(*args, **kwargs)
+
+        # test-contract: complexity distinguish reuse from an accidental fallback with identical bytes
+        monkeypatch.setattr(history, "history_projection", count)
+
+        def compare(*, fallback):
+            nonlocal rebuilds
+            rebuilds = 0
+            result = _legacy_join(store, **options)
+            assert rebuilds == int(fallback)
+            oracle = _legacy_join(store, legacy_caller=None, **options)
+            assert codec.response(1, result[0]) == codec.response(1, oracle[0])
+            assert result[1:] == oracle[1:]
+            events.update(row.get("event") for row in result[0]["messages"])
+            delivery_ids.update(row.get("delivery_id") for row in result[0]["messages"])
+            return result[0]["messages"]
+
+        events, delivery_ids = set(), set()
+        for i in range(8):
+            for _ in range(rng.randint(1, 4)):
+                text(rng.choice([MessageRole.USER, MessageRole.ASSISTANT]), size=rng.randint(1, 7900))
+            compare(fallback=False)
+            # The hosted client joins after its accepted send and after the
+            # terminal row; join after every row to cover both.
+            for _ in range(rng.randint(1, 3)):
+                for append in hosted_turn():
+                    append()
+                    compare(fallback=False)
+            # A queued steer resolves against its later delivery row.
+            store.append_client_delivery(
+                f"steer-{i}", "steer", "queued", {"accepted": True},
+                accepted_message=with_message_origin(
+                    Message(MessageRole.USER, [TextContent("steer")]), MessageOrigin.USER,
+                ),
+            )
+            compare(fallback=True)
+            call_id = f"call-{i}"
+            tool_call(call_id)
+            assert any(block["type"] == "tool_use" and "approval_origin" not in block["tool_call"]
+                       for row in compare(fallback=True) for block in row.get("content", ()))
+            tool_result(call_id)
+            assert any(block.get("tool_call", {}).get("approval_origin") == "user"
+                       for row in compare(fallback=True) for block in row.get("content", ()))
+            # `_approval_origins` reads a tool result on any role.
+            store.append_message(with_message_origin(Message(
+                MessageRole.USER, [TextContent("result on a user row")],
+                tool_result=ToolResult(call_id, "ok"), metadata={"zeta.approval_origin": "automatic"},
+            ), MessageOrigin.USER))
+            compare(fallback=True)
+            store.append_task_notification(task_id=f"task-{i}", command="true", exit_code=0)
+            compare(fallback=True)
+            branchpoint = text(MessageRole.USER, size=1)
+            text(MessageRole.ASSISTANT, size=900)
+            compare(fallback=False)
+            if i % 2:
+                store.append_message_fork(branchpoint.id)
+            else:
+                store.append_compaction_marker("summary", branchpoint.seq, branchpoint.seq)
+            compare(fallback=True)
+
+        store.append_many([("notification_ack", {"notification_id": note.id})])
+        compare(fallback=True)
+        # The generated turns reached every hosted row shape these options render.
+        assert "turn_start" in events
+        assert ("served_turn_end" in events) is options.get("served_turn_end", True)
+        assert ("delivery_tool_policy_changed" in events) is options.get("delivery_policy", False)
+        assert (len(delivery_ids) > 1) is options.get("include_delivery_id", False)
+
+
+def test_changed_generation_join_rejects_append_to_older_parent(tmp_path, monkeypatch):
+    # test-contract: seam qualify a real store without writing a 32 MiB transcript
+    monkeypatch.setattr(history, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    # test-contract: seam make the oracle a full rebuild, as in the seeded parity test
+    monkeypatch.setattr(history_projection, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+    codec = FrameCodec()
+    with ConversationStore(tmp_path) as store:
+        rows = [
+            store.append_message(with_message_origin(
+                Message(MessageRole.USER, [TextContent(f"history {index}")]), MessageOrigin.USER,
+            ))
+            for index in range(12)
+        ]
+        _legacy_join(store)
+        # The new row is contiguous on disk but grows another branch, so the
+        # cached tail no longer describes its ancestry.
+        store.append_message(with_message_origin(
+            Message(MessageRole.USER, [TextContent("sibling")]), MessageOrigin.USER,
+        ), parent_id=rows[5].id)
+        rebuilds = 0
+        project = history.history_projection
+
+        def count(*args, **kwargs):
+            nonlocal rebuilds
+            rebuilds += 1
+            return project(*args, **kwargs)
+
+        # test-contract: complexity prove the branch move takes the full projection
+        monkeypatch.setattr(history, "history_projection", count)
+        result = _legacy_join(store)
+        assert rebuilds == 1, "an append under an older parent must use the full projection"
+        oracle = _legacy_join(store, legacy_caller=None)
+        assert codec.response(1, result[0]) == codec.response(1, oracle[0])
+        assert result[1:] == oracle[1:]
+        assert [row["content"][0]["text"] for row in result[0]["messages"]][-2:] == ["history 5", "sibling"]
