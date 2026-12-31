@@ -2,7 +2,7 @@
 
 The bash card and the agent card render through ``render_event``; serve sees the same
 events through ``tool_end`` and the frame codec. The state itself is whatever this host
-gives (``on`` on macOS, ``unavailable (linux support not shipped)`` on Linux).
+gives (``on`` with Seatbelt on macOS and with landlock ABI >= 2 on Linux).
 """
 
 from __future__ import annotations
@@ -56,7 +56,12 @@ def _served(event: StreamEvent) -> dict:
 @pytest.mark.parametrize(
     ("sandbox", "line"),
     [
-        ({"state": "unavailable", "reason": "linux support not shipped"}, "sandbox unavailable: linux support not shipped"),
+        ({"state": "unavailable", "reason": "landlock abi 1"}, "sandbox unavailable: landlock abi 1"),
+        ({"state": "unavailable", "reason": "cwd too wide"}, "sandbox unavailable: cwd too wide"),
+        (
+            {"state": "on", "reason": "linux: running worktree /m/.worktrees/s1 inside /m/.worktrees not protected"},
+            "sandbox on: linux: running worktree /m/.worktrees/s1 inside /m/.worktrees not protected",
+        ),
         ({"state": "inherited", "reason": "zeta scope not applied"}, "sandbox inherited: zeta scope not applied"),
         ({"state": "off", "reason": None}, "sandbox off"),
         (

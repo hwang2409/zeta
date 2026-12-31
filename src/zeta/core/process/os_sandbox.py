@@ -121,6 +121,8 @@ OsSandbox = SeatbeltSandbox | LandlockSandbox
 def _ruleset_version() -> tuple[int, int]:
     """``landlock_create_ruleset(NULL, 0, VERSION)``: (result, errno). It creates no ruleset."""
 
+    if sys.platform != "linux":
+        return -1, errno.ENOSYS  # syscall 444 means something else on other kernels
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
     result = libc.syscall(
@@ -134,8 +136,6 @@ def _ruleset_version() -> tuple[int, int]:
 def landlock_abi() -> int:
     """The kernel's landlock ABI version, or ``-errno`` when it has no landlock."""
 
-    if sys.platform != "linux":
-        return -errno.ENOSYS  # syscall 444 means something else on other kernels
     try:
         result, error = _ruleset_version()
     except (OSError, AttributeError):
