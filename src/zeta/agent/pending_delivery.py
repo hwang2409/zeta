@@ -13,7 +13,8 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.checkpoints import ConversationEntry
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
     from ..core.context import ContextAssembler
     from ..core.context_parts.admission import AdmittedSessionRequest
     from ..core.store._client_delivery import ClientSteeringClaim
+    from ..tools.registry import ToolDefinition
     from .background_owner import BackgroundAgentOwner
 
 # Off-loop wait for the child store lock; one child fsync took 1.1 s on a loaded host.
@@ -111,6 +113,8 @@ class PreparedRequest:
     deferred_low_capacity: bool = False
     low_capacity_notice: str | None = None
     admitted_request: AdmittedSessionRequest | None = None
+    # Live code-mode definitions at schema capture; later steps only narrow it.
+    code_authority: Mapping[str, ToolDefinition] = field(default_factory=lambda: MappingProxyType({}))
 
     @property
     def has_active_delivery(self) -> bool:

@@ -7,6 +7,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..agent.pending_delivery import (
@@ -34,10 +35,12 @@ from ..project_inbox import (
 )
 from ..project_inbox_provenance import decorate, is_trusted
 from ..project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
+from ..protocol.terminal_error import ProviderCause
 from ..protocol.types import ErrorInfo, StreamEventType
 from ..relay.client import RelayError, RelayProtocolError, RelayTransportError
 from ..state_snapshot import timestamp_ns
 from ..storage_format import StorageFeature, feature_enabled
+from .backend import provider_failure_cause
 
 if TYPE_CHECKING:
     from .runtime import ResidentSession
@@ -123,17 +126,22 @@ class _InboxRecordState:
                 return timestamp_ns(created)
         return 0
 
-    def envelope(self, assignment_id: str, reason: ResidentReplyReason) -> RelayEnvelope:
+    def envelope(
+        self, assignment_id: str, reason: ResidentReplyReason, cause: ProviderCause | None = None
+    ) -> RelayEnvelope:
         return RelayEnvelope(
             to=self.sender_address,
             in_reply_to=assignment_id,
             title=terminal_reply_title(reason),
+            cause=cause,
         )
 
 
 @dataclass(slots=True)
 class _TurnObservation:
     first_error: ErrorInfo | None = None
+    # The provider's own reset from a subscription-limit event, when it gave one.
+    limit_resets_at: datetime | None = None
     turn_count: int = 0
     provider_progressed: bool = False
     tool_started: bool = False
@@ -319,6 +327,35 @@ def _classify_turn_result(
     return _TurnClassification("failed", error_code or "runtime_error", "outcome_unknown")
 
 
+def _turn_failure_cause(
+    observation: _TurnObservation,
+    classification: _TurnClassification,
+    *,
+    degraded_cause: ProviderCause | None,
+) -> ProviderCause | None:
+    """Return the typed provider cause of a failed turn, or None for every non-provider ending."""
+    error = observation.first_error
+    if (
+        error is None
+        or classification.outcome == "canceled"
+        or classification.refusal_reason not in {"provider_unavailable", "outcome_unknown"}
+        or error.code.startswith("session_tree_budget")
+    ):
+        return None
+    if error.code in _PROVIDER_UNAVAILABLE_CODES:
+        return degraded_cause
+    return provider_failure_cause(error, resets_at=observation.limit_resets_at)
+
+
+def _limit_reset(data: Mapping[str, Any]) -> datetime | None:
+    reset = data.get("resets_at")
+    if data.get("reset_known") is not True or not isinstance(reset, str):
+        return None
+    with suppress(ValueError):
+        return datetime.fromisoformat(reset)
+    return None
+
+
 def _scan_new_trusted_assignments_sync(
     inbox: ProjectInbox,
     project_id: str,
@@ -480,6 +517,7 @@ class ResidentExecutionOwner:
             for rec, state in ordered[offset : offset + _TERMINAL_BATCH_SIZE]:
                 aid = rec.assignment_id
                 if rec.state == "started":
+                    # No failure data survives a crash, so a recovered row has no cause.
                     envelope = self._started_terminal_envelope(aid, state, None, "outcome_unknown")
                     if envelope is None:
                         finished.append(aid)
@@ -530,6 +568,7 @@ class ResidentExecutionOwner:
         state: _InboxRecordState | None,
         cached_state: _InboxRecordState | None,
         reason: ResidentReplyReason,
+        cause: ProviderCause | None = None,
     ) -> RelayEnvelope | None:
         if state is not None and state.status == "done":
             if state.record.get("claimer_session") != self._session.session_id:
@@ -542,7 +581,7 @@ class ResidentExecutionOwner:
             raise _InboxIntegrityError(f"started assignment {aid} is missing from project inbox")
         if resolved.status == "claimed" and resolved.record.get("claimer_session") != self._session.session_id:
             raise _InboxIntegrityError(f"started assignment {aid} is claimed by another session")
-        return resolved.envelope(aid, reason)
+        return resolved.envelope(aid, reason, cause)
 
     async def _publish_and_reconcile_terminal(
         self,
@@ -658,6 +697,7 @@ class ResidentExecutionOwner:
                 intent.body,
                 in_reply_to=intent.in_reply_to,
                 message_id=intent.reply_id,
+                reply_cause=intent.cause,
             )
         except _RELAY_TRANSIENT_ERRORS:
             return False
@@ -891,7 +931,7 @@ class ResidentExecutionOwner:
             self._wake_account = account
         if not resolution.ready:
             await self._publish_and_reconcile_terminal(
-                {aid: state.envelope(aid, "provider_unavailable")}, "provider_unavailable"
+                {aid: state.envelope(aid, "provider_unavailable", resolution.cause)}, "provider_unavailable"
             )
             return "progressed", None
 
@@ -1163,6 +1203,10 @@ class ResidentExecutionOwner:
                 started_ids,
                 barrier_state.states_by_id,
                 fallback_reason=classification.refusal_reason,
+                cause=None if unhandled_error is not None else _turn_failure_cause(
+                    observation, classification,
+                    degraded_cause=self._session.backend_owner.provider_cause,
+                ),
             )
         self._session._finish_turn_tracking(
             outcome=classification.outcome,
@@ -1187,6 +1231,8 @@ class ResidentExecutionOwner:
                 observation.provider_progressed = True
             elif event.type is StreamEventType.TOOL_EXECUTION_START:
                 observation.tool_started = True
+            elif event.type is StreamEventType.ACCOUNT_LIMIT:
+                observation.limit_resets_at = _limit_reset(event.data)
             elif event.type is StreamEventType.ERROR:
                 if observation.first_error is None:
                     observation.first_error = event.error
@@ -1247,6 +1293,7 @@ class ResidentExecutionOwner:
         states_by_id: dict[str, _InboxRecordState],
         *,
         fallback_reason: ResidentReplyReason,
+        cause: ProviderCause | None,
     ) -> None:
         relay_send_blocked = False
         inbox = self._inbox()
@@ -1259,7 +1306,9 @@ class ResidentExecutionOwner:
                 state = await asyncio.to_thread(
                     _inspect_inbox_record_sync, inbox, self._session.project_id, aid
                 )
-                envelope = self._started_terminal_envelope(aid, state, states_by_id.get(aid), fallback_reason)
+                envelope = self._started_terminal_envelope(
+                    aid, state, states_by_id.get(aid), fallback_reason, cause
+                )
                 if envelope is None:
                     finished.append(aid)
                 else:

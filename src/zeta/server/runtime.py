@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial
@@ -296,6 +297,7 @@ class ServerRuntime:
         # Shared with borrowed(): every sink and reaper field starts unset in both.
         self._background_event_sink: SessionEventSink | None = None
         self._background_wake_sink: SessionWakeSink | None = None
+        self._before_activate: Callable[[], None] | None = None
         self._approval_control_binder: ApprovalControlBinder | None = None
         self._memory_notice_sink: MemoryNoticeSink | None = None
         self._run_work_event_sink: RunWorkEventSink | None = None
@@ -1072,6 +1074,14 @@ class ServerRuntime:
                 len(self._setup_reapers),
             )
 
+    @contextmanager
+    def before_activate(self, bind: Callable[[], None]) -> Iterator[None]:
+        previous, self._before_activate = self._before_activate, bind
+        try:
+            yield
+        finally:
+            self._before_activate = previous
+
     async def _replace(
         self, composition: RuntimeComposition, *, budget_limits: BudgetLimits | None = None,
         window_policy: BudgetWindowPolicy | None = None, assignment_limit: int | None = None,
@@ -1090,6 +1100,8 @@ class ServerRuntime:
             if self._approval_control_binder is not None:
                 self._approval_control_binder(state.policy)
             self._bind_background_event_sink(state)
+            if self._before_activate is not None:
+                self._before_activate()
             await state.loop.activate()
             if self._require_tools:
                 await state.loop.ensure_mcp_servers()
