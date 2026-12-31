@@ -507,15 +507,6 @@ class AgentLoop(
         if self._background_event_sink is not None:
             self._background_event_sink(event)
 
-    def show_model_notice(self, event: StreamEvent | None) -> None:
-        """Show a ``model_successor`` notice now, or at the next turn start when no frontend listens yet."""
-        if event is None:
-            return
-        if self._background_event_sink is not None:
-            self._background_event_sink(event)
-        else:
-            self._model_notices.append(event)
-
     def _create_task[TaskResult](
         self,
         coroutine: Coroutine[Any, Any, TaskResult],
