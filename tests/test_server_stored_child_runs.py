@@ -271,3 +271,33 @@ async def test_stored_level_cache_reuses_pages_and_invalidates_on_change(
         assert cached_again == after_finish
     finally:
         await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_malformed_lifecycle_row_reports_state_unavailable_not_child_run_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A KeyError while projecting a malformed lifecycle row maps to state_unavailable,
+    never child_run_not_found."""
+    from zeta.core import child_runs as core_child_runs
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    sid = await asyncio.to_thread(harness.session, harness.project)
+    root_dir = harness.server.home / "sessions" / sid
+    await asyncio.to_thread(_child, root_dir, "1", f"{sid}:1", state="completed", text="first")
+
+    def malformed_status(lifecycle, handle, **kwargs):
+        del lifecycle, kwargs
+        return {"handle": handle}
+
+    # test-contract: seam inject a malformed projected lifecycle row missing required keys
+    monkeypatch.setattr(core_child_runs, "project_agent_status", malformed_status)
+    try:
+        await await_or_fail(harness.server.start(), what="serve start")
+        observer = await _client(harness, "observer")
+        response = await observer.request("malformed", "child_run_list", {"session_id": sid})
+        assert "error" in response, response
+        assert response["error"]["code"] == -32005, response
+        assert response["error"]["data"]["code"] == "state_unavailable", response
+    finally:
+        await close_serve(harness.server, *harness.writers)

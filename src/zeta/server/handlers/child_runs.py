@@ -19,6 +19,7 @@ from typing import Any
 from ...agent.pending_delivery import FollowUpQueued, send_rejection, send_to_run
 from ...core.agent_progress import live_agent_lifecycle_revision
 from ...core.child_runs import (
+    ChildRunNotFound,
     child_run_for_features,
     child_run_path,
     child_run_rows,
@@ -131,7 +132,7 @@ def _level_stamp(root: ChildRoot, parent_run_id: str | None) -> tuple[object, ..
                 )
                 verify_child_run_directory(parent_fd, parent_run_id)
             except (OSError, ValueError) as exc:
-                raise LookupError(parent_run_id) from exc
+                raise ChildRunNotFound(parent_run_id) from exc
         agents_stat = _stat_key(parent_fd, "agents")
         if agents_stat is None:
             return (None, None, 0, ())
@@ -189,12 +190,12 @@ def level_rows(
                 _level_cache.move_to_end(key)
                 return list(cached.rows)
         rows = stored_child_run_rows(root.directory_fd, root.session_dir, root.session_id, parent_run_id)
-    except LookupError:
+    except ChildRunNotFound:
         if key is not None:
             with _level_cache_lock:
                 _level_cache.pop(key, None)
         raise ProtocolError(ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found") from None
-    except (OSError, ValueError):
+    except (OSError, ValueError, LookupError, TypeError):
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
     entry = _CachedLevel(
         stamp=stamp,
