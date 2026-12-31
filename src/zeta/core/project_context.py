@@ -657,8 +657,26 @@ def _owned_block_digest(block: str) -> str:
     return hashlib.sha256(block.encode("utf-8")).hexdigest()
 
 
-def _format_section(path: Path, content: str) -> str:
-    source = escape(str(path), quote=True)
+def _checkout_relative_source(path: Path, root: Path | None) -> str:
+    """Name an instruction file or directory relative to the checkout root.
+
+    Sibling worktrees of one repository then render byte-identical text for
+    equal content, so the cached system prefix is shared between them; the
+    absolute session working directory reaches the model after the cache
+    breakpoint instead (``ContextAssembler``). A path outside ``root`` (or
+    with no root) keeps its absolute form.
+    """
+    if root is None:
+        return str(path)
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return str(path)
+    return relative.as_posix()
+
+
+def _format_section(path: Path, content: str, root: Path | None = None) -> str:
+    source = escape(_checkout_relative_source(path, root), quote=True)
     return (
         f'<zeta-project-instructions source="{source}">\n'
         f"{escape(content, quote=True)}\n"
@@ -953,7 +971,6 @@ REPO_AGENTS_IGNORED_NOTICE = "warning: repository AGENTS.md files were ignored b
 class _RootInstructionPresence:
     """Root instruction-file presence captured during discovery without extra reads."""
 
-    root: Path
     entries: tuple[tuple[str, Path | None, str | None], ...]
 
 
@@ -961,6 +978,7 @@ def _format_root_instruction_presence(
     presence: _RootInstructionPresence,
     loaded: set[Path],
     skipped: set[Path],
+    working_dir: str,
 ) -> str:
     lines: list[str] = []
     for filename, resolved, reason in presence.entries:
@@ -972,11 +990,13 @@ def _format_root_instruction_presence(
             detail = reason or ("skipped: byte cap" if resolved in skipped else None)
             suffix = f" ({detail})" if detail else ""
             lines.append(f"- {filename}: present=yes, loaded=no{suffix}")
-    root_escaped = escape(str(presence.root), quote=True)
+    # The root renders as "." so sibling worktrees share the cached prefix; the
+    # absolute working directory follows the cache breakpoint.
     body = "\n".join(lines)
     return (
-        f'<zeta-root-instructions root="{root_escaped}">\n'
-        f"Checked root: {root_escaped}\n"
+        '<zeta-root-instructions root=".">\n'
+        "Checked root: . (the checkout root; instruction sources are relative to it)\n"
+        f"Working directory within root: {escape(working_dir, quote=True)}\n"
         f"{body}\n"
         "Use this injected result for this root instead of probing root AGENTS.md or CLAUDE.md. "
         "Check nested instruction files when entering an uncovered subtree, and do not assume "
@@ -1042,7 +1062,6 @@ def _instruction_files(
         return None
 
     root_presence = _RootInstructionPresence(
-        root=stop_at,
         entries=(
             (AGENTS_FILENAME, agents_resolved, _root_reason(agents_resolved)),
             (
@@ -1120,9 +1139,19 @@ def compose_project_context(
         instructions_bytes = 0
         skipped: list[Path] = []
         kept: list[tuple[Path, str]] = []
+        # The private per-project file lives in the zeta home, not the
+        # checkout, and keeps its absolute source (the resume check renders it so).
+        checkout_root = stop_at.resolve()
+        private_agents = (
+            (home / "projects" / cwd_project.project_id / AGENTS_FILENAME).resolve()
+            if cwd_project is not None
+            else None
+        )
         for path in reversed(deduped):
             content = path.read_text(encoding="utf-8")
-            section = _format_section(path, content)
+            section = _format_section(
+                path, content, None if path == private_agents else checkout_root
+            )
             section_bytes = len(section.encode("utf-8"))
             if instructions_bytes + section_bytes > optional_budget:
                 skipped.append(path)
@@ -1135,7 +1164,10 @@ def compose_project_context(
         sections.insert(
             2,
             _format_root_instruction_presence(
-                root_presence, set(loaded), set(skipped)
+                root_presence,
+                set(loaded),
+                set(skipped),
+                _checkout_relative_source(working_dir, checkout_root),
             ),
         )
         if skipped:

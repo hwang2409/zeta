@@ -14,6 +14,7 @@ from typing import Any, Literal
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.store import ConversationStore
 from ..core.store._child_runs import run_row_identity
+from ..core.store._delivery_fold import is_waking_notification
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -272,11 +273,16 @@ class AgentNotificationMixin:
 
         flow = self.step_delivery
         if flow is not None:
-            flow.wake("notification")
-        elif self.agent_depth > 0 and self.agent_instance_id is not None:
-            self._background_owner.conversation_channel.wake(self.agent_instance_id)
-        else:
-            self._background_owner.notify_wake()
+            if flow.has_waking_notifications:
+                flow.wake("notification")
+        elif any(
+            is_waking_notification(entry.data)
+            for entry in self.store.delivery_fold.active_notifications.values()
+        ):
+            if self.agent_depth > 0 and self.agent_instance_id is not None:
+                self._background_owner.conversation_channel.wake(self.agent_instance_id)
+            else:
+                self._background_owner.notify_wake()
         self._schedule_transcript_index()
 
     def run_harness_notice_turn(
@@ -586,7 +592,7 @@ class AgentNotificationMixin:
 
     def rearm_notification_history_retry(self) -> None:
         flow = self.step_delivery
-        if flow is not None:
+        if flow is not None and flow.has_waking_notifications:
             flow.wake("notification")
 
     @property
