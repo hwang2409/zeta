@@ -33,7 +33,7 @@ from prompt_toolkit.keys import ALL_KEYS, Keys
 from prompt_toolkit.layout import Dimension
 from prompt_toolkit.output import Output
 
-from . import hyperlinks
+from . import hyperlinks, scroll_diff
 from .errors import TerminalRenderError
 from .word_wrap import WordWrapWindow
 
@@ -298,6 +298,7 @@ class FullScreenPromptSession(PromptSession[str]):
             application.erase_when_done,
         ) = True, True, False
         hyperlinks.install(application.output, application.layout.container)
+        scroll_diff.install(application.output)
         application.output.enable_mouse_support = partial(
             _enable_wheel_reporting, application.output
         )
@@ -313,6 +314,8 @@ class FullScreenPromptSession(PromptSession[str]):
 
         self.app.output.disable_mouse_support()
         self.app.output.write_raw(MODIFY_OTHER_KEYS_OFF)
+        # A draw that died mid-write must not leave a scroll region behind.
+        self.app.output.write_raw(scroll_diff.RESET_SCROLL_REGION)
         self.app.output.quit_alternate_screen()
         self.app.output.show_cursor()
         self.app.output.flush()
