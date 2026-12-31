@@ -1076,7 +1076,7 @@ class AgentLoop(
                             if has_active_delivery and not delivery_announced:
                                 delivery_announced = True
                                 for publication in self._delivery_publication_events(
-                                    step_delivery.active_publications
+                                    step_delivery.accepted_publications()
                                 ):
                                     yield publication
                         if owner is not None and event.type in {StreamEventType.MESSAGE_UPDATE, StreamEventType.MESSAGE_END}:

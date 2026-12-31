@@ -31,6 +31,7 @@ from ..runtime.foreground_events import (
     ServeEvent,
     SessionEventSource,
 )
+from ..submission.notification_retry import NotificationFailure, stops_automatic_retry
 from . import abort_scope, event_contract, model_selection
 from .approval_lifecycle import (
     ApprovalKey,
@@ -60,6 +61,7 @@ from .session_replay.in_flight import InFlightReply
 from .session_replay.rows import RowFacts, notification_row_facts
 
 if TYPE_CHECKING:
+    from ..agent.pending_delivery import WakeInputs
     from ..core.tool_dispatch import ToolBatchOutcome
     from ..mcp import MCPServerConfig
     from .connections import Admission
@@ -93,6 +95,8 @@ class ServeControl:
         # The scheduled notification turn; a send may preempt it before it starts.
         self._notification_task: asyncio.Task[None] | None = None
         self._background_wake_pending: str | None = None
+        # (session id, wake inputs) of a wake whose automatic retry stopped; only new input wakes it
+        self._stopped_wake: tuple[str, WakeInputs] | None = None
         self._turn_handoff_task: asyncio.Task[None] | None = None
         self._turn_end_published = False
         self._notification_turn_started = False
@@ -952,6 +956,8 @@ class ServeControl:
             self._background_wake_pending = session_id
             return
         self._background_wake_pending = None
+        if self._wake_stopped(session_id):
+            return
         host_commands = self._active_host_commands
         if not self.wake_can_start() or not loop.schedule_notification_turn():
             return
@@ -964,6 +970,14 @@ class ServeControl:
             )
         )
         self._turn_task.add_done_callback(self._turn_done)
+
+    def _wake_stopped(self, session_id: str) -> bool:
+        """As in the TUI, a wake that failed without automatic retry waits for new input."""
+        stopped = self._stopped_wake
+        flow = None if self.runtime.loop is None else self.runtime.loop.step_delivery
+        if stopped is None or flow is None or stopped[0] != session_id:
+            return False
+        return flow.wake_inputs() <= stopped[1]
 
     @contextmanager
     def hold_wake_attach(self, peer: object) -> Iterator[None]:
@@ -1000,6 +1014,7 @@ class ServeControl:
             return
         outcome = TurnOutcome.FAILED
         started = False
+        failure: NotificationFailure | None = None
         agent_end: StreamEvent | None = None
         terminal_events: list[StreamEvent] = []
 
@@ -1053,6 +1068,9 @@ class ServeControl:
                     async for event in events:
                         if event.type is StreamEventType.ERROR:
                             success = False
+                            failure = NotificationFailure(
+                                event.error or ErrorInfo("unknown", "unknown error"), event.data
+                            )
                         if event.type is StreamEventType.AGENT_END:
                             agent_end = event
                         else:
@@ -1063,6 +1081,7 @@ class ServeControl:
                 raise
             except Exception as exc:  # noqa: BLE001 - serialize all turn failures
                 outcome = TurnOutcome.FAILED
+                failure = NotificationFailure(exc)
                 terminal_events.append(
                     StreamEvent(
                         StreamEventType.ERROR,
@@ -1087,6 +1106,12 @@ class ServeControl:
                         session_id, state, turn_id, outcome,
                         agent_end=agent_end,
                     )
+        if started and (flow := loop.step_delivery) is not None:
+            stopped = (
+                outcome is TurnOutcome.FAILED and failure is not None
+                and stops_automatic_retry(failure, gated=loop.notification_gated)
+            )
+            self._stopped_wake = (session_id, flow.wake_inputs()) if stopped else None
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)
         if agent_end is not None:

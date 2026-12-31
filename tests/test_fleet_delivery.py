@@ -6,9 +6,11 @@ import asyncio
 import os
 import signal
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
 from tests.support.branch_reads import (
     branch_entries,
@@ -18,7 +20,7 @@ from tests.support.branch_reads import (
 )
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.notification_fixtures import notification_payloads
-from tests.support.owned import await_or_fail, hang_guard
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.processes import read_pty_until, reap_process
 from tests.support.serve_contract import ServeContract
 from tests.test_fleet_presence import _PROMPT, _start_tui_pty, _wait_for_fleet_list
@@ -28,6 +30,7 @@ from zeta.context_eviction.notification_lanes import is_notification_receipt
 from zeta.core.checkpoints import ConversationIntegrityError
 from zeta.core.context import ContextAssembler
 from zeta.core.session import SessionManager
+from zeta.core.store import ConversationStore
 from zeta.core.store._step_delivery import NotificationInput
 from zeta.core.store.eviction_view import stored_eviction_view
 from zeta.core.store.notification_context import (
@@ -35,15 +38,22 @@ from zeta.core.store.notification_context import (
     claimed_event,
 )
 from zeta.fleet import list_active_fleet_roots
-from zeta.fleet.provenance import FleetAttributionClaim, FleetIngress, FleetSendRequest
+from zeta.fleet.provenance import (
+    FleetAttributionClaim,
+    FleetExternalMessage,
+    FleetIngress,
+    FleetSendRequest,
+    fleet_notification_data,
+)
 from zeta.fleet.spool import FleetSpoolError, accept_fleet_send, pending_fleet_sends
 from zeta.protocol.harness_data import is_harness_notification
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import Message, MessageRole, StreamEventType, TextContent
 from zeta.providers.payload_common import provider_messages
 from zeta.runtime.loop import AgentLoop, fleet_delivery
 from zeta.session_incarnation import current_owner
 from zeta.skills import SkillCatalog
 from zeta.storage_format import WRITER_EPOCH, advance
+from zeta.tui.app import TUIApp
 
 pytestmark = pytest.mark.platform
 
@@ -403,6 +413,138 @@ async def test_serve_socket_fleet_delivery_live_and_history(tmp_path: Path):
         try:
             if ctrl is not None:
                 await ctrl.close()
+        finally:
+            await contract.close()
+
+
+# A budget that fits the system prompt but not the staged fleet card: the wake
+# fails with context_length_exceeded before any provider call.
+_FAILING_BUDGET = 2_000
+
+
+def _fleet_input(text: str) -> NotificationInput:
+    data = fleet_notification_data(
+        "fleet:" + "2" * 32, "op-failed-wake", FleetExternalMessage(FleetIngress.FLEET_CONTROLLER, text),
+    )
+    return NotificationInput("fleet_message", data, dedupe_key=data["event_id"])
+
+
+@pytest.mark.asyncio
+async def test_tui_failed_fleet_wake_renders_card(tmp_path):
+    store = ConversationStore(tmp_path / "sessions")
+    backend = FakeBackend([])
+    loop = AgentLoop(
+        backend, store, max_turns=3, skill_catalog=SkillCatalog.empty(),
+        context_assembler=ContextAssembler(store, token_budget=_FAILING_BUDGET),
+    )
+    app = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), force_terminal=False))
+    stopped = asyncio.Event()
+    # test-contract: seam system notices have no public publication event
+    original = app._print_system
+
+    def print_system(message: str) -> None:
+        original(message)
+        if "automatic retry stopped" in message:
+            stopped.set()
+
+    # test-contract: seam system notices have no public publication event
+    app._print_system = print_system
+    try:
+        async with owned_app(app):
+            await loop.step_delivery.produce(_fleet_input("failed wake probe"))
+            # test-contract: seam notification wake has no public completion future
+            app._submissions.wake()
+            await await_or_fail(stopped.wait(), what="the failed wake stops its retry")
+            assert backend.calls == [], "the wake failed before any provider call"
+            screen = app.console.file.getvalue()
+            assert screen.count("failed wake probe") == 1, f"the fleet card shows once on a failed wake:\n{screen}"
+    finally:
+        await asyncio.to_thread(store.close)
+
+
+@pytest.mark.asyncio
+async def test_failed_wake_card_is_not_repeated_when_retry_succeeds(tmp_path):
+    store = ConversationStore(tmp_path)
+    assembler = ContextAssembler(store, token_budget=_FAILING_BUDGET)
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("noted")])])
+    loop = AgentLoop(backend, store, max_turns=3, skill_catalog=SkillCatalog.empty(), context_assembler=assembler)
+    try:
+        produced = await loop.step_delivery.produce(_fleet_input("retry probe"))
+        failed = [event async for event in loop.run_notification_turn()]
+        assert [event.data["notification_id"] for event in failed if event.type is StreamEventType.AGENT_NOTIFICATION] == [
+            produced.entries[0].id
+        ], "a wake that fails before the provider shows its card"
+        assert any(event.type is StreamEventType.ERROR for event in failed)
+        assembler.update_token_budget(200_000)
+        retried = [event async for event in loop.run_notification_turn()]
+        assert not any(event.type is StreamEventType.AGENT_NOTIFICATION for event in retried), "no second card on retry"
+        assert len(backend.calls) == 1 and store.agent_notifications() == []
+    finally:
+        await loop.close()
+        await asyncio.to_thread(store.close)
+
+
+async def _failed_serve_fleet_wake(contract, home):
+    ctrl = await contract.connect()
+    await ctrl.request("hello", "hello", {"protocol_version": "1.2", "features": ["fleet_read_v1", "session_replay_seq"]})
+    result = await ctrl.request("new", "new_session", {})
+    sid = result["result"]["session"]["session_id"]
+    listed = await _wait_for_fleet_list(ctrl, lambda page: any(item["session_id"] == sid for item in page["items"]), what="serve receiver")
+    address = next(item["address"] for item in listed["items"] if item["session_id"] == sid)
+    receipt = await asyncio.to_thread(accept_fleet_send, home, _request(address), ingress=FleetIngress.FLEET_CONTROLLER)
+    frames = (await await_or_fail(ctrl.event("agent_end", collect=True), what="failed fleet wake"))["events"]
+    return ctrl, receipt, frames
+
+
+async def _serve_with_failing_budget(tmp_path):
+    root = tmp_path / "serve"
+    root.mkdir()
+    home = root / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    return home, await ServeContract.start(root, "unix", settings=f"token_budget = {_FAILING_BUDGET}\n")
+
+
+@pytest.mark.asyncio
+async def test_serve_socket_failed_fleet_wake_publishes_card(tmp_path: Path):
+    home, contract = await _serve_with_failing_budget(tmp_path)
+    ctrl = None
+    try:
+        ctrl, receipt, frames = await _failed_serve_fleet_wake(contract, home)
+        assert any(frame.get("event") == "error" for frame in frames), frames
+        live = [frame["data"] for frame in frames if frame.get("event") == "fleet_message"]
+        assert [card["event_id"] for card in live] == [receipt.event_id], frames
+        assert live[0]["fleet"]["text"] == "status from remote spool"
+    finally:
+        try:
+            if ctrl is not None:
+                await ctrl.close()
+        finally:
+            await contract.close()
+
+
+@pytest.mark.asyncio
+async def test_serve_reconnect_does_not_rewake_stopped_notification(tmp_path: Path):
+    home, contract = await _serve_with_failing_budget(tmp_path)
+    ctrl = second = None
+    try:
+        ctrl, _receipt, frames = await _failed_serve_fleet_wake(contract, home)
+        assert any(frame.get("event") == "error" for frame in frames), frames
+        await ctrl.close()
+        ctrl = None
+        second = await contract.connect()
+        await second.request("hello", "hello", {"protocol_version": "1.2", "features": ["fleet_read_v1", "session_replay_seq"]})
+        # A wake started on attach would make this send busy, or end before it.
+        reply = await second.request("after", "send", {"text": "after reconnect"})
+        assert "result" in reply, f"the attach started a wake for the stopped notification: {reply}"
+        frames = (await await_or_fail(second.event("agent_end", collect=True), what="user turn after reconnect"))["events"]
+        wakes = [frame for frame in frames if frame.get("event") == "turn_start" and (frame.get("data") or {}).get("cause")]
+        assert wakes == [], f"the attach re-woke the stopped notification: {wakes}"
+        assert not any(frame.get("event") == "fleet_message" for frame in frames), "the card showed once already"
+    finally:
+        try:
+            for client in (ctrl, second):
+                if client is not None:
+                    await client.close()
         finally:
             await contract.close()
 

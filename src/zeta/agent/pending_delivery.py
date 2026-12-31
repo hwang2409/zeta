@@ -176,6 +176,9 @@ class StepDeliveryFlow:
         self._claim: DeliveryClaim | None = None
         self._owed_wake: OwedWake = "none"
         self._announced_context_rows: set[str] = set()
+        # cards claimed for a request no provider accepted yet, and those a failed turn showed
+        self._claimed_cards: dict[str, ConversationEntry] = {}
+        self._unaccepted_shown: set[str] = set()
         self._policies = deferred_policies or DeferredPolicies(store)
         self._active_steering: ClientSteeringClaim | None = None
         self._prompt_priority: str | None = None
@@ -440,6 +443,11 @@ class StepDeliveryFlow:
                 include_update_digest=include_update_digest and self._active_steering is None,
             )
             self._claim = DeliveryClaim(staged, None)
+            pending = self.store.delivery_fold.active_notifications
+            self._claimed_cards = {
+                entry_id: entry for entry_id, entry in self._claimed_cards.items() if entry_id in pending
+            }
+            self._claimed_cards.update((entry.id, entry) for entry in staged.publications.notifications)
             if self._owed_wake == "pending":
                 # this claim takes the owed wake; settle_owed_wake returns it if input stays pending
                 self._owed_wake = "claimed"
@@ -684,6 +692,39 @@ class StepDeliveryFlow:
     def active_publications(self) -> DeliveryPublications:
         active = self._active
         return active.publications if active is not None else DeliveryPublications()
+
+    def accepted_publications(self) -> DeliveryPublications:
+        """The cards of the request a provider accepted, less those a failed turn already showed."""
+        publications = self.active_publications
+        accepted = {entry.id for entry in publications.notifications}
+        for entry_id in accepted:
+            self._claimed_cards.pop(entry_id, None)
+        shown = accepted & self._unaccepted_shown
+        self._unaccepted_shown -= shown
+        return replace(
+            publications,
+            notifications=tuple(entry for entry in publications.notifications if entry.id not in shown),
+        )
+
+    def unaccepted_publications(self, *, woken: bool) -> DeliveryPublications:
+        """Cards of a failed turn that no provider accepted: what it claimed, and on a wake what
+        woke it. Each shows once while it stays pending."""
+        pending = self.store.delivery_fold.active_notifications
+        self._unaccepted_shown.intersection_update(pending)
+        candidates = dict(self._claimed_cards)
+        self._claimed_cards.clear()
+        if woken:
+            candidates.update(
+                (entry.id, entry) for entry in self.store.agent_notifications()
+                if entry.id not in self._suppressed_ids and is_waking_notification(entry.data)
+            )
+        cards = tuple(sorted(
+            (entry for entry_id, entry in candidates.items()
+             if entry_id in pending and entry_id not in self._unaccepted_shown),
+            key=lambda entry: entry.seq,
+        ))
+        self._unaccepted_shown.update(entry.id for entry in cards)
+        return DeliveryPublications(notifications=cards)
 
     async def acknowledge_active(self) -> DeliveryPublications:
         """Durably acknowledge the fixed suffix selected for provider evidence."""
