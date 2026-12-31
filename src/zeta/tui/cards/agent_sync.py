@@ -26,7 +26,9 @@ from ...core.session_execution import execution_owner_state
 from ...core.session_files import (
     SessionError,
     SessionFileReplaced,
+    child_directory,
     open_session_file,
+    read_session_file,
     session_directory,
     session_root,
 )
@@ -34,6 +36,7 @@ from ...core.store import (
     ConversationStore,
     ObserverSnapshotChanged,
     TranscriptLoadError,
+    parse_session_state,
 )
 from ...core.transcript_recovery.runtime import repair_command_for_child_path
 from ...protocol.types import is_passive_harness_message
@@ -186,12 +189,14 @@ class TodoStateNotWritten(Exception):
 
 
 class AgentTodoSource:
-    """Own one read-only child store and publish cached todo snapshots."""
+    """Read one child's ``session_state.json`` and publish cached todo snapshots.
 
-    def __init__(self, path: Path, *, cwd: str) -> None:
+    Todos live only in that file, so the source never opens the child's
+    conversation log; the transcript source owns log validation.
+    """
+
+    def __init__(self, path: Path) -> None:
         self.path = path
-        self._cwd = cwd
-        self._store: ConversationStore | None = None
         self._signature: tuple[int, int, int, int] | None = None
         self._snapshot: TodoSnapshot | None = None
         self._closed = False
@@ -223,49 +228,33 @@ class AgentTodoSource:
             if self.path.is_dir():
                 raise TodoStateNotWritten() from None
             raise
-        if self._store is None:
-            store = ConversationStore(
-                self.path.parent,
-                session_id=self.path.name,
-                cwd=self._cwd,
-                _read_only=True,
-                _observer_snapshot=True,
-                _must_exist=True,
-            )
-            after = self._state_signature(self.path)
-            if after != before:
-                store.close()
-                raise SessionFileReplaced("session state changed while opening")
-            self._store = store
-        elif before != self._signature:
-            self._store.refresh_todo_state()
-            after = self._state_signature(self.path)
-            if after != before:
-                raise SessionFileReplaced("session state changed while refreshing")
-        snapshot = TodoSnapshot(
-            tuple(self._store.todo_items()),
-            self._store.todo_dismissed,
+        if self._snapshot is not None and before == self._signature:
+            return self._snapshot
+        with (
+            session_root(self.path.parent) as root_fd,
+            child_directory(root_fd, self.path.name) as directory_fd,
+        ):
+            raw = read_session_file(directory_fd, "session_state.json")
+        _, todo_items, todo_dismissed, _ = parse_session_state(
+            load_session_json(raw), self.path / "session_state.json"
         )
+        if self._state_signature(self.path) != before:
+            raise SessionFileReplaced("session state changed while reading")
+        snapshot = TodoSnapshot(tuple(todo_items), todo_dismissed)
         self._signature = before
         self._snapshot = snapshot
         return snapshot
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
-                return
             self._closed = True
-            if self._store is not None:
-                self._store.close()
-            self._store = None
             self._snapshot = None
 
 
 class AgentTodoControl:
     """Coalesce child todo storage refreshes and publish in-memory snapshots."""
 
-    def __init__(self, *, cwd: str) -> None:
-        self._cwd = cwd
+    def __init__(self) -> None:
         self._source: AgentTodoSource | None = None
         self._snapshot: TodoSnapshot | None = None
         self._snapshot_path: Path | None = None
@@ -298,7 +287,7 @@ class AgentTodoControl:
                 await asyncio.to_thread(previous.close)
             if self._closed:
                 return False
-            self._source = AgentTodoSource(path, cwd=self._cwd)
+            self._source = AgentTodoSource(path)
         try:
             snapshot = await asyncio.to_thread(self._source.refresh)
         except TodoStateNotWritten:
