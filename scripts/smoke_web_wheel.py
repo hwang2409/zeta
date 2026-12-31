@@ -1304,6 +1304,492 @@ def check_children(
     print("children smoke: nested tree, keyboard navigation, root isolation, single follow-up, delegated approval and narrow dark passed")
 
 
+def _seed_followup_sessions(zeta_home: Path, user_home: Path) -> None:
+    from zeta.core.session import SessionManager
+    from zeta.protocol.types import (
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        ToolCall,
+        ToolResult,
+        ToolUseContent,
+        with_message_origin,
+    )
+
+    manager = SessionManager(zeta_home, user_home=user_home)
+
+    # B2: partial group right at the 256-entry eviction boundary.
+    partial = manager.create(
+        provider="ollama", model="fixture:1", cwd=user_home, auto_project=False, name="Partial group fixture",
+    )
+    for i in range(10):
+        partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(f"pg user {i:03d}")]), MessageOrigin.USER))
+        partial.store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"pg assistant {i:03d}")]))
+    partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("pg user 010")]), MessageOrigin.USER))
+    partial.store.append_message(Message(MessageRole.ASSISTANT, [
+        TextContent("partial group part A"),
+        TextContent("partial group part B"),
+    ]))
+    for i in range(11, 138):
+        partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(f"pg user {i:03d}")]), MessageOrigin.USER))
+        partial.store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"pg assistant {i:03d}")]))
+    partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("pg user 138")]), MessageOrigin.USER))
+    partial.store.close()
+
+    # B3 (N7): tool_use on earlier stored page, tool_result on newest stored page (limit=48).
+    split = manager.create(
+        provider="ollama", model="fixture:1", cwd=user_home, auto_project=False, name="Split tool fixture",
+    )
+    split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("run split bash")]), MessageOrigin.USER))
+    split.store.append_message(Message(MessageRole.ASSISTANT, [
+        ToolUseContent(ToolCall(id="split_call_1", name="bash", arguments={"command": "echo split"})),
+    ]))
+    split.store.append_message(Message(
+        MessageRole.TOOL_RESULT, [], tool_result=ToolResult(tool_call_id="split_call_1", content="split output", is_error=False),
+    ))
+    split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("after split tool")]))
+    for i in range(23):
+        split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(f"split u {i:02d}")]), MessageOrigin.USER))
+        split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"split a {i:02d}")]))
+    split.store.close()
+
+    decoy = manager.create(
+        provider="ollama", model="fixture:1", cwd=user_home, auto_project=False, name="Followup decoy",
+    )
+    decoy.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("decoy msg")]), MessageOrigin.USER))
+    decoy.store.close()
+
+
+def check_followups(browser, base, tokens, home, release, artifacts):
+    from playwright.sync_api import expect
+
+    release.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(_seed_followup_sessions, home / "zeta", home).result(timeout=15)
+
+    def connect(ctx):
+        page = ctx.new_page()
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        return page
+
+    # --- Part A: 390x844 phone layout, transcript >= 55% viewport, composer in view, panels return focus ---
+    with browser.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark") as ctx:
+        page = connect(ctx)
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Phone layout check")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth"), "A: horizontal overflow at 390x844"
+
+        scroll_box = page.locator("#transcript-scroll").bounding_box()
+        composer_box = page.locator("#composer").bounding_box()
+        assert scroll_box and scroll_box["height"] >= 844 * 0.55, (
+            f"A: transcript scroll area must be >= 55% of 844px, got {scroll_box!r}"
+        )
+        assert composer_box and composer_box["y"] >= 0 and composer_box["y"] + composer_box["height"] <= 844.5, (
+            f"A: composer must stay in view at 390x844, got {composer_box!r}"
+        )
+        draft_font = page.locator("#draft").evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
+        assert draft_font >= 16.0, f"A: #draft font size must be >= 16px, got {draft_font}"
+        for sel in ("#back-sessions", "#head-toggle", "#open-approvals", "#open-inbox", "#open-children", "#send"):
+            box = page.locator(sel).bounding_box()
+            assert box and box["width"] >= 44 and box["height"] >= 44, f"A: {sel} target < 44x44: {box!r}"
+
+        # Approvals panel opens as a dedicated panel and returns focus to #open-approvals.
+        open_approvals = page.locator("#open-approvals")
+        open_approvals.click()
+        expect(page.locator("#approval-panel")).to_be_visible()
+        expect(page.locator("#transcript-scroll")).to_be_hidden()
+        page.locator("#close-approvals").click()
+        expect(page.locator("#transcript-scroll")).to_be_visible()
+        expect(open_approvals).to_be_focused()
+
+        # Inbox panel opens as a dedicated panel and returns focus to #open-inbox.
+        open_inbox = page.locator("#open-inbox")
+        open_inbox.click()
+        expect(page.locator("#project-inbox")).to_be_visible()
+        expect(page.locator("#transcript-scroll")).to_be_hidden()
+        page.locator("#close-inbox").click()
+        expect(page.locator("#transcript-scroll")).to_be_visible()
+        expect(open_inbox).to_be_focused()
+
+        # Child agents panel opens as a dedicated panel and returns focus to #open-children.
+        open_children = page.locator("#open-children")
+        open_children.click()
+        expect(page.locator("#children")).to_be_visible()
+        expect(page.locator("#transcript-scroll")).to_be_hidden()
+        page.locator("#child-back-root").click()
+        expect(page.locator("#transcript-scroll")).to_be_visible()
+        expect(open_children).to_be_focused()
+
+        # Collapsible header details reveal session-meta and transcript-nav on demand.
+        expect(page.locator("#session-meta")).to_be_hidden()
+        page.locator("#head-toggle").click()
+        expect(page.locator("#session-meta")).to_be_visible()
+        expect(page.locator("#transcript-nav")).to_be_visible()
+        page.locator("#head-toggle").click()
+        expect(page.locator("#session-meta")).to_be_hidden()
+        page.screenshot(path=artifacts / "10-phone-390-dark.png")
+
+    # --- B1: settledWithoutResult cleared after turn end / eviction ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        history_calls = []
+
+        def route_b1(client):
+            upstream = client.connect_to_server()
+            h_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session_history":
+                    history_calls.append(frame["params"])
+                    h_ids.add(frame["id"])
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                if frame.get("id") in h_ids and "result" in frame:
+                    h_ids.discard(frame["id"])
+                    frame["result"]["messages"] = [m for m in frame["result"].get("messages", []) if not m.get("tool_result")]
+                    client.send(json.dumps(frame))
+                    return
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        page.route_web_socket("**/web/socket", route_b1)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("TOOLCALL stop b1")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#session-status")).to_have_text("Tool running", timeout=15000)
+        page.locator("#stop").click()
+        expect(page.locator("#session-status")).to_have_text("Turn stopped.", timeout=15000)
+        page.wait_for_timeout(300)
+        history_calls.clear()
+        draft.fill("Turn after stop")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        page.wait_for_timeout(300)
+        assert len(history_calls) == 0, f"B1: extra session_history reads after stop turn end: {history_calls!r}"
+
+    # --- B2: first live Older page with partial group at 256-entry boundary (no gap, no duplicate) ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = connect(ctx)
+        page.get_by_role("button", name="Partial group fixture").click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        page.get_by_role("button", name="Resume session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        newest_texts = page.locator("#entries > li .entry-text").all_text_contents()
+        page.locator("#older").click()
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(page.get_by_text("partial group part A", exact=True)).to_be_visible(timeout=15000)
+        older_texts = page.locator("#entries > li .entry-text").all_text_contents()
+        combined = older_texts + newest_texts
+        assert "partial group part A" in combined, f"B2: partial group part A skipped (older tail={older_texts[-3:]!r})"
+        assert combined.count("partial group part B") == 1, f"B2: partial group part B duplicated: {combined.count('partial group part B')}"
+        # Also verify first live Older still works after a live turn advances history_validator.end.
+        page.locator("#latest").click()
+        expect(page.locator("#history-position")).not_to_contain_text("History ·", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Live turn before Older")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        page.locator("#older").click()
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+
+    # --- B3 (N7): split tool card resolves name from call page and from result row ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        inject_result_name = {"on": False}
+
+        def route_b3(client):
+            upstream = client.connect_to_server()
+            read_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session_history_read" and inject_result_name["on"]:
+                    read_ids.add(frame["id"])
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                if frame.get("id") in read_ids and "result" in frame:
+                    read_ids.discard(frame["id"])
+                    for row in frame["result"].get("messages", []):
+                        if row.get("tool_result") and row["tool_result"].get("tool_call_id") == "split_call_1":
+                            row["tool_result"]["tool_name"] = "read"
+                    client.send(json.dumps(frame))
+                    return
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        page.route_web_socket("**/web/socket", route_b3)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="Split tool fixture").click()
+        expect(page.locator("#entries details.tool")).to_have_count(1, timeout=15000)
+        page.locator("#older").click()
+        expect(page.locator("#history-position")).to_have_text("History · 1 page back", timeout=15000)
+        expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash")
+        page.locator("#newer").click()
+        expect(page.locator("#history-position")).to_have_text("Newest page", timeout=15000)
+        expect(page.get_by_text("after split tool", exact=True)).to_be_visible(timeout=15000)
+        expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash")
+        # Also verify tool_name carried on result row renders directly on a fresh connection.
+        page.get_by_role("button", name="Disconnect").click()
+        inject_result_name["on"] = True
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="Split tool fixture").click()
+        expect(page.locator("#entries details.tool summary strong").first).to_have_text("read", timeout=15000)
+
+    # --- B4: stable reading anchor key + drop saved position on close/catalog deletion ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        shift_live = {"on": False}
+        drop_from_catalog = {"name": None}
+
+        def route_b4(client):
+            upstream = client.connect_to_server()
+            join_ids = set()
+            list_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session_history_and_subscribe":
+                    join_ids.add(frame["id"])
+                if frame.get("method") == "list_sessions" and drop_from_catalog["name"]:
+                    list_ids.add(frame["id"])
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                fid = frame.get("id")
+                if fid in join_ids and "result" in frame and shift_live["on"]:
+                    join_ids.discard(fid)
+                    frame["result"]["messages"] = frame["result"]["messages"][4:]
+                    client.send(json.dumps(frame))
+                    return
+                if fid in list_ids and "result" in frame and drop_from_catalog["name"]:
+                    list_ids.discard(fid)
+                    frame["result"]["sessions"] = [
+                        row for row in frame["result"].get("sessions", [])
+                        if row.get("name") != drop_from_catalog["name"]
+                    ]
+                    frame["result"]["next_offset"] = None
+                    client.send(json.dumps(frame))
+                    return
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        page.route_web_socket("**/web/socket", route_b4)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="Partial group fixture").click()
+        expect(page.locator("#access")).to_have_text(re.compile(r"^(Live · owner|Stored · read-only)$"), timeout=15000)
+        if page.locator("#access").inner_text() == "Stored · read-only":
+            page.get_by_role("button", name="Resume session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        target_text = "pg user 050"
+        page.evaluate("""(txt) => {
+          const sc = document.getElementById('transcript-scroll');
+          const el = [...document.querySelectorAll('#entries > li')].find(li => li.innerText.includes(txt));
+          sc.scrollTop = el.offsetTop - sc.offsetTop;
+        }""", target_text)
+        page.wait_for_timeout(100)
+        page.get_by_role("button", name="Followup decoy").click()
+        expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
+        shift_live["on"] = True
+        page.get_by_role("button", name="Partial group fixture").click()
+        expect(page.locator("#access")).to_have_text(re.compile(r"^(Live · owner|Stored · read-only)$"), timeout=15000)
+        if page.locator("#access").inner_text() == "Stored · read-only":
+            page.get_by_role("button", name="Resume session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        page.wait_for_timeout(200)
+        top_text = page.evaluate("""() => {
+          const sc = document.getElementById('transcript-scroll');
+          const sr = sc.getBoundingClientRect();
+          for (const li of document.querySelectorAll('#entries > li')) {
+            if (li.getBoundingClientRect().bottom > sr.top + 2) return li.querySelector('.entry-text')?.textContent ?? '';
+          }
+          return '';
+        }""")
+        assert top_text == target_text, f"B4: expected stable anchor {target_text!r} after shifted rejoin, got {top_text!r}"
+
+        # Drop saved position when a session disappears from the complete catalog.
+        shift_live["on"] = False
+        page.get_by_role("button", name="Split tool fixture").click()
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        page.evaluate("document.getElementById('transcript-scroll').scrollTop = 0")
+        page.wait_for_timeout(100)
+        page.get_by_role("button", name="Followup decoy").click()
+        expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
+        drop_from_catalog["name"] = "Split tool fixture"
+        page.get_by_role("button", name="Refresh").click()
+        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        expect(page.get_by_role("button", name="Split tool fixture")).to_have_count(0)
+        drop_from_catalog["name"] = None
+        page.get_by_role("button", name="Refresh").click()
+        expect(page.get_by_role("button", name="Split tool fixture")).to_have_count(1, timeout=15000)
+        page.get_by_role("button", name="Split tool fixture").click()
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        page.wait_for_timeout(200)
+        at_bottom = page.evaluate("""() => {
+          const sc = document.getElementById('transcript-scroll');
+          return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 32;
+        }""")
+        assert at_bottom, "B4: saved position was not dropped after session disappeared from catalog"
+
+    # --- B5: dropped steer without delivery_id shows notice without marking any row ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        inject_drop = {"on": False}
+
+        def route_b5(client):
+            upstream = client.connect_to_server()
+            join_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "session_history_and_subscribe":
+                    join_ids.add(frame["id"])
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                if frame.get("id") in join_ids and "result" in frame and inject_drop["on"]:
+                    join_ids.discard(frame["id"])
+                    frame["result"]["messages"].append({
+                        "event": "delivery_status", "status": "dropped", "reason": "abort",
+                        "content": [{"type": "text", "text": "Same steer text"}],
+                    })
+                    client.send(json.dumps(frame))
+                    return
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        page.route_web_socket("**/web/socket", route_b5)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Same steer text")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        inject_drop["on"] = True
+        page.get_by_role("button", name="Reload transcript").click()
+        expect(page.locator("#entries")).to_contain_text("Steering dropped · abort", timeout=15000)
+        expect(page.locator('#entries li[data-dropped="true"]')).to_have_count(0)
+
+    # --- B6: refused Send and Steer return focus to #draft and never drop to <body> ---
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        refuse_next = {"method": "send"}
+
+        def route_b6(client):
+            upstream = client.connect_to_server()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == refuse_next["method"]:
+                    refuse_next["method"] = None
+                    time.sleep(0.1)
+                    client.send(json.dumps({
+                        "jsonrpc": "2.0", "id": frame["id"],
+                        "error": {"code": -32004, "message": "busy"},
+                    }))
+                    return
+                upstream.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(client.send)
+
+        page.route_web_socket("**/web/socket", route_b6)
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("Refused send text")
+        send_btn = page.locator("#send")
+        send_btn.focus()
+        page.evaluate("""() => {
+          window.__sawBody = false;
+          window.__timer = setInterval(() => { if (document.activeElement === document.body) window.__sawBody = true; }, 5);
+        }""")
+        send_btn.press("Enter")
+        expect(page.locator("#delivery-status")).to_have_text("Turn state changed. Draft kept.", timeout=15000)
+        saw_body_send = page.evaluate("() => { clearInterval(window.__timer); return window.__sawBody; }")
+        expect(draft).to_be_focused(timeout=15000)
+        assert not saw_body_send, "B6: refused Send dropped focus to <body>"
+
+        # Now test refused Steer while a turn is running.
+        release.clear()
+        draft.fill("Base turn for refused steer")
+        send_btn.click()
+        expect(page.get_by_text("Fixture reply:", exact=True)).to_be_visible(timeout=15000)
+        refuse_next["method"] = "steer"
+        draft.fill("Refused steer text")
+        steer_btn = page.locator("#steer")
+        steer_btn.focus()
+        page.evaluate("""() => {
+          window.__sawBody = false;
+          window.__timer = setInterval(() => { if (document.activeElement === document.body) window.__sawBody = true; }, 5);
+        }""")
+        steer_btn.press("Enter")
+        expect(page.locator("#delivery-status")).to_have_text("Turn state changed. Draft kept.", timeout=15000)
+        saw_body_steer = page.evaluate("() => { clearInterval(window.__timer); return window.__sawBody; }")
+        expect(draft).to_be_focused(timeout=15000)
+        assert not saw_body_steer, "B6: refused Steer dropped focus to <body>"
+        release.set()
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+
+    print("followup smoke: 390px phone layout/panels and B1-B6 transcript invariants passed")
+
+
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
@@ -1426,6 +1912,7 @@ def check_browser(
             browser, base, tokens, release, child_release, nested_release,
             outer_resume_release, gamma_release, beta_release, artifacts,
         )
+        check_followups(browser, base, tokens, home, release, artifacts)
 
 
 def main(artifacts: Path) -> None:
