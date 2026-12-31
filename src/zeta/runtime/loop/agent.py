@@ -151,6 +151,7 @@ from .pre_dispatch import (
     DeliveryPreparation,
     PreDispatchTimeout,
     PreDispatchWatchdog,
+    admitted_tool_plan,
     prepare_delivery,
 )
 from .project_context_recovery import ProjectContextRecoveryMixin
@@ -1007,24 +1008,7 @@ class AgentLoop(
                         stream=True,
                         conversation_id=self.conversation_id,
                     ))
-                    # Request admission can await context work and steering.
-                    # Reapply live visibility/scope without adopting replacements.
-                    # A watch input froze the active, already-described schemas
-                    # at admission; its commit gate refuses any rewrite.
-                    schemas = admitted_request.tool_schemas
-                    if prepared_delivery.watch is None and self.tool_registry.delivery_policy is not None:
-                        schemas = tuple(self.tool_registry.allowed_schemas(schemas))
-                    code_authority = {}
-                    if any(self.tool_registry.is_code_mode_call(schema["name"]) for schema in schemas):
-                        active_names = {schema["name"] for schema in self._active_tool_schemas()}
-                        code_authority = authority_snapshot(
-                            self.tool_registry, [schema for schema in schemas if schema["name"] in active_names],
-                            headless=self.one_shot, ceiling=prepared_delivery.code_authority,
-                        )
-                        if prepared_delivery.watch is None:
-                            schemas = tuple(describe_code(self.tool_registry, schemas, code_authority))
-                    if prepared_delivery.watch is None:
-                        admitted_request = replace(admitted_request, tool_schemas=schemas)
+                    admitted_request, code_authority = admitted_tool_plan(self, prepared_delivery, admitted_request)
                     attempt_credentials = getattr(self.backend, "token_store", None)
                     limit_account = getattr(getattr(self, "account_context", None), "rate_limit_account", None)
                     rate_limit_account = None if limit_account is None else limit_account(attempt_credentials)

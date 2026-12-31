@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
@@ -16,10 +16,12 @@ from ...core.delivery_tool_policy import DeliveryPolicyBinding
 from ...protocol.types import StreamEvent, StreamEventType
 from ...providers.must_complete_close import DeadlineClock
 from ._completion import ensure_context_reduced
-from .nested_tools import authority_snapshot
+from .nested_tools import authority_snapshot, describe_code
 from .watch_input import request_route, request_stamp
 
 if TYPE_CHECKING:
+    from ...core.context_parts.admission import AdmittedSessionRequest
+    from ...tools.registry import ToolDefinition
     from ...watch.dispatch import WatchClaim
     from .agent import AgentLoop
 
@@ -225,3 +227,29 @@ async def _prepare_watch(
                           (watch.row.watch_id,), watch=watch, watch_stamp=stamp,
                           watch_generation=flow.store.conversation_generation,
                           code_authority=authority_snapshot(loop.tool_registry, schemas, headless=loop.one_shot))
+
+
+def admitted_tool_plan(
+    loop: AgentLoop, prepared: PreparedRequest, admitted: AdmittedSessionRequest,
+) -> tuple[AdmittedSessionRequest, Mapping[str, ToolDefinition]]:
+    """Return the request schemas and the code-mode authority the guest may call."""
+    # Request admission can await context work and steering. Reapply live
+    # visibility/scope without adopting replacements. A watch input froze the
+    # active, already-described schemas at admission; its commit gate refuses
+    # any rewrite, so only its authority snapshot is taken here.
+    registry = loop.tool_registry
+    schemas = admitted.tool_schemas
+    if prepared.watch is None and registry.delivery_policy is not None:
+        schemas = tuple(registry.allowed_schemas(schemas))
+    code_authority: Mapping[str, ToolDefinition] = {}
+    if any(registry.is_code_mode_call(schema["name"]) for schema in schemas):
+        active_names = {schema["name"] for schema in loop._active_tool_schemas()}
+        code_authority = authority_snapshot(
+            registry, [schema for schema in schemas if schema["name"] in active_names],
+            headless=loop.one_shot, ceiling=prepared.code_authority,
+        )
+        if prepared.watch is None:
+            schemas = tuple(describe_code(registry, schemas, code_authority))
+    if prepared.watch is not None:
+        return admitted, code_authority
+    return replace(admitted, tool_schemas=schemas), code_authority
