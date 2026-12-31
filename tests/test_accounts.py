@@ -3102,6 +3102,38 @@ def test_cli_logout_removes_credentials_registry_default_and_locks(
     assert not (home / "account-locks" / "codex" / "work").exists()
 
 
+def test_logout_removes_lock_file_a_listing_adds_during_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a model listing that checked the registry before the logout committed takes models.lock late
+    import zeta.accounts.logout as logout_module
+
+    account = AccountId("codex", "work")
+    named_account_credentials(tmp_path, "codex", "work").save(tokens())
+    store = AccountStore(tmp_path)
+    store.set_default(account)
+    with store.lifecycle_guard(account):
+        pass
+    locks = tmp_path / "account-locks" / "codex" / "work"
+    remove_files = logout_module._remove_directory_files
+    late = []
+
+    def remove_then_listing_locks(directory_fd: int, allowed: set[str]) -> None:
+        remove_files(directory_fd, allowed)
+        if not late and os.path.samestat(os.fstat(directory_fd), os.stat(locks)):
+            late.append(True)
+            os.close(os.open("models.lock", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=directory_fd))
+
+    # test-contract: seam the race window sits between the unlinks and the rmdir, inside logout
+    monkeypatch.setattr(logout_module, "_remove_directory_files", remove_then_listing_locks)
+
+    assert store.logout(account, sessions_root=tmp_path / "sessions") == (
+        "logged out codex:work; cleared codex default"
+    )
+    assert late == [True]
+    assert not locks.exists()
+
+
 def test_cli_logout_refuses_account_pinned_by_live_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
