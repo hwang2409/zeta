@@ -4,7 +4,18 @@ from __future__ import annotations
 
 
 def _short(sha: str | None) -> str:
-    return "-" if sha is None else sha[:12]
+    return "unknown" if sha is None else sha[:12]
+
+
+def _epoch(value: int | None) -> str:
+    return "unknown" if value is None else str(value)
+
+
+def target_moved(to_sha: str | None, blockers: tuple[str, ...] | list[str] = ()) -> str:
+    """Why a reviewed target no longer matches the plan, in words."""
+    if to_sha is not None:
+        return f"the target is now {to_sha[:12]}"
+    return "the target is unknown" + (f" ({'; '.join(blockers)})" if blockers else "")
 
 
 def render_plan(plan: dict) -> str:
@@ -12,7 +23,7 @@ def render_plan(plan: dict) -> str:
     lines = [f"upgrade plan for {plan['home']}",
              f"  code    {_short(plan['from_sha'])} -> {_short(plan['to_sha'])}"
              + ("  (dependencies change: tool reinstall)" if plan["dependencies_changed"] else ""),
-             f"  epoch   {plan['from_epoch']} -> {plan['to_epoch']}",
+             f"  epoch   {_epoch(plan['from_epoch'])} -> {_epoch(plan['to_epoch'])}",
              (f"  backup  {plan['backup_bytes'] / (1 << 30):.1f} GiB of home data; "
               f"{plan['free_bytes'] / (1 << 30):.1f} GiB free (keeps {plan['free_floor_bytes'] >> 30} GiB)")]
     if plan["hosts"]:

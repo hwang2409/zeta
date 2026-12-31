@@ -29,6 +29,7 @@ async def upgrade_status(client, request_id, params, controller):
 async def upgrade_apply(client, request_id, params, controller):
     from ...upgrade import coordinator
     from ...upgrade._install import is_sha
+    from ...upgrade.report import target_moved
     from ..protocol import invalid_resource_params
 
     require_params(params, "target")
@@ -41,7 +42,7 @@ async def upgrade_apply(client, request_id, params, controller):
         try:
             plan = coordinator.plan(home, fetch=False)
             if plan.to_sha != target:
-                return {"state": "refused", "reason": f"the target is now {str(plan.to_sha)[:12]}; plan again"}
+                return {"state": "refused", "reason": f"{target_moved(plan.to_sha, plan.blockers)}; plan again"}
             if plan.blockers or plan.up_to_date:
                 return {"state": "refused", "reason": "; ".join(plan.blockers) or "already up to date"}
             coordinator.spawn_apply(home, target)

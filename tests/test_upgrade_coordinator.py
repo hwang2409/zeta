@@ -748,3 +748,27 @@ def test_an_install_checkout_off_main_is_refused(world):
     repo.git("checkout", "--quiet", "-b", "feature/x")
     plan = coordinator.plan(home, install=FixtureInstall(repo.root))
     assert any("not main" in item for item in plan.blockers), plan.blockers
+
+
+def test_a_plan_with_unknown_sides_is_not_up_to_date_and_names_only_the_install_problem(tmp_path, monkeypatch):
+    from zeta.upgrade.report import render_plan, target_moved
+
+    blocked = FixtureInstall(tmp_path / "not-a-checkout")  # no editable checkout: every SHA is unknown
+    fresh = tmp_path.resolve() / "fresh"
+    fresh.mkdir(mode=0o700)  # never initialized: no epoch either
+    plan = coordinator.plan(fresh, install=blocked, fetch=False)
+    assert plan.to_json()["up_to_date"] is False, "unknown == unknown is not up to date"
+    text = render_plan(plan.to_json())
+    assert "None" not in text and "epoch   unknown -> unknown" in text, text
+    assert target_moved(plan.to_sha, plan.blockers).startswith("the target is unknown (zeta does not run")
+
+    home = tmp_path.resolve() / "home"
+    storage_format.advance(home, expected_epoch=0, target_epoch=OLD_EPOCH)
+    build = life.Build("1" * 40, "/old/src/zeta/__init__.py", "/old/bin/python")
+    # test-contract: seam a live host on some build; the install's own SHA is unknown.
+    monkeypatch.setattr(life, "_launch", life._Launch(build, life.process_identity()))
+    watch._presence(home, "tui", ("lead",), True)
+    plan = coordinator.plan(home, install=blocked, fetch=False)
+    # The host is not "not the checkout": nobody knows the checkout's build, and the install blocker says why.
+    assert plan.blockers == (blocked.problem(),), plan.blockers
+    assert "None" not in render_plan(plan.to_json())
