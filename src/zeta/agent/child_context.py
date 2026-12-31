@@ -489,7 +489,7 @@ async def _build_child_loop(
         )
         if child_account_context is not None:
             child_registry.account_context = child_account_context
-        loop._background_owner.store_leases.callback(
+        loop._background_owner.leases(child_store).callback(
             child_registry.background_tasks.release_directory
         )
         if follow_up_loop and preset.harness is None:

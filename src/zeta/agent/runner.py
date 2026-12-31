@@ -693,7 +693,7 @@ async def _run_child(
             await run_shielded(idempotent_op.mark_failed("setup_failed", directory))
             raise ChildControlError("state_unavailable") from None
         raise
-    loop._background_owner.store_leases.enter_context(child_store)
+    loop._background_owner.leases(child_store).enter_context(child_store)
     loop._background_owner.track_store(child_store)
     child_path = str(child_store.session_dir)
     explicit_finish = explicit_finish_eligible(
