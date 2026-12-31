@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import socket
 from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
@@ -103,6 +104,11 @@ ApprovalControlBinder = Callable[[ApprovalPolicy], None]
 TEST_SCRIPTED_PROVIDER_ENV = "ZETA_TEST_SCRIPTED_PROVIDER"
 _SETUP_SHUTDOWN_WAIT_SECONDS = 1.0
 logger = logging.getLogger(__name__)
+
+
+def unix_listener_only(port: int | None, ws_port: int | None, prebound: socket.socket | None) -> bool:
+    """Whether serve listens only on a local Unix socket (no TCP or WebSocket port)."""
+    return port is None and ws_port is None and (prebound is None or prebound.family == socket.AF_UNIX)
 
 
 class _TestScriptedBackend(CompletionBackend):

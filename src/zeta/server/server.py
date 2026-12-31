@@ -71,7 +71,7 @@ from .protocol import (
     storage_gated_off,
     storage_upgrade_signal,
 )
-from .runtime import BackendFactory, RoleResume, ServerRuntime
+from .runtime import BackendFactory, RoleResume, ServerRuntime, unix_listener_only
 from .session_controllers import (
     HelloAdmission,
     ResidentReleasePolicy,
@@ -146,10 +146,8 @@ class ZetaServer:
         if runtime is not None and role_resume is not None:
             raise ValueError("role resume must be bound by the owning runtime")
         binding = role_resume if runtime is None else runtime._role_resume
-        if binding is not None and binding.watch_effects is not None and (
-            port is not None or ws_port is not None
-            or prebound_socket is not None and prebound_socket.family != socket.AF_UNIX
-        ):
+        unix_only = unix_listener_only(port, ws_port, prebound_socket)
+        if binding is not None and binding.watch_effects is not None and not unix_only:
             raise ValueError("protected role watches require a local Unix listener")
         if socket_path is not None and port is not None:
             raise ValueError("choose socket_path or port, not both")
@@ -200,9 +198,7 @@ class ZetaServer:
             max_turns=max_turns,
             backend_factory=backend_factory,
             role_resume=role_resume,
-            unix_listener_only=port is None and ws_port is None and (
-                prebound_socket is None or prebound_socket.family == socket.AF_UNIX
-            ),
+            unix_listener_only=unix_only,
         )
         self._enforce_approvals = runtime.enforce_approvals
         self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)

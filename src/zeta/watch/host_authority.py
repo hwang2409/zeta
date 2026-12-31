@@ -17,11 +17,9 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import httpx
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from ..config.settings import Settings, WatchGitHubApp
 from ..core.agent_state import LoadedAgentLifecycle, read_agent_lifecycle_state
@@ -33,6 +31,9 @@ from .authority import _PR_PERMISSIONS, _RUN_PERMISSIONS, GitHubAppIssuer, GitHu
 from .effects import ReferenceAudience, Selector, WatchEffects
 from .github import RunAttempt
 from .references import WatchOwner
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric import rsa
 
 # Persisted in each watch row's binding: a renamed issuer never matches old rows.
 ISSUER = "zeta-home-github-app"
@@ -154,6 +155,10 @@ class _AppSigner:
         return f"_AppSigner(app_id={self._app_id})"
 
     def _load(self) -> rsa.RSAPrivateKey:
+        # Loaded at sign time so product entry paths never import cryptography.
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
         try:
             fd = os.open(self._path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError:
@@ -185,6 +190,9 @@ class _AppSigner:
             separators=(",", ":"),
         ).encode())
         signing_input = f"{header}.{claims}".encode("ascii")
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+
         signature = self._load().sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
         return f"{header}.{claims}.{_b64(signature)}"
 
