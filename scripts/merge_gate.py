@@ -43,9 +43,10 @@ A red train is split, inside the same lock hold: its failed jobs are rerun once 
 the first half by queue order is rebuilt on main and tested again, recursively; the cut half keeps its queue
 places and rides the next turn. A single red member exits 1 and leaves the queue. When a half merges, the members
 of the last red round that did not merge hold the red: they keep a `suspect` mark, and the next turn tests only
-their first half, with no rerun (a new head drops the mark). Each round gets a fresh --deadline-min hold bound, all rounds together at most HOLD_CAP_MIN. Any other
-failure before the merge, and a refused merge call that the train PR shows did not land, fails closed: the train
-PR is closed, a member whose head moved exits 1, and every other member exits 3 with its queue place kept.
+their first half, with no rerun (a new head drops the mark). Each round gets a fresh --deadline-min hold bound,
+all rounds together at most HOLD_CAP_MIN. Any other failure before the merge, and a refused merge call that the
+train PR shows did not land, fails closed: the train PR is closed, a member whose head moved exits 1, and every
+other member exits 3 with its queue place kept.
 Each lock hold writes one turn record, receipts/turns/<lock time>-<pr>-<pid>.json: lock wait, the entries it
 found ready or not, every train round (members, build, CI queued and running, rerun, result, merge time), and the
 merge sha (main verification: its receipt's merged_at to settled updated_at).
@@ -1421,7 +1422,8 @@ def join_queue(gate: Gate, fix: dict | None = None, head: str | None = None) -> 
     if gate.args.command == "run":
         if entry.get("head") != gate.args.head:
             entry.pop("suspect", None)  # a new reviewed head is no longer a suspect of a red train
-        entry["head"] = gate.args.head
+        entry.pop("solo", None)  # only a fix takes a solo turn: prioritize marks it again (a gate before ZETA-643
+        entry["head"] = gate.args.head  # also marked the members of a red train)
         prioritize(queue, entry, fix, "re-run without --red-main-fix")
     if gate.args.command == "hold":  # a hold never rides a train: drop the head an earlier run left on the entry
         prioritize(queue, entry, None, "a hold took the queue place")
@@ -1694,7 +1696,8 @@ class Dropped(GateExit):
         self.pr = pr
 
 
-def not_ready(gate: Gate, entry: dict, required: list[str], red: tuple[str, set[str]] | None) -> tuple[str, bool] | None:
+def not_ready(gate: Gate, entry: dict, required: list[str],
+              red: tuple[str, set[str]] | None) -> tuple[str, bool] | None:
     """Why a queue entry cannot ride a gate train now, and whether that is its own fault, or None when it is ready:
     its PR must be open at the reviewed head (else its fault, unless it was merged by hand), with the required
     checks passed on that head (one read, no wait; failed is its fault, pending waits), and red main macOS must

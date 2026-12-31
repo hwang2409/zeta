@@ -3041,7 +3041,7 @@ def test_a_red_train_reruns_once_then_splits_and_the_red_member_alone_exits_1(hu
     assert hub.merged == [[11, 12]], "the first half of a red train did not merge in the same lock hold"
     assert code == 0
     queue = json.loads((hub.state / "queue.json").read_text())
-    assert [(e["pr"], e["joined_at"]) for e in queue] == [(13, joined[13]), (14, joined[14])], "the cut half lost its place"
+    assert [(e["pr"], e["joined_at"]) for e in queue] == [(13, joined[13]), (14, joined[14])], "cut half lost places"
     assert not [e for e in queue if "solo" in e] and not (hub.state / "places.json").exists()
     [hold] = turn_records(hub)
     assert [(r["members"], r["result"], r.get("rerun"), r.get("cut")) for r in hold["rounds"]] == [
