@@ -2013,6 +2013,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.EVICTION_VIEW_ZLIB,
         StorageFeature.REPLY_CAUSE,
         StorageFeature.ATTENTION_DEFAULT,
+        StorageFeature.INBOX_RETIREMENT,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
