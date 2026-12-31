@@ -11,7 +11,7 @@ from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, Self
 
-from ..protocol import MAX_FRAME_BYTES
+from ..protocol import MAX_FRAME_BYTES, TOOL_OUTPUT_MAX_BYTES
 from ..protocol.framing import encode_json_line, result_fits, result_response
 from ..storage_format import StorageFeature, StorageUpgrade, feature_enabled
 from .resource_protocol import Access, ResourceDescriptor, collect_families
@@ -841,7 +841,6 @@ if not {item.feature for item in RESOURCE_METHODS} <= set(FEATURES):
 
 MAX_REQUEST_ID_BYTES = 128
 MAX_NUMERIC_ID_DIGITS = 128
-TOOL_OUTPUT_MAX_BYTES = 8_000
 # A reconnecting client is given at most this many pending-approval rows.
 RECONNECT_APPROVAL_LIMIT = 64
 
