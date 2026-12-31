@@ -154,6 +154,27 @@ socket.addEventListener("message", ({data}) => {
 });
 ```
 
+### Packaged web client
+
+`zeta serve --web` hosts the web shell and the JSON-RPC socket on a single
+loopback WebSocket listener. Add `--ws PORT` to fix the port; otherwise the
+OS chooses one. Open the printed URL. Paste the `controller_token` or
+`observer_token` from the printed local discovery file and select the matching
+role. The page does not retain the token across disconnects or reloads.
+
+The shell has exact `GET` and `HEAD` routes for `/` and the packaged assets.
+Its browser upgrade uses `/web/socket` with the bearer subprotocol only, an
+exact browser `Origin`, and the corresponding `Host`. The app's browser
+allowlist does not add entries to `--ws-origin`, and the legacy upgrade at `/`
+is unchanged.
+
+For a **private HTTPS** reverse proxy, pass the canonical external origin
+with `--web-origin` as well as `--web`. Use a `*.ts.net` hostname or private
+IP literal, lowercase and without a trailing slash, path or explicit `:443`.
+Keep the proxy private (for example, Tailscale Serve, not Funnel). Forward it
+to the loopback port without rewriting `Host` or `Origin`; zeta ignores
+forwarded headers. The listener itself never binds to a non-loopback address.
+
 ## handshake
 
 The first request must be `hello`. `protocol_version` is required and must be
@@ -824,7 +845,9 @@ A message the operator retired with `zeta inbox maintain apply` is in `done`
 and carries `disposition` (`undeliverable` for a message that can never reach
 its addressed session, or `discarded` for a dropped information message) and
 `retire_reason`, the operator's free-text reason. Display `retire_reason` as
-data (at most 500 characters). A retired message was not delivered and has no
+data (at most 500 characters). `state_inbox` and `state_inbox_detail` rows of a
+retired message carry `disposition`; a controller's rows also carry
+`retire_reason`, capped at 512 UTF-8 bytes. A retired message was not delivered and has no
 `claimer_session`. Messages without a retirement omit both fields.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
@@ -1175,13 +1198,16 @@ exemption, for one session id at a time: `resume` may continue a session that
 is resident in this serve right now (attached, or parked in its reconnect
 grace). The attached session's own history, content, and child runs are read
 through the resident methods (`session_history`, `content_read`,
-`child_run_*`), which this rule does not cover. So a session created in another
+`child_run_*`), which this rule does not cover. `child_run_list` and
+`child_run_history` of a root that is not resident on this serve (stored, or
+owned by another process) are covered (see "child runs"). So a session created in another
 project stays reachable while this serve holds it, but no other session of that
 project becomes reachable through it, and after its grace ends it is out of
 scope.
 
 Covered: `session_history_read`, `resume`, `state_session`, `state_agents`
-or `state_background_tasks` with a `session_id`, and the writes by id
+or `state_background_tasks` with a `session_id`, `child_run_list` and
+`child_run_history` of a root that is not resident on this serve, and the writes by id
 `rename_session`, `delete_session`, and `repair_transcript` (refused with the
 same error, before they change anything; no resident exemption).
 `slash_run` of `/repair-transcript` runs the same checks as `repair_transcript`
@@ -1198,7 +1224,7 @@ state_unavailable` and deletes nothing. Not covered: the lists
 `list_sessions` and `state_sessions` show every session in the home and, with
 `session_in_scope`, flag each row's `in_scope` instead of hiding it; methods on
 resident sessions (`session_history`, `content_read`, `child_run_*`) are
-reached only through `resume`.
+reached only through `resume`, except the two read-only child reads above.
 
 `delete_session` returns `{session_id, index_repair}`. The removal of the
 session directory is the commit point: a result means the session is gone, and
@@ -2216,6 +2242,10 @@ owner's origin and authority rules, not from the message text. Relay rows in
 list and detail include `origin: "relay"` and `relay_message_id` (equal to
 `message_id`). Their `sender` is the relay address, and `trusted_assignment`
 reflects the current relay authority of the addressed session.
+A retired message's row (in `done`) adds `disposition`, as in
+[`project_inbox`](#project_inbox-projects-feature); other rows omit it. The
+free-text `retire_reason` is on controller rows only: an observer's row has
+`disposition` and no `retire_reason`.
 With `inbox_reply_cause_v1`, a relay row also has `reply_cause` when the
 stored message has one, and never `null`. It is the sending machine's reported
 provider cause of a resident terminal reply: `{"code": "logged_out"}`,
@@ -2856,8 +2886,18 @@ the current state.
 ### child runs (`child_runs` feature)
 
 `child_run_list` lets a controller or observer inspect child runs owned by the
-active session. Params are `session_id` plus optional nonnegative `offset` and `limit`
-from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
+active session, or read-only those of a root that is not resident on this serve
+(see "roots not resident on this serve" below). Params are `session_id` plus optional
+`parent_run_id`, nonnegative `offset`, and `limit` from 1 to 100. The list is one level
+of the tree: the root's direct children, or with `parent_run_id` (a run of this root)
+that run's direct children. A `parent_run_id` that is not a run id of this root returns
+`-32602`; a well-formed id with no recorded run returns `-32012 child_run_not_found`.
+Nested rows are read from the child lifecycle files, as for a root that is not
+resident, so a client loads any branch of a tree of any size one level at a time.
+A finished row read from those files includes its bounded `final_result`.
+The result is `runs` and, when more rows remain, `next_offset`.
+Every `child_run_list` row has `child_count`, the number of child slots under that
+run (a slot whose lifecycle is not written yet counts, but is not listed).
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
 `accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
@@ -2942,6 +2982,34 @@ additive and needs no new feature. `child_run_list` exists only with
 `child_run_events`, the agent run catalog, and lifecycle event rows do not
 carry `accepts_send`: those rows come from durable lifecycle records, not from
 the live run owner.
+
+#### roots not resident on this serve
+
+`child_run_list` and `child_run_history` also read a root that is not resident
+on this serve: a stored root, or one that another process (a TUI, another
+serve, or a headless run) owns. The read is read-only and uses the stored data,
+the same child lifecycle files and child logs that the TUI reads. It takes no
+lease or lock the root's owner waits for, and it never reads the root's own
+transcript. The session visibility rule applies (see "Session visibility"):
+an absent root returns `-32602 session_not_found`, a root outside the read
+scope returns `-32602 session_out_of_scope`, and unreadable stored state
+returns `-32005 state_unavailable`. The rows have the same shape, with these
+differences:
+
+- `accepts_send` and `accepts_follow_ups` are `false` on every row, and no row
+  has `delivery_tool_policy`. `child_run_send`, `child_run_spawn`,
+  `child_run_cancel`, and `child_run_events` stay resident-only and return
+  `-32003` for such a root.
+- `status` is the recorded lifecycle state. A run whose owner process exited
+  can keep a running state until its parent is resumed, which projects it.
+
+A child slot with no readable lifecycle record (for example a child that its
+owner is still creating) is not listed, as in `state_agents`. A recorded
+lifecycle that cannot be projected is listed as `failed` with `current_step`
+`unreadable`, as in a resident list.
+`child_run_history` of such a root keeps the paging, validator, and errors of
+a resident root. The first read of a child opens its log once, and serve keeps
+a bounded number of open child readers, so later pages read only what changed.
 
 `child_run_send` queues one message at the child's existing safe delivery
 point. Params are `session_id`, `run_id`, and nonempty `text`; success returns
@@ -5685,7 +5753,7 @@ error code and message. Provider status and origin remain internal.
   these limits as one holder per scope until pressure eviction, then remain
   bounded at two without being charged. Older pages continue to use
   `session_history` and do not change the live stream.
-- `child_run_history`: takes `session_id` for the active top-level session and a durable child `run_id`. It returns the same backward history projection as `session_history`: `messages`, `next_before`, and `history_validator`. Omit `before` or set it to null for the newest page; continuations supply `before` and the returned validator. The method requires the negotiated `child_run_history` feature, is available to observers, and returns `-32012` with `child_run_not_found` for a valid but absent child, and `-32602` for malformed ids or parameters. Only a continuation that supplies `before` with its `history_validator` returns `-32009` with `stale_history_snapshot`; a newest-page read (`before` omitted or null) retries a child transcript that moves during reader acquisition and serves a consistent snapshot instead.
+- `child_run_history`: takes `session_id` for the active top-level session, or for a root that is not resident on this serve (read-only; see "roots not resident on this serve"), and a durable child `run_id`. It returns the same backward history projection as `session_history`: `messages`, `next_before`, and `history_validator`. Omit `before` or set it to null for the newest page; continuations supply `before` and the returned validator. The method requires the negotiated `child_run_history` feature, is available to observers, and returns `-32012` with `child_run_not_found` for a valid but absent child, and `-32602` for malformed ids or parameters. Only a continuation that supplies `before` with its `history_validator` returns `-32009` with `stale_history_snapshot`; a newest-page read (`before` omitted or null) retries a child transcript that moves during reader acquisition and serves a consistent snapshot instead.
 - joining during a reply (`in_flight_replay` feature, requires
   `session_replay_seq`): history has no row for an assistant reply until its
   `assistant_message`, and a running tool's streamed output has no row at all.
@@ -6187,7 +6255,12 @@ child with no owner process whose recovery is still possible shows
 last update. Arguments are refused with `usage: /brief`.
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
-items, or `list: "fyi"` for open answers and decided notes. With
+items, or `list: "fyi"` for open answers and decided notes. A connection
+that negotiated `attention_fyi_noted_v1` also gets auto-acknowledged answer
+and decided notes (stored resolved at creation, with no reply and no
+decision) in the `list: "fyi"` rows, the same notes the TUI FYI panel and
+`/decisions fyi` list. Such a row has `status: "done"`; it is already
+acknowledged, so a client offers no dismiss or reply for it. With
 `status: "open"` or a `list` selector, it uses the same project queue as
 `list_attention`, including open items from dead top-level predecessors.
 Supply `project_id` to scope to one project. The rows expose `requires_action`
@@ -6347,6 +6420,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `model_successor_v1` | none | none | adds the `model_successor` event: a configured default model no account can serve runs on its successor; see [model successor](#model-successor-model_successor_v1-feature) |
 | `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 | `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
+| `attention_fyi_noted_v1` | `state_read_v1` | none | `state_attention` `list: "fyi"` also lists auto-acknowledged answer and decided notes (`status: "done"`), the same notes the TUI FYI panel and `/decisions fyi` list |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 | `fleet_read_v1` | none | none | enables read-only `fleet.list`, `fleet.brief`, `/fleet [list [cursor]]`, and sessionless `role: "fleet_controller"` hello over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature) |
 | `fleet_send_v1` | none | none | protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless `role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature) |
