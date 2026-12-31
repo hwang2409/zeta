@@ -13,7 +13,10 @@ async def upgrade_plan(client, request_id, params, controller):
     from ....upgrade import coordinator
 
     require_params(params)
-    return await client.connections.run_blocking(lambda: coordinator.plan(client.server.home).to_json())
+    # The fetch uses the user's Git credentials and network: only a controller may start one.
+    fetch = client.role == "controller"
+    return await client.connections.run_blocking(
+        lambda: coordinator.plan(client.server.home, fetch=fetch).to_json())
 
 
 async def upgrade_status(client, request_id, params, controller):
