@@ -4675,20 +4675,30 @@ recipient's running sessions get the existing `project_inbox` notification.
 `pending: true` means the recipient could not be reached now, but the message
 is saved and the attached session delivers it on a later inbox poll; do not
 resend it (a resend with the same `delivery_id` is still one message).
+If a reply was delivered but its inbox auto-close did not finish, the result
+has `pending: false` and `close_status: "pending"` (automatic retry) or
+`close_status: "failed"` (no automatic retry). Do not resend the reply.
 
 With the `inbox_reply_to_v1` feature (it requires `project_writes_v1`),
-`mutation` also accepts `in_reply_to`: the 32-hex id of the attention item the
-message answers (the `attention_id` of a `state_attention` row). It is stored
+`mutation` also accepts `in_reply_to`: the 32-hex id of the attention item or
+project inbox message the reply answers. It is stored
 on the message and is part of the payload, so a retry that changes it returns
 `-32602` with `data.reason` `delivery_id_reused`. Without the feature,
 `in_reply_to` is an unknown field and returns `-32602`. `/decisions reply` and
 `/decisions batch` send one user message per item, each with `in_reply_to`
-set to that item's id. serve does not address the message for you: set
+set to that item's id. For attention replies, serve does not address the message
+for you: set
 `to_session` to the row's `session_id` only when you know that session is
 running, so only it wakes; otherwise omit `to_session`, so any session of the
 project can take the reply when the owner session is gone. `/inbox send
 --in-reply-to <attention-id>` in the TUI and in `slash_run` does this check
 itself: it addresses the owner only while the owner session is live.
+For a local project inbox reply, omitting `to_session` leaves delivery
+project-wide, even when `in_reply_to` identifies an original sender. A local
+reply with persisted user origin can auto-close the eligible original only
+once delivery to its sender's project is durable. An explicit `to_session`
+routes the reply as requested, but permits closure only when it matches the
+original sender's recorded session.
 
 Inbox claim and done are not exposed: they are agent actions taken by the
 session that does the work, and the TUI has no user transition.
@@ -6057,7 +6067,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `memory_profile_kinds` | `state_read_v1` | none | `state_memory` and `state_memory_detail` report the real kind of entries in projects with a non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds |
 | `inbox_reply_cause_v1` | `state_read_v1` | none | `state_inbox` and `state_inbox_detail` relay rows add `reply_cause` `{code, resets_at?}` when the sending machine reported one: zeta resident nodes set it from typed failure data; information, not authority |
 | `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
-| `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message answers; without it the field returns `-32602` |
+| `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item or inbox message the reply answers; without it the field returns `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
