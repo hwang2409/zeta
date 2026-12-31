@@ -58,6 +58,12 @@ from ...core.child_runs import progress_age, provider_switch_field, read_child_l
 from ...core.process.os_sandbox import describe_sandbox
 from ...core.store import ConversationStore
 from ...core.transcript_recovery.stream import TranscriptObservation
+from ...models.catalog import (
+    live_model_names,
+    provider_for_model,
+    refused_everywhere,
+    suggested_model_names,
+)
 from ...protocol.terminal_error import TerminalError, read_terminal_error
 from ...protocol.types import (
     Message,
@@ -1159,6 +1165,36 @@ class AgentModelPolicy:
         return AgentModelAdmission(selected.preset, error=error)
 
 
+def _known_provider(model: str | None) -> str | None:
+    try:
+        return provider_for_model(model) if model else None
+    except ValueError:
+        return None
+
+
+def _suggested_models(named: Sequence[str | None]) -> tuple[str, ...]:
+    """Up to 8 native models: the configured, inherited, and profile models, then live listings.
+
+    The fill comes from the published listings of the inherited model's provider and of
+    every other native provider with a listing; the static table stands in only for a
+    provider with none. A model no account of its provider can serve is left out.
+    """
+    parent = _known_provider(named[1])
+    providers = [
+        provider for provider in dict.fromkeys((parent, "claude", "codex", "ollama"))
+        if provider is not None and (provider == parent or live_model_names(provider))
+    ]
+    shown: list[str] = []
+    for model in (*named, *suggested_model_names(providers)):
+        provider = _known_provider(model)
+        if (
+            model and model not in NEON_MODELS and model not in shown
+            and (provider is None or not refused_everywhere(provider, model))
+        ):
+            shown.append(model)
+    return tuple(shown[:8])
+
+
 def agent_model_policy(
     catalog: AgentCatalog, *, configured_model: str | None = None, inherited_model: str | None = None,
 ) -> AgentModelPolicy:
@@ -1194,10 +1230,7 @@ def agent_model_policy(
         "Built-in types: "
         f"{agent_description}"
     )
-    suggestions = tuple(dict.fromkeys(
-        model for model in (configured_model, inherited_model, *catalog.model_names())
-        if model and model not in NEON_MODELS
-    ))[:8]
+    suggestions = _suggested_models((configured_model, inherited_model, *catalog.model_names()))
     if suggestions:
         description += " Suggested native models: " + ", ".join(suggestions) + "."
     parameters: dict[str, object] = {

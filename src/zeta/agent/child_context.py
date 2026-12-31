@@ -111,6 +111,9 @@ def resolve_child_backend(
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
     try:
         account_kwargs = context.backend_kwargs(provider, model) if context is not None else {}
+        account = account_kwargs.get("account")
+        if account is not None and (refusal := context.model_refusal(provider, model, account)) is not None:
+            return None, ChildControlError("model_unavailable", detail=refusal.message(), refusal=refusal)
         store = credential_store(provider, **account_kwargs)
         if (error := child_credential_error(store, provider)) is not None:
             return None, error
@@ -522,7 +525,7 @@ async def _build_child_loop(
         )
         if child_account_context is not None:
             child_registry.account_context = child_account_context
-        loop._background_owner.store_leases.callback(
+        loop._background_owner.leases(child_store).callback(
             child_registry.background_tasks.release_directory
         )
         if follow_up_loop and preset.harness is None:
