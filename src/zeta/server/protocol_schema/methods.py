@@ -1040,6 +1040,22 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "owner_start_nonce": True,
         }))}),
     },
+    "account_pool_status": {
+        "params": _params(),
+        "result": _object({
+            "accounts": _array(_object({
+                "account": STRING, "label": STRING, "headroom": _nullable({"type": "number"}),
+                "picks": INTEGER, "extra_usage": BOOLEAN, "login_since": _nullable({"type": "number"}),
+                "mark": _nullable(_object({
+                    "cause": _enum("rate_limit", "usage_limit"), "until": {"type": "number"},
+                }, closed=True)),
+            }, closed=True)),
+            "alert": _nullable(_object({
+                "episode": STRING, "accounts": _array(STRING), "classes": _array(STRING),
+                "refs": OBJECT, "opened_at": {"type": "number"},
+            }, closed=True)),
+        }, closed=True),
+    },
     "resume_candidates": {
         "params": _params(),
         "result": _object({"sessions": _array(_object({

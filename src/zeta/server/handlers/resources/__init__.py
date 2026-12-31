@@ -69,5 +69,6 @@ FAMILIES = (
     session_compact,
     resume_candidates,
     usage,
+    account_list.pool,
     devices,
 )

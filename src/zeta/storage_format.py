@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 32
+WRITER_EPOCH: Final = 33  # dev epoch on feature/account-autopilot; main+1 at the port
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -76,6 +76,7 @@ class StorageFeature(StrEnum):
     CATALOG_LOGIN_ID = "catalog_login_id"
     MODEL_LISTING = "model_listing"
     WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
+    ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -124,6 +125,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
     StorageFeature.WEB_DEVICES: 32,  # dev epoch on feature/account-autopilot; main+1 at the port
+    StorageFeature.ACCOUNT_POOL: 33,  # dev epoch on feature/account-autopilot; main+1 at the port
 }
 
 
@@ -224,6 +226,14 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "account_model_listing.home": frozenset({"device", "inode", "path"}),
     "account_model_listing.model": frozenset({"id", "rank", "listed"}),
     "account_model_listing.attempt": frozenset({"started_at", "outcome", "error"}),
+    # accounts/pool.json and accounts/pool.wake, ACCOUNT_POOL
+    "account_pool": frozenset({"version", "picks", "marks", "extra_usage", "login", "alert"}),
+    "account_pool.pick": frozenset({"at", "model"}),
+    "account_pool.mark": frozenset({"cause", "until"}),
+    "account_pool.alert": frozenset({
+        "episode", "accounts", "classes", "refs", "session_id", "attention_id", "opened_at",
+    }),
+    "account_pool_wake": frozenset({"version", "seq"}),
     "acp_agent_config": frozenset({"command", "args", "enabled"}),
     # Retired: stored google entries stay readable; no writer.
     "oauth.google": frozenset({
@@ -461,6 +471,9 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         "pending_prompt_ack", "pending_queue_closed", "terminal_transition",
     }),
     "account_model_listing.version": frozenset({1}),
+    "account_pool.version": frozenset({1}),
+    "account_pool.mark_cause": frozenset({"rate_limit", "usage_limit"}),
+    "account_pool_wake.version": frozenset({1}),
     "account_model_listing.attempt_outcome": frozenset({"in_flight", "succeeded", "failed"}),
     "account_model_listing.attempt_error": frozenset({
         "auth_failed", "rate_limited", "network", "invalid_response", "provider_error", "canceled",

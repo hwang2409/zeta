@@ -127,7 +127,7 @@ PRODUCT_NEUTRAL = {
     # zeta.locking or carry @pytest.mark.platform.
     **dict.fromkeys(
         (
-            "zeta.accounts.store", "zeta.attention_forks", "zeta.attention_records",
+            "zeta.accounts.pool", "zeta.accounts.store", "zeta.attention_forks", "zeta.attention_records",
             "zeta.attention_replies", "zeta.core.session", "zeta.core.session_execution",
             "zeta.core.session_execution.retention_access", "zeta.core.session_files",
             "zeta.core.session_links", "zeta.core.store._execution_owner", "zeta.core.store._observer",

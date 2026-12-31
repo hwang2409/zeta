@@ -455,6 +455,10 @@ class FeatureDescriptor(StrEnum):
     ATTENTION_CARD_V1 = "attention_card_v1", ("state_read_v1",)
     RESUME_CANDIDATES_V1 = "resume_candidates_v1"
     USAGE_READ_V1 = "usage_read_v1"
+    # ZETA-630 account autopilot (feature/account-autopilot)
+    ACCOUNT_POOL_V1 = "account_pool_v1"
+    ACCOUNT_FAILOVER_V1 = "account_failover_v1"
+    ACCOUNT_LOGIN_REMOTE_V1 = "account_login_remote_v1"
     WEB_DEVICES_V1 = "web_devices_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
@@ -486,6 +490,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.RESIDENT_HEALTH_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
     FeatureDescriptor.RESIDENT_BUDGET_CEILING_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
     FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1: StorageFeature.OPENAI_ACCOUNTS,
+    FeatureDescriptor.ACCOUNT_POOL_V1: StorageFeature.ACCOUNT_POOL,
     FeatureDescriptor.WEB_DEVICES_V1: StorageFeature.WEB_DEVICES,
 })
 

@@ -33,7 +33,6 @@ from .static import StaticCredentials
 from .status import (
     AccountStatus,
     account_status,
-    pick_child_account,
     recovery_alternatives,
     spawn_hold_refusal,
 )
@@ -43,6 +42,7 @@ from .usage import read_usage, record_usage_snapshot
 if TYPE_CHECKING:
     from ..core.session import SessionManager, SessionMetadata
     from ..telemetry.recorder import ObservationRecorder
+    from .pool import PoolStatus
 
 
 ACCOUNT_SWITCH_LOCK_TIMEOUT_SECONDS = OAUTH_REFRESH_TIMEOUT_SECONDS
@@ -65,6 +65,8 @@ class AccountListSnapshot:
     displays: tuple[AccountDisplay, ...]
     selected: dict[str, AccountId]
     defaults: dict[str, AccountId]
+    # the machine-wide pool rows; None below its storage epoch
+    pool: PoolStatus | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,9 +363,7 @@ class SessionAccountContext:
             account = self._pins.get(canonical) or self.store.default(canonical)
             if account is None:
                 return None
-            return spawn_hold_refusal(
-                read_usage(self.store, account), account, self.store.list_display
-            )
+            return spawn_hold_refusal(read_usage(self.store, account), account)
         except (AccountError, OSError, ValueError):
             return None
 
@@ -378,14 +378,18 @@ class SessionAccountContext:
                 for provider in providers
                 if (account := self.store.default(provider)) is not None
             }
-            return AccountListSnapshot(displays, selected, defaults)
+            try:
+                pool = self.store.pool.status(displays)
+            except (AccountError, OSError, ValueError):
+                pool = None
+            return AccountListSnapshot(displays, selected, defaults, pool)
 
         return await asyncio.to_thread(load)
 
     def child_snapshot(
         self, provider: str | None, model: str | None = None, *, spread: bool = False,
     ) -> SessionAccountContext:
-        """Freeze a child's pins; ``spread`` moves its provider to the account with most headroom."""
+        """Freeze a child's pins; ``spread`` asks the machine-wide account pool for its provider's account."""
         model = model or self.metadata.model
         key = self._pin_key(provider or "", model)
         # Only the child's own OpenAI endpoint selection is carried; others belong to the parent.
@@ -395,7 +399,7 @@ class SessionAccountContext:
             child_pins[key] = self.resolve(provider or "", model)
         # OpenAI accounts are bound to an endpoint profile, so headroom spreading stays subscription-only.
         if spread and key in {"anthropic", "codex"} and key in child_pins:
-            child_pins[key] = self._most_headroom(child_pins[key], provider or "", model)
+            child_pins[key] = self._pool_pick(child_pins[key], model)
         return SessionAccountContext(
             self.home,
             self.store,
@@ -409,31 +413,17 @@ class SessionAccountContext:
             _unavailable_accounts=self._unavailable_accounts,
         )
 
-    def _most_headroom(self, current: AccountId, provider: str, model: str | None) -> AccountId:
-        """Cached usage only, never the network; unknown usage keeps ``current``.
+    def _pool_pick(self, current: AccountId, model: str) -> AccountId:
+        """Off the event loop; cached usage and pool facts only, never the network.
 
-        An account whose fresh complete listing omits ``model`` is never picked. When
-        ``current`` is refused and no usage ranks the others, the default, else the
-        first account whose listing has the model, is used.
+        No eligible account, or any failure, keeps ``current``.
         """
         try:
-            displays = self.store.list_display()
-            default = self.store.default(current.provider)
-            accounts = {item.account for item in displays if item.account.provider == current.provider} | {current}
-            refusals = {} if model is None else {
-                account: self.model_refusal(provider, model, account) for account in accounts
-            }
-            refused = refusals.get(current)
-            listed = [AccountId(*name.split(":", 1)) for name in (refused.available_on if refused else ())]
-            chosen = pick_child_account(
-                current, displays, datetime.now(UTC), default=default,
-                eligible=None if model is None else {account for account, refusal in refusals.items() if refusal is None},
-                fallback=sorted(listed, key=lambda account: account != default),
-            )
-            if chosen is None or chosen == current:
+            choice = self.store.pool.choose((model,), current)
+            if choice is None or choice.account == current:
                 return current
             # the same crash recovery the default gets; a busy or broken pick keeps current
-            return self.store.resolve_account(chosen.provider, chosen)
+            return self.store.resolve_account(choice.account.provider, choice.account)
         except (AccountError, OSError, ValueError):
             return current
 
@@ -878,6 +868,7 @@ class SessionAccountContext:
         if state.limit_seed is not None and state.limit_seed[0] != previous_account:
             account, until = state.limit_seed
             self._limit_holds[account] = max(until, self._limit_holds.get(account, until))
+            self.store.pool.marks.mark(account, "usage_limit", until)
         # before the backend change: capacity_changed wakes the notification gate inside it
         retired = loop.apply_backend_state(state.backend_state)
         recorder = getattr(loop, 'capture_recorder', None)
@@ -969,6 +960,7 @@ class SessionAccountContext:
             now = datetime.now(UTC)
             wait = subscription_limit_wait(limit.hold_until.timestamp(), now.timestamp())
             self._limit_holds[limit.account] = now + timedelta(seconds=wait)
+            self.store.pool.marks.mark(limit.account, "usage_limit", self._limit_holds[limit.account])
         return event
 
     def rate_limit_account(self, credentials: object) -> AccountId | None:
@@ -984,6 +976,7 @@ class SessionAccountContext:
         until = datetime.now(UTC) + timedelta(seconds=retry_after)
         until = max(until, self._limit_holds.get(account, until))
         self._limit_holds[account] = until
+        self.store.pool.marks.mark(account, "rate_limit", until)
         return until
 
     def held_until(self, now: datetime) -> datetime | None:
@@ -993,9 +986,11 @@ class SessionAccountContext:
         return until if until is not None and until > now else None
 
     def clear_limit_hold(self, account: AccountId) -> bool:
-        """The account served a request; return whether it was held. Memory only."""
-        self.store.extra_usage_rejections.clear(account)
-        return self._limit_holds.pop(account, None) is not None
+        """The account served a request; return whether it was held. Memory only: the pool clear is queued."""
+        cleared = self.store.extra_usage_rejections.clear(account)
+        held = self._limit_holds.pop(account, None) is not None
+        self.store.pool.marks.served(account, held=held, extra_cleared=cleared)
+        return held
 
     @staticmethod
     def _limit_seed(store: AccountStore, account: AccountId) -> datetime | None:
@@ -1033,6 +1028,7 @@ class SessionAccountContext:
         assert state.snapshot is not None
         if limit.extra_usage:
             self.store.extra_usage_rejections.reject(self.store, account)
+            self.store.pool.marks.extra_usage(account)
         record_usage_snapshot(self.store, account, state.snapshot, now)
         # an endpoint names at most one account: never suggest moving a key to another endpoint
         alternatives = () if provider == "openai" else recovery_alternatives(account, self.store.list_display(), now)

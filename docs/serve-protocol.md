@@ -636,6 +636,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
 | `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
 | `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
+| `account_pool_status` | `1.0` | `account_pool_v1` | `controller_read` | no |
 | `device_pair_complete` | `1.1` | `web_devices_v1` | `controller_read` | no |
 | `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
 | `device_list` | `1.1` | `web_devices_v1` | `controller_read` | no |
@@ -4962,6 +4963,30 @@ transcript:
 - A row is a hint, not a reservation: `resume` takes the execution lease, and another
   process may claim the session first.
 
+### account pool (`account_pool_v1` feature)
+
+`account_pool_status` takes `{}` and returns the machine-wide account pool that every
+zeta process on this host shares (`accounts/pool.json`). It is offered only on a home
+at the storage epoch that has the pool. One row per subscription account
+(`anthropic`, `codex`):
+
+```json
+{"accounts":[{"account":"anthropic:work","label":"work","headroom":62.0,"picks":1,"extra_usage":false,"login_since":null,"mark":{"cause":"rate_limit","until":1767200000.0}}],"alert":null}
+```
+
+- `headroom` is 100 less the highest live cached usage window, or `null` without
+  fresh usage. `picks` counts automatic account choices in the last 120 seconds;
+  each costs 10 points of headroom when the next child picks, so concurrent spawns
+  spread.
+- `mark` is a provider refusal another process saw (`rate_limit` or `usage_limit`)
+  until a POSIX time; `extra_usage` is a refused extra-usage top-up; `login_since`
+  is when a login was required. A marked or flagged account is skipped by automatic
+  choices until the mark ends or a request on it succeeds.
+- `alert` is the one class-exhausted episode, or `null`; `refs` maps an account to a
+  non-secret login ref.
+- No row carries a login identity, token, session id, or attention id. The read runs
+  off the event loop. A busy pool lock never blocks it.
+
 ### idle-time compaction (`session_compact_v1` feature)
 
 A root session can compact its context between turns, with no model call.
@@ -6366,6 +6391,9 @@ negotiate a feature sees the behavior from before the feature existed.
 | `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
+| `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
+| `account_failover_v1` | none | none | reserved for the account autopilot switch event; no effect yet |
+| `account_login_remote_v1` | none | none | reserved for host-owned remote login; no effect yet |
 | `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
 <!-- /generated:features -->
 

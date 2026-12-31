@@ -166,9 +166,11 @@ async def test_spawn_on_codex_model_refuses_a_four_day_cached_hold(
             before + hold - timedelta(minutes=1) <= end <= datetime.now(UTC) + hold
         ), f"the hold must end at the last spent window's reset: {text}"
         assert "codex:second" not in text and "codex:third" not in text, (
-            "the child already took the best codex account; only other providers help"
+            "the child already took the best codex account"
         )
-        assert "no other provider account has confirmed cached headroom" in text, text
+        assert "pass model=" not in text and "other provider" not in text, (
+            f"the spawn refusal gives no manual switch advice: {text}"
+        )
         assert await _child_count(loop) == 0, (
             "a refused spawn must not create a child row"
         )

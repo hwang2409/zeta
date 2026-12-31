@@ -1,4 +1,6 @@
-"""Negotiated account catalog and login."""
+"""Negotiated account catalog and login, and the machine-wide account pool."""
+
+from types import SimpleNamespace
 
 from ...resource_protocol import Access, ResourceMethod
 
@@ -24,4 +26,50 @@ async def login_start(client, request_id, params, controller):
 METHODS = (
     ResourceMethod("account_list", Access.CONTROLLER_READ, account_list, "1.1", extends_legacy=True),
     ResourceMethod("login_start", Access.CONTROLLER_WRITE, login_start, "1.1", extends_legacy=True),
+)
+
+
+def project_pool(status):
+    """The public pool rows: no identity, credential, session, or attention id."""
+    if status is None:
+        return {"accounts": [], "alert": None}
+    alert = status.alert
+    return {
+        "accounts": [
+            {
+                "account": str(row.account), "label": row.label, "headroom": row.headroom,
+                "picks": row.picks, "extra_usage": row.extra_usage, "login_since": row.login_since,
+                "mark": None if row.mark is None else {"cause": row.mark.cause, "until": row.mark.until},
+            }
+            for row in status.accounts
+        ],
+        "alert": None if alert is None else {
+            name: alert[name] for name in ("episode", "accounts", "classes", "refs", "opened_at")
+        },
+    }
+
+
+async def account_pool_status(client, request_id, params, controller):
+    from ....accounts import AccountError, AccountStore
+    from ....core.session import account_home
+    from ...protocol import ErrorDescriptor
+    from ...resource_protocol import require_params, run_owner
+
+    require_params(params)
+
+    def read():
+        # the pool is files only: no session or controller is needed to read it
+        return AccountStore(account_home(client.server.home)).pool.status()
+
+    return await run_owner(
+        client, read, family="account", project=project_pool,
+        owner_error=(AccountError, OSError, RecursionError, ValueError),
+        errors={None: ErrorDescriptor.STATE_READ_UNAVAILABLE},
+    )
+
+
+# account_pool_v1: a second family in this module (resources/ is at its file cap)
+pool = SimpleNamespace(
+    FEATURE="account_pool_v1",
+    METHODS=(ResourceMethod("account_pool_status", Access.CONTROLLER_READ, account_pool_status),),
 )
