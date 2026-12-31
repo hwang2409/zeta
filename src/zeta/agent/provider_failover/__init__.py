@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from ...accounts.model_admission import configured_model
 from ...accounts.session import SessionAccountContext, account_provider, api_key_mode
 from ...accounts.status import AccountStatus, failover_target_blocked
 from ...accounts.store import AccountError
@@ -145,6 +146,9 @@ class ChildFailover:
             target = failover_model(self._parent.tool_registry.agent_catalog.find(self._preset_name), held)
         except ValueError:
             target = None
+        if target is not None:  # a profile model: run on its successor when no account can serve it
+            target, notice = configured_model(target, "profile")
+            self._parent.show_model_notice(notice)
         if target is None:
             return _Refusal(
                 "no_fallback_model",

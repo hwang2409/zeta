@@ -10466,8 +10466,9 @@ async def test_agent_model_override_with_custom_profile(
             schema = next(schema for schema in backend.calls[0][1] if schema["name"] == "agent")
             description = schema["description"]
             assert "Any provider model may be passed" in description
-            assert "Suggested native models: gpt-5.6-luna, gpt-5.6-sol, gpt-5.4." in description
-            if model is not None:
+            # the configured, inherited, and profile models, then the parent provider's live listing
+            assert "Suggested native models: gpt-5.6-luna, gpt-5.6-sol, gpt-5.4, live-review." in description
+            if model is not None and model != "live-review":
                 assert model not in description
         finally:
             await loop.close()

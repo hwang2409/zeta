@@ -71,10 +71,9 @@ def catalog(runtime: ServerRuntime, *, include_openai_metadata: bool = False) ->
     providers: dict[str, str] = {}
     for provider, models in PROVIDER_MODELS.items():
         providers.update(dict.fromkeys(models, provider))
-    for provider in PROVIDER_MODELS:
-        if provider != "openai":  # openai-compatible names come with their metadata below
-            for model in live_model_names(provider):
-                providers.setdefault(model, provider)
+    for provider in PROVIDER_MODELS:  # openai-compatible names come with their metadata below
+        for model in live_model_names(provider):
+            providers.setdefault(model, provider)
     result = {"models": known_model_names(), "providers": dict(sorted(providers.items()))}
     if include_openai_metadata:
         endpoints = load_settings(home=runtime.home).settings.openai_endpoints

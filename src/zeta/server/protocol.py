@@ -441,6 +441,7 @@ class FeatureDescriptor(StrEnum):
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
     MODEL_AVAILABILITY_V1 = "model_availability_v1"
+    MODEL_SUCCESSOR_V1 = "model_successor_v1"
     RESUME_CANDIDATES_V1 = "resume_candidates_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
@@ -561,6 +562,7 @@ class EventDescriptor(StrEnum):
     CHILD_MESSAGE_DELIVERED = "child_message_delivered"
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
+    MODEL_SUCCESSOR = "model_successor", _EventRoute(("model_successor_v1",))
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"

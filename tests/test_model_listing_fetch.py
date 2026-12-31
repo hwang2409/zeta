@@ -108,6 +108,21 @@ async def test_codex_listing_complete_includes_hidden_slugs(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_codex_empty_listing_is_advisory_and_refuses_nothing(tmp_path: Path) -> None:
+    store, route = logged_in(tmp_path, CODEX)
+
+    def empty(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"models": []}, headers={"etag": 'W/"empty"'})
+
+    cached = await fetch(store, route, empty)
+    assert cached is not None and not cached.complete, "an empty body must not be a complete listing"
+    assert cached.etag is None
+    publish_listing(cached.listing())
+    assert model_refusal(route, "gpt-5.6-luna") is None, "an empty listing refuses nothing"
+
+
+@pytest.mark.asyncio
 async def test_codex_304_renews_only_matching_complete_entry(tmp_path: Path) -> None:
     store, route = logged_in(tmp_path, CODEX)
     old = time.time() - 600

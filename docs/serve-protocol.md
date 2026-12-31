@@ -3875,6 +3875,33 @@ that refusing call returns the refusal and later retries of the operation
 return `state_unavailable`. A refusal before reservation leaves the operation
 retryable.
 
+### model successor (`model_successor_v1` feature)
+
+A configured default model is a profile `model` or `fallback_model`, the
+settings `model` or `memory_model`, or the built-in default for a provider.
+When no account can serve it, it runs on a successor instead of being
+refused. "No account can serve it" means every fresh, complete model list of
+its provider omits it; with no such list (unknown, stale, or advisory) nothing
+changes. The successor is the model of the same provider and the same tier
+family (the word tokens of the name: `gpt-5.6-sol` is family `sol`,
+`claude-opus-4-7` is `opus`) with the highest numeric version on those lists.
+A hidden model is never a successor. With no candidate, the normal refusal
+stands. A model a client or user named (`set_settings`, `new_session`,
+`child_run_spawn`, or `agent` tool `model`, `/model`) is never substituted and
+keeps its `model_unavailable` refusal. A new session on a configured default
+starts on the successor; a resumed session keeps its stored model.
+
+The first substitution of each configured model and successor pair in the
+serve process sends one `model_successor` event, to clients that negotiated
+`model_successor_v1` only:
+
+```json
+{"configured_model":"gpt-5.6-sol","successor_model":"gpt-6.2-sol","provider":"codex","source":"settings","account":"codex:work1"}
+```
+
+`source` is `profile`, `settings`, or `default`; `account` is an account
+whose list holds the successor. The event is live only and is not stored.
+
 ### home settings (`home_settings_v1` feature)
 
 The shared resource error shapes (`data.reason`, `-32009 stale_<family>_revision`,
@@ -5106,6 +5133,7 @@ Event routing is:
 | `child_message_delivered` | none | `read` | session | no | none | none |
 | `account_limit` | none | `read` | session | no | none | none |
 | `account_state_unknown` | none | `read` | session | no | none | none |
+| `model_successor` | `model_successor_v1` | `read` | session | no | none | none |
 | `turn_end` | none | `read` | session | no | none | none |
 | `served_turn_end` | none | `read` | session | no | none | none |
 | `agent_end` | none | `read` | session | no | none | none |
@@ -6139,6 +6167,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
 | `model_availability_v1` | none | none | `set_settings`, `new_session`, `child_run_spawn`, `send`, `send_images`, and `steer` refuse a model the serving account cannot use with `-32005` `model_unavailable` and bounded typed data; see [model availability](#model-availability-model_availability_v1-feature) |
+| `model_successor_v1` | none | none | adds the `model_successor` event: a configured default model no account can serve runs on its successor; see [model successor](#model-successor-model_successor_v1-feature) |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 <!-- /generated:features -->
 

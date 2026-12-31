@@ -88,6 +88,7 @@ class CachedListing:
             self.complete,
             self.checked_at,
             self.expires_at if expires_at is None else expires_at,
+            frozenset(model.id for model in self.models if not model.listed),
         )
 
 

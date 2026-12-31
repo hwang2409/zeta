@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from ..models.catalog import PROVIDER_MODELS, OpenAIModelName, live_model_names
+from ..models.catalog import PROVIDER_MODELS, OpenAIModelName, live_model_names, refused_everywhere
 
 _WRONG_PROVIDER_PREFIXES = {
     "claude": ("gpt-", "o1", "o3", "o4", "gemini-", "llama-"),
@@ -25,10 +25,12 @@ def validate_model_name(provider: str, model: str) -> None:
 def known_models(provider: str) -> tuple[str, ...]:
     """The provider's static table merged with its published listings, sorted.
 
-    Pure: the account home's listing refresher publishes the live names.
+    A name no account of the provider can serve (every fresh complete listing omits
+    it) is left out. Pure: the account home's listing refresher publishes the live names.
     """
 
-    return tuple(sorted({*PROVIDER_MODELS.get(provider, ()), *live_model_names(provider)}))
+    names = {*PROVIDER_MODELS.get(provider, ()), *live_model_names(provider)}
+    return tuple(sorted(name for name in names if not refused_everywhere(provider, name)))
 
 
 def match_models(query: str, choices: Iterable[str]) -> tuple[str, ...]:

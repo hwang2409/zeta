@@ -11,7 +11,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from ..protocol.terminal_error import CATALOG_REASON, MODEL_NOT_FOUND, catalog_terminal_error
@@ -243,7 +243,9 @@ class ModelListing:
     Only a ``complete`` listing for a route can refuse a model: its publisher asserts
     it holds every request ID the route accepts, aliases included. A listing without
     a route only adds names for routing and suggestions. A malformed ID is dropped and
-    makes the whole listing advisory.
+    makes the whole listing advisory. ``hidden`` names listed IDs the source does not
+    show to users: they still route and admit, but are never suggested or picked as a
+    successor.
     """
 
     provider: str
@@ -252,6 +254,7 @@ class ModelListing:
     complete: bool = False
     checked_at: float | None = None
     expires_at: float | None = None
+    hidden: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         validate_provider(self.provider)
@@ -269,6 +272,7 @@ class ModelListing:
         given = frozenset(self.models)
         valid = frozenset(model for model in given if isinstance(model, str) and _MODEL_ID.fullmatch(model))
         object.__setattr__(self, "models", valid)
+        object.__setattr__(self, "hidden", frozenset(self.hidden) & valid)
         if valid != given:
             object.__setattr__(self, "complete", False)
 
@@ -466,6 +470,132 @@ def model_refusal(
     )
 
 
+def _decisive_listings(provider: str, now: float) -> list[ModelListing]:
+    return [
+        listing for listing in _LISTINGS.values()
+        if listing.provider == provider and listing.route is not None and listing.decisive(now)
+    ]
+
+
+def refused_everywhere(provider: str, model: str, *, now: float | None = None) -> bool:
+    """Whether ``provider`` has a fresh complete listing and none of them lists ``model``.
+
+    Pure. This is "unavailable": refused by ``model_refusal`` on every account of the
+    provider whose listing decides. No decisive listing (unknown, stale, or advisory) never refuses.
+    """
+
+    decisive = _decisive_listings(provider, time.time() if now is None else now)
+    return bool(decisive) and not any(model in listing.models for listing in decisive)
+
+
+_VERSION_TOKEN = re.compile(r"\d+(?:\.\d+)*")
+_FAMILY_TOKEN = re.compile(r"[a-z]+")
+_VENDOR_PREFIXES = frozenset({"gpt", "claude"})
+
+
+def model_family(model: str) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
+    """The tier family and numeric version of a native model name, or None.
+
+    The name splits on ``-`` after its vendor prefix (``gpt``, ``claude``). Numeric
+    tokens are the version, read part by part (``5.6`` is (5, 6); a trailing date is
+    one more part); the word tokens are the tier family: ``gpt-5.6-sol`` is
+    (("sol",), (5, 6)) and ``claude-opus-4-7`` is (("opus",), (4, 7)). A name with any
+    other token, no family word, or no version has no family.
+    """
+
+    prefix, *tokens = model.split("-")
+    if prefix not in _VENDOR_PREFIXES:
+        return None
+    family: list[str] = []
+    version: list[int] = []
+    for token in tokens:
+        if _VERSION_TOKEN.fullmatch(token):
+            version.extend(int(part) for part in token.split("."))
+        elif _FAMILY_TOKEN.fullmatch(token):
+            family.append(token)
+        else:
+            return None
+    if not family or not version:
+        return None
+    return tuple(family), tuple(version)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSuccessor:
+    """The model a configured default runs on because no account can serve it."""
+
+    configured: str
+    successor: str
+    provider: str
+    account: str
+
+
+def model_successor(model: str, *, now: float | None = None) -> ModelSuccessor | None:
+    """The successor of a configured default that is unavailable, or None to keep the refusal.
+
+    The rule: only when ``refused_everywhere`` holds for the model's provider, pick from
+    that provider's fresh complete listings the model with the same tier family
+    (``model_family``) and the highest version, never a hidden one and never across
+    providers. ``account`` names the first account (by name) whose listing holds it.
+    Pure. Callers apply it only to configured defaults (a profile ``model`` or
+    ``fallback_model``, settings ``model`` or ``memory_model``, ``DEFAULT_MODELS``),
+    never to a model a user or client named.
+    """
+
+    family = model_family(model)
+    if family is None:
+        return None
+    try:
+        provider = provider_for_model(model)
+    except ValueError:
+        return None
+    decisive = _decisive_listings(provider, time.time() if now is None else now)
+    if not decisive or any(model in listing.models for listing in decisive):
+        return None
+    best: tuple[tuple[int, ...], str] | None = None
+    for listing in decisive:
+        for name in listing.models - listing.hidden:
+            candidate = model_family(name)
+            if candidate is not None and candidate[0] == family[0] and (best is None or (candidate[1], name) > best):
+                best = (candidate[1], name)
+    if best is None:
+        return None
+    successor = best[1]
+    account = min(
+        listing.route.account for listing in decisive
+        if listing.route is not None and successor in listing.models
+    )
+    return ModelSuccessor(model, successor, provider, account)
+
+
+def _newest_first(name: str) -> tuple[bool, tuple[int, ...], str]:
+    family = model_family(name)
+    return family is None, tuple(-part for part in (family[1] if family else ())), name
+
+
+def suggested_model_names(providers: Iterable[str], *, now: float | None = None) -> tuple[str, ...]:
+    """Models to suggest for ``providers``: their published listings, newest version first.
+
+    A provider with no published listing falls back to its static table. Hidden
+    listed models and models ``refused_everywhere`` are left out. Pure and
+    deterministic for the same listings, so a tool schema built from it stays stable.
+    """
+
+    now = time.time() if now is None else now
+    names: list[str] = []
+    for provider in dict.fromkeys(providers):
+        listings = [listing for listing in _LISTINGS.values() if listing.provider == provider]
+        shown = (
+            set().union(*(listing.models - listing.hidden for listing in listings))
+            if listings else set(PROVIDER_MODELS.get(provider, ()))
+        )
+        names.extend(sorted(
+            (name for name in shown if not refused_everywhere(provider, name, now=now)),
+            key=_newest_first,
+        ))
+    return tuple(names)
+
+
 def known_model_names(*, include_openai: bool = False) -> list[str]:
     """Return every known static or successfully loaded live model, sorted.
 
@@ -512,6 +642,7 @@ __all__ = [
     "EndpointSource",
     "HomeIdentity",
     "ModelListing",
+    "ModelSuccessor",
     "ModelUnavailable",
     "ModelUnavailableError",
     "default_model",
@@ -519,8 +650,12 @@ __all__ = [
     "known_model_names",
     "live_model_names",
     "may_refuse",
+    "model_family",
     "model_refusal",
+    "model_successor",
     "provider_for_model",
     "publish_listing",
+    "refused_everywhere",
+    "suggested_model_names",
     "validate_provider",
 ]

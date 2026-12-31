@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from ..accounts.model_admission import configured_model
 from ..acp._child import _ExternalChild
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.checkpoints import _now
@@ -526,6 +527,10 @@ async def _run_child(
         preset = admission.preset
         effective_model = admission.effective_model
         assert preset is not None and effective_model is not None
+        if preset.harness is None and admission.requested_model is None and effective_model == preset.model:
+            # the profile's own model, not a named one: run on its successor when no account can serve it
+            effective_model, notice = configured_model(effective_model, "profile")
+            loop.show_model_notice(notice)
         if preset.harness and (refusal := await external_spawn_refusal(loop, controller=external)) is not None:
             return refusal
         if (
