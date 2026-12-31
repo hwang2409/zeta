@@ -149,8 +149,11 @@ async def test_controller_relay_authority_persists_and_revokes_without_granting_
         await rpc("set_settings", params | {"relay_assignment_senders": [sender]})
         page = await rpc("project_inbox", {"project_id": other_project})
         assert [(row["id"], row["authority"]) for row in page["messages"]] == [(message_ids[other], "information")]
-        raw = await asyncio.wait_for(asyncio.to_thread(inbox.read, project), 10)
-        assert all(not {"authority", "author"} & row.keys() for row in raw["new"])
+        # The stored records carry no projected authority.
+        stored = await await_or_fail(asyncio.to_thread(
+            lambda: [json.loads(path.read_bytes()) for path in (home / "projects" / project / "inbox" / "new").glob("*.json")]
+        ), what="stored inbox records")
+        assert stored and all(not {"authority", "author"} & row.keys() for row in stored)
 
     async with _serve(home, cwd, FakeBackend([])) as (server, rpc, _):
         await rpc("resume", {"session_id": target})
