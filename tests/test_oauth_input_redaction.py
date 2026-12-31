@@ -273,3 +273,42 @@ def _scrub(home):
         env={**os.environ, "ZETA_HOME": str(home)},
         capture_output=True, check=False, timeout=hang_guard(30),
     )
+
+
+@pytest.mark.asyncio
+async def test_composer_draft_redacts_at_save_not_per_keystroke(tmp_path, callback, monkeypatch):
+    from zeta.runtime.loop import persistence as persistence_module
+
+    calls = 0
+    redact = persistence_module.redact_oauth_callbacks
+
+    def counted(text: str) -> str:
+        nonlocal calls
+        calls += 1
+        return redact(text)
+
+    monkeypatch.setattr(persistence_module, "redact_oauth_callbacks", counted)
+    draft = persistence_module.DraftPersistence(tmp_path / "draft", delay=60)
+    path = tmp_path / "draft"
+    try:
+        for end in range(1, len(callback.text) + 1):
+            draft.schedule(callback.text[:end])
+        assert calls == 0, "keystrokes must not redact the whole draft"
+
+        await await_or_fail(draft.flush_pending(), what="draft flush")
+        assert calls == 1, "one debounced write redacts once"
+        stored = path.read_bytes()
+        _safe(stored, callback.code, "flushed draft")
+        assert b"[OAuth callback redacted]" in stored
+
+        for end in range(1, len(" more") + 1):
+            draft.schedule(callback.text + " more"[:end])
+        assert calls == 1
+        pending = draft.pending_text
+        _safe(pending, callback.code, "pending draft text")
+        assert "[OAuth callback redacted]" in pending
+    finally:
+        await await_or_fail(draft.shutdown_pending(), what="draft shutdown flush")
+    stored = path.read_bytes()
+    _safe(stored, callback.code, "shutdown draft")
+    assert b"[OAuth callback redacted] after more" in stored
