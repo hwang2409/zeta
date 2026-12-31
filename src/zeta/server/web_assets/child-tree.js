@@ -143,8 +143,9 @@ export function childTree({select, expand}) {
     if (filtering() && !count && levels.get(null)?.rows.size) note(fragment, "No loaded runs match this filter.");
     list.replaceChildren(fragment);
     const buttons = [...list.querySelectorAll("button[data-select]")];
-    const keep = buttons.find((b) => b.dataset.run === (active ?? rovingId)) ??
-      buttons.find((b) => b.dataset.run === selected) ?? buttons[0];
+    // The tab stop: the focused row, else the selected run, else the last focused row.
+    const keep = buttons.find((b) => b.dataset.run === (active ?? selected)) ??
+      buttons.find((b) => b.dataset.run === rovingId) ?? buttons[0];
     setRoving(keep?.dataset.run ?? null);
     if (active) {
       const target = list.querySelector(`button[data-select][data-run="${CSS.escape(active)}"]`);
@@ -205,6 +206,9 @@ export function childTree({select, expand}) {
     },
     open(id) { overrides.set(id, true); },
     reset() { overrides.clear(); rovingId = null; signature = undefined; },
+    show(id) {
+      list.querySelector(`button[data-select][data-run="${CSS.escape(id ?? "")}"]`)?.scrollIntoView({block: "center"});
+    },
     focus(id) {
       const button = list.querySelector(`button[data-select][data-run="${CSS.escape(id ?? "")}"]`) ??
         list.querySelector("button[data-select][tabindex='0']");

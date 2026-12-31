@@ -405,6 +405,7 @@ export function childrenView(onNavChange = null) {
     pendingChildId = null;
     if (found && known(target)) {
       select(target, {fromHistory: true});
+      tree.show(target);
       return;
     }
     note("child-list-status", notFoundNotice);
@@ -480,6 +481,7 @@ export function childrenView(onNavChange = null) {
         const targetId = pendingChildId;
         pendingChildId = null;
         select(targetId, {fromHistory: true});
+        tree.show(targetId);
       } else if (pendingChildId) {
         await revealPending(reader);
         if (scope !== reader) return;

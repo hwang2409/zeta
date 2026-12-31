@@ -251,12 +251,16 @@ def check_tree_scale(browser, base: str, tokens: dict, home: Path, artifacts: Pa
             if width > 600:
                 expect(page.locator("#child-tree").get_by_role("button", name="Deep target", exact=True)).to_have_attribute(
                     "aria-current", "true")
+                expect(page.locator("#child-tree").get_by_role("button", name="Deep target", exact=True)).to_be_in_viewport()
                 page.screenshot(path=shots / f"deeplink-{width}-{scheme}.png")
             else:
                 page.get_by_role("button", name="Child tree", exact=True).click()
                 expect(page.locator("#child-tree").get_by_role("button", name="Deep target", exact=True)).to_be_visible()
                 page.screenshot(path=shots / f"tree-{width}-{scheme}.png")
             # a run that does not exist says so and leaves the user in the tree
+            page.close()
+            page = ctx.new_page()
+            page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
             _connect(page, base, tokens, f"{base}#session={sid}&panel=children&child={sid}:50:9")
             expect(page.locator("#child-list-status")).to_have_text("Child run not found.", timeout=15000)
             expect(page.locator("#child-tree").get_by_role("button", name="Done branch", exact=True)).to_be_visible()
