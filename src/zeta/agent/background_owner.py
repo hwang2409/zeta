@@ -54,14 +54,6 @@ def _close_stacks(stacks: list[ExitStack]) -> None:
             all_stacks.push(stack)
 
 
-async def _close_store(store: ConversationStore, deliveries: tuple[asyncio.Future[Any], ...]) -> None:
-    """Close a released store after every delivery still producing into it."""
-    if deliveries:
-        # wait, not gather: canceling the close must not cancel the producer.
-        await asyncio.wait(deliveries)
-    await store._to_thread_store(store.close)
-
-
 class BackgroundAgentOwner:
     """Own cancellation and watcher state for one complete agent tree."""
 
@@ -385,11 +377,27 @@ class BackgroundAgentOwner:
                 self._store_close_tasks.discard(existing)
                 self._store_close_stores.pop(existing, None)
             close_task = asyncio.create_task(
-                _close_store(store, self.conversation_channel.released_deliveries(store)),
+                self._close_store(store, self.conversation_channel.released_deliveries(store)),
                 name=f"close child store {store.session_id}",
             )
             self._store_close_tasks.add(close_task)
             self._store_close_stores[close_task] = store
+
+    async def _close_store(
+        self, store: ConversationStore, deliveries: tuple[asyncio.Future[Any], ...]
+    ) -> None:
+        """Close a released store after its deliveries, then drop its leases.
+
+        The lease release is part of the close task, so every waiter of the
+        task, not only the one that sees it finish first, waits for it.
+        """
+        if deliveries:
+            # wait, not gather: canceling the close must not cancel the producer.
+            await asyncio.wait(deliveries)
+        await store._to_thread_store(store.close)
+        if (stack := self._leases.pop(store, None)) is not None:
+            # The store is closed; this drops what pins the child's runtime.
+            await self.notification_store._to_thread_store(partial(_close_stacks, [stack]))
 
     def notification_lifecycle_changed(self) -> None:
         self.notification_store._assert_owner_thread()
@@ -665,20 +673,12 @@ class BackgroundAgentOwner:
                     if task.done() and not task.cancelled() and task.exception() is not None
                 )
                 raise
-            released: list[ExitStack] = []
             for task in close_tasks:
                 store = self._store_close_stores.pop(task, None)
                 self._store_close_tasks.discard(task)
                 if store is not None:
                     self._pending_stores.discard(store)
                     self._stores.remove(store)
-                    if (stack := self._leases.pop(store, None)) is not None:
-                        released.append(stack)
-            if released:
-                # The stores are closed; this drops what pins each child's runtime.
-                await self.notification_store._to_thread_store(
-                    partial(_close_stacks, released)
-                )
 
     async def wait(self) -> None:
         current = asyncio.current_task()

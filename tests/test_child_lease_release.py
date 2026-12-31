@@ -6,6 +6,7 @@ import asyncio
 import gc
 import inspect
 import os
+import threading
 import weakref
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 
 from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.fake_backend import OfflineBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -196,6 +197,41 @@ async def test_failed_close_keeps_lease_until_retry_succeeds(tmp_path: Path) -> 
         owner.close_leases()
         original_close()
         root.close()
+
+
+@pytest.mark.asyncio
+async def test_every_close_waiter_waits_for_the_lease_release(tmp_path: Path) -> None:
+    # A child that finishes during shutdown releases its lease from its own
+    # watcher; the root's later wait must still not return before that release.
+    root = ConversationStore(tmp_path / "root")
+    child = ConversationStore(tmp_path / "child")
+    owner = BackgroundAgentOwner(root)
+    started, unblock = threading.Event(), threading.Event()
+    released: list[str] = []
+
+    def slow_release() -> None:
+        started.set()
+        unblock.wait(hang_guard())
+        released.append("child")
+
+    owner.leases(child).callback(slow_release)
+    owner.track_store(child)
+    owner.finish_store(child)
+    first = asyncio.create_task(owner.wait_for_store_closes())
+    second: asyncio.Task[None] | None = None
+    try:
+        assert await asyncio.to_thread(started.wait, hang_guard()), "lease release never started"
+        second = asyncio.create_task(owner.wait_for_store_closes())
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not second.done(), "a close waiter returned while a lease release was still running"
+    finally:
+        unblock.set()
+        await await_or_fail(asyncio.gather(first, *filter(None, [second])), what="store close waiters")
+        owner.close_leases()
+        child.close()
+        root.close()
+    assert released == ["child"]
 
 
 @pytest.mark.asyncio
