@@ -709,17 +709,13 @@ class ProjectInbox:
     def _receipts_for_session(self, session_id: str) -> tuple[tuple[str, str], ...]:
         return self.receipts
 
-    def snapshot(
-        self, project_id: str, *, session_id: str | None = None
-    ) -> dict[str, list[dict[str, Any]]]:
+    def snapshot(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
         """Read ``list()``'s view of one canonical project without creating storage.
 
         No lock, inbox directory, or session metadata lock is created, and no claim
         is recovered. The read retries while the inbox changes, like the serve state
         readers, and reports busy instead of a torn view.
         """
-        if session_id is not None:
-            session_id = _id(session_id, "session id")
         with _storage_errors():
             for _ in range(_SNAPSHOT_ATTEMPTS):
                 before = self.state_generation(project_id)
@@ -733,12 +729,6 @@ class ProjectInbox:
                     break
             else:
                 raise InboxBusyError("inbox changed during read; retry")
-        if session_id is not None:
-            for status in ("new", "claimed", "done"):
-                result[status] = [
-                    record for record in result[status]
-                    if record.get("to_session") in {None, session_id}
-                ]
         return result
 
     def _snapshot_once(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
