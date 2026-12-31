@@ -68,6 +68,13 @@ function validatorKey(validator) {
   return validator ? JSON.stringify([validator.end ?? null, validator.entry_id ?? null, validator.repair_generation ?? null]) : "";
 }
 
+function pickRotated(list, limit, cursor) {
+  if (!list.length || limit <= 0) return {picked: [], next: cursor};
+  const start = cursor % list.length;
+  const picked = [...list.slice(start), ...list.slice(0, start)].slice(0, limit);
+  return {picked, next: (start + picked.length) % list.length};
+}
+
 function setActionDisabled(el, disabled) {
   if (!disabled) {
     el.disabled = false;
@@ -94,6 +101,8 @@ export function childrenView(onNavChange = null) {
   let pendingChildId = null;
   let savedRootScroll = null;
   let fastRefreshTimer;
+  let activeBranchCursor = 0;
+  let restBranchCursor = 0;
   const drafts = new Map();
   // One tree level per parent run id (null: the root). Kept on screen while a reopened panel reads it again.
   const levels = new Map();
@@ -413,6 +422,37 @@ export function childrenView(onNavChange = null) {
     onNavChange?.("children", null, {replace: true}); // the tree stays; the link drops the missing run
     paint();
   }
+  function branchHasNonTerminal(id) {
+    const row = rowOf(id);
+    if (row && !isTerminal(row.status)) return true;
+    const level = levels.get(id);
+    if (!level) return false;
+    for (const child of level.rows.values()) {
+      if (!isTerminal(child.status)) return true;
+    }
+    return false;
+  }
+  function selectRefreshBranches() {
+    const branches = tree.openBranches();
+    const isAncestor = (id) => Boolean(selection?.id?.startsWith(`${id}:`));
+    const unloaded = [], ancestors = [], active = [], rest = [];
+    for (const id of branches) {
+      const level = levels.get(id);
+      if (!level || level.status === "loading") unloaded.push(id);
+      else if (isAncestor(id)) ancestors.push(id);
+      else if (branchHasNonTerminal(id)) active.push(id);
+      else rest.push(id);
+    }
+    unloaded.sort((a, b) => Number(isAncestor(b)) - Number(isAncestor(a)));
+    const batch = [...unloaded, ...ancestors].slice(0, maxBranchRefresh);
+    const activePick = pickRotated(active, maxBranchRefresh - batch.length, activeBranchCursor);
+    activeBranchCursor = activePick.next;
+    batch.push(...activePick.picked);
+    const restPick = pickRotated(rest, maxBranchRefresh - batch.length, restBranchCursor);
+    restBranchCursor = restPick.next;
+    batch.push(...restPick.picked);
+    return batch;
+  }
   async function refresh(manual = true) {
     const reason = unsupported();
     if (reason) {
@@ -450,11 +490,9 @@ export function childrenView(onNavChange = null) {
       if (!top) return;
       levels.set(null, top);
       reader.listed = true;
-      // Open branches read again, nearest the selection first, a bounded number per refresh.
-      const branches = tree.openBranches();
-      const ancestors = new Set(branches.filter((id) => selection?.id?.startsWith(`${id}:`)));
-      const ordered = [...ancestors, ...branches.filter((id) => !ancestors.has(id))];
-      for (const id of ordered.slice(0, maxBranchRefresh)) {
+      // Open branches read again: unloaded first, then selection ancestors and active branches,
+      // then round-robin through the rest, bounded to maxBranchRefresh per refresh.
+      for (const id of selectRefreshBranches()) {
         await loadBranch(reader, id);
         if (scope !== reader) return;
       }
@@ -717,6 +755,8 @@ export function childrenView(onNavChange = null) {
         drafts.clear();
         sent.clear();
         levels.clear();
+        activeBranchCursor = 0;
+        restBranchCursor = 0;
         tree.reset();
         panel.dataset.narrow = "tree";
       }

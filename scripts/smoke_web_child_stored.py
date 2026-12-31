@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -113,6 +114,7 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
         assert page.url.endswith((f"child={sid}%3A1", f"child={sid}:1")), page.url
         assert not errors, errors
     check_tree_scale(browser, base, tokens, home, artifacts)
+    check_open_branch_rotation(browser, base, tokens, home)
     print("child-stored smoke: stored child tree and transcript passed")
 
 
@@ -268,3 +270,99 @@ def check_tree_scale(browser, base: str, tokens: dict, home: Path, artifacts: Pa
             assert "child=" not in page.url, page.url
             assert not errors, errors
     print("child tree scale smoke: every direct child, lazy branches, deep links, filter, arrow keys passed")
+
+
+OPEN_BRANCHES = 20  # more than children.js's 16-branch refresh cap
+
+
+def _write_lifecycle(slot: Path, run_id: str, *, state: str, description: str, started_at: str) -> None:
+    slot.mkdir(parents=True, exist_ok=True)
+    record: dict[str, object] = {
+        "agent_type": "general", "current_step": "done" if state != "running" else "working",
+        "depth": run_id.count(":"), "description": description, "elapsed": 1.0,
+        "finished_at": "2026-11-08T00:05:00+00:00" if state != "running" else None,
+        "handle": run_id, "model": "fixture:1", "started_at": started_at,
+        "state": state, "tool_calls": 0, "turns_used": 1,
+    }
+    if state != "running":
+        record["final_result"] = f"{description} {state}"
+    tmp = slot / "agent_lifecycle.json.tmp"
+    tmp.write_text(json.dumps(record))
+    os.replace(tmp, slot / "agent_lifecycle.json")
+
+
+def _seed_open_rotation(zeta_home: Path, user_home: Path) -> tuple[str, Path]:
+    from zeta.core.session import SessionManager
+
+    opened = SessionManager(zeta_home, user_home=user_home).create(
+        provider="ollama", model="fixture:1", cwd=user_home, auto_project=False, name="Open branch rotation fixture",
+    )
+    sid = opened.metadata.session_id
+    root = opened.store.session_dir
+    try:
+        for number in range(1, OPEN_BRANCHES + 1):
+            branch_id = f"{sid}:{number}"
+            branch_dir = root / "agents" / str(number)
+            name = "Late open branch" if number == OPEN_BRANCHES else f"Open branch {number}"
+            started = f"2026-11-08T00:{number // 60:02d}:{number % 60:02d}+00:00"
+            _write_lifecycle(branch_dir, branch_id, state="running", description=name, started_at=started)
+            child_name = "Late nested worker" if number == OPEN_BRANCHES else f"Branch {number} child"
+            _write_lifecycle(
+                branch_dir / "agents" / "1", f"{branch_id}:1", state="running",
+                description=child_name, started_at=started,
+            )
+        empty_id = f"{sid}:{OPEN_BRANCHES + 1}"
+        empty_dir = root / "agents" / str(OPEN_BRANCHES + 1)
+        _write_lifecycle(
+            empty_dir, empty_id, state="completed", description="Empty slot branch",
+            started_at="2026-11-08T00:02:00+00:00",
+        )
+        (empty_dir / "agents" / "1").mkdir(parents=True)  # counted in child_count, no lifecycle yet
+    finally:
+        opened.store.close()
+    return sid, root / "agents" / str(OPEN_BRANCHES) / "agents" / "1"
+
+
+def check_open_branch_rotation(browser, base: str, tokens: dict, home: Path) -> None:
+    """Branches past the 16-per-refresh cap still load and refresh instead of starving."""
+    from playwright.sync_api import expect
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sid, late_nested_slot = pool.submit(_seed_open_rotation, home / "zeta", home).result(timeout=30)
+    with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
+        _connect(page, base, tokens, base)
+        page.locator(f'.session-select[data-session="{sid}"]').click()
+        page.get_by_role("button", name="Child agents").click()
+        tree = page.locator("#child-tree")
+        refresh_btn = page.locator("#child-refresh")
+        expect(tree.get_by_role("button", name="Late open branch", exact=True)).to_be_visible(timeout=15000)
+        expect(refresh_btn).to_have_attribute("aria-disabled", "false", timeout=15000)
+        late_nested = tree.get_by_role("button", name="Late nested worker", exact=True)
+        for _ in range(3):
+            if late_nested.count() > 0:
+                break
+            refresh_btn.click()
+            expect(refresh_btn).to_have_attribute("aria-disabled", "false", timeout=15000)
+        expect(late_nested).to_be_visible(timeout=2000)
+        expect(tree.get_by_text("Loading nested runs…", exact=True)).to_have_count(0)
+        late_tag = tree.locator(".child-row", has=page.get_by_role("button", name="Late nested worker", exact=True)).locator(".tag").first
+        expect(late_tag).to_have_text("running")
+        # Finishing the nested run updates its status even while 19 earlier branches remain active.
+        _write_lifecycle(
+            late_nested_slot, f"{sid}:{OPEN_BRANCHES}:1", state="completed",
+            description="Late nested worker", started_at=f"2026-11-08T00:00:{OPEN_BRANCHES:02d}+00:00",
+        )
+        for _ in range(3):
+            if late_tag.inner_text() == "completed":
+                break
+            refresh_btn.click()
+            expect(refresh_btn).to_have_attribute("aria-disabled", "false", timeout=15000)
+        expect(late_tag).to_have_text("completed", timeout=2000)
+        # A branch with child slots but no lifecycle yet shows a note when opened.
+        tree.get_by_role("button", name="Nested runs under Empty slot branch").click()
+        expect(tree.get_by_text("No readable child runs yet.", exact=True)).to_be_visible(timeout=15000)
+        assert not errors, errors
+    print("open branch rotation smoke: >16 open branches loaded, updated, and empty slot noted")

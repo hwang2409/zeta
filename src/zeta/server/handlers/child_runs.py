@@ -7,6 +7,9 @@ session visibility check: never its transcript, and never a write.
 
 from __future__ import annotations
 
+import os
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -14,8 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from ...agent.pending_delivery import FollowUpQueued, send_rejection, send_to_run
+from ...core.agent_progress import live_agent_lifecycle_revision
 from ...core.child_runs import (
     child_run_for_features,
+    child_run_path,
     child_run_rows,
     child_slot_count,
     stored_child_run_rows,
@@ -25,9 +30,10 @@ from ...core.session_files import (
     SessionError,
     SessionNotFoundError,
     child_directory,
+    descend_directory,
     session_root,
 )
-from ...core.store._child_runs import parse_child_run_id
+from ...core.store._child_runs import parse_child_run_id, verify_child_run_directory
 from ...protocol.types import MessageOrigin
 from ...storage_format import StorageFormatError, WriterLease, open_reader
 from ..protocol import ErrorDescriptor, ProtocolError, resource_error
@@ -35,6 +41,18 @@ from ..session_visibility import require_visible
 from . import validation
 
 _MAX_PAGE_SIZE = 100
+_LEVEL_CACHE_MAX = 64
+
+
+@dataclass(frozen=True)
+class _CachedLevel:
+    stamp: tuple[object, ...]
+    rows: tuple[dict[str, Any], ...]
+    has_nonterminal: bool
+
+
+_level_cache_lock = threading.Lock()
+_level_cache: OrderedDict[tuple[int, int, str, str | None], _CachedLevel] = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -91,19 +109,104 @@ def _parent_run_id(params: dict[str, Any]) -> str | None:
     return parent
 
 
-def level_rows(root: ChildRoot, parent_run_id: str | None) -> list[dict[str, Any]]:
-    """One level of the root's child tree from its lifecycle files (blocking)."""
+def _stat_key(fd: int, name: str) -> tuple[int, int, int, int, int, int] | None:
+    try:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _level_stamp(root: ChildRoot, parent_run_id: str | None) -> tuple[object, ...]:
+    with ExitStack() as stack:
+        parent_fd, parent_dir = root.directory_fd, root.session_dir
+        if parent_run_id is not None:
+            parent_dir = child_run_path(root.session_dir, parent_run_id)
+            try:
+                parent_fd = stack.enter_context(
+                    descend_directory(
+                        root.directory_fd,
+                        parent_dir.relative_to(root.session_dir.absolute()).parts,
+                    )
+                )
+                verify_child_run_directory(parent_fd, parent_run_id)
+            except (OSError, ValueError) as exc:
+                raise LookupError(parent_run_id) from exc
+        agents_stat = _stat_key(parent_fd, "agents")
+        if agents_stat is None:
+            return (None, None, 0, ())
+        state_stat = _stat_key(parent_fd, "session_state.json")
+        live_rev = live_agent_lifecycle_revision(parent_dir / "agents")
+        try:
+            agents_ctx = child_directory(parent_fd, "agents")
+            agents_fd = stack.enter_context(agents_ctx)
+        except FileNotFoundError:
+            return (None, None, 0, ())
+        with os.scandir(agents_fd) as entries:
+            children = sorted(
+                entry.name for entry in entries
+                if entry.name.isascii() and entry.name.isdecimal()
+                and not entry.name.startswith("0") and entry.is_dir(follow_symlinks=False)
+            )
+        child_stamps = tuple(
+            (
+                name,
+                _stat_key(agents_fd, f"{name}/agent_lifecycle.json"),
+                _stat_key(agents_fd, f"{name}/agents"),
+            )
+            for name in children
+        )
+        return (agents_stat, state_stat, live_rev, child_stamps)
+
+
+def level_rows(
+    root: ChildRoot,
+    parent_run_id: str | None,
+    *,
+    reuse_nonterminal: bool = False,
+) -> list[dict[str, Any]]:
+    """One level of the root's child tree from its lifecycle files (blocking).
+
+    Cached by (root inode, session_id, parent_run_id) and validated against the level's
+    directory, lifecycle, child-slot, and live-overlay stamps so paging a large level
+    reads lifecycle files once per sequence while staying exact when children change.
+    """
     if parent_run_id is not None:
         try:
             parse_child_run_id(root.session_id, parent_run_id)
         except ValueError:
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid parent run id") from None
+    key: tuple[int, int, str, str | None] | None = None
     try:
-        return stored_child_run_rows(root.directory_fd, root.session_dir, root.session_id, parent_run_id)
+        root_stat = os.fstat(root.directory_fd)
+        key = (root_stat.st_dev, root_stat.st_ino, root.session_id, parent_run_id)
+        stamp = _level_stamp(root, parent_run_id)
+        with _level_cache_lock:
+            cached = _level_cache.get(key)
+            if cached is not None and cached.stamp == stamp and (
+                not cached.has_nonterminal or reuse_nonterminal
+            ):
+                _level_cache.move_to_end(key)
+                return list(cached.rows)
+        rows = stored_child_run_rows(root.directory_fd, root.session_dir, root.session_id, parent_run_id)
     except LookupError:
+        if key is not None:
+            with _level_cache_lock:
+                _level_cache.pop(key, None)
         raise ProtocolError(ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found") from None
     except (OSError, ValueError):
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+    entry = _CachedLevel(
+        stamp=stamp,
+        rows=tuple(rows),
+        has_nonterminal=any(row.get("finished_at") is None for row in rows),
+    )
+    with _level_cache_lock:
+        _level_cache[key] = entry
+        _level_cache.move_to_end(key)
+        while len(_level_cache) > _LEVEL_CACHE_MAX:
+            _level_cache.popitem(last=False)
+    return rows
 
 
 def _paged(rows: list[dict[str, Any]], offset: int, limit: int) -> tuple[list[dict[str, Any]], int | None]:
@@ -127,7 +230,7 @@ async def list_stored_runs(client: Any, params: dict[str, Any]) -> dict[str, obj
 
     def read() -> list[dict[str, Any]]:
         with stored_root(client.server, session_id) as root:
-            return level_rows(root, parent_run_id)
+            return level_rows(root, parent_run_id, reuse_nonterminal=offset > 0)
 
     rows, next_offset = _paged(await client.connections.run_blocking(read), offset, limit)
     page = [
@@ -166,7 +269,7 @@ async def list_runs(client: Any, params: dict[str, Any], controller) -> dict[str
 
     def read() -> list[dict[str, Any]]:
         if parent_run_id is not None:  # nested runs: their lifecycle files, as for a stored root
-            return level_rows(ChildRoot.of(store), parent_run_id)
+            return level_rows(ChildRoot.of(store), parent_run_id, reuse_nonterminal=offset > 0)
         return [
             {**row, "child_count": child_slot_count(store.directory_fd, str(row["run_id"]))}
             for row in child_run_rows(store, running_handles=running_handles)

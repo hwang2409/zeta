@@ -88,6 +88,10 @@ export function childTree({select, expand}) {
       }
       if (current.status === "missing") { note(parent, "This run is no longer listed."); return; }
       if (current.status === "error" && !current.rows.size) { note(parent, current.error); return; }
+      if (parentId !== null && current.status === "ready" && !current.rows.size) {
+        note(parent, "No readable child runs yet.");
+        return;
+      }
       for (const row of sorted(current)) {
         if (!filtering() || visibleUnderFilter(row)) branch(row, parent, depth);
       }

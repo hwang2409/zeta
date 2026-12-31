@@ -192,3 +192,82 @@ async def test_stored_tree_larger_than_one_thousand_runs_reaches_every_direct_ch
         assert sorted(nested) == sorted(f"{sid}:1:{number}" for number in range(1, 1002))
     finally:
         await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_stored_level_cache_reuses_pages_and_invalidates_on_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Paging a level reads lifecycle files once across pages, stays identical to an
+    unpaged read, and refreshes immediately when a new child appears or a child updates."""
+    from zeta.server.handlers import child_runs as handler
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    sid = await asyncio.to_thread(harness.session, harness.project)
+    root_dir = harness.server.home / "sessions" / sid
+    for idx in range(1, 6):
+        state = "running" if idx == 5 else "completed"
+        await asyncio.to_thread(_child, root_dir, str(idx), f"{sid}:{idx}", state=state, text=f"c{idx}")
+
+    real_read = handler.stored_child_run_rows
+    reads: list[str | None] = []
+
+    def counted_read(directory_fd: int, session_dir: Path, session_id: str, parent_run_id: str | None = None):
+        reads.append(parent_run_id)
+        return real_read(directory_fd, session_dir, session_id, parent_run_id)
+
+    # test-contract: seam count underlying level reads across paged requests
+    monkeypatch.setattr(handler, "stored_child_run_rows", counted_read)
+    try:
+        await await_or_fail(harness.server.start(), what="serve start")
+        observer = await _client(harness, "observer")
+
+        async def collect_pages(limit: int) -> list[dict[str, object]]:
+            rows, offset = [], 0
+            while offset is not None:
+                page = await observer.request(f"page-{limit}-{offset}", "child_run_list", {
+                    "session_id": sid, "offset": offset, "limit": limit,
+                })
+                rows.extend(page["result"]["runs"])
+                offset = page["result"].get("next_offset")
+            return rows
+
+        paged = await collect_pages(2)
+        assert len(reads) == 1, f"3 pages should read the level once, got {len(reads)}"
+        assert [row["run_id"] for row in paged] == [f"{sid}:{idx}" for idx in range(1, 6)]
+
+        # Unpaged result matches the paged rows (ignoring wall-clock ages on the running child).
+        unpaged = await collect_pages(100)
+        age_keys = {"elapsed_seconds", "seconds_since_progress"}
+        strip = lambda rows: [{k: v for k, v in row.items() if k not in age_keys} for row in rows]
+        assert strip(paged) == strip(unpaged)
+
+        # Adding a new child invalidates the cache on the very next page sequence.
+        reads.clear()
+        await asyncio.to_thread(_child, root_dir, "6", f"{sid}:6", state="completed", text="c6")
+        after_add = await collect_pages(2)
+        assert len(reads) == 1, f"new child must invalidate once and reuse across pages, got {len(reads)}"
+        assert [row["run_id"] for row in after_add] == [f"{sid}:{idx}" for idx in range(1, 7)]
+
+        # Finishing an existing child invalidates the cache even though the directory entry list is unchanged.
+        def finish_fifth() -> None:
+            with ConversationStore(root_dir / "agents", session_id="5") as child:
+                child.finish_agent_lifecycle(
+                    "completed", final_result="fifth done", turns_used=1, finished_at="2026-11-08T00:02:00+00:00",
+                )
+
+        reads.clear()
+        await asyncio.to_thread(finish_fifth)
+        after_finish = await collect_pages(2)
+        assert len(reads) == 1
+        by_id = {row["run_id"]: row for row in after_finish}
+        assert by_id[f"{sid}:5"]["status"] == "completed"
+        assert by_id[f"{sid}:5"]["final_result"] == "fifth done"
+
+        # Now that every row is terminal, a subsequent fresh read (offset=0) also hits the cache.
+        reads.clear()
+        cached_again = await collect_pages(2)
+        assert len(reads) == 0, f"all-terminal unchanged level should hit cache, got {len(reads)}"
+        assert cached_again == after_finish
+    finally:
+        await close_serve(harness.server, *harness.writers)
