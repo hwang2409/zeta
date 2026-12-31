@@ -13,20 +13,20 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
-from .._unix_permissions import Absent, private_dir
-from ..input_redaction import redact_oauth_callbacks
-from ..storage_format import (
+from ..._unix_permissions import Absent, private_dir
+from ...input_redaction import redact_oauth_callbacks
+from ...storage_format import (
     _LOCK,
     StorageFormatError,
     _read_manifest,
     drain_releases,
     writer_epoch,
 )
-from .checkpoints import ConversationEntry, load_session_json
-from .session_execution import RUNTIME_LEASE_NAME
-from .session_files import open_session_file
-from .store._log import SCHEMA
-from .store.eviction_view import _deflate, _inflate
+from ..checkpoints import ConversationEntry, load_session_json
+from ..session_execution import RUNTIME_LEASE_NAME
+from ..session_files import open_session_file
+from ._log import SCHEMA
+from .eviction_view import _deflate, _inflate
 
 # Only product-owned session shapes, never arbitrary files or credential stores.
 _JSON_FILES = {"meta.json", "session_state.json", "agent_lifecycle.json"}

@@ -98,7 +98,7 @@ def run(
     if verb == "list" and args.retention_dry_run:
         return _run_retention_dry_run(out, err)
     if verb == "scrub":
-        from ..core.session_scrub import SessionScrubError, scrub_sessions
+        from ..core.store.session_scrub import SessionScrubError, scrub_sessions
 
         try:
             count = scrub_sessions(env_home())

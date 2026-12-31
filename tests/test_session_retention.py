@@ -96,7 +96,7 @@ def test_retention_durable_writers_have_one_owner():
         ("zeta/session_retention/activation.py", "_run_episode"),
         ("zeta/core/session_files.py", "reservation_path"),
         ("zeta/core/session_files.py", "quarantine_path"),
-        ("zeta/core/session_scrub.py", "_require_no_quarantined_sessions"),
+        ("zeta/core/store/session_scrub.py", "_require_no_quarantined_sessions"),
     }
     violations = []
 
