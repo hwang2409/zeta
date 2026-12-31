@@ -67,7 +67,30 @@ class MCPSession:
 
         return self._mcp_home_hint
 
-    async def _ensure_mcp_servers(self) -> None:
+    async def ensure_mcp_servers(self) -> None:
+        """Connect MCP servers and wait until every initial start settled.
+
+        The default for every caller: each start is bounded by its setup
+        timeout. Only the turn's model dispatch uses the first-turn budget
+        (``ensure_mcp_servers_for_dispatch``).
+        """
+
+        await self._mount_mcp_once()
+        if self._mcp_mount is not None:
+            await self._mcp_mount.wait_for_starts()
+        await self._wait_for_pending_mcp_refreshes()
+
+    async def ensure_mcp_servers_for_dispatch(self) -> None:
+        """Connect MCP servers within the first-turn budget, for a model dispatch only.
+
+        A server still starting after ``MCP_FIRST_TURN_MOUNT_WAIT_SECONDS``
+        adds its tools to a later request; nothing else may use this entry.
+        """
+
+        await self._mount_mcp_once()
+        await self._wait_for_pending_mcp_refreshes()
+
+    async def _mount_mcp_once(self) -> None:
         if not self._mcp_mount_attempted:
             if (
                 self._mcp_management.project_dir == self.tool_registry.cwd
@@ -79,7 +102,6 @@ class MCPSession:
             await asyncio.shield(self._mcp_mount_task)
         if self._mcp_rebind is not None:
             await asyncio.shield(self._mcp_rebind)
-        await self._wait_for_pending_mcp_refreshes()
 
     async def _wait_for_pending_mcp_refreshes(
         self, *, deadline: MCPCallDeadline | None = None
@@ -269,24 +291,8 @@ class MCPSession:
             self.tool_schemas = schemas
         self._mcp_schema_names = current_names
 
-    async def ensure_mcp_servers(self) -> None:
-        """Connect MCP servers and wait until every initial start settled.
-
-        For required-tool checks and direct tool resumes, which need the full
-        catalog; a turn uses ``_ensure_mcp_servers`` and its first-turn budget.
-        """
-
-        await self._ensure_mcp_servers()
-        await self.wait_for_mcp_starts()
-
-    async def wait_for_mcp_starts(self) -> None:
-        """Wait for the mounted servers' initial starts (each within its setup timeout)."""
-
-        if self._mcp_mount is not None:
-            await self._mcp_mount.wait_for_starts()
-
     async def refresh_mcp_tools(self, server: str | None = None) -> tuple[str, ...]:
-        await self._ensure_mcp_servers()
+        await self.ensure_mcp_servers()
         if self._mcp_config_error is not None:
             raise MCPManagementError(self._mcp_config_error)
         mount = self._mcp_mount
@@ -326,7 +332,7 @@ class MCPSession:
 
     async def slash_mcp(self, args: str) -> str | ModelInputEnvelope:
         """Show MCP state, reconnect, add, remove, authorize, or attach."""
-        await self._ensure_mcp_servers()
+        await self.ensure_mcp_servers()
         mount = self._mcp_mount
         try:
             parts = shlex.split(args)
@@ -423,7 +429,7 @@ class MCPSession:
 
     async def slash_mcp_prompt(self, name: str, arguments: dict[str, str]) -> str:
         """Resolve one mounted MCP prompt for the next model turn."""
-        await self._ensure_mcp_servers()
+        await self.ensure_mcp_servers()
         if self._mcp_mount is None:
             raise RuntimeError("MCP mount is unavailable")
         return await self._mcp_mount.get_prompt(name, arguments)

@@ -443,7 +443,7 @@ def _hold_user_row(serve: Serve, gates: Gates, *, fail: bool = False) -> None:
     """Hold the user row's append, then hold MCP startup after it installed."""
     loop_owner = serve.loop_owner
     append = loop_owner._append_turn_message
-    ensure_mcp = loop_owner._ensure_mcp_servers
+    ensure_mcp = loop_owner.ensure_mcp_servers_for_dispatch
 
     async def held_append(message: Any, *args: Any, **kwargs: Any) -> Any:
         if message.role is MessageRole.USER:
@@ -459,7 +459,7 @@ def _hold_user_row(serve: Serve, gates: Gates, *, fail: bool = False) -> None:
     # test-contract: seam hold the user row append after its echo was published
     loop_owner._append_turn_message = held_append
     # test-contract: seam hold the turn between the user row's install and AGENT_START
-    loop_owner._ensure_mcp_servers = held_mcp
+    loop_owner.ensure_mcp_servers_for_dispatch = held_mcp
 
 
 @pytest.mark.asyncio

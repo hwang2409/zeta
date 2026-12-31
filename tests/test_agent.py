@@ -3255,7 +3255,7 @@ async def test_notification_during_wake_setup_waits_for_next_delivery(
             text="second",
         )
 
-    loop._ensure_mcp_servers = delayed_setup
+    loop.ensure_mcp_servers_for_dispatch = delayed_setup
     events = await _collect(loop.run_notification_turn())
 
     notification_events_seen = [
@@ -3295,10 +3295,11 @@ async def test_background_completion_during_setup_is_drained_at_turn_start(
     async def delayed_setup() -> None:
         setup_started.set()
         backend.release_child.set()
-        while not store.agent_notifications():
-            await asyncio.sleep(0)
+        async with asyncio.timeout(hang_guard(10)):
+            while not store.agent_notifications():
+                await asyncio.sleep(0)
 
-    loop._ensure_mcp_servers = delayed_setup
+    loop.ensure_mcp_servers_for_dispatch = delayed_setup
     events = await _collect(loop.run_turn("follow up", origin=MessageOrigin.USER))
 
     assert setup_started.is_set()

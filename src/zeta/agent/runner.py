@@ -613,7 +613,7 @@ async def _run_child(
             if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
                 return failure(hold_error, code="state_unavailable", public_detail=True, refusal="held_backend")
             try:
-                await loop._ensure_mcp_servers()
+                await loop.ensure_mcp_servers()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - setup failures become receipts

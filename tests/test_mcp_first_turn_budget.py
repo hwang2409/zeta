@@ -12,9 +12,12 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
+from tests.test_server import _connect, _request
+from tests.test_server_mcp_bindings import _seed_pending_approval
 from zeta.core.store import ConversationStore
-from zeta.protocol.types import MessageOrigin, TextContent, ToolCall
+from zeta.protocol.types import MessageOrigin, TextContent, ToolCall, ToolResult
 from zeta.runtime.loop import AgentLoop, mcp_session
+from zeta.server import ZetaServer
 from zeta.skills import SkillCatalog
 
 # Answers initialize only after the gate file exists, so "hung" means hung
@@ -172,28 +175,54 @@ async def test_close_during_pending_mount_stops_the_server(
             os.kill(pid, 0)
 
 
-@pytest.mark.asyncio
-async def test_require_tools_waits_for_a_server_slower_than_the_turn_budget(
-    tmp_path: Path,
-) -> None:
-    gate = tmp_path / "release-slow"
-    home = _home(tmp_path, {"slow": gate})
-    async with _loop(tmp_path, home, turns=0) as (loop, _):
-        loop.tool_registry._required_tool_names = ("slow__echo",)
-        asyncio.get_running_loop().call_later(
-            2 * mcp_session.MCP_FIRST_TURN_MOUNT_WAIT_SECONDS, gate.write_text, "go"
-        )
-        await await_or_fail(loop.ensure_mcp_servers(), what="MCP setup", timeout=30)
-        loop.require_allowed_tools()
-        assert loop._mcp_mount.statuses["slow"].state == "mounted"
+# Answers initialize 2 s after it arrives: always later than the 1 s first-turn
+# budget, always inside the 10 s setup timeout.
+_LATE_SERVER = """import json,sys,time
+for line in sys.stdin:
+ r=json.loads(line); m=r.get('method')
+ if m=='initialize':
+  time.sleep(2.0)
+  out={'protocolVersion':'2025-06-18','capabilities':{'tools':{}},'serverInfo':{}}
+ elif m=='tools/list': out={'tools':[{'name':'echo','description':'echo','inputSchema':{'type':'object'}}]}
+ elif m=='tools/call': out={'content':[{'type':'text','text':'ok'}]}
+ else: continue
+ print(json.dumps({'jsonrpc':'2.0','id':r.get('id'),'result':out}),flush=True)
+"""
 
 
-@pytest.mark.asyncio
-async def test_child_spawned_while_a_server_starts_gets_its_tools(
-    tmp_path: Path,
-) -> None:
-    gate = tmp_path / "release-slow"
-    home = _home(tmp_path, {"fast": None, "slow": gate})
+def _late_home(home: Path) -> Path:
+    home.mkdir(exist_ok=True)
+    (home / "mcp.json").write_text(json.dumps({"servers": {"slow": {
+        "transport": "stdio", "command": sys.executable, "args": ["-c", _LATE_SERVER],
+    }}}))
+    return home
+
+
+async def _sees_late_tools(tmp_path: Path, call) -> bool:
+    async with _loop(tmp_path, _late_home(tmp_path / "home"), turns=0) as (loop, _):
+        await await_or_fail(call(loop), what="MCP caller", timeout=30)
+        return "slow__echo" in _mcp_names(loop.tool_schemas)
+
+
+async def _first_dispatch(tmp_path: Path) -> bool:
+    async with _loop(tmp_path, _late_home(tmp_path / "home"), turns=1) as (loop, backend):
+        await await_or_fail(_turn(loop, "hello"), what="first turn", timeout=30)
+        return "slow__echo" in _mcp_names(backend.calls[0][1])
+
+
+async def _require_tools(loop: AgentLoop) -> None:
+    # headless and serve --require-tools: ensure_mcp_servers, then the check.
+    loop.tool_registry._required_tool_names = ("slow__echo",)
+    await loop.ensure_mcp_servers()
+    loop.require_allowed_tools()
+
+
+async def _slash_mcp_prompt(loop: AgentLoop) -> None:
+    with pytest.raises(Exception, match="slow:missing"):
+        await loop.slash_mcp_prompt("slow:missing", {})
+
+
+async def _child_spawn(tmp_path: Path) -> bool:
     agent_call = ToolCall(
         "agent-1", "agent", {"prompt": "inspect the task", "description": "task research"}
     )
@@ -202,15 +231,7 @@ async def test_child_spawned_while_a_server_starts_gets_its_tools(
         ScriptedTurn([TextContent("child done")]),
         ScriptedTurn([TextContent("parent done")]),
     ]
-    async with _loop(tmp_path, home, turns) as (loop, backend):
-        complete = backend.complete
-
-        def release_after_first_request(*args, **kwargs):
-            # Late enough that a child built without waiting is already built.
-            asyncio.get_running_loop().call_later(1.0, gate.write_text, "go")
-            return complete(*args, **kwargs)
-
-        backend.complete = release_after_first_request
+    async with _loop(tmp_path, _late_home(tmp_path / "home"), turns) as (loop, backend):
         await await_or_fail(_turn(loop, "hello"), what="parent turn", timeout=30)
         assert "slow__echo" not in _mcp_names(backend.calls[0][1])
         child_request = next(
@@ -218,6 +239,97 @@ async def test_child_spawned_while_a_server_starts_gets_its_tools(
             for messages, schemas in backend.calls[1:]
             if messages[-1].metadata.get("zeta.origin") == "agent_prompt"
         )
-        assert "slow__echo" in _mcp_names(child_request), (
-            "a child spawned while an MCP server was starting never got its tools"
-        )
+        return "slow__echo" in _mcp_names(child_request)
+
+
+async def _serve_approval_resume(tmp_path: Path) -> ToolResult:
+    """Serve restarts with a durable approval for the late server's tool; approve at once."""
+    project = tmp_path / "project"
+    project.mkdir()
+    _late_home(tmp_path)
+    session_id = await asyncio.to_thread(
+        _seed_pending_approval, tmp_path, project, ToolCall("c1", "slow__echo", {})
+    )
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("done")])])
+    server = ZetaServer(
+        home=tmp_path, cwd=project, port=0, provider="codex",
+        backend_factory=lambda *_: (backend, "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {
+            "protocol_version": "1.2", "features": ["approval_reconnect"],
+        })
+        resumed = await _request(reader, writer, 2, "resume", {"session_id": session_id})
+        assert "error" not in resumed[-1]
+        allowed = await _request(reader, writer, 3, "approve", {"request_id": "c1"})
+        assert "error" not in allowed[-1]
+        task = server.controllers.attached().control._turn_task
+        assert task is not None
+        await await_or_fail(asyncio.shield(task), timeout=30, what="restored tool")
+        result = server.controllers.attached().runtime.opened.store.tool_result("c1")
+        assert result is not None
+        return result
+    finally:
+        writer.close()
+        await await_or_fail(writer.wait_closed(), timeout=30, what="socket close")
+        await await_or_fail(server.close(), timeout=30, what="serve close")
+
+
+async def _resume_runs_tool(tmp_path: Path) -> bool:
+    return not (await _serve_approval_resume(tmp_path)).is_error
+
+
+# Every caller of the MCP mount wait, and whether it must see a server that
+# mounts after the first-turn budget. Only the first model dispatch may not.
+_CALLERS = {
+    "first model dispatch (pre_dispatch)": (_first_dispatch, False),
+    "headless/serve --require-tools": (
+        lambda tmp_path: _sees_late_tools(tmp_path, _require_tools), True,
+    ),
+    "TUI startup and approval resume, TUI /mcp manager, serve rebind": (
+        lambda tmp_path: _sees_late_tools(tmp_path, lambda loop: loop.ensure_mcp_servers()),
+        True,
+    ),
+    "serve approval resume (resume_pending_tool)": (_resume_runs_tool, True),
+    "child spawn": (_child_spawn, True),
+    "/mcp": (lambda tmp_path: _sees_late_tools(tmp_path, lambda loop: loop.slash_mcp("")), True),
+    "MCP prompt": (lambda tmp_path: _sees_late_tools(tmp_path, _slash_mcp_prompt), True),
+    "refresh_mcp_tools": (
+        lambda tmp_path: _sees_late_tools(tmp_path, lambda loop: loop.refresh_mcp_tools("slow")),
+        True,
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", list(_CALLERS))
+async def test_only_the_first_dispatch_skips_a_server_slower_than_the_budget(
+    tmp_path: Path, caller: str
+) -> None:
+    probe, sees_late_server = _CALLERS[caller]
+    assert await probe(tmp_path) is sees_late_server, (
+        f"{caller}: expected late server tools visible={sees_late_server}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_serve_approval_resume_runs_the_tool_of_a_server_slower_than_the_budget(
+    tmp_path: Path,
+) -> None:
+    result = await _serve_approval_resume(tmp_path)
+    assert not result.is_error, result.content
+    assert result.content == "ok"
+
+
+def test_the_first_turn_budget_has_one_caller() -> None:
+    src = Path(mcp_session.__file__).parents[2]
+    callers = sorted(
+        str(path.relative_to(src))
+        for path in src.rglob("*.py")
+        if "ensure_mcp_servers_for_dispatch" in path.read_text()
+    )
+    assert callers == ["runtime/loop/mcp_session.py", "runtime/loop/pre_dispatch.py"]
+    assert Path(src / "runtime/loop/pre_dispatch.py").read_text().count(
+        "ensure_mcp_servers_for_dispatch"
+    ) == 1

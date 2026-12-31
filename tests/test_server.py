@@ -8391,7 +8391,7 @@ async def test_mcp_auth_failure_does_not_revert_model(tmp_path, monkeypatch):
         async def fail_mcp_setup():
             raise CodexAuthError("MCP OAuth credentials expired", status_code=403)
 
-        monkeypatch.setattr(runtime.loop, "_ensure_mcp_servers", fail_mcp_setup)
+        monkeypatch.setattr(runtime.loop, "ensure_mcp_servers_for_dispatch", fail_mcp_setup)
         await _request(reader, writer, 3, "send", {"text": "start MCP"})
         failure = (await _event(reader, "error"))["error"]
         assert failure == {

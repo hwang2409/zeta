@@ -164,7 +164,7 @@ async def test_agent_setup_exception_uses_failed_receipt(tmp_path: Path) -> None
         if setup_calls == 2:
             raise RuntimeError("setup exploded")
 
-    loop._ensure_mcp_servers = fail_child_setup
+    loop.ensure_mcp_servers = fail_child_setup
     events = await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
     result = _result(loop.store, call.id)
 
