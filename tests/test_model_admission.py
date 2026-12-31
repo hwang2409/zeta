@@ -17,6 +17,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 
 from tests.support.credentials import named_account_credentials
@@ -26,9 +27,16 @@ from tests.support.replay_transport import connect_replay, negotiate
 from tests.support.sockets import short_socket_path
 from tests.test_accounts_exhaustion import _account_context, _codex_token, _switch_loop
 from tests.test_agent_spawn_hold import _child_count, _close, _spawn
+from tests.test_model_listing_fetch import codex_body
 from tests.test_rate_limit_hold import _collect
 from zeta.accounts import AccountId, AccountStore
-from zeta.accounts.model_admission import serving_refusal
+from zeta.accounts.model_admission import (
+    WAKE_MIN_AGE_SECONDS,
+    account_refusal,
+    serving_refusal,
+)
+from zeta.accounts.model_fetch import refresh_listings
+from zeta.accounts.model_listings import read_cached_listing, write_cached_listing
 from zeta.agent import child_context, runner
 from zeta.agent.child_run_owner import ChildControlError
 from zeta.core.child_spawn_operation import (
@@ -38,11 +46,23 @@ from zeta.core.child_spawn_operation import (
     read_aggregate,
 )
 from zeta.core.context_parts.admission import SessionRequestAdmission
+from zeta.core.store import ConversationStore
 from zeta.models import catalog
 from zeta.models.catalog import ModelListing, ModelUnavailableError, publish_listing
 from zeta.oauth import OAuthTokens
-from zeta.protocol.terminal_error import CATALOG_REASON, catalog_terminal_error
-from zeta.protocol.types import MessageOrigin, StreamEventType, TextContent
+from zeta.protocol.terminal_error import (
+    CATALOG_REASON,
+    MODEL_NOT_FOUND,
+    catalog_terminal_error,
+)
+from zeta.protocol.types import (
+    ErrorInfo,
+    MessageOrigin,
+    StreamEvent,
+    StreamEventType,
+    TextContent,
+)
+from zeta.providers.completion import owned_completion
 from zeta.providers.factory import build_backend
 from zeta.runtime.loop import AgentLoop
 from zeta.server import ZetaServer, model_selection
@@ -563,3 +583,141 @@ async def test_backstop_refusal_reverts_to_fallback(tmp_path: Path, monkeypatch:
         assert f"codex:first cannot use {UNLISTED}" in failure["message"], failure
         persisted = await asyncio.to_thread(runtime.manager.read_metadata, runtime.session_id)
         assert (persisted.provider, persisted.model, persisted.model_fallback) == ("codex", LISTED, None)
+
+
+# The codex catalog on every probed account (2026-12-30, client_version 999.0.0): listed and hidden slugs.
+PROBED_LISTED = (
+    "gpt-5.6-luna", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+    "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
+)
+PROBED_HIDDEN = ("codex-auto-review", "gpt-reserve")
+
+
+def _models_transport(slugs: tuple[str, ...], hidden: tuple[str, ...], gets: list[str]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/backend-api/codex/models", request.url
+        gets.append(request.url.params["client_version"])
+        return httpx.Response(200, json=codex_body(*slugs, hidden=hidden))
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_complete_codex_listing_refuses_absent_and_admits_listed_and_hidden(tmp_path: Path) -> None:
+    home, account = await asyncio.to_thread(_one_account, tmp_path)
+    store = AccountStore(home)
+    gets: list[str] = []
+    transport = _models_transport((*PROBED_LISTED, *PROBED_HIDDEN), PROBED_HIDDEN, gets)
+    await await_or_fail(refresh_listings(store, {}, transport=transport), what="listing refresh")
+    assert gets == ["999.0.0"], "one fetch, above every client release"
+
+    for model in (*PROBED_LISTED, *PROBED_HIDDEN):
+        refusal = await asyncio.to_thread(account_refusal, store, home, "codex", model, account)
+        assert refusal is None, f"{model} is on the account's listing"
+    refused = await asyncio.to_thread(account_refusal, store, home, "codex", "gpt-5.6-sol", account)
+    assert refused is not None and refused.account == "codex:first", "an absent id fails fast"
+
+    backend, _ = await asyncio.to_thread(build_backend, "codex", "gpt-5.6-sol", home=home)
+    hidden, _ = await asyncio.to_thread(build_backend, "codex", "gpt-reserve", home=home)
+    try:
+        refusal = serving_refusal(backend)
+        assert refusal is not None and "codex:first cannot use gpt-5.6-sol" in refusal.message()
+        assert serving_refusal(hidden) is None, "a hidden slug is served"
+    finally:
+        await backend.aclose()
+        await hidden.aclose()
+
+
+class _RefusingBackend(_AccountBackend):
+    """The provider answers ``model_not_found``, as codex and anthropic do for a model the account lacks."""
+
+    @owned_completion
+    async def complete(self, messages, tool_schemas):
+        self.calls.append((list(messages), list(tool_schemas)))
+        yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(MODEL_NOT_FOUND, "model not found"))
+
+
+def _recording_backend(home: Path, backend: _AccountBackend) -> tuple[AccountStore, list[tuple[AccountId, float]]]:
+    backend.token_store = named_account_credentials(home, "codex", "first")
+    backend.token_store.capture_catalog_route()  # as build_backend does
+    wakes: list[tuple[AccountId, float]] = []
+    store = backend.token_store.store
+    store.wake_listing = lambda account, min_age: wakes.append((account, min_age))  # as AccountHomes.open wires it
+    return store, wakes
+
+
+@pytest.mark.asyncio
+async def test_provider_model_not_found_wakes_refresh_once(tmp_path: Path) -> None:
+    home, account = await asyncio.to_thread(_one_account, tmp_path)
+    backend = _RefusingBackend([])
+    store, wakes = await asyncio.to_thread(_recording_backend, home, backend)
+    sessions = ConversationStore(tmp_path / "sessions")
+    loop = AgentLoop(backend, sessions, max_turns=1, skill_catalog=SkillCatalog.empty())
+    gets: list[str] = []
+    # the provider still refuses a model the listing reports, so every turn reaches it
+    transport = _models_transport((LISTED, UNLISTED), (), gets)
+
+    async def refused_turn() -> None:
+        events = await await_or_fail(_collect(loop.run_turn("hello", origin=MessageOrigin.USER)), what="turn")
+        errors = [event.error for event in events if event.type is StreamEventType.ERROR]
+        assert [error.code for error in errors if error is not None] == [MODEL_NOT_FOUND], events
+
+    async def refresh() -> None:
+        woken = dict(wakes)
+        wakes.clear()
+        await await_or_fail(refresh_listings(store, woken, transport=transport), what="listing refresh")
+
+    try:
+        await refused_turn()
+        assert wakes == [(account, WAKE_MIN_AGE_SECONDS)], "a provider refusal wakes its account's refresh"
+        await refresh()
+        assert len(gets) == 1, "the wake fetched the listing"
+
+        await refused_turn()
+        assert wakes == [(account, WAKE_MIN_AGE_SECONDS)]
+        await refresh()
+        assert len(gets) == 1, "a listing checked under 60 s ago is not fetched again"
+
+        route = await asyncio.to_thread(store.catalog_route, account)
+        stored = await asyncio.to_thread(read_cached_listing, store, route)
+        assert stored is not None
+        aged = replace(stored, checked_at=time.time() - WAKE_MIN_AGE_SECONDS - 1)
+        assert await asyncio.to_thread(write_cached_listing, store, aged)
+        await refused_turn()
+        await refresh()
+        assert len(gets) == 2, "past the 60 s cooldown a refusal fetches again"
+        assert len(backend.calls) == 3
+    finally:
+        await loop.close()
+        sessions.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["pre_turn", "dispatch"])
+async def test_local_refusal_never_wakes_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    home, account = await asyncio.to_thread(_one_account, tmp_path)
+    backend = _AccountBackend([ScriptedTurn([TextContent("never")])])
+    _store, wakes = await asyncio.to_thread(_recording_backend, home, backend)
+    if path == "pre_turn":
+        await asyncio.to_thread(_list, home, account, LISTED)
+    else:
+        advance_recovery = AgentLoop._advance_project_context_recovery
+
+        def listing_changes_after_turn_start(loop: AgentLoop) -> None:
+            _list(home, account, LISTED)  # the account drops the model after the pre-turn check
+            advance_recovery(loop)
+
+        # test-contract: seam publish the listing between the turn's start check and its first dispatch
+        monkeypatch.setattr(AgentLoop, "_advance_project_context_recovery", listing_changes_after_turn_start)
+    sessions = ConversationStore(tmp_path / "sessions")
+    loop = AgentLoop(backend, sessions, max_turns=1, skill_catalog=SkillCatalog.empty())
+    try:
+        events = await await_or_fail(_collect(loop.run_turn("hello", origin=MessageOrigin.USER)), what="refused turn")
+        errors = [event.error for event in events if event.type is StreamEventType.ERROR and event.error is not None]
+        assert errors and errors[0].code == MODEL_NOT_FOUND, events
+        assert f"codex:first cannot use {UNLISTED}" in errors[0].message
+        assert backend.calls == [], "the refusal is local: no provider request"
+        assert wakes == [], "a local refusal never wakes the listing refresh"
+    finally:
+        await loop.close()
+        sessions.close()

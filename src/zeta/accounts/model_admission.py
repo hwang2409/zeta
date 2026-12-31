@@ -15,13 +15,20 @@ from ..models.catalog import (
     CatalogRoute,
     EndpointSource,
     ModelUnavailable,
+    ModelUnavailableError,
     OpenAIModelName,
     may_refuse,
     model_refusal,
 )
+from ..protocol.terminal_error import MODEL_NOT_FOUND
+from ..protocol.types import ErrorInfo
 from .registry import AccountError, AccountId
 from .static import StaticCredentials
 from .store import AccountStore
+
+# A provider refusal or an opened model picker fetches only a listing at least this old,
+# compared under models.lock with the shared file's check time, so the limit holds machine-wide.
+WAKE_MIN_AGE_SECONDS = 60.0
 
 
 def openai_endpoint(home: Path, model: str | None) -> OpenAIEndpoint:
@@ -80,3 +87,27 @@ def serving_refusal(backend: object) -> ModelUnavailable | None:
     if not isinstance(route, CatalogRoute) or not isinstance(model, str):
         return None
     return model_refusal(route, model)
+
+
+def wake_listing_refresh(backend: object) -> None:
+    """Ask the home's listing refresher to refetch the serving account's listing if it is a minute old.
+
+    Pure and safe on the event loop: it reads the backend's credential owner and
+    sets a wake. No-op for a backend without a named account or a process without a refresher.
+    """
+    serving = getattr(backend, "active_backend", backend)
+    owner = getattr(serving, "token_store", None)
+    account = getattr(owner, "account", None)
+    wake = getattr(getattr(owner, "store", None), "wake_listing", None)
+    if isinstance(account, AccountId) and callable(wake):
+        wake(account, WAKE_MIN_AGE_SECONDS)
+
+
+def wake_on_provider_refusal(backend: object, error: ErrorInfo, source: object) -> None:
+    """A provider's own ``model_not_found`` wakes the listing refresh; a local refusal never does.
+
+    A local refusal (the pre-turn gate or the dispatch backstop) is decided from the
+    listing itself, so a refetch could not change it and would only load the provider.
+    """
+    if error.provider_error and error.code == MODEL_NOT_FOUND and not isinstance(source, ModelUnavailableError):
+        wake_listing_refresh(backend)

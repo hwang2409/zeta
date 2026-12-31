@@ -385,7 +385,7 @@ class AccountHomes:
                 # Prevent a deleted inode from being reused while it is an owner key.
                 self._pins.append(weakref.finalize(candidate, os.close, os.dup(fd)))
                 listings = listing_refresher(candidate)
-                candidate.login_saved = lambda account: listings.wake(account, min_age=0.0)
+                candidate.wake_listing = lambda account, min_age: listings.wake(account, min_age=min_age)
                 bound = self._homes[identity] = AccountHome(candidate, (usage_refresher(candidate), listings))
                 return bound
 

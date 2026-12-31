@@ -80,7 +80,7 @@ def codex_body(*slugs: str, hidden: tuple[str, ...] = ()) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def test_codex_listing_complete_includes_hidden_slugs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_codex_listing_complete_includes_hidden_slugs(tmp_path: Path) -> None:
     store, route = logged_in(tmp_path, CODEX)
     requests: list[httpx.Request] = []
 
@@ -88,12 +88,7 @@ async def test_codex_listing_complete_includes_hidden_slugs(tmp_path: Path, monk
         requests.append(request)
         return httpx.Response(200, json=codex_body("gpt-a", "gpt-reserve", hidden=("gpt-reserve",)))
 
-    advisory = await fetch(store, route, handler)
-    assert advisory is not None and not advisory.complete, "the probe found the list depends on client_version"
-    assert {m.id for m in advisory.models} == {"gpt-a", "gpt-reserve"}
-
-    monkeypatch.setattr(model_fetch, "CODEX_LISTINGS_COMPLETE", True)
-    cached = await fetch(store, route, handler, min_age=0.0)
+    cached = await fetch(store, route, handler)
     assert cached is not None and cached.complete
     assert {(m.id, m.listed) for m in cached.models} == {("gpt-a", True), ("gpt-reserve", False)}
     publish_listing(cached.listing())
@@ -213,7 +208,6 @@ async def test_oversize_body_or_too_many_ids_is_advisory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
     store, route = logged_in(tmp_path, CODEX)
-    monkeypatch.setattr(model_fetch, "CODEX_LISTINGS_COMPLETE", True)
     slugs = [f"gpt-{i}" for i in range(1001 if case == "too-many-ids" else 3)]
     if case == "oversize-body":
         monkeypatch.setattr(model_fetch, "MAX_BODY_BYTES", 64)

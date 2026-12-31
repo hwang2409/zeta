@@ -19893,7 +19893,7 @@ async def test_openai_tui_login_mask_cancel_and_oauth_receipts(tmp_path, monkeyp
     context = await asyncio.to_thread(SessionAccountContext.load, home, manager, opened.metadata)
     loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
     loop.account_context = context
-    app = TUIApp(loop, provider="openai", model=opened.metadata.model, zeta_home=home, model_catalog_loader=lambda _: frozenset())
+    app = TUIApp(loop, provider="openai", model=opened.metadata.model, zeta_home=home)
     key = token_hex(24)
     callback_ready = asyncio.Event()
     callback_url = ""
@@ -19997,7 +19997,7 @@ async def test_panel_command_output_sent_during_startup_replay_stays_visible(tmp
         store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("remembered")]), MessageOrigin.USER))
     app = TUIApp(
         AgentLoop(FakeBackend([]), store, skill_catalog=SkillCatalog.empty()),
-        provider="openai", model="openai:local/custom", model_catalog_loader=lambda _: frozenset(),
+        provider="openai", model="openai:local/custom",
     )
     replay_started = asyncio.Event()
     release_replay = asyncio.Event()
