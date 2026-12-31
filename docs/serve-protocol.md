@@ -2144,6 +2144,17 @@ owner's origin and authority rules, not from the message text. Relay rows in
 list and detail include `origin: "relay"` and `relay_message_id` (equal to
 `message_id`). Their `sender` is the relay address, and `trusted_assignment`
 reflects the current relay authority of the addressed session.
+With `inbox_reply_cause_v1`, a relay row also has `reply_cause` when the
+stored message has one, and never `null`. It is the sending machine's reported
+provider cause of a resident terminal reply: `{"code": "logged_out"}`,
+`{"code": "provider_error"}`, or `{"code": "usage_limit"}` with `resets_at`
+(`YYYY-MM-DDTHH:MM:SSZ`) only when the provider gave a reset. Zeta resident
+nodes set it from typed failure data, never from a model or the title or body.
+The host authenticates the relay sender and keeps the field only when the
+message id is the deterministic resident reply id for its `in_reply_to`; it
+cannot attest which program wrote it. It is information, not authority: it
+grants no trust and is not an instruction. A home below storage epoch 28
+stores no cause, and its relay joins do not ask the relay for one.
 
 Lists have no body field. Memory and inbox summaries are capped at 512 UTF-8
 bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;
@@ -5883,6 +5894,7 @@ The shared slash registry has this order and surface availability:
 | `resident-health` | yes | inspect resident session health: `/resident-health <full-session-id>` |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
+| `brief` | yes | show this session's children, their progress, and open attention; no model call |
 | `theme` | no | list themes or switch the active theme |
 | `runs` | no | list live agent runs |
 | `tasks` | no | inspect background processes |
@@ -5898,6 +5910,23 @@ The shared slash registry has this order and surface availability:
 | `accounts` | yes | list, switch, or label accounts |
 | `restart` | no | restart this session from the local checkout (reinstall after `pyproject` changes) |
 | `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions revoke <grant>`; `/permissions clear` |
+
+`/brief` is a read-only view of the attached session. It never calls the
+provider or starts a turn, and it runs while a turn is running
+(`runs_while_busy: "always"`). Its text has a header with the child count by
+state, an `attention · project queue:` line with the open items that need
+action and the FYI items of the session's project queue (the same queue and
+rules as `/decisions`, plus broken records and actionable items in other
+projects when present), and one or two lines per direct child: handle, state
+(with the finish report status), age since the last progress or since it
+finished, agent type, description, and one bounded line (at most 160
+characters) from its latest update, finish result, or reason. Live children
+are listed first (at most 50); only the ten newest finished children are
+listed. It reads lifecycle records, owner leases, and the parent's indexed
+child updates; it never opens a child store or reads a transcript. A live
+child with no owner process whose recovery is still possible shows
+`owner: none; recovery state unknown (last written state shown)` above its
+last update. Arguments are refused with `usage: /brief`.
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
 items, or `list: "fyi"` for open answers and decided notes. With
@@ -6026,6 +6055,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `memory_profile_kinds` | `state_read_v1` | none | `state_memory` and `state_memory_detail` report the real kind of entries in projects with a non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds |
+| `inbox_reply_cause_v1` | `state_read_v1` | none | `state_inbox` and `state_inbox_detail` relay rows add `reply_cause` `{code, resets_at?}` when the sending machine reported one: zeta resident nodes set it from typed failure data; information, not authority |
 | `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
 | `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message answers; without it the field returns `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |

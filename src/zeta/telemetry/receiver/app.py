@@ -7,10 +7,13 @@ import contextlib
 import logging
 import math
 import queue
+import signal
+import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import uvicorn
@@ -69,6 +72,25 @@ class IdleExitServer(uvicorn.Server):
     def __init__(self, config: uvicorn.Config, idle: IdleTimer) -> None:
         super().__init__(config)
         self._idle = idle
+        self.exit_signal: int | None = None
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        self.exit_signal = sig
+        super().handle_exit(sig, frame)
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        # Uvicorn re-raises captured signals when run() returns. We must finish
+        # the guard under receiver.lock before allowing a normal process exit.
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        handlers = {sig: signal.signal(sig, self.handle_exit) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            yield
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
 
     async def on_tick(self, counter: int) -> bool:
         return await super().on_tick(counter) or self._idle.expired()
@@ -291,13 +313,13 @@ def create_app(
         nonlocal accepting, capture
         capture = capture_factory(writer) if capture_factory is not None else None
         app.state.capture = capture
-        capture_started = False
+        capture_start_attempted = False
         try:
             await asyncio.to_thread(writer.start)
             if capture is not None:
+                capture_start_attempted = True
                 try:
                     await asyncio.to_thread(capture.start)
-                    capture_started = True
                 except Exception:  # OTLP ingest stays up; capture health shows the failed state
                     logging.getLogger(__name__).exception("capture server failed to start; serving OTLP only")
             await asyncio.to_thread(writer.start_capacity_timer)
@@ -305,17 +327,20 @@ def create_app(
         finally:
             accepting = False
             await asyncio.to_thread(writer.stop_capacity_timer)
+            capture_stopped = not capture_start_attempted
             try:
-                if capture_started:
-                    await asyncio.to_thread(capture.close)
+                if capture_start_attempted:
+                    capture_stopped = await asyncio.to_thread(capture.close)
             finally:
                 await asyncio.to_thread(writer.close)
+            app.state.write_owners_stopped = capture_stopped and writer.stopped
 
     routes = [
         Route("/v1/traces", ingest, methods=["POST"]),
         Route("/health", health, methods=["GET"]),
     ]
     app = Starlette(routes=routes, middleware=[Middleware(_Guard, health=process_health, authority=authority)], lifespan=lifespan)
+    app.state.write_owners_stopped = False
     app.state.writer = writer
     app.state.span_limit = span_limit
     return app
