@@ -48,7 +48,7 @@ from ..runtime.prompt import (
     replace_owned_fragment,
 )
 from ..tools import ToolRegistry
-from ..tools._shared.sandbox import (
+from ..tools._shared.write_scope import (
     ChildWriteScope,
     child_write_scope,
     production_temp_roots,

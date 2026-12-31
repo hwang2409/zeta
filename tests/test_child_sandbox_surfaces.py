@@ -227,7 +227,7 @@ async def test_failed_child_construction_releases_tmux_dir_after_scope_build(
 ) -> None:
     """S1 review r1 minor #9: failing between scope build and clone_for_session releases zt-<uid>/<h10>."""
     from zeta.agent.child_run_owner import ChildControlError
-    from zeta.tools._shared.sandbox import ChildWriteScope
+    from zeta.tools._shared.write_scope import ChildWriteScope
 
     tmux_dir = tmp_path / "zt-test" / "0123456789"
     tmux_dir.mkdir(parents=True)

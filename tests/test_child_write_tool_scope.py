@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import uuid
+from collections.abc import Iterator
 from io import StringIO
 from pathlib import Path
 
@@ -16,19 +17,16 @@ from tests.support.child_sandbox import Layout, git, make_layout
 from zeta.agent.tool_results import validated_tool_result
 from zeta.config.settings import Settings
 from zeta.core.approval import ApprovedPathExecution
+from zeta.core.process import os_sandbox
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall
 from zeta.runtime.execution import ToolExecutionContext
 from zeta.server.event_contract import tool_end
 from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.skills import SkillCatalog
-from zeta.tools._shared import sandbox
-from zeta.tools._shared.sandbox import (
-    ChildWriteScope,
-    child_write_scope,
-    open_parent,
-    open_target,
-)
+from zeta.tools._shared import write_scope
+from zeta.tools._shared.sandbox import open_parent, open_target
+from zeta.tools._shared.write_scope import ChildWriteScope, child_write_scope
 from zeta.tools.registry import ToolRegistry
 from zeta.tui.render import render_event
 
@@ -38,8 +36,8 @@ DENIED_PREFIX = "zeta sandbox denied this write outside the child's write roots:
 @pytest.fixture
 def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Layout:
     # test-contract: seam the OS probes so S3's in-process write/edit checks run on every OS.
-    monkeypatch.setattr(sandbox, "SANDBOX_EXEC", sys.executable)
-    monkeypatch.setattr(sandbox, "process_is_sandboxed", lambda: False)
+    monkeypatch.setattr(write_scope, "SANDBOX_EXEC", sys.executable)
+    monkeypatch.setattr(write_scope, "process_is_sandboxed", lambda: False)
     return make_layout(tmp_path)
 
 
@@ -376,6 +374,19 @@ async def test_reads_outside_and_root_sessions_are_unchanged(layout: Layout) -> 
     assert secret.read_text(encoding="utf-8") == "via-link"
 
 
+@pytest.fixture
+def landlock_abi_1(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A kernel whose landlock ABI is 1, so a Linux scope is unavailable on every host."""
+
+    # test-contract: seam the kernel's landlock version syscall; the row checks the fail-open tools.
+    monkeypatch.setattr(os_sandbox, "_ruleset_version", lambda: (1, 0))
+    os_sandbox.landlock_abi.cache_clear()
+    try:
+        yield
+    finally:
+        os_sandbox.landlock_abi.cache_clear()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scope_args", "expected_state"),
@@ -385,7 +396,7 @@ async def test_reads_outside_and_root_sessions_are_unchanged(layout: Layout) -> 
     ],
 )
 async def test_non_enforced_scopes_do_not_block_write_or_edit(
-    layout: Layout, scope_args: dict, expected_state: str
+    layout: Layout, landlock_abi_1: None, scope_args: dict, expected_state: str
 ) -> None:
     """When state is off or unavailable (fail-open), write/edit tools do not restrict paths."""
     worktree = make_worktree(layout)

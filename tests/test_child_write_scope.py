@@ -13,15 +13,15 @@ import pytest
 
 from tests.support.child_sandbox import Layout, git, make_layout
 from zeta.config.settings import Settings
-from zeta.tools._shared import sandbox
-from zeta.tools._shared.sandbox import ChildWriteScope, child_write_scope
+from zeta.tools._shared import write_scope
+from zeta.tools._shared.write_scope import ChildWriteScope, child_write_scope
 
 
 @pytest.fixture
 def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Layout:
     # test-contract: seam the kernel probes; these rows check the scope decision only.
-    monkeypatch.setattr(sandbox, "SANDBOX_EXEC", sys.executable)
-    monkeypatch.setattr(sandbox, "process_is_sandboxed", lambda: False)
+    monkeypatch.setattr(write_scope, "SANDBOX_EXEC", sys.executable)
+    monkeypatch.setattr(write_scope, "process_is_sandboxed", lambda: False)
     return make_layout(tmp_path)
 
 
