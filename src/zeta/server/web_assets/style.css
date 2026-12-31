@@ -145,6 +145,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .entry[data-kind="user"] .entry-label { color: var(--accent); }
 .entry[data-dropped="true"] { opacity: .65; }
 .entry-text, .tool-output { white-space: pre-wrap; overflow-wrap: anywhere; margin: .15rem 0 0; max-width: 88ch; }
+.entry-action { margin-top: .35rem; }
 .tool { border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--canvas); }
 .tool summary { cursor: pointer; padding: .45rem .65rem; }
 .tool summary:focus-visible { outline-offset: -2px; }
