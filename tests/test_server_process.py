@@ -332,7 +332,7 @@ async def test_completed_inbox_wake_does_not_repeat_after_sigterm(
             } for row in rows)
             assert any(row["type"] == "notification_ack" and row["data"]["notification_id"]
                        == cause["notification_id"] for row in rows)
-            [unread] = (await asyncio.to_thread(inbox.read, project_id))["new"]
+            [unread] = (await asyncio.to_thread(inbox.snapshot, project_id))["new"]
             assert unread["id"] == message_id
             if torn:
                 # Simulate a durable prefix of the append: keep the receipt but

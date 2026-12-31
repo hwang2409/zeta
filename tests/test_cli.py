@@ -96,6 +96,37 @@ def test_cli_has_zeta_foreground_command(tmp_path: Path) -> None:
         assert not list(tmp_path.glob(f"zeta-exec-{pid}-*"))
 
 
+def _tree(root: Path) -> dict[str, tuple[int, int, int, bytes | None]]:
+    tree = {}
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        content = path.read_bytes() if stat.S_ISREG(info.st_mode) else None
+        tree[str(path.relative_to(root))] = (info.st_ino, info.st_mode, info.st_mtime_ns, content)
+    return tree
+
+
+@pytest.mark.platform
+def test_installed_zeta_inbox_inspection_writes_nothing_in_the_home(tmp_path: Path) -> None:
+    home = initialize_storage_home(tmp_path / "home")
+    registry = ProjectRegistry(home / "projects")
+    try:
+        registry.create_project("demo", "inspection")
+    finally:
+        registry._storage_lease.close()
+    before = _tree(home)
+    env = {**os.environ, "ZETA_HOME": str(home), "_ZETA_TEST_PROCESS_NAME": "1"}
+    for name in ("PYTHONEXECUTABLE", "PYTHONHOME", "_ZETA_ORIGINAL_PYTHON"):
+        env.pop(name, None)
+    # The installed launcher by its shebang: the path that publishes the macOS alias.
+    result = subprocess.run(
+        [str(Path(sys.executable).with_name("zeta")), "inbox", "--project", "demo"],
+        env=env, capture_output=True, text=True, timeout=hang_guard(60), check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert '"name": "demo"' in result.stdout
+    assert _tree(home) == before, "inbox inspection changed the home"
+
+
 @pytest.mark.platform
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS stable process alias")
 def test_cli_reuses_stable_darwin_process_alias_under_zeta_home(tmp_path: Path) -> None:
@@ -917,7 +948,7 @@ def test_cli_account_error_exit_is_unchanged(
 ) -> None:
     from zeta.accounts import AccountError
 
-    def raise_account_error(_: list[str] | None) -> int:
+    def raise_account_error(_: list[str] | None, **_kwargs: object) -> int:
         raise AccountError("account failed")
 
     # test-contract: seam patch the console entry point to verify AccountError identity.

@@ -343,7 +343,9 @@ class ProjectInbox:
         else:
             parts = shlex.split(args)
         if not parts:
-            return json.dumps(self.list(project), indent=2, sort_keys=True)
+            with _storage_errors():
+                project_id = self.registry.select_project_read_only(project).project_id
+            return json.dumps(self.snapshot(project_id), indent=2, sort_keys=True)
         if parts[0] == "send":
             in_reply_to = None
             if parts[1:2] == ["--in-reply-to"] and len(parts) > 2:
@@ -708,35 +710,11 @@ class ProjectInbox:
     def _receipts_for_session(self, session_id: str) -> tuple[tuple[str, str], ...]:
         return self.receipts
 
-    def read(self, project: str) -> dict[str, list[dict[str, Any]]]:
-        """Read inbox state without creating storage or recovering claims."""
-        target = self._resolve_project(project)
+    def snapshot(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
+        """Read ``list()``'s view of one canonical project without creating storage."""
+        from .project_inbox_view import snapshot
 
-        def read(project_fd: int) -> dict[str, list[dict[str, Any]]]:
-            try:
-                with self._directory_handles(
-                    project_fd, create=False
-                ) as dirs:
-                    invalid: list[dict[str, str]] = []
-                    result = {
-                        "new": self._read_directory(
-                            dirs[0], dirs[3], status="new", invalid=invalid
-                        ),
-                        "claimed": self._read_directory(
-                            dirs[1], dirs[3], status="claimed", invalid=invalid
-                        ),
-                        "done": self._read_directory(
-                            dirs[2], dirs[3], status="done", invalid=invalid
-                        ),
-                        "invalid": invalid,
-                    }
-            except _InboxNotFound:
-                return {"new": [], "claimed": [], "done": [], "invalid": []}
-            result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
-            return result
-
-        with _storage_errors(), self._lock(target.project_id, exclusive=False) as project_fd:
-            return read(project_fd)
+        return snapshot(self, project_id)
 
     def state_generation(self, project_id: str) -> object:
         from .state_snapshot import stamps
@@ -776,7 +754,9 @@ class ProjectInbox:
                         if record["to_project"] != project_id:
                             raise InboxError("inbox recipient does not match project")
                         body = record["body"]
-                        decorated = decorate(self.registry, project_id, record, delegations, self.sessions_root)
+                        decorated = decorate(
+                            self.registry, project_id, record, delegations, self.sessions_root, snapshot=True
+                        )
                         row = {
                             "message_id": record["id"], "project_id": project_id,
                             "kind": record["kind"], "status": state,
@@ -1234,7 +1214,8 @@ class ProjectInbox:
                     for name in ("new", "claimed", "done", "bodies", "wake")
                 )
             except FileNotFoundError as exc:
-                if create or set(os.listdir(inbox_fd)) != {".lock"}:
+                # A lock or delegations written before the first message hold no rows.
+                if create or not set(os.listdir(inbox_fd)) <= {".lock", "delegations.json"}:
                     raise
                 raise _InboxNotFound from exc
             yield (*fds, inbox_fd)  # type: ignore[misc]

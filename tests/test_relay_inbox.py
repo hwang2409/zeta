@@ -86,7 +86,7 @@ def test_publish_relay_information(tmp_path: Path) -> None:
         generation = inbox.generation.project_generation(project_id)
         assert publish(message) == "imported"
         assert inbox.generation.project_generation(project_id) == generation + 1
-        [stored] = inbox.read(project_id)["new"]
+        [stored] = inbox.snapshot(project_id)["new"]
         assert (stored["to_project"], stored["to_session"], stored["created_at"]) == (
             project_id, session, message["created_at"],
         )
@@ -131,6 +131,6 @@ def test_publish_relay_information(tmp_path: Path) -> None:
             inbox.done(project_id, message_id, session, "read", reply="answer")
         assert inbox.done(project_id, message_id, session, "read")["reply"] is None
         assert publish(message) == "duplicate"  # done
-        assert [row["id"] for row in inbox.read(project_id)["done"]] == [message_id]
+        assert [row["id"] for row in inbox.snapshot(project_id)["done"]] == [message_id]
     finally:
         registry._storage_lease.close()
