@@ -74,7 +74,7 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
                 expect(tree.get_by_role("button", name=name, exact=True)).to_be_visible(timeout=15000)
             nested = tree.get_by_role("button", name="Stored nested child", exact=True)
             assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))"), tree.inner_text()
-            expect(tree.locator(".child-row", has=tree.get_by_role("button", name="Stored broken child", exact=True))
+            expect(tree.locator(".child-row", has=page.get_by_role("button", name="Stored broken child", exact=True))
                    .locator(".tag").first).to_have_text("failed")
             expect(page.locator("#child-list-status")).to_have_text("")
             if width > 600:
