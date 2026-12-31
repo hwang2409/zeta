@@ -457,6 +457,11 @@ async def test_serve_batch_sends_good_items_and_refuses_broken_one(
     tmp_path: Path,
 ) -> None:
     project = _seed_slash_fixtures(tmp_path)
+    registry = ProjectRegistry(tmp_path / "home" / "projects")
+    try:
+        await asyncio.to_thread(registry.create_project, "serve attention", "test", project)
+    finally:
+        registry._storage_lease.close()
     server = ZetaServer(home=tmp_path / "home", cwd=project, port=0, provider="codex")
     reader, writer, session_id = await _ready_extensions(server)
     try:
@@ -464,9 +469,8 @@ async def test_serve_batch_sends_good_items_and_refuses_broken_one(
         assert opened is not None
         registry = server.controllers.attached().runtime.manager.project_registry
         assert registry is not None
-        project_id = (
-            await asyncio.to_thread(registry.create_project, "serve attention", "test")
-        ).project_id
+        project_id = opened.metadata.project_id
+        assert project_id is not None
         store = AttentionStore(opened.store.session_dir, writer_epoch=5)
         good, bad = [
             await asyncio.to_thread(
@@ -730,4 +734,72 @@ async def test_cross_process_style_send_uses_existing_two_second_poll(
     finally:
         if watcher is not None:
             await _stop_publication_watcher(watcher)
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_serve_decisions_batch_replies_to_other_session_and_refuses_unknown(
+    tmp_path: Path,
+) -> None:
+    project = _seed_slash_fixtures(tmp_path)
+    home = tmp_path / "home"
+    registry = ProjectRegistry(home / "projects")
+    try:
+        await asyncio.to_thread(registry.create_project, "cross-session batch", "test", project)
+    finally:
+        registry._storage_lease.close()
+    server = ZetaServer(home=home, cwd=project, port=0, provider="codex")
+    reader, writer, session_id = await _ready_extensions(server)
+    other = None
+    try:
+        opened = server.controllers.attached().runtime.opened
+        assert opened is not None
+        project_id = opened.metadata.project_id
+        assert project_id is not None
+        other = await asyncio.to_thread(_session, home, project_id)
+        other_record = await asyncio.to_thread(_seed_attention, other, project_id, "other pick")
+        own_record = await asyncio.to_thread(_seed_attention, opened, project_id, "own pick")
+        broken_id = "d" * 32
+        broken_path = other.store.session_dir / "attention" / f"{broken_id}.json"
+        broken_path.write_bytes(b"{")
+        unknown_id = "c" * 32
+        other.store.close()
+
+        payload = json.dumps([
+            {"id": other_record.id, "reply": "line one\nline two"},
+            {"id": own_record.id, "reply": "own answer"},
+            {"id": broken_id, "reply": "yes"},
+            {"id": unknown_id, "reply": "yes"},
+        ])
+        response = (
+            await _request(
+                reader,
+                writer,
+                "cross-batch",
+                "slash_run",
+                {"session_id": session_id, "text": f"/decisions batch {payload}"},
+            )
+        )[-1]
+        assert "result" in response, response
+        assert response["result"]["text"] == (
+            "replied to 2 attention item(s)\n"
+            f"attention record {broken_id} is broken (invalid_json); "
+            f"repair attention/{broken_id}.json before replying\n"
+            "attention item not found"
+        )
+        other_stored = await asyncio.to_thread(
+            AttentionStore(other.store.session_dir, writer_epoch=5).get, other_record.id
+        )
+        assert other_stored is not None
+        assert other_stored.status == "resolved"
+        assert other_stored.decision == "line one\nline two"
+        own_stored = await asyncio.to_thread(
+            AttentionStore(opened.store.session_dir, writer_epoch=5).get, own_record.id
+        )
+        assert own_stored is not None
+        assert own_stored.status == "resolved"
+        assert own_stored.decision == "own answer"
+    finally:
+        if other is not None:
+            other.store.close()
         await close_serve(server, writer)

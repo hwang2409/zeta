@@ -28,7 +28,7 @@ def seed(home):
                                            ("Waiting for reply", "decision"))]
         finally:
             session.store.close()
-    return project.project_id, root, [item.id for item in records]
+    return project.project_id, root, owner, [item.id for item in records]
 
 
 def login(page, base, tokens, observer=False):
@@ -50,17 +50,20 @@ def inbox(page, project, view="action"):
     return get("#inbox-rows")
 
 
-def check_queue(page, observer, project, root, ids, writes, artifacts):
+def check_queue(page, observer, project, root, owner_id, ids, writes, home, artifacts):
     rows = inbox(page, project)
     expect(rows.get_by_text("Pick a route", exact=True)).to_be_visible()
     expect(rows.get_by_text("Read this FYI", exact=True)).to_have_count(0)
     page.get_by_role("button", name="Review actions: Pick a route").click()
     expect(page.get_by_role("button", name="Dismiss", exact=True)).to_be_hidden()
     expect(page.locator("#inbox-write-sender")).to_contain_text(root)
-    page.get_by_label("Message body").fill("Pick <b>route A</b>")
+    reply_text = "Pick <b>route A</b>\nSecond line of reply"
+    page.get_by_label("Message body").fill(reply_text)
     page.get_by_role("button", name="Reply and close").click()
-    expect(page.locator("#inbox-feedback")).to_have_text(f"replied to {ids[0]}")
     expect(rows.get_by_text("Pick a route", exact=True)).to_have_count(0)
+    stored = json.loads((home / "zeta" / "sessions" / owner_id / "attention" / f"{ids[0]}.json").read_text())
+    assert stored["decision"] == reply_text, f"stored decision lost line 2: {stored['decision']!r}"
+    expect(page.locator("#inbox-feedback")).to_have_text("replied to 1 attention item(s)")
     page.get_by_label("View", exact=True).select_option("fyi")
     page.get_by_role("button", name="Review actions: Read this FYI").click()
     page.get_by_role("button", name="Dismiss", exact=True).click()
@@ -70,7 +73,7 @@ def check_queue(page, observer, project, root, ids, writes, artifacts):
     expect(rows.get_by_text("Read this FYI", exact=True)).to_be_visible()
     expect(rows.get_by_text("Closed by message", exact=False)).to_have_count(1)
     assert [call for method, call in writes if method == "slash_run"] == [
-        {"session_id": root, "text": f"/decisions reply {ids[0]} Pick <b>route A</b>"},
+        {"session_id": root, "text": f"/decisions batch {json.dumps([{'id': ids[0], 'reply': reply_text}], separators=(',', ':'))}"},
         {"session_id": root, "text": f"/decisions dismiss {ids[1]}"},
     ]
 
@@ -100,7 +103,7 @@ def check_queue(page, observer, project, root, ids, writes, artifacts):
 
 def check_attention(browser, base, tokens, home, artifacts):
     with ThreadPoolExecutor(max_workers=1) as executor:
-        project, root, ids = executor.submit(seed, home).result(timeout=15)
+        project, root, owner_id, ids = executor.submit(seed, home).result(timeout=15)
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as context:
         owner = context.new_page()
         writes = []
@@ -194,7 +197,7 @@ def check_attention(browser, base, tokens, home, artifacts):
 
         observer = context.new_page()
         login(observer, base, tokens, observer=True)
-        check_queue(owner, observer, project, root, ids, writes, artifacts)
+        check_queue(owner, observer, project, root, owner_id, ids, writes, home, artifacts)
         # A detached control retained across selection must not send to the old
         # root or to a newly opened one, regardless of its disabled DOM state.
         draft.fill("Fixture approval")

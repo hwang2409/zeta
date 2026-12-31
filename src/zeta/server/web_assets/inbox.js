@@ -183,9 +183,13 @@ export function inboxView() {
     } else {
       if (!hexId(row?.attention_id) || row.status !== "open" || entry.uncertain ||
           (operation === "dismiss" && row.kind === "decision")) return;
-      const reply = body.value.trim();
-      if (operation === "reply" && !reply) { body.focus(); $("inbox-write-status").textContent = "Enter reply text."; return; }
-      params = {session_id: sender.id, text: `/decisions ${operation} ${row.attention_id}${operation === "reply" ? ` ${reply}` : ""}`};
+      if (operation === "reply") {
+        const reply = body.value.trim();
+        if (!reply) { body.focus(); $("inbox-write-status").textContent = "Enter reply text."; return; }
+        params = {session_id: sender.id, text: `/decisions batch ${JSON.stringify([{id: row.attention_id, reply}])}`};
+      } else {
+        params = {session_id: sender.id, text: `/decisions dismiss ${row.attention_id}`};
+      }
     }
     const receipt = $("inbox-write-status");
     entry.sending = true;
@@ -197,6 +201,12 @@ export function inboxView() {
       if (operation === "message") {
         if (!hexId(result?.data?.message_id) || typeof result.data.pending !== "boolean") throw new Error();
         notice.textContent = result.data.pending ? "Message saved for later delivery. Do not resend." : `Message sent · ${result.data.message_id}`;
+      } else if (operation === "reply") {
+        if (result?.kind !== "output" || result.text !== "replied to 1 attention item(s)") {
+          receipt.textContent = (result?.kind === "output" && result.text) || "Decision not confirmed. Check the current attention list.";
+          return;
+        }
+        notice.textContent = result.text;
       } else {
         notice.textContent = result?.kind === "output" ? result.text : "Decision not confirmed. Check the current attention list.";
       }
@@ -210,6 +220,9 @@ export function inboxView() {
         entry.uncertain = params;
         $("inbox-message").textContent = "Retry same message";
         receipt.textContent = "Delivery unconfirmed. Retry sends the exact same message, or cancel and check the inbox.";
+      } else if (error.code === -32004 && operation !== "message") {
+        receipt.textContent =
+          'This session has running background work, so the reply cannot be recorded now. Try again when it is idle, or use "Send correlated message", which works while it runs.';
       } else receipt.textContent = error.code === -32004 ? "The session is busy. Wait for it to become idle, then refresh." :
         "Write not confirmed. Check the current list before trying again.";
     } finally {

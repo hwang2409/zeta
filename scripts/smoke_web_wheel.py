@@ -668,6 +668,9 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
         before = len(approves)
         approve_btn.evaluate("button => button.onclick()")
         assert len(approves) == before
+        deadline = time.monotonic() + 10
+        while state["held_delivery_status"] is None and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
         assert state["held_delivery_status"] is not None
         held_client, held_raw = state["held_delivery_status"]
         state["held_delivery_status"] = None

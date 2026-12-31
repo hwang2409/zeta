@@ -270,13 +270,47 @@ class ServerSlashSession:
     async def _run_decisions_batch(
         self, batch: list[tuple[str, str]], from_session: str
     ) -> str:
-        outcome = await self._run_attention_operation(
-            self._attention_replies(from_session).stage_and_flush,
-            batch,
+        from ..attention_replies import AttentionReplies
+
+        validated = [
+            (attention_id, AttentionReplies._validate_reply(reply))
+            for attention_id, reply in batch
+        ]
+        items = await asyncio.to_thread(
+            open_decisions,
+            self._runtime.home,
             from_session,
+            self._runtime.manager.project_registry_state,
         )
-        refusals = [item.detail for item in outcome.items if item.status == "broken"]
-        replied = len(outcome.items) - len(refusals)
+        by_id = {item.record.id: item for item in items}
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        refusals: list[str] = []
+        for attention_id, reply in validated:
+            item = by_id.get(attention_id)
+            if item is None:
+                refusals.append("attention item not found")
+                continue
+            if isinstance(item.record, Broken):
+                refusals.append(
+                    f"attention record {item.record.id} is broken "
+                    f"({item.record.reason}); repair {item.record.path} before replying"
+                )
+                continue
+            grouped.setdefault(item.session_id, []).append((attention_id, reply))
+        replied = 0
+        for owner, group in grouped.items():
+            outcome = await self._run_attention_operation(
+                self._attention_replies(owner).stage_and_flush,
+                group,
+                from_session,
+            )
+            broken = [
+                entry.detail
+                for entry in outcome.items
+                if entry.status == "broken" and entry.detail
+            ]
+            refusals.extend(broken)
+            replied += len(outcome.items) - len(broken)
         lines = [f"replied to {replied} attention item(s)"] if replied else []
         return "\n".join([*lines, *refusals])
 
