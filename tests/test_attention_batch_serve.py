@@ -803,3 +803,96 @@ async def test_serve_decisions_batch_replies_to_other_session_and_refuses_unknow
         if other is not None:
             other.store.close()
         await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+async def test_serve_decisions_batch_reports_partial_commit_on_later_group_conflict(
+    tmp_path: Path,
+) -> None:
+    project = _seed_slash_fixtures(tmp_path)
+    home = tmp_path / "home"
+    registry = ProjectRegistry(home / "projects")
+    try:
+        await asyncio.to_thread(registry.create_project, "partial batch", "test", project)
+    finally:
+        registry._storage_lease.close()
+    server = ZetaServer(home=home, cwd=project, port=0, provider="codex")
+    reader, writer, session_id = await _ready_extensions(server)
+    other = None
+    try:
+        opened = server.controllers.attached().runtime.opened
+        assert opened is not None
+        project_id = opened.metadata.project_id
+        assert project_id is not None
+        own_record = await asyncio.to_thread(_seed_attention, opened, project_id, "own first")
+        own_second = await asyncio.to_thread(_seed_attention, opened, project_id, "own second")
+        other = await asyncio.to_thread(_session, home, project_id)
+        other_staged = await asyncio.to_thread(_seed_attention, other, project_id, "other staged")
+        other_peer = await asyncio.to_thread(_seed_attention, other, project_id, "other peer")
+        other.store.close()
+        await asyncio.to_thread(
+            AttentionReplies(home, other.store.session_id).stage, other_staged.id, "staged"
+        )
+
+        payload = json.dumps([
+            {"id": own_record.id, "reply": "own decision"},
+            {"id": other_staged.id, "reply": "other decision"},
+        ])
+        response = (
+            await _request(
+                reader,
+                writer,
+                "partial-conflict",
+                "slash_run",
+                {"session_id": session_id, "text": f"/decisions batch {payload}"},
+            )
+        )[-1]
+        assert "result" in response, response
+        assert response["result"]["kind"] == "output"
+        lines = response["result"]["text"].splitlines()
+        assert lines[0] == "replied to 1 attention item(s)", lines
+        assert len(lines) == 2, lines
+        assert other_staged.id in lines[1]
+        assert "staged reply in a TUI decisions popup" in lines[1]
+
+        own_stored = await asyncio.to_thread(
+            AttentionStore(opened.store.session_dir, writer_epoch=5).get, own_record.id
+        )
+        assert own_stored is not None and own_stored.status == "resolved"
+        assert own_stored.decision == "own decision"
+        other_stored = await asyncio.to_thread(
+            AttentionStore(other.store.session_dir, writer_epoch=5).get, other_staged.id
+        )
+        assert other_stored is not None and other_stored.status == "open"
+
+        # Within one owner group, a conflict keeps the whole group all-or-nothing
+        # and emits one refusal line per item in that failed group.
+        payload2 = json.dumps([
+            {"id": own_second.id, "reply": "own second decision"},
+            {"id": other_peer.id, "reply": "peer decision"},
+            {"id": other_staged.id, "reply": "other decision again"},
+        ])
+        response2 = (
+            await _request(
+                reader,
+                writer,
+                "partial-conflict-group",
+                "slash_run",
+                {"session_id": session_id, "text": f"/decisions batch {payload2}"},
+            )
+        )[-1]
+        assert "result" in response2, response2
+        assert response2["result"]["kind"] == "output"
+        lines2 = response2["result"]["text"].splitlines()
+        assert lines2[0] == "replied to 1 attention item(s)", lines2
+        assert len(lines2) == 3, lines2
+        assert other_peer.id in lines2[1] and "staged reply in a TUI decisions popup" in lines2[1]
+        assert other_staged.id in lines2[2] and "staged reply in a TUI decisions popup" in lines2[2]
+        peer_stored = await asyncio.to_thread(
+            AttentionStore(other.store.session_dir, writer_epoch=5).get, other_peer.id
+        )
+        assert peer_stored is not None and peer_stored.status == "open"
+    finally:
+        if other is not None:
+            other.store.close()
+        await close_serve(server, writer)

@@ -270,7 +270,7 @@ class ServerSlashSession:
     async def _run_decisions_batch(
         self, batch: list[tuple[str, str]], from_session: str
     ) -> str:
-        from ..attention_replies import AttentionReplies
+        from ..attention_replies import AttentionReplies, ReplyConflict
 
         validated = [
             (attention_id, AttentionReplies._validate_reply(reply))
@@ -299,11 +299,19 @@ class ServerSlashSession:
             grouped.setdefault(item.session_id, []).append((attention_id, reply))
         replied = 0
         for owner, group in grouped.items():
-            outcome = await self._run_attention_operation(
-                self._attention_replies(owner).stage_and_flush,
-                group,
-                from_session,
-            )
+            try:
+                outcome = await self._run_attention_operation(
+                    self._attention_replies(owner).stage_and_flush,
+                    group,
+                    from_session,
+                )
+            except (ReplyConflict, ValueError, FileNotFoundError) as exc:
+                if len(grouped) == 1 and not refusals:
+                    raise
+                detail = " ".join(str(exc).splitlines()).strip() or type(exc).__name__
+                for attention_id, _ in group:
+                    refusals.append(f"{attention_id}: {detail}")
+                continue
             broken = [
                 entry.detail
                 for entry in outcome.items
