@@ -817,6 +817,12 @@ sender project as `trusted_assignment`. Every other relay record remains
 as new imports, consistently for every client regardless of whether that client
 negotiated `relay_assignment_senders_v1`. It does not apply to child sessions
 or other sessions, even in the same project.
+A message the operator retired with `zeta inbox maintain apply` is in `done`
+and carries `disposition` (`undeliverable` for a message that can never reach
+its addressed session, or `discarded` for a dropped information message) and
+`retire_reason`, the operator's free-text reason. Display `retire_reason` as
+data (at most 500 characters). A retired message was not delivered and has no
+`claimer_session`. Messages without a retirement omit both fields.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in

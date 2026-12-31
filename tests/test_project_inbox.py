@@ -1577,6 +1577,19 @@ def test_inbox_cli_inspection_creates_and_changes_nothing(
     )
     # A claim by a session that is gone: a writer's list() would recover it.
     inbox.claim(project_b.project_id, message_id, "d" * 32)
+    # A relay row names a local root; reading its authority must take no metadata lock.
+    relay_session = "e" * 32
+    (home / "sessions" / relay_session).mkdir(parents=True)
+    relay_id = "f" * 32
+    assert inbox.publish_relay_information(
+        {
+            "id": relay_id, "from": "node-a/p_x/resident", "from_session_id": "b" * 32,
+            "to": f"ctrl/{project_b.project_id}/lead", "to_session_id": relay_session,
+            "kind": "info", "title": "relay", "body": "b", "in_reply_to": None,
+            "created_at": "2027-07-01T12:00:00Z", "expires_at": "2027-07-05T12:00:00Z",
+        },
+        recipient_project=project_b.project_id, recipient_session=relay_session,
+    ) == "imported"
     registry._storage_lease.close()
     monkeypatch.setenv("ZETA_HOME", str(home))
     before = _home_tree(home)
@@ -1589,6 +1602,7 @@ def test_inbox_cli_inspection_creates_and_changes_nothing(
         assert _home_tree(home) == before, f"inspecting {reference} changed the home"
     assert [row["id"] for row in value["claimed"]] == [message_id]
     assert value["claimed"][0]["authority"] == "trusted_assignment"
+    assert [(row["id"], row["authority"]) for row in value["new"]] == [(relay_id, "information")]
 
 
 def test_snapshot_reads_while_a_writer_holds_the_inbox(tmp_path: Path) -> None:

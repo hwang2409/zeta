@@ -180,6 +180,48 @@ def test_retired_id_is_fenced_against_replay_and_wakes_nobody(
     assert not tracker.has_pending
 
 
+def test_pending_intent_recovery_settles_a_retired_row_without_redelivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, registry, alpha, beta = _home(tmp_path, monkeypatch)
+    tracker = SentMessageTracker(
+        home / "sessions", SENDER, observed_epoch=registry.observed_storage_epoch
+    )
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions", sent_tracker=tracker)
+    message_id = "c" * 32
+
+    def crash(*_args, **_kwargs):
+        raise OSError("crash after the recipient publish")
+
+    with monkeypatch.context() as patch:
+        # test-contract: durability leave a pending intent whose row is already published.
+        patch.setattr(SentMessageTracker, "record", crash)
+        with pytest.raises(OSError):
+            _send(inbox, alpha, beta, to_session=GONE, message_id=message_id)
+    assert [envelope["id"] for envelope in tracker.pending_intents()] == [message_id]
+    token = _preview("beta")[message_id]["token"]
+    assert _zeta(
+        "maintain", "apply", "--project", "beta", "--action", "retire-exact",
+        "--retired-session", GONE, "--reason", "gone", f"{message_id}={token}",
+    )[0] == 0
+    recorded: list[str] = []
+    real_record = SentMessageTracker.record
+    monkeypatch.setattr(
+        SentMessageTracker, "record",
+        lambda self, mid, *args, **kwargs: (recorded.append(mid), real_record(self, mid, *args, **kwargs))[1],
+    )
+
+    assert inbox.delivery.recover_sent_intents(tracker) == []
+
+    assert recorded == [], "a retired row must settle, not be recorded as delivered"
+    assert tracker.pending_intents() == []
+    assert not tracker.has_pending
+    assert inbox.snapshot(beta)["new"] == []
+    assert poll_snapshot(inbox, beta).messages == ()
+    (sent,) = inbox.sent(alpha, session_id=SENDER)["messages"]
+    assert sent["status"] == "undeliverable"
+
+
 def test_retired_row_survives_history_pruning_and_session_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
