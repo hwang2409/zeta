@@ -94,6 +94,7 @@ _MODULES = {
     "zeta.locking": FILE_LOCKS,
     "zeta.core.session_tree_budget": FILE_LOCKS,
     "zeta.core.session_publication": FILE_LOCKS,
+    "zeta.core.store.session_scrub": FILE_LOCKS,
     "zeta.core.session_operation.transaction": FILE_LOCKS,
     "zeta.core.child_spawn_operation": FILE_LOCKS,
 
@@ -111,7 +112,7 @@ _MODULES = {
     "zeta.core.session_execution.lifetime": FILE_LOCKS,
     "zeta.fleet.machine": SOCKETS,
     "zeta.fleet.presence": FILE_LOCKS,
-    "zeta.machine_identity": FILE_LOCKS,
+    "zeta.fleet.machine_identity": FILE_LOCKS,
     "zeta.fleet_board.watch_ci": PROCESSES,
     "zeta.core.store._history_rebuild": FILE_LOCKS,
     "zeta.cli.fleet": SIGNALS,

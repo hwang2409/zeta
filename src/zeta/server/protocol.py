@@ -11,7 +11,7 @@ from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, Self
 
-from ..protocol import MAX_FRAME_BYTES
+from ..protocol import MAX_FRAME_BYTES, TOOL_OUTPUT_MAX_BYTES
 from ..protocol.framing import encode_json_line, result_fits, result_response
 from ..storage_format import StorageFeature, StorageUpgrade, feature_enabled
 from .resource_protocol import Access, ResourceDescriptor, collect_families
@@ -447,6 +447,7 @@ class FeatureDescriptor(StrEnum):
     )
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
+    OPERATOR_NOTIFICATION_V1 = "operator_notification_v1"
     RESUME_CANDIDATES_V1 = "resume_candidates_v1"
     FLEET_READ_V1 = "fleet_read_v1"
     FLEET_SEND_V1 = "fleet_send_v1"
@@ -631,6 +632,8 @@ class EventDescriptor(StrEnum):
         ),
     )
     ERROR = "error"
+    # live only: a root turn ended or an approval waits; data is one closed kind
+    OPERATOR_NOTIFICATION = "operator_notification", _EventRoute(("operator_notification_v1",))
     DELIVERY_STATUS = "delivery_status", _EventRoute(("session_history_fidelity", "delivery_id"))
     MEMORY_UPDATED = "memory_updated", _EventRoute(("memory_updated",))
     TURN_ABORTED = "turn_aborted"
@@ -888,7 +891,6 @@ if not {item.feature for item in RESOURCE_METHODS} <= set(FEATURES):
 
 MAX_REQUEST_ID_BYTES = 128
 MAX_NUMERIC_ID_DIGITS = 128
-TOOL_OUTPUT_MAX_BYTES = 8_000
 # A reconnecting client is given at most this many pending-approval rows.
 RECONNECT_APPROVAL_LIMIT = 64
 

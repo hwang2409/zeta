@@ -363,6 +363,12 @@ class ZetaServer:
                 envelope.event, session_id=envelope.source.session_id, turn_id=turn_id,
             )
 
+    def publish_operator_notice(self, data: dict[str, object], source: SessionEventSource | None = None) -> None:
+        """The operator notice sideband (ReplayOutput.publish_notice); a TUI's observer passes no source."""
+        source = source or self._borrowed_source
+        if self.connections is not None and source is not None and source.session_id is not None:
+            self.connections.publish_notice(self.controllers.event_owner(source), source.session_id, data)
+
     def publish_session_event(
         self, source: SessionEventSource, event: EventDescriptor, **fields: Any,
     ) -> Admission:

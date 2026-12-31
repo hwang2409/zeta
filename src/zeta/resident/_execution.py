@@ -14,6 +14,7 @@ from ..agent.pending_delivery import (
     NotificationInput,
     PreparedRequest,
     StepDeliveryFlow,
+    WakeInputs,
 )
 from ..core.checkpoints import ConversationEntry
 from ..core.session import SessionError, SessionMetadata
@@ -452,6 +453,8 @@ class ResidentExecutionOwner:
         self._idle_event.set()
         self._supervisor_task: asyncio.Task[None] | None = None
         self._started_reconciliation_done = False
+        self._stalled_assignments: dict[str, WakeInputs] = {}
+        self._wake_account: tuple[str, str | None, int] | None = None
         # Trusted assignments the last admission batch deferred for ledger capacity (health only).
         self.deferred_assignments = 0
 
@@ -745,6 +748,11 @@ class ResidentExecutionOwner:
             return False
 
         records = await self._session.budget.resident_reconciliation()
+        self._stalled_assignments = {
+            rec.assignment_id: self._stalled_assignments[rec.assignment_id]
+            for rec in records
+            if rec.state == "reserved" and rec.assignment_id in self._stalled_assignments
+        }
         try:
             if records:
                 ordered = await self._order_reconciliation_records(records)
@@ -773,7 +781,7 @@ class ResidentExecutionOwner:
                     for entry in loop.store.delivery_fold.active_notifications.values())
             and loop.schedule_notification_turn()
         ):
-            return await self._execute_notification_turn(fleet_only=True)
+            return await self._execute_notification_turn(_TurnBarrierState(), fleet_only=True)
         return False
 
     async def _drain_terminal_records(
@@ -870,16 +878,30 @@ class ResidentExecutionOwner:
         if decision != "run" or state is None or self._stopping():
             return False
 
+        loop = self._session.loop
+        flow = await loop._ensure_step_delivery()
+        if self._stalled_assignments.get(aid) == flow.wake_inputs():
+            return False
+
         # Publish ordinary durable inbox notification (deduped if already present from prior boot).
         await self._publish_reserved_notification(aid, state)
         if self._stopping():
             return False
 
-        loop = self._session.loop
         if not loop.schedule_notification_turn():
             return False
+        self._stalled_assignments.pop(aid, None)
         self._session._set_inbox_turn_state("scheduled")
-        return await self._execute_notification_turn()
+        barrier_state = _TurnBarrierState()
+        attempted = flow.wake_inputs()
+        progressed = await self._execute_notification_turn(barrier_state)
+        # A changed receipt or rejected authority proof is not a stalled attempt.
+        if (
+            not progressed and attempted and attempted == flow.wake_inputs()
+            and not barrier_state.revoked_ids and not loop.notification_gated and not self._stopping()
+        ):
+            self._stalled_assignments[aid] = attempted
+        return progressed
 
     async def _preflight_reserved(
         self,
@@ -906,6 +928,7 @@ class ResidentExecutionOwner:
             await self._finish_and_ack((aid,))
             return "progressed", None
         if verdict == "revoked" or state is None:
+            self._stalled_assignments.pop(aid, None)
             await self._ack_stale_inbox_notifications({aid})
             return "skip", None
 
@@ -918,7 +941,16 @@ class ResidentExecutionOwner:
             return "progressed", None
 
         # Pre-barrier lazy off-loop provider/credential resolution (never crosses `started`).
-        resolution = await self._session.backend_owner.prepare_for_turn()
+        owner = self._session.backend_owner
+        resolution = await owner.prepare_for_turn()
+        context = owner.active_account_context
+        account = (
+            (owner.model, context.active_provider, context.switch_sequence)
+            if context is not None else (owner.model, None, 0)
+        )
+        if account != self._wake_account or not resolution.ready:
+            self._stalled_assignments.clear()
+            self._wake_account = account
         if not resolution.ready:
             await self._publish_and_reconcile_terminal(
                 {aid: state.envelope(aid, "provider_unavailable", resolution.cause)}, "provider_unavailable"
@@ -1158,10 +1190,11 @@ class ResidentExecutionOwner:
                 return await _run_commit()
         return await _run_commit()
 
-    async def _execute_notification_turn(self, *, fleet_only: bool = False) -> bool:
+    async def _execute_notification_turn(
+        self, barrier_state: _TurnBarrierState, *, fleet_only: bool = False
+    ) -> bool:
         loop = self._session.loop
         dispatch_before = self._session.backend_owner.dispatch_count
-        barrier_state = _TurnBarrierState()
         observation = _TurnObservation()
 
         async def before_dispatch(

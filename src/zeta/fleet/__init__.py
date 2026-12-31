@@ -1,8 +1,8 @@
 """Fleet presence, stable machine identity, and shared ``/fleet`` rendering."""
 
-from ..machine_identity import MachineIdError as FleetMachineIdError
-from ..machine_identity import ensure_machine_id, valid_machine_id
 from .machine import display_hostname
+from .machine_identity import MachineIdError as FleetMachineIdError
+from .machine_identity import ensure_machine_id, valid_machine_id
 from .presence import (
     DEFAULT_PAGE_LIMIT,
     DEFAULT_ROLE,

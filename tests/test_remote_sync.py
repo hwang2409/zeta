@@ -3364,7 +3364,7 @@ def test_machine_id_temp_file_cleaned_after_write_failure(
 ) -> None:
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    from zeta import machine_identity
+    from zeta.fleet import machine_identity
 
     def fail_stage_write(*args: object, **kwargs: object) -> object:
         assert len(list(home.glob(".machine-id.*.tmp"))) == 1

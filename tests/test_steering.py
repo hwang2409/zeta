@@ -383,11 +383,13 @@ class _NotificationBackend(CompletionBackend):
         errors: dict[int, ErrorInfo] | None = None,
         exceptions: dict[int, BaseException] | None = None,
         blocked: set[int] = frozenset(),
+        starts: set[int] = frozenset(),
     ) -> None:
         self.failures = failures
         self.errors = errors or {}
         self.exceptions = exceptions or {}
         self.blocked = blocked
+        self.starts = starts
         self.calls: list[list[Message]] = []
         self.call_started = [asyncio.Event() for _ in range(5)]
         self.release = [asyncio.Event() for _ in range(5)]
@@ -402,6 +404,8 @@ class _NotificationBackend(CompletionBackend):
             await asyncio.wait_for(self.release[index].wait(), 10)
         if error := self.exceptions.get(index):
             raise error
+        if index in self.starts:
+            yield StreamEvent(StreamEventType.MESSAGE_START)
         if index in self.failures or index in self.errors:
             # an unclassified stream_error escapes the completion owner (it is
             # not provider-retryable), so the notification retry seam sees it.
@@ -2259,3 +2263,117 @@ async def test_notification_agent_send_and_steering_share_one_ordered_snapshot(
     remaining = store.agent_notifications()
     assert len(remaining) == 1
     assert remaining[0].data["description"] == "second"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["pre-ack", "after-start", "history-retry", "mixed-input"])
+async def test_tui_inbox_failed_wake_does_not_spin_and_renders_new_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    import zeta.project_inbox as project_inbox_module
+    from zeta.project_inbox import ProjectInbox
+    from zeta.project_registry import ProjectRegistry
+    from zeta.tools import ToolRegistry
+
+    # test-contract: seam expire wake claims without waiting for the filesystem TTL.
+    monkeypatch.setattr(project_inbox_module, "_WAKE_CLAIM_SECONDS", 0)
+    registry = ProjectRegistry(tmp_path / "projects")
+    store = ConversationStore(tmp_path / "sessions")
+    old, new = "1" * 32, "2" * 32
+    history_retry = failure == "history-retry"
+    mixed_input = failure == "mixed-input"
+    backend = _NotificationBackend(
+        errors={0: ErrorInfo("http_error", "unauthorized", status_code=401)}
+        if failure in {"pre-ack", "after-start"} else None,
+        starts={0} if failure == "after-start" else frozenset(),
+    )
+    timers, captured = _capture_notification_timers(monkeypatch)
+    try:
+        project = await asyncio.to_thread(registry.create_project, "demo", "tui", tmp_path)
+        inbox = ProjectInbox(registry, sessions_root=tmp_path / "sessions")
+        tools = ToolRegistry(
+            tmp_path, skill_catalog=SkillCatalog.empty(), project_registry=registry,
+            project_id=project.project_id, inbox_enabled=True,
+        )
+        loop = AgentLoop(backend, store, registry=tools, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+        app = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), width=200))
+
+        async def publish(message_id: str) -> None:
+            await asyncio.to_thread(
+                inbox.send_user, from_project=project.project_id, from_session=store.session_id,
+                to_project=project.project_id, to_session=store.session_id, kind="info",
+                title="Update", body="hello", message_id=message_id,
+            )
+            loop.notify_project_inbox_publication()
+
+        try:
+            await loop.activate()
+            prepare = loop.prepare_session_tree_budget
+            preparations = 0
+
+            async def prepare_turn() -> None:
+                nonlocal preparations
+                preparations += 1
+                if preparations == 1:
+                    if history_retry:
+                        raise OSError(errno.EMFILE, "synthetic pre-provider failure")
+                    if mixed_input:
+                        assert task.id in store.delivery_fold.active_notifications
+                        raise PermissionError(errno.EACCES, "synthetic pre-provider failure")
+                await prepare()
+
+            # test-contract: seam fail during real turn preparation, before provider dispatch.
+            monkeypatch.setattr(loop, "prepare_session_tree_budget", prepare_turn)
+            if mixed_input:
+                task = store.append_task_notification(
+                    task_id="mixed-task", command="synthetic", exit_code=1,
+                )
+            await publish(old)
+            if history_retry:
+                timer = await await_or_fail(captured.get(), what="TUI history retry timer")
+                assert not backend.calls
+            else:
+                await _rendered(app, "automatic retry stopped")
+                assert len(backend.calls) == (0 if mixed_input else 1)
+                assert timers == []
+            assert store.delivery_fold.completed_inbox_message_ids == set()
+            if failure == "after-start":
+                assert not any(
+                    entry.data.get("message_ids") == [old]
+                    for entry in store.delivery_fold.active_notifications.values()
+                ), "MESSAGE_START did not acknowledge the first inbox row"
+            # test-contract: seam force a rescan with an expired wake claim, without sleeping for the TTL.
+            loop._inbox_scanner.rescan_pending = True
+            await loop._poll_project_inbox_once()
+            await settle()
+            assert preparations == 1, "unchanged inbox retried after a failed TUI wake"
+            assert loop.notification_system_message() is None
+            if failure == "after-start":
+                assert any(
+                    entry.data.get("message_ids") == [old]
+                    for entry in store.delivery_fold.active_notifications.values()
+                ), "expired claim did not republish the same inbox ID"
+
+            if history_retry:
+                timer.fire()
+                # test-contract: seam no public completion event for a notification retry.
+                await _until(lambda: not app._submissions._notification_retry.pending, "history retry settled")
+                assert len(backend.calls) == 1, "TUI history retry did not dispatch unchanged inbox work"
+                assert store.delivery_fold.completed_inbox_message_ids == {old}
+                assert len(timers) == 1
+
+            await publish(new)
+            await _rendered(app, "done")
+            await _until(
+                lambda: store.delivery_fold.completed_inbox_message_ids == {old, new},
+                "new TUI inbox batch completes",
+            )
+            if mixed_input:
+                assert len(backend.calls) == 1
+                assert task.id not in store.delivery_fold.active_notifications
+        finally:
+            await app.close()
+            await loop.close()
+    finally:
+        store.close()
+        registry._storage_lease.close()

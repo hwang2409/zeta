@@ -26,10 +26,10 @@ from ..core.session_execution import (
 )
 from ..core.session_files import SessionError
 from ..locking import open_created
-from ..machine_identity import ensure_machine_id
 from ..read_page import InvalidParams, Key, Resume, page_result, resume
 from ..session_incarnation import current_owner
 from .machine import display_hostname
+from .machine_identity import ensure_machine_id
 
 FLEET_SURFACES = frozenset({"tui", "serve", "headless"})
 DEFAULT_ROLE = "root"

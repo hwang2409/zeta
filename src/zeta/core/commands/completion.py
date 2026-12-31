@@ -15,7 +15,7 @@ _zeta() {
     local -a commands session_verbs project_verbs project_index_verbs mcp_verbs original_words
     typeset -A opt_args
     commands=(login accounts decisions fleet serve subscription-proxy session project inbox mcp otel stalls storage-format remote relay resident completion)
-    session_verbs=(list rename delete export stats push pull)
+    session_verbs=(list rename delete export stats push pull scrub)
     project_verbs=(create init discover list show memory index)
     project_index_verbs=(status rebuild search)
     mcp_verbs=(add list show remove enable disable test login logout trust untrust)
@@ -290,7 +290,7 @@ def bash_script() -> str:
             ;;
         session)
             if (( COMP_CWORD <= command_index + 1 )); then
-                COMPREPLY=( $(compgen -W "list rename delete export stats push pull" -- "$cur") )
+                COMPREPLY=( $(compgen -W "list rename delete export stats push pull scrub" -- "$cur") )
             else
                 case "$verb" in
                     list) COMPREPLY=( $(compgen -W "--retention-dry-run" -- "$cur") ) ;;

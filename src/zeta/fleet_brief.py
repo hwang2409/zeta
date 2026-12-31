@@ -48,6 +48,7 @@ from .core.session_files import (
     session_root,
 )
 from .core.store import ConversationStore
+from .fleet.machine_identity import ensure_machine_id
 from .fleet.presence import FleetAddress, read_root_presence
 from .fleet.provenance import InvalidFleetSend, address_from_wire
 from .fleet_board import (
@@ -64,7 +65,6 @@ from .fleet_board import (
     SourceWatermark,
     read_board,
 )
-from .machine_identity import ensure_machine_id
 from .read_page import InvalidParams, TooLarge
 
 LINE_MAX = 160

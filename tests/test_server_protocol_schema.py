@@ -47,6 +47,9 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     # runtime/loop/relay.py relay status notice
     ("/events/sub_agent_receipt/params", {"event": "sub_agent_receipt", "session_id": "s", "data": {
         "kind": "harness_notice", "notification_id": "n1", "text": "relay connected"}}),
+    # runtime/loop/turn_persistence.py live hook diagnostic, an unmapped kind
+    ("/events/sub_agent_receipt/params", {"event": "sub_agent_receipt", "session_id": "s", "data": {
+        "kind": "hook_notice", "notification_id": "hook-notice:1", "text": "stop hook blocked again"}}),
     # handlers/lifecycle.py project registry notice, an unmapped kind
     ("/events/sub_agent_receipt/params", {"event": "sub_agent_receipt", "session_id": "s", "data": {
         "kind": "project_registry_busy", "notification_id": "n2", "text": "busy"}}),

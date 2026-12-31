@@ -58,6 +58,8 @@ _DURABILITY_CALLBACKS = {
 # evade the inventory. These are durability primitives, gated state moves, or
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
+    # Sanitized replacement only, under exclusive home maintenance and session leases.
+    ("core/store/session_scrub.py", "_rewrite", "os.replace"),
     ("session_incarnation/__init__.py", "_create", "os.replace"),
     ("storage_format.py", "_publish_manifest", "os.replace"),
     ("project_registry.py", "_rename_without_replacement", "os.rename"),
@@ -93,7 +95,7 @@ _RAW_PUBLICATION = {
     # Lease-checked diagnostic projection, not authoritative session or budget state.
     ("resident/health.py", "write_resident_health", "os.replace"),
     # Ephemeral lease-checked fleet presence and per-home random machine ID, not stored session/project format.
-    ("machine_identity.py", "_publish_id", "os.replace"),
+    ("fleet/machine_identity.py", "_publish_id", "os.replace"),
     ("core/session_execution/lifetime.py", "publish", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
     # Standalone enrollment secret, not session or project stored-format state.
@@ -127,6 +129,9 @@ _RAW_PUBLICATION = {
 }
 
 _RAW_DELETION = {
+    ("core/store/session_scrub.py", "_rewrite", "unlink"),  # own sanitized staging file
+    ("core/store/session_scrub.py", "_drop_caches", "unlink"),  # rebuildable indexes, offline
+
     ("session_incarnation/__init__.py", "_create", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
@@ -142,6 +147,8 @@ _RAW_DELETION = {
     ("accounts/publication.py", "discard_unparseable_credential", "unlink"),
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
+    # A finished child's dead tmux sockets in its private /private/tmp/zt-<uid>/<h10> dir; not stored data.
+    ("tools/_shared/sandbox.py", "release", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
@@ -244,7 +251,7 @@ _RAW_DELETION = {
     ("voice/audio.py", "remove_file", "unlink"),
     ("voice/whisper_cpp.py", "download_model", "unlink"),
     # staged temp-file cleanup on failed atomic fleet presence / machine-id write
-    ("machine_identity.py", "_publish_id", "unlink"),
+    ("fleet/machine_identity.py", "_publish_id", "unlink"),
     ("core/session_execution/lifetime.py", "publish", "unlink"),
 }
 
