@@ -1,5 +1,5 @@
 import {projection, rememberToolName, replay} from "./replay.js";
-import {$, phoneMedia, transcriptView} from "./transcript.js";
+import {$, phoneMedia, sessionTitle, transcriptView} from "./transcript.js";
 import {deliveries} from "./delivery.js";
 import {approvalView} from "./approvals.js";
 
@@ -248,7 +248,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const write = Boolean(!busy && s?.live && s.authority && link && reclaimable(link));
     const actionable = write && !s?.stopping;
     accessChanged?.(actionable && s.authority === "owner" ? {
-      id: s.session_id, name: s.name || "", project: s.project_id, link,
+      id: s.session_id, name: sessionTitle(s), project: s.project_id, link,
       idle: s.turn === "idle", backgroundWork: s.backgroundWork ?? 0,
       syncBackground: (open) => {
         if (!open) {
@@ -265,7 +265,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const showPending = Boolean(s?.live || s?.interrupted);
     projectChanged?.(s?.project_id ?? "");
     childrenChanged?.(s ? {
-      id: s.session_id, name: s.name, row: s.row, live: s.live,
+      id: s.session_id, name: sessionTitle(s), row: s.row, live: s.live,
       authority: s.authority, catalog, instance: catalog?.instance,
       owner: actionable && s.authority === "owner" ? link : null,
       pendingApprovals: showPending ? s.pendingApprovals : null,
@@ -1218,6 +1218,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       const applyRow = (row) => {
         selected.row = row;
         selected.name = row.name;
+        if (row.first_message_preview !== undefined) selected.first_message_preview = row.first_message_preview;
+        if (row.cwd !== undefined) selected.cwd = row.cwd;
+        if (row.created_at !== undefined) selected.created_at = row.created_at;
+        if (row.updated_at !== undefined) selected.updated_at = row.updated_at;
         if (row.provider !== undefined) selected.provider = row.provider;
         if (row.model !== undefined) selected.model = row.model;
         if (row.project_id !== undefined) selected.project_id = row.project_id;
@@ -1245,6 +1249,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         const wasHidden = !$("transcript-scroll").offsetHeight;
         selected.row = row;
         selected.name = row.name;
+        if (row.first_message_preview !== undefined) selected.first_message_preview = row.first_message_preview;
+        if (row.cwd !== undefined) selected.cwd = row.cwd;
+        if (row.created_at !== undefined) selected.created_at = row.created_at;
+        if (row.updated_at !== undefined) selected.updated_at = row.updated_at;
         if (row.provider !== undefined) selected.provider = row.provider;
         if (row.model !== undefined) selected.model = row.model;
         if (row.project_id !== undefined) selected.project_id = row.project_id;

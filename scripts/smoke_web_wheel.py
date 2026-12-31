@@ -307,7 +307,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         catalog_client, catalog_raw = late_lists.pop()
         catalog_client.send(catalog_raw)
         expect(page.locator("#refresh")).to_have_attribute("aria-disabled", "false")
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         expect(page.locator("#list-status")).to_contain_text("Showing")
         page.clock.resume()
         expect(page.locator("#delivery-status")).to_have_text("Message accepted.", timeout=15000)
@@ -1938,7 +1938,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 
         # 7a: stored snapshot of an in-use session (other process) keeps running tool card "Running", not "Done".
         mark_in_use["on"] = True
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         in_use_row = page.locator("#rows .session", has_text="In-use running tool fixture")
         expect(in_use_row).to_contain_text("Other process", timeout=15000)
         page.get_by_role("button", name="In-use running tool fixture", exact=True).click()
@@ -1947,7 +1947,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#entries details.tool summary strong").first).to_have_text("bash", timeout=15000)
         expect(page.locator("#entries details.tool summary span").first).to_have_text("Running", timeout=15000)
         mark_in_use["on"] = False
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         expect(in_use_row).to_contain_text("Stored", timeout=15000)
         expect(page.locator("#entries details.tool summary span").first).to_have_text("Done", timeout=15000)
 
@@ -2052,11 +2052,11 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
         expect(page.get_by_text("decoy msg", exact=True)).to_be_visible(timeout=15000)
         drop_from_catalog["name"] = "Split tool fixture"
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
         expect(page.get_by_role("button", name="Split tool fixture", exact=True)).to_have_count(0)
         drop_from_catalog["name"] = None
-        page.get_by_role("button", name="Refresh").click()
+        page.get_by_role("button", name="Refresh", exact=True).click()
         expect(page.get_by_role("button", name="Split tool fixture", exact=True)).to_have_count(1, timeout=15000)
         page.get_by_role("button", name="Split tool fixture", exact=True).click()
         expect(page.get_by_text("after split tool", exact=True)).to_be_visible(timeout=15000)
@@ -2204,13 +2204,24 @@ def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     manager = SessionManager(zeta_home, user_home=user_home)
     for number in range(21):
         long_fixture = number == 20
+        preview_fallback = number == 1
+        cwd_fallback = number == 2
+        session_cwd = user_home / "fallback-cwd" if cwd_fallback else user_home
+        session_cwd.mkdir(parents=True, exist_ok=True)
         opened = manager.create(
             provider="ollama" if long_fixture else "codex",
             model="fixture:1" if long_fixture else "offline",
-            cwd=user_home, auto_project=False,
+            cwd=session_cwd, auto_project=False,
             project_id=project.project_id if number == 0 else None,
-            name=f"Catalog fixture {number + 1:02d}",
+            name="" if (preview_fallback or cwd_fallback) else f"Catalog fixture {number + 1:02d}",
         )
+        if preview_fallback:
+            opened.store.append_message(
+                with_message_origin(
+                    Message(MessageRole.USER, [TextContent("First line fallback\nsecond line trimmed")]),
+                    MessageOrigin.USER,
+                )
+            )
         if long_fixture:
             for i in range(200):
                 opened.store.append_message(
@@ -2278,7 +2289,16 @@ def check_browser(
         expect(page.locator("#role")).to_have_text("Controller")
         expect(page.get_by_role("listitem")).to_have_count(20)
         expect(page.get_by_text("Stored", exact=True)).to_have_count(20)
+        expect(page.get_by_role("button", name="First line fallback second line trimmed")).to_be_visible()
+        expect(page.locator("#rows .session-select", has_text="fallback-cwd · ")).to_have_count(1)
+        expect(page.get_by_role("button", name="Untitled session")).to_have_count(0)
         page.screenshot(path=artifacts / "02-after-connect.png")
+        session_filter = page.locator("#session-filter")
+        session_filter.fill("fallback-cwd")
+        expect(page.get_by_role("listitem")).to_have_count(1)
+        expect(page.locator("#list-status")).to_contain_text("Showing 1 of 20 loaded")
+        session_filter.fill("")
+        expect(page.get_by_role("listitem")).to_have_count(20)
         page.get_by_role("button", name="Next", exact=True).press("Enter")
         expect(page.get_by_role("listitem")).to_have_count(1)
         expect(page.locator("#list-status")).to_have_text("Showing 21–21")
@@ -2288,6 +2308,9 @@ def check_browser(
         page.screenshot(path=artifacts / "03-narrow-dark.png", full_page=True)
         page.get_by_role("button", name="Previous").press("Enter")
         expect(page.get_by_role("listitem")).to_have_count(20)
+        page.get_by_role("button", name="First line fallback second line trimmed").click()
+        expect(page.locator("#session-title")).to_have_text("First line fallback second line trimmed")
+        page.get_by_role("button", name="← Sessions").click()
         project = page.locator("#project")
         project.focus()
         project.select_option(label="smoke")

@@ -1,4 +1,4 @@
-import {$, phoneMedia} from "./transcript.js";
+import {$, phoneMedia, sessionTitle} from "./transcript.js";
 
 export const inboxFeatures = ["state_read_v1", "state_attention_detail_v1", "project_writes_v1", "inbox_reply_to_v1"];
 const text = (tag, value) => Object.assign(document.createElement(tag), {textContent: value});
@@ -696,6 +696,16 @@ export function inboxView() {
       if (next !== preferredProject) {
         preferredProject = next;
         canAutoSelect = Boolean(next);
+      }
+    },
+    rememberSessions(list) {
+      if (!Array.isArray(list)) return;
+      for (const row of list) {
+        if (typeof row?.session_id !== "string" || !row.session_id) continue;
+        const title = sessionTitle(row);
+        if (title && title !== "Untitled session" && !hexId(title)) {
+          sessionNames.set(row.session_id, title);
+        }
       }
     },
     closePanel(focusTrigger = false) { closePanel(focusTrigger); },
