@@ -14695,7 +14695,8 @@ async def test_tui_close_hands_off_blocked_todo_source(
         source._lock.release()
 
     assert await asyncio.to_thread(closed.wait, 10)
-    assert source._store is None
+    assert source._closed
+    assert source._snapshot is None
     assert control._snapshot is None
     assert not published.is_set()
     assert _fd_count() <= baseline
