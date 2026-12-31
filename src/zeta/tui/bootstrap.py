@@ -482,7 +482,7 @@ def _create_app_with_root(
             selected_provider = pending_override[0] or metadata.provider
             selected_model = pending_override[1] or metadata.model
             # a root failover that switched model in this turn stands over the override
-            if getattr(loop.backend, "model", selected_model) == selected_model:
+            if loop.root_failover is None or not loop.root_failover.switched_model:
 
                 def prepare(current: SessionMetadata) -> SessionMetadata:
                     return manager._apply_session_settings(
