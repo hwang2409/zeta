@@ -788,6 +788,28 @@ def publish_project_association(
             logger.warning("%s", index_repair)
 
 
+def forget_deleted_session(manager, session_id: str, project_id: str | None) -> str | None:
+    """Drop a deleted session's derived records; a failure is a warning, never a retry."""
+    from ..fleet_board import discard_board
+    from ..transcript_search.index import delete_indexed_session
+
+    discard_board(manager.sessions_dir, session_id)
+    if project_id is None or manager.project_registry is None:
+        return None
+    warnings = []
+    try:
+        manager.project_registry.remove_session_links((project_id,), (session_id,), charge=lambda: None)
+    except (OSError, ProjectRegistryError) as exc:
+        warnings.append(
+            f"project {project_id} still links deleted session {session_id} "
+            f"({exc}); transcript search skips it"
+        )
+    index_repair = delete_indexed_session(manager.project_registry.root, project_id, session_id)
+    if index_repair is not None:
+        warnings.append(index_repair)
+    return "; ".join(warnings) or None
+
+
 __all__ = [
     "PENDING_CHILD_LINKS_DIRNAME",
     "_PROJECT_ROLES",

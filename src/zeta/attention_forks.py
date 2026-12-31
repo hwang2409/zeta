@@ -33,6 +33,7 @@ from .core.session_publication import (
     OwnedPublicationAttempt,
     run_owned_publication_transaction,
 )
+from .core.store._row_history import history_for_new_session
 from .core.store.prompt_composition import clone_prompt_composition
 from .protocol.types import Message, MessageRole, TextContent, ToolUseContent
 from .runtime.project_registry_state import (
@@ -272,8 +273,7 @@ def _create_fork_session(
     manager: SessionManager,
     source_metadata: Any,
     record: AttentionRecord,
-    branch: list[ConversationEntry],
-    cut: int,
+    history: tuple[ConversationEntry, ...],
     fork_id: str,
     attempt: OwnedPublicationAttempt,
 ) -> os.stat_result:
@@ -292,7 +292,7 @@ def _create_fork_session(
                         )
                         + "\n"
                     ).encode()
-                    for entry in branch[:cut]
+                    for entry in history
                 )
             )
             fork.store._load()
@@ -382,6 +382,14 @@ def _prepare_discussion_fork(
         if anchor_index is None:
             raise ValueError("attention anchor is not on the active branch")
         cut = _fork_cut(branch, anchor_index)
+        prefix = branch[:cut]
+        last_seq = prefix[-1].seq if prefix else 0
+        physical_prefix = tuple(source.store.stream_rows(source.store.resident_refs()[:last_seq]))
+        history = tuple(history_for_new_session(
+            physical_prefix,
+            branch_ids={entry.id for entry in prefix},
+            fleet_notification_ids=source.store.delivery_fold.fleet_notification_ids,
+        ))
     finally:
         source.store.close()
     fork_id = uuid4().hex
@@ -407,7 +415,7 @@ def _prepare_discussion_fork(
                 reopened.store.close()
             claimed = _create_fork_session(
                 manager=manager, source_metadata=source_metadata, record=record,
-                branch=branch, cut=cut, fork_id=fork_id, attempt=attempt,
+                history=history, fork_id=fork_id, attempt=attempt,
             )
             try:
                 attention_store.bind_fork(record, fork_id)
