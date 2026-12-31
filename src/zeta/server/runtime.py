@@ -399,6 +399,7 @@ class ServerRuntime:
             "_auto_memory", "cli_yolo", "_max_turns", "_test_scripted_provider",
             "enforce_approvals",
             "backend_factory", "manager", "watch_notice", "retention_event_sink", "retention_wake", "_launch_scope",
+            "role_host",
         ):
             if hasattr(self, name):
                 setattr(runtime, name, getattr(self, name))
@@ -1120,6 +1121,7 @@ class ServerRuntime:
             if self._approval_control_binder is not None:
                 self._approval_control_binder(state.policy)
             self._bind_background_event_sink(state)
+            state.loop.role_host = getattr(self, "role_host", None)
             await state.loop.activate()
             if self._require_tools:
                 await state.loop.ensure_mcp_servers()

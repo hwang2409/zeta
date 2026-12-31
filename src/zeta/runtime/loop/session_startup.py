@@ -77,6 +77,10 @@ class SessionStartupMixin:
     _role_opened: Any = None
     _role_activation: asyncio.Task[None] | None = None
     _role_close: asyncio.Task[None] | None = None
+    # The host's upgrade fence (`RoleHost`), set by a host that has one; lanes start nothing while it is paused.
+    role_host: Any = None
+    _lane_supervisor: Any = None
+    _lane_notices: tuple[str, ...] = ()
     _recovery_source: Any = None
 
     async def prepare_session_tree_budget(self) -> SessionTreeBudget | None:
@@ -383,6 +387,9 @@ class SessionStartupMixin:
             if cancelled is not None:
                 raise cancelled
         await self._activate_session()
+        from ...durable_roles.lane_supervisor import start_lane_supervisor
+
+        start_lane_supervisor(self)
 
     async def _close_role_producers(self, lifetime: JoinedLifetime, background_task_cause: str) -> None:
         # Role teardown must still quiesce root producers if an earlier component failed.

@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
     from ..accounts.home import AccountHomes
     from ..core.session import OpenedSession, SessionManager
+    from ..project_registry import ProjectRegistry
     from ..runtime.role_resume import RoleSwitch
     from ..watch.effects import WatchEffects
 
@@ -142,19 +143,51 @@ def unhosted_role_notices(manager: SessionManager, project_id: str | None, own_r
         return ()
     return tuple(
         f"role {record.role_id} has live lanes and no host: zeta --role {record.role_id}"
-        for record in sorted(roles.values(), key=lambda item: item.role_id)
-        if record.current_root != own_root
-        and any(lane.lead is not None or lane.queue for lane in record.lanes)
-        and not _owned(manager.sessions_dir, record.current_root)
+        for record in live_lane_roles(roles)
+        if record.current_root != own_root and not root_owned(manager.sessions_dir, record.current_root)
     )
 
 
-def _owned(sessions: Path, root: str) -> bool:
+def root_owned(sessions: Path, root: str) -> bool:
+    """Does any process hold `root`'s execution lease? A probe only: it takes no claim."""
     try:
         with session_directory(sessions, root, lifetime=True) as (_, fd):
             return execution_owner_state(fd) is not None
     except (OSError, SessionError):
         return False
+
+
+# How often a host checks the role document for an outside change (lane commit, switch).
+ROLE_DOC_SCAN_INTERVAL = 15.0
+
+
+class RoleDocScan:
+    """Has the project's role document changed since the last call? Identity and `mtime_ns` only.
+
+    A commit replaces the file (new inode) and every write changes its mtime, so
+    a reader rereads the document only when this says so. Sync; call off-loop.
+    """
+
+    def __init__(self, registry: ProjectRegistry, project_id: str) -> None:
+        self._path = registry.root / project_id / "durable_roles.json"
+        self._seen: tuple[int, int, int] | None | bool = False
+
+    def changed(self) -> bool:
+        try:
+            info = os.stat(self._path, follow_symlinks=False)
+            seen: tuple[int, int, int] | None = (info.st_dev, info.st_ino, info.st_mtime_ns)
+        except FileNotFoundError:
+            seen = None
+        changed, self._seen = seen != self._seen, seen
+        return changed
+
+
+def live_lane_roles(roles: dict[str, RoleRecord]) -> tuple[RoleRecord, ...]:
+    """Roles with a live or queued lead, in role order: the ones a host must keep running."""
+    return tuple(
+        record for record in sorted(roles.values(), key=lambda item: item.role_id)
+        if any(lane.lead is not None or lane.queue for lane in record.lanes)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,6 +449,7 @@ def _rpc(client: socket.socket, reader, request_id: int, method: str, params: di
 
 
 __all__ = [
-    "ROLE_RELEASE_TIMEOUT", "RoleHeld", "RoleRootSuperseded", "RoleTarget", "TookOver", "host_permit",
-    "open_root", "role_holder", "role_of_root", "role_target", "unhosted_role_notices",
+    "ROLE_DOC_SCAN_INTERVAL", "ROLE_RELEASE_TIMEOUT", "RoleDocScan", "RoleHeld", "RoleRootSuperseded", "RoleTarget", "TookOver", "host_permit",
+    "live_lane_roles", "open_root", "role_holder", "role_of_root", "role_target", "root_owned",
+    "unhosted_role_notices",
 ]

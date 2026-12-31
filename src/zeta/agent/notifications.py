@@ -205,6 +205,8 @@ class AgentNotificationMixin:
 
     def _on_step_delivery_edge(self, _source: str) -> None:
         self._schedule_transcript_index()
+        if (supervisor := getattr(self, "_lane_supervisor", None)) is not None:
+            supervisor.delivery_edge()
         flow = self.step_delivery
         if self.agent_instance_id is None and self._turn_active and flow is not None:
             # the root frontend ignores wakes while a turn runs; the turn end pays this one

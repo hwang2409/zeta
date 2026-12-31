@@ -81,7 +81,36 @@ class FinishLead:
             raise RoleError("invalid lane finish intent")
 
 
-LaneCommand = CreateLane | EditQueue | TransferLane | ReserveLead | SetLeadHold | ConfirmLead | FinishLead
+@dataclass(frozen=True, slots=True)
+class RetryLead:
+    """A new attempt of the held head; on conflict it revalidates against this reservation."""
+
+    reservation: Reservation
+
+    def __post_init__(self) -> None:
+        if type(self.reservation) is not Reservation:
+            raise RoleError("invalid lane retry intent")
+
+
+@dataclass(frozen=True, slots=True)
+class SkipTicket:
+    """Drop the head `ticket`; `reservation` is its slot (None when vacant)."""
+
+    ticket: str
+    reservation: Reservation | None
+
+    def __post_init__(self) -> None:
+        check_queue((self.ticket,))
+        if self.reservation is not None and (
+            type(self.reservation) is not Reservation or self.reservation.ticket != self.ticket
+        ):
+            raise RoleError("invalid lane skip intent")
+
+
+LaneCommand = (
+    CreateLane | EditQueue | TransferLane | ReserveLead | SetLeadHold | ConfirmLead | FinishLead | RetryLead
+    | SkipTicket
+)
 # Bound by the trusted adapter to the project and principal. Authorize the
 # exact command at each role/root and original child reference requested.
 LanePermit = Callable[[str, str, LaneCommand, str, RoleRef | None], bool]
@@ -89,7 +118,8 @@ LanePermit = Callable[[str, str, LaneCommand, str, RoleRef | None], bool]
 
 def intent_hash(lane_id: str, command: LaneCommand) -> str:
     if type(command) not in (
-        CreateLane, EditQueue, TransferLane, ReserveLead, SetLeadHold, ConfirmLead, FinishLead,
+        CreateLane, EditQueue, TransferLane, ReserveLead, SetLeadHold, ConfirmLead, FinishLead, RetryLead,
+        SkipTicket,
     ):
         raise RoleError("unknown lane command")
     raw = json.dumps((lane_id, type(command).__name__, asdict(command)), sort_keys=True, separators=(",", ":"))
@@ -97,7 +127,9 @@ def intent_hash(lane_id: str, command: LaneCommand) -> str:
 
 
 def source_access(command: LaneCommand) -> tuple[str, RoleRef | None] | None:
-    if isinstance(command, SetLeadHold):
+    if isinstance(command, (SetLeadHold, RetryLead)):
+        return command.reservation.source_root, None
+    if isinstance(command, SkipTicket) and command.reservation is not None:
         return command.reservation.source_root, None
     if isinstance(command, (ConfirmLead, FinishLead)):
         binding = command.binding if isinstance(command, ConfirmLead) else command.receipt.binding
@@ -122,5 +154,9 @@ def transition(lane: LaneState, command: LaneCommand, current_root: str) -> Lane
             return lane.confirm(binding)
         case FinishLead(receipt):
             return lane.complete(receipt, current_root=current_root)
+        case RetryLead(reservation):
+            return lane.retry(reservation, current_root)
+        case SkipTicket(ticket, reservation):
+            return lane.skip(ticket, reservation, current_root)
         case _:
             raise RoleError("invalid lane transition")

@@ -279,6 +279,30 @@ class LaneState:
             return self
         return replace(self, lead=replace(slot, hold_reason=None))
 
+    def retry(self, reservation: Reservation, current_root: str) -> LaneState:
+        """A new attempt of the same head after a held or reported lead.
+
+        The adapter proves a bound lead stopped before it permits this; the new
+        attempt has a new operation ID, so the old run is never re-bound.
+        """
+        slot = self.lead
+        if slot is None or slot.reservation != reservation or (
+            slot.hold_reason is None and slot.terminal_report is None
+        ):
+            return self
+        return self._reserve_head(self.queue, current_root)
+
+    def skip(self, ticket: str, reservation: Reservation | None, current_root: str) -> LaneState:
+        """Drop the head ticket; an occupied head must be held or reported, and the next one is reserved."""
+        if not self.queue or self.queue[0] != ticket:
+            return self
+        slot = self.lead
+        if slot is None:
+            return replace(self, queue=self.queue[1:]) if reservation is None else self
+        if slot.reservation != reservation or (slot.hold_reason is None and slot.terminal_report is None):
+            return self
+        return self._reserve_head(self.queue[1:], current_root)
+
     def complete(self, receipt: FinishReceipt, *, current_root: str) -> LaneState:
         """Fold stopped facts and reserve the next ticket in the same CAS result."""
         if type(receipt) is not FinishReceipt:

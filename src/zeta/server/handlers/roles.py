@@ -164,6 +164,7 @@ async def role_release(client, request_id, params, controller):
     # Settlement keeps the ordinary close's bounded cancel; publishers stay unbounded. A released
     # legacy default is no longer the default, so the next legacy client gets a fresh record.
     close = controllers.retire_for_reopen(record)
+    client.server.role_hosting.released(root_id, close)
     # Never wait_for: a timed-out or disconnected requester must not cancel the close.
     done, _ = await asyncio.wait({close}, timeout=RELEASE_WAIT)
     if not done:
