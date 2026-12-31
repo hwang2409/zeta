@@ -224,6 +224,7 @@ DEFS: dict[str, dict[str, object]] = {
         # skills add keywords; agent profiles add their preset fields
         {
             "keywords": STRINGS, "tools": _nullable(STRINGS), "model": _nullable(STRING),
+            "model_class": _nullable(STRING),
             "allow_delegation": BOOLEAN, "accepts_follow_ups": BOOLEAN, "explicit_finish": BOOLEAN,
             "max_turns": _nullable(INTEGER),
         },

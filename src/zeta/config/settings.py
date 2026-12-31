@@ -67,6 +67,7 @@ from ..models.catalog import (
     OpenAIModelName,
     provider_for_model,
 )
+from ..models.classes import is_valid_model_class_name
 from ..path_identity import same_physical_path
 from .tool_policy import parse_tool_patterns, validate_tool_patterns
 
@@ -124,6 +125,7 @@ _TOP_KEYS = frozenset(
         "otel",
         "voice",
         "subscription_proxy",
+        "model_classes",
     }
 )
 _PROJECT_SAFE_KEYS = frozenset(
@@ -336,6 +338,7 @@ class Settings:
     voice_model: str = DEFAULT_VOICE_MODEL
     redacted_keys: tuple[str, ...] = ()
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
+    model_classes: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAPPING)
 
 
 DEFAULT_MEMORY_MODEL = "gpt-5.6-luna"
@@ -386,6 +389,7 @@ class ResolvedConfig:
     # ``model`` came from the command line (or a serve client), not settings or a default
     model_explicit: bool = False
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
+    model_classes: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAPPING)
     # idle-time compaction size for root sessions; 0 is off
     idle_compaction_tokens: int = 0
 
@@ -641,6 +645,7 @@ def resolve(
         configured_model=settings.model,
         model_explicit=cli_model is not None,
         openai_endpoints=settings.openai_endpoints,
+        model_classes=settings.model_classes,
         idle_compaction_tokens=settings.idle_compaction_tokens or 0,
     )
 
@@ -945,6 +950,7 @@ def _validate(
     )
     allow, deny, ask = _validated_approval(data, notices, warnings)
     keybindings = _validated_keybindings(data, notices)
+    model_classes = _validated_model_classes(data, notices)
     return Settings(
         codex_proxy=_validated_codex_proxy(data),
         provider=provider,
@@ -990,6 +996,7 @@ def _validate(
         voice_engine=voice_engine,
         voice_model=voice_model,
         openai_endpoints=_openai_endpoints(data.get("openai", {})),
+        model_classes=model_classes,
     )
 
 
@@ -1258,6 +1265,58 @@ def _validated_keybindings(
     if not entries:
         return _EMPTY_MAPPING
     return MappingProxyType(entries)
+
+
+def _validated_model_class_entries(
+    name: str, raw: object, notices: list[str]
+) -> tuple[str, ...] | None:
+    if type(raw) is not list or not raw:
+        notices.append(
+            f"settings · ignored key 'model_classes.{name}': "
+            "expected non-empty list of strings"
+        )
+        return None
+    if any(type(item) is not str or not item.strip() for item in raw):
+        notices.append(
+            f"settings · ignored key 'model_classes.{name}': "
+            "every entry must be a non-empty string"
+        )
+        return None
+    deduped: list[str] = []
+    for item in raw:
+        if item in deduped:
+            notices.append(
+                f"settings · ignored duplicate model {item!r} in 'model_classes.{name}'"
+            )
+            continue
+        deduped.append(item)
+    return tuple(deduped)
+
+
+def _validated_model_classes(
+    data: Mapping[str, Any], notices: list[str]
+) -> Mapping[str, tuple[str, ...]]:
+    """``[model_classes]``: table of class name -> non-empty list of distinct model strings."""
+
+    if "model_classes" not in data:
+        return _EMPTY_MAPPING
+    table = data["model_classes"]
+    if not isinstance(table, Mapping):
+        notices.append("settings · ignored key 'model_classes': expected table")
+        return _EMPTY_MAPPING
+    classes: dict[str, tuple[str, ...]] = {}
+    for name, raw in table.items():
+        if not is_valid_model_class_name(name):
+            notices.append(
+                f"settings · ignored key 'model_classes.{name}': invalid class name"
+            )
+            continue
+        entries = _validated_model_class_entries(name, raw, notices)
+        if entries is not None:
+            classes[name] = entries
+    if not classes:
+        return _EMPTY_MAPPING
+    return MappingProxyType(classes)
 
 
 __all__ = [

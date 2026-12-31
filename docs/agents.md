@@ -26,7 +26,8 @@ Frontmatter fields:
 | --- | --- | --- |
 | `name` | string, required | Profile name; one word without spaces or `/`. |
 | `description` | string, required | Shown to the parent when it chooses an agent type. |
-| `model` | string, parent model | Model for the child. The `agent` call's `model` argument overrides it. An unknown model logs a warning, and the child uses the parent's model. |
+| `model` | string, parent model | Model for the child. The `agent` call's `model` argument overrides it. Cannot be combined with `model_class`. An unknown model logs a warning, and the child uses the parent's model. |
+| `model_class` | string, none | Name of a model class from `[model_classes]` in `~/.zeta/settings.toml` (or the built-in `default` class). Cannot be combined with `model` or `harness`. When a child's provider is held, failover picks the next model in the class on another provider. |
 | `tools` | list or comma-separated string, all child-allowed tools | Tools the child may use. When omitted, the child gets every tool except `inbox` and the attention tools, and without `agent` when `allow_delegation` is `false`. Claude Code names (`Read`, `Edit`, `Write`, `Bash`, `WebFetch`, `WebSearch`, `TodoWrite`) map to zeta tools. Spawning fails if a listed tool is unavailable, or if the list names `agent` while `allow_delegation` is `false`, or names `inbox` or an attention tool. Zeta adds `ask_parent` for children that accept follow-ups and `finish` and `agent_handoff` for explicit-finish children automatically. |
 | `allow_delegation` | bool, `true` | `false` removes the `agent` tool from the child. |
 | `accepts_follow_ups` | bool, `false` | A background child stays available for `agent_send` and receives `ask_parent`. |
