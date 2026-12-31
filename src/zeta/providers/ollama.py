@@ -40,15 +40,18 @@ from .completion import (
     TRANSPORT_IDLE_SECONDS,
     CompletionControl,
     CompletionRun,
-    IteratorProviderAttempt,
-    ProviderAttempt,
-    TransportActivity,
-    report_transport_activity,
 )
 from .completion import (
     complete as own_completion,
 )
 from .payload_common import provider_messages
+from .stream_attempt import (
+    IteratorProviderAttempt,
+    ProviderAttempt,
+    TransportActivity,
+    report_attempt_usage,
+    report_transport_activity,
+)
 from .transport import (
     HTTPClientLease,
     cleanup_transport,
@@ -408,6 +411,7 @@ class OllamaBackend(CompletionBackend):
                 started = False
                 calls: list[ToolCall] = []
                 usage: dict[str, Any] = {}
+                normalized_usage: dict[str, Any] = {}
                 stop_reason: str | None = None
                 done = False
                 async for line in _bounded_stream_lines(response, observation):
@@ -486,6 +490,11 @@ class OllamaBackend(CompletionBackend):
                             else value
                         )
 
+                    if frame_usage:
+                        usage.update(frame_usage)
+                        normalized_usage = normalize_usage(usage)
+                    if frame_usage or frame_done:
+                        report_attempt_usage(normalized_usage, terminal=frame_done)
                     pending_line = None
                     if not started:
                         started = True
@@ -503,7 +512,6 @@ class OllamaBackend(CompletionBackend):
                         calls.append(call)
                         event = StreamEvent(StreamEventType.MESSAGE_UPDATE, tool_call=call)
                         yield observed_event(observation, event)
-                    usage.update(frame_usage)
                     if frame_done:
                         done = True
                         done_reason = item.get("done_reason")
@@ -524,7 +532,7 @@ class OllamaBackend(CompletionBackend):
                 event = StreamEvent(
                     StreamEventType.MESSAGE_END,
                     message=Message(MessageRole.ASSISTANT, content),
-                    data={"usage": normalize_usage(usage), "stop_reason": stop_reason},
+                    data={"usage": normalized_usage, "stop_reason": stop_reason},
                 )
                 completed = True
                 yield observed_event(observation, event)
