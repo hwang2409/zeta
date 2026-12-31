@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -857,6 +858,10 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
         expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
 
 
+# The root stays Ready while its background children run; the status then adds the running count.
+ROOT_READY = re.compile(r"^Ready( · \d+ background tasks? running)?$")
+
+
 def check_children(
     browser, base, tokens, release, child_release, nested_release,
     outer_resume_release, gamma_release, beta_release, artifacts,
@@ -994,7 +999,7 @@ def check_children(
         root_draft.fill("Start child fixture")
         owner.get_by_role("button", name="Send", exact=True).click()
         expect(owner.get_by_text("Fixture reply: complete", exact=True)).to_have_count(1, timeout=15000)
-        expect(owner.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        expect(owner.locator("#session-status")).to_have_text(ROOT_READY, timeout=15000)
 
         # Keep an unsent root draft and snapshot root transcript + join count before entering child view.
         root_draft.fill("Unsent root draft")
@@ -1185,7 +1190,7 @@ def check_children(
         root_draft.fill("SPAWN2 nested refresh")
         owner.get_by_role("button", name="Send", exact=True).click()
         expect(owner.get_by_text("Fixture reply: complete", exact=True)).to_have_count(1, timeout=15000)
-        expect(owner.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        expect(owner.locator("#session-status")).to_have_text(ROOT_READY, timeout=15000)
         open_children.click()
         alpha = owner.get_by_role("button", name="Alpha worker", exact=True)
         beta = owner.get_by_role("button", name="Beta worker", exact=True)
@@ -1266,7 +1271,7 @@ def check_children(
         root_draft.fill("SPAWNFAIL terminal error")
         owner.get_by_role("button", name="Send", exact=True).click()
         expect(owner.locator("#entries")).to_contain_text("Fixture reply: complete", timeout=15000)
-        expect(owner.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        expect(owner.locator("#session-status")).to_have_text(ROOT_READY, timeout=15000)
         open_children.click()
         failing = owner.get_by_role("button", name="Failing child", exact=True)
         expect(failing).to_be_visible(timeout=15000)
