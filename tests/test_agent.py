@@ -23756,6 +23756,66 @@ async def test_pending_task_or_child_notification_rejects_finish(
 
 
 @pytest.mark.asyncio
+async def test_lead_finishes_past_worker_routine_note_and_note_reaches_root(
+    tmp_path: Path,
+) -> None:
+    lead, worker = "root:1", "root:1:1"
+    root_store = ConversationStore(tmp_path / "root")
+    worker_store = ConversationStore(tmp_path / "worker")
+    owner = BackgroundAgentOwner(root_store)
+    lead_store = ConversationStore(tmp_path / "lead")
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    registry.bind_session_store(lead_store)
+    loop = _ExplicitFinishLoop(registry, owner)
+    from zeta.tools.finish import register as register_finish
+
+    register_finish(registry, child_loop=loop)
+    try:
+        channel = owner.conversation_channel
+        channel.register_delivery_flow(None, pending_delivery_module.StepDeliveryFlow(root_store))
+        flow = await loop._ensure_step_delivery()
+        watcher = asyncio.create_task(asyncio.sleep(0))
+        await await_or_fail(watcher, what="fixture watcher")
+        owner.register(lead, lambda: None, watcher, parent_store=root_store, parent_instance_id=None)
+        owner.register(worker, lambda: None, watcher, parent_store=lead_store, parent_instance_id=lead)
+        channel.register_loop(lead)
+        bind_notice_owner(owner, worker_store, worker)
+
+        await channel.publish_note(
+            child_instance_id=worker,
+            child_session_path=str(worker_store.session_dir),
+            note="tests green on branch",
+            note_kind="note",
+        )
+        note, = lead_store.delivery_fold.active_notifications.values()
+        assert "tests green on branch" in note.data["text"]
+        assert not flow.has_pending_edge
+
+        # The lead hands its still-running worker off to root, then finishes.
+        owner.adopt(worker, root_store, None)
+        finished = await registry.execute(
+            ToolCall("finish-1", "finish", {"status": "done", "summary": "done"})
+        )
+        assert finished["isError"] is False, finished
+        await channel.drain_terminal(lead_store)
+
+        # The routine note is not lost: it moves to the live ancestor's history,
+        # still as an ordinary update that wakes nobody.
+        assert note.id not in lead_store.delivery_fold.active_notifications
+        rerouted = [
+            entry for entry in root_store.delivery_fold.active_notifications.values()
+            if "tests green on branch" in str(entry.data.get("text"))
+        ]
+        assert len(rerouted) == 1, root_store.delivery_fold.active_notifications
+        assert rerouted[0].data.get("display_only") is True
+    finally:
+        await registry.close()
+        lead_store.close()
+        worker_store.close()
+        root_store.close()
+
+
+@pytest.mark.asyncio
 async def test_child_run_owner_serializes_finish_idle_nudge_cancel_and_recovery(
     tmp_path: Path, request: pytest.FixtureRequest,
 ) -> None:

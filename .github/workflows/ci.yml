@@ -7,7 +7,7 @@ name: CI
 # PR run tested the same tree and parents (ZETA-159); everything else still
 # runs. Required checks on main: `pytest (ubuntu-latest, py3.14)`, `ruff`,
 # `browser`. macOS runs in ci-macos-main.yml (main, newest commit only) and
-# ci-macos-label.yml (PRs with the `macos` label).
+# ci-macos-label.yml (PRs the merge gate gives the `macos-run` label).
 on:
   pull_request:
     types: [opened, synchronize, reopened]

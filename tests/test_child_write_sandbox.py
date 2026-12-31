@@ -29,7 +29,7 @@ from zeta.core.process_env import subprocess_env
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import ToolCall
 from zeta.skills import SkillCatalog
-from zeta.tools._shared.sandbox import (
+from zeta.tools._shared.write_scope import (
     ChildWriteScope,
     child_write_scope,
     production_temp_roots,
@@ -497,7 +497,7 @@ def test_a_test_process_under_sandbox_exec_reports_inherited(layout: Layout) -> 
         pytest.skip("already sandboxed: every row above asserted inherited")
     script = (
         "from zeta.config.settings import Settings; "
-        "from zeta.tools._shared.sandbox import child_write_scope; "
+        "from zeta.tools._shared.write_scope import child_write_scope; "
         f"s = child_write_scope({str(layout.t)!r}, {str(layout.home)!r}, {str(layout.zeta_home)!r}, "
         f"Settings(), None, [], 'h', tmux_root={str(layout.tmux_root)!r}); "
         "print(s.state, s.reason, s.os_payload())"
@@ -541,6 +541,37 @@ def test_child_run_background_enforces_the_write_sandbox(layout: Layout) -> None
     assert EPERM in result["output"]
     assert not (layout.checkout / "x").exists()
     assert (work / "ok").exists()
+
+
+@pytest.mark.parametrize("cwd_name", ["home", "work"])
+def test_write_extra_equal_to_literal_protected_file_is_writable_in_kernel(layout: Layout, cwd_name: str) -> None:
+    """S1 review r1 minor #3: a `[sandbox] write` entry equal to ~/.npmrc opens that file in the kernel.
+
+    Linux grants the file only when it exists (a landlock rule names an inode), so creating a
+    missing ~/.npmrc is out of scope there and the scope reason names it.
+    """
+    cwd = layout.home if cwd_name == "home" else layout.t / "fake" / "work"
+    cwd.mkdir(exist_ok=True)
+    npmrc = layout.home / ".npmrc"
+    if LINUX:
+        missing = enforced(layout.scope(cwd, sandbox_write=("~/.npmrc",)))
+        missing.release()
+        assert f"linux: missing file {npmrc} not granted" in (missing.reason or ""), missing.reason
+        assert not missing.allows_write(npmrc)
+        npmrc.write_text("old\n", encoding="utf-8")
+    scope = enforced(layout.scope(cwd, sandbox_write=("~/.npmrc",)))
+    assert scope.allows_write(npmrc)
+    gitconfig = layout.home / ".gitconfig"
+    gitconfig.write_text("[core]\n", encoding="utf-8")
+    results = run(
+        layout, scope, cwd,
+        f"echo registry=ok > {npmrc}",
+        f"echo bad >> {gitconfig}",
+    )
+    assert code(results[0]) == 0, stderr(results[0])
+    assert npmrc.read_text(encoding="utf-8") == "registry=ok\n"
+    assert code(results[1]) != 0 and EPERM in stderr(results[1])
+    assert gitconfig.read_text(encoding="utf-8") == "[core]\n"
 
 
 def test_child_bash_inside_code_enforces_the_write_sandbox(layout: Layout) -> None:
