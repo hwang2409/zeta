@@ -40,6 +40,17 @@ shows did not land, fails closed: the train PR is closed, a member whose
 head moved exits 1, every other member exits 3 with its queue place kept, and a
 red train marks them all solo. No bisect yet.
 
+Queue places (ZETA-643): a live run's entry leaves the queue only by its own run, an explicit `leave`, or the
+captain of a train that merged it; a turn drops an entry only once its run is gone (its pr lock is free) and a
+train merged or dropped it, or it was not seen for --queue-grace-seconds. Each removal is recorded on the entry's
+admission (`queue_removed`: pr, pid, command, reason). A run that exits 3 while the queue still holds its own
+entry, or while it holds the merge lock (a bound, a train that failed closed, github unreachable), keeps its
+joined_at (and a solo mark) in places.json; the next run or hold of the same PR within 24 h takes it back once
+and queues in that FIFO place. A waiting run whose entry is gone (a `leave`, also one of a gate before ZETA-643)
+or that a re-run superseded keeps no place. One malformed entry is dropped alone, never the whole queue, and
+only an entry with an active admission that no merge holds rides a train (an entry of a gate before ZETA-618
+has none).
+
 Red-main fix: `run --red-main-fix` queues ahead of every entry that is not a
 red-main fix (FIFO among fixes; the lock holder keeps the lock) and takes a
 solo turn, never a train. The gate admits it only while main is red on macOS
@@ -256,6 +267,7 @@ MERGE_RESOLUTION_CHECK = "merge resolution"  # not required on main; a gate trai
 EPOCH_FILE = "src/zeta/storage_format.py"  # two PRs that each bump WRITER_EPOCH never share a train
 EPOCH_LINE = re.compile(r"^WRITER_EPOCH: Final = (\d+)$", re.MULTILINE)
 RECEIPT_KEEP_SECONDS = 14 * 86400
+PLACE_KEEP_SECONDS = 86400  # a re-run this soon after a non-fault exit 3 takes back its original queue place
 RECOVERY_COOLDOWN_SECONDS = 300
 TERMINAL = ("green", "red", "abandoned")
 # repair-macos (ZETA-639): intent phases; the last seven are terminal for their red commit
@@ -275,6 +287,10 @@ class Deadline(GateExit):
     """A gate sleep would cross its deadline."""
 
 
+class Left(GateExit):
+    """An explicit `leave` ended this admission: exit 3 with no kept queue place."""
+
+
 def say(message: str) -> None:
     print(f"{time.strftime('%H:%M:%SZ', time.gmtime())} merge-gate: {message}", flush=True)
 
@@ -283,6 +299,12 @@ def bindings(receipt: dict) -> list[dict]:
     """The admissions a merge receipt merges: a train's members, else the receipt itself."""
     members = receipt.get("members")
     return [m for m in members if isinstance(m, dict)] if isinstance(members, list) else [receipt]
+
+
+def leaves_queue(record: dict | None) -> bool:
+    """A gate train merged this admission, or dropped it for good (a hand merge, a moved head): its queue entry
+    goes, by its own run (wait_turn) or, once that run is gone, by the next turn (turn_once)."""
+    return bool(record) and bool(record.get("merge_sha") or record.get("leaves_queue"))
 
 
 def try_flock(path: Path) -> int | None:
@@ -355,16 +377,62 @@ class State:
         os.replace(tmp, target)
 
     def queue(self) -> list[dict]:
-        def valid(data):
-            return isinstance(data, list) and all(
-                isinstance(e, dict) and isinstance(e.get("pr"), int) and isinstance(e.get("seen_at"), (int, float))
-                for e in data
-            )
+        """The queue entries. An entry with no int pr is dropped alone, never the whole queue: a run that read []
+        exits "left the queue", and its next write erases every other entry. An entry with no usable seen_at (a
+        foreign gate version) counts as seen at 0, so only its live pr lock keeps it. A file with no usable entry is
+        set aside as malformed."""
+        def usable(entry: object) -> bool:
+            return isinstance(entry, dict) and isinstance(entry.get("pr"), int)
 
-        return self._read("queue.json", valid) or []
+        entries = []
+        for entry in self._read("queue.json", lambda data: isinstance(data, list)
+                                and (not data or any(map(usable, data)))) or []:
+            if not usable(entry):
+                say(f"warning: queue entry with no pr dropped: {json.dumps(entry)[:120]}")
+                continue
+            if not isinstance(entry.get("seen_at"), (int, float)):
+                entry["seen_at"] = 0
+            entries.append(entry)
+        return entries
 
     def write_queue(self, queue: list[dict]) -> None:
         self._write("queue.json", queue)
+
+    def removed(self, entry: dict, by: dict, reason: str) -> None:
+        """Record who took entry out of the queue and why on its admission record; an entry of a gate before
+        ZETA-618 has none, so the remover's log line is its record. Call under state.lock."""
+        say(f"#{entry['pr']} removed from the queue by #{by['pr']} ({by['command']}, pid {by['pid']}): {reason}")
+        record = self.admission(entry.get("admission_key"))
+        if record:
+            self._write(f"receipts/admissions/{record['admission_key']}.json", {
+                **record, "queue_removed": {**by, "reason": reason, "at": time.time()},
+            })
+
+    # Kept places (ZETA-643): a run that joined and then exits 3 for a reason that is not its PR's (a bound, a train
+    # that failed closed, github unreachable, its entry gone) keeps its joined_at here. The next join of the same PR
+    # within PLACE_KEEP_SECONDS takes it back (one use), so it queues in its original FIFO place; `leave` drops it.
+
+    def places(self) -> dict[str, dict]:
+        data = self._read("places.json", lambda data: isinstance(data, dict)) or {}
+        return {pr: place for pr, place in data.items() if isinstance(place, dict)
+                and isinstance(place.get("joined_at"), (int, float)) and isinstance(place.get("kept_at"), (int, float))
+                and time.time() - place["kept_at"] <= PLACE_KEEP_SECONDS}
+
+    def keep_place(self, entry: dict, reason: str) -> None:
+        """Keep entry's FIFO place, and its solo mark (a red train) with the head it was earned on."""
+        places = self.places()
+        places[str(entry["pr"])] = {"joined_at": entry.get("joined_at", time.time()), "kept_at": time.time(),
+                                    "pid": os.getpid(), "reason": reason,
+                                    **{key: entry[key] for key in ("solo", "head") if "solo" in entry and key in entry}}
+        self._write("places.json", places)
+
+    def take_place(self, pr: int) -> dict | None:
+        """Pop pr's kept place, if it has one within PLACE_KEEP_SECONDS (an expired one is dropped)."""
+        places = self.places()
+        place = places.pop(str(pr), None)
+        if place is not None or self.path("places.json").exists():
+            self._write("places.json", places)
+        return place
 
     def owner(self) -> dict | None:
         return self._read("owner.json", lambda data: isinstance(data, dict))
@@ -454,15 +522,16 @@ class State:
                            **({"train_pr": receipt["pr"], "train": receipt.get("train")} if "members" in receipt
                               else {})})
 
-    def abandon(self, key: object, code: int, reason: str, *, committed: set[str] | None = None) -> None:
-        """End an active admission that merged nothing. A started merge call is settled by its receipt instead."""
+    def abandon(self, key: object, code: int, reason: str, *, committed: set[str] | None = None, **facts) -> None:
+        """End an active admission that merged nothing. A started merge call is settled by its receipt instead.
+        facts: leaves_queue=True when its queue entry goes with it, keeps_place=False after an explicit leave."""
         record = self.admission(key)
         if record is None or record["state"] != "active" or record.get("merge_sha"):
             return
         if key in (self.committed_keys() if committed is None else committed):
             return
         self._write(f"receipts/admissions/{key}.json", {
-            **record, "state": "abandoned", "exit_code": code, "reason": reason, "terminal_at": time.time(),
+            **record, "state": "abandoned", "exit_code": code, "reason": reason, "terminal_at": time.time(), **facts,
         })
 
     def project(self, sha: str, receipt: dict) -> None:
@@ -629,6 +698,10 @@ class Gate:
         hold = self.hold_deadline + (now - self.paused_since if self.paused_since is not None else 0.0)
         left = min(hold - now, self.args.deadline_min * 60)
         return left if self.merged else min(left, self.hold_cap - now)
+
+    def actor(self) -> dict:
+        """Who this process is, for the record of a queue entry it removes."""
+        return {"pr": self.pr, "pid": os.getpid(), "command": self.args.command}
 
     def start_hold(self) -> None:
         """`run` took the merge lock: the lock-hold bound and its cap start, and the clock without the lock pauses."""
@@ -1317,9 +1390,16 @@ def join_queue(gate: Gate, fix: dict | None = None, head: str | None = None) -> 
     queue = gate.state.queue()
     now = time.time()
     entry = next((e for e in queue if e["pr"] == gate.pr), None)
+    place = gate.state.take_place(gate.pr)  # one use: a re-run that finds its entry still queued uses that
     if entry is None:
-        entry = {"pr": gate.pr, "lane": gate.args.lane, "joined_at": now}
-        queue.append(entry)
+        entry = {"pr": gate.pr, "lane": gate.args.lane, "joined_at": place["joined_at"] if place else now,
+                 **{key: place[key] for key in ("solo", "head") if place and key in place}}
+        # FIFO by joined_at behind the red-main fixes and a hold's lock handover (take_over_hold): a kept place goes
+        # back where it was, a new one to the back
+        queue.insert(next((i for i, e in enumerate(queue) if "red_main_fix" not in e and "lock_handover" not in e
+                           and e.get("joined_at", 0) > entry["joined_at"]), len(queue)), entry)
+        if place:
+            say(f"#{gate.pr} takes back the queue place it kept at its exit 3 ({place.get('reason')})")
     entry["seen_at"] = now
     entry["admission_key"] = gate.admission_key
     if gate.args.command == "run":
@@ -1340,17 +1420,24 @@ def turn_once(gate: Gate) -> str | None:
     queue = gate.state.queue()
     now = time.time()
     mine = next((e for e in queue if e["pr"] == gate.pr), None)
-    if mine is None:
-        raise GateExit(REQUEUE, f"#{gate.pr} left the queue")
+    if mine is None:  # a leave (of any gate version) took it out: no kept place
+        raise Left(REQUEUE, f"#{gate.pr} left the queue")
     if gate.args.command == "hold" and mine.get("hold_pid") != os.getpid():
         raise GateExit(REQUEUE, f"a run for #{gate.pr} took over the queue place")
     mine["seen_at"] = now
-    queue = [
-        e for e in queue
-        if e is mine or gate.state.live(e["pr"])
-        or now - e["seen_at"] <= gate.args.queue_grace_seconds
-    ]
+    grace, kept = gate.args.queue_grace_seconds, []
+    for e in queue:  # only an entry whose run is gone leaves here: a live run's entry is its own (ZETA-643)
+        if e is mine or gate.state.live(e["pr"]):
+            kept.append(e)
+        elif leaves_queue(gate.state.admission(e.get("admission_key"))):
+            gate.state.removed(e, gate.actor(), "its run is gone and a gate train merged or dropped it")
+        elif now - e["seen_at"] <= grace:
+            kept.append(e)
+        else:
+            gate.state.removed(e, gate.actor(), f"its run is gone and it was not seen for {grace:g} s")
+    queue = kept
     if queue[0] is mine and gate.try_take():
+        mine.pop("lock_handover", None)
         gate.entry = mine
         gate.times = {"queued_at": mine.get("joined_at"), "lock_at": time.time(),
                       **{key: mine[key] for key in ("solo", "priority_dropped") if key in mine},
@@ -1375,6 +1462,14 @@ def wait_turn(gate: Gate, head: str) -> int | None:
             record = gate.state.admission(gate.admission_key) or {}
             in_flight = record.get("merge_sha") or gate.admission_key in gate.state.committed_keys()
             waiting = None if record.get("state") != "active" or in_flight else turn_once(gate)
+            if leaves_queue(record):  # a train merged or dropped this admission: its run takes it out. A merge in
+                # flight keeps it (waits() keeps it off trains): one that fails ends the admission with a kept place
+                queue = gate.state.queue()
+                mine = [e for e in queue if e.get("admission_key") == gate.admission_key]
+                for entry in mine:
+                    gate.state.removed(entry, gate.actor(), "a gate train merged or dropped its admission")
+                if mine:
+                    gate.state.write_queue([e for e in queue if e not in mine])
         if record.get("state") != "active" or record.get("merge_sha"):
             return admission_result(gate, record)
         if waiting is None and not in_flight:
@@ -1591,13 +1686,15 @@ def not_ready(gate: Gate, entry: dict, required: list[str], red: tuple[str, set[
 def train_candidates(gate: Gate) -> list[dict]:
     """This run's entry and the ready queue entries after it, in queue order, at most MAX_TRAIN; [] for a solo
     turn. Only `run --head` entries ride (the head is the post-review readiness record; holds never do), and
-    none marked solo. An entry that is not ready stays queued."""
+    none marked solo. An entry that is not ready stays queued. An entry with no admission_key (a run of a gate before
+    ZETA-618) never rides: only its admission record could tell its run what the train did."""
     if not gate.entry.get("head") or "solo" in gate.entry:
         return []
     with gate.state.locked():
+        committed = gate.state.committed_keys()
         others = [e for e in gate.state.queue()
                   if e.get("head") and "hold_pid" not in e and "solo" not in e
-                  and gate.state.live(e["pr"])]
+                  and waits(gate.state.admission(e.get("admission_key")), committed) and gate.state.live(e["pr"])]
     if not others:
         return []
     required, red = required_checks(gate), macos_red_tests(gate)
@@ -1616,6 +1713,14 @@ def train_candidates(gate: Gate) -> list[dict]:
     return ready if len(ready) > 1 else []
 
 
+def waits(record: dict | None, committed: set[str]) -> bool:
+    """The admission still waits for a merge: active, and no train merged, dropped, or is merging it. A merged member's
+    entry lingers until its run or captain takes it out, and an entry a gate before ZETA-618 re-joined keeps an
+    abandoned key: neither may ride again."""
+    return bool(record) and record["state"] == "active" and not leaves_queue(record) \
+        and record["admission_key"] not in committed
+
+
 def writer_epoch(gate: Gate, rev: str) -> str | None:
     code, text = gate.git("show", f"{rev}:{EPOCH_FILE}")
     match = None if code else EPOCH_LINE.search(text)
@@ -1628,7 +1733,8 @@ def bumps_epoch(gate: Gate, head: str) -> bool:
 
 
 def drop_conflict(gate: Gate, member: dict, joined: list[dict]) -> None:
-    """A member whose merge needs a hand edit leaves the queue and goes back to its lane (exit 4)."""
+    """A member whose merge needs a hand edit goes back to its lane (exit 4): its own run, which waits on this
+    admission, takes its entry out of the queue (wait_turn)."""
     pr, head = member["pr"], member["head"]
     code, _ = gate.git("merge-tree", "--write-tree", "origin/main", head)
     against = "main" if code == 1 else ", ".join(f"#{m['pr']}" for m in joined)
@@ -1637,8 +1743,7 @@ def drop_conflict(gate: Gate, member: dict, joined: list[dict]) -> None:
         raise GateExit(NEEDS_MERGE, message)
     say(f"#{pr} dropped from the gate train: {message}")
     with gate.state.locked():
-        gate.state.abandon(member.get("admission_key"), NEEDS_MERGE, message)
-        gate.state.write_queue([e for e in gate.state.queue() if e["pr"] != pr])
+        gate.state.abandon(member.get("admission_key"), NEEDS_MERGE, message, leaves_queue=True)
 
 
 def build_train(gate: Gate, members: list[dict], branch: str) -> tuple[str, list[dict]]:
@@ -1720,15 +1825,13 @@ def release_train(gate: Gate, members: list[dict], error: GateExit) -> None:
             code = error.code if pr == culprit else REQUEUE
             marks = {"seen_at": now, **({"solo": red} if red else {})}
             message = str(error) if pr == culprit else f"gate train failed closed ({error}); re-run to keep the place"
-            gate.state.abandon(member.get("admission_key"), code, message)
+            gate.state.abandon(member.get("admission_key"), code, message, leaves_queue=code != REQUEUE)
             if member is gate.entry:
                 if code == REQUEUE:
                     queue.insert(0, {**member, **marks})
                 continue
             entry = next((e for e in queue if e["pr"] == pr), None)
-            if code != REQUEUE:
-                queue = [e for e in queue if e is not entry]
-            elif entry:
+            if code == REQUEUE and entry:  # a dropped member's own run takes its entry out (wait_turn)
                 entry.update(marks)
         gate.state.write_queue(queue)
     if culprit == gate.pr:
@@ -1778,9 +1881,12 @@ def merge_train(gate: Gate, branch: str, head: str, members: list[dict]) -> dict
             if not gate.merge_started:
                 close_train(gate, branch, number, str(error))
             release_train(gate, members, error)
-    with gate.state.locked():  # each member's waiting run follows its admission to the train's merge receipt
-        keys = {m.get("admission_key") for m in members}
-        gate.state.write_queue([e for e in gate.state.queue() if e.get("admission_key") not in keys])
+    with gate.state.locked():  # merged: the members' entries go before the lock does, so no next turn rides them
+        keys, queue = {m["admission_key"] for m in members}, gate.state.queue()
+        for entry in queue:
+            if entry.get("admission_key") in keys:
+                gate.state.removed(entry, gate.actor(), f"merged in gate train #{number}")
+        gate.state.write_queue([e for e in queue if e.get("admission_key") not in keys])
     return {"number": number, "branch": branch, "members": members, "pr_fd": pr_fd, "adopted": adopted}
 
 
@@ -1844,7 +1950,8 @@ def admission_result(gate: Gate, record: dict) -> int:
     captain, which settles it first), or reports the settled result."""
     if record.get("state") == "abandoned":
         code = record.get("exit_code")
-        raise GateExit(code if isinstance(code, int) and code else REQUEUE, record.get("reason") or "admission ended")
+        kind = GateExit if record.get("keeps_place", True) else Left
+        raise kind(code if isinstance(code, int) and code else REQUEUE, record.get("reason") or "admission ended")
     sha = record.get("merge_sha")
     if not sha:
         raise GateExit(REQUEUE, f"#{gate.pr} lost its admission record; re-run")
@@ -1920,7 +2027,8 @@ def take_over_hold(gate: Gate) -> int | None:
     if owner and owner.get("pr") == gate.pr and owner.get("kind") == "hold" and isinstance(owner.get("pid"), int):
         pid, lane = owner["pid"], owner.get("lane")
         queue = [e for e in queue if e is not entry]
-        queue.insert(0, {"pr": gate.pr, "lane": gate.args.lane or lane, "joined_at": now, "seen_at": now})
+        queue.insert(0, {"pr": gate.pr, "lane": gate.args.lane or lane, "joined_at": now, "seen_at": now,
+                         "lock_handover": True})
     elif entry and isinstance(entry.get("hold_pid"), int):
         pid, lane = entry.pop("hold_pid"), entry.get("lane")
         entry["seen_at"] = now
@@ -2248,9 +2356,25 @@ def run(gate: Gate) -> int:
         if gate.admission_key:  # an admission that merged nothing ends with this exit
             with gate.state.locked():
                 gate.state.abandon(gate.admission_key, error.code, str(error))
+                if error.code == REQUEUE and not isinstance(error, Left):
+                    place = kept_entry(gate)
+                    if place:
+                        gate.state.keep_place(place, str(error))
         raise
     finally:
         os.close(pr_fd)
+
+
+def kept_entry(gate: Gate) -> dict | None:
+    """Under state.lock, at a run's exit 3: the entry whose place it keeps. That is its own queue entry, or the entry
+    it took the merge lock with when it is out of the queue; None once a re-run's admission owns the PR's entry, or
+    its entry left the queue while it waited, or its admission merged (a merged PR needs no place)."""
+    if (gate.state.admission(gate.admission_key) or {}).get("state") != "abandoned":
+        return None
+    entry = next((e for e in gate.state.queue() if e["pr"] == gate.pr), None)
+    if entry is not None:
+        return entry if entry.get("admission_key") == gate.admission_key else None
+    return gate.entry or None
 
 
 def start_verifier(gate: Gate, held: dict[str, int], log, *extra_fds: int) -> subprocess.Popen:
@@ -2377,7 +2501,9 @@ def leave(gate: Gate) -> int:
         queue = gate.state.queue()
         entry = next((e for e in queue if e["pr"] == gate.pr), None)
         if entry:
-            gate.state.abandon(entry.get("admission_key"), REQUEUE, "left the queue")
+            gate.state.abandon(entry.get("admission_key"), REQUEUE, "left the queue", keeps_place=False)
+            gate.state.removed(entry, gate.actor(), "leave")
+        gate.state.take_place(gate.pr)  # an explicit leave gives up a kept place too
         gate.state.write_queue([e for e in queue if e is not entry])
         pid = entry.get("hold_pid") if entry else None
         stopped = isinstance(pid, int) and stop_hold(gate, pid)
@@ -2509,7 +2635,11 @@ def keep_hold(gate: Gate) -> int:
             gate.sleep(gate.args.poll_seconds)
             with gate.state.locked():
                 if idle() > gate.args.queue_grace_seconds:
-                    gate.state.write_queue([e for e in gate.state.queue() if e["pr"] != gate.pr])
+                    queue = gate.state.queue()
+                    for entry in queue:
+                        if entry["pr"] == gate.pr:
+                            gate.state.removed(entry, gate.actor(), "its hold was not refreshed by take")
+                    gate.state.write_queue([e for e in queue if e["pr"] != gate.pr])
                     say(f"#{gate.pr} not refreshed by take; left the queue")
                     return 0
                 waiting = turn_once(gate)
