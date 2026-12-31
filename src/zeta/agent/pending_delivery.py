@@ -873,7 +873,7 @@ class StepDeliveryFlow:
         }
         if not self._low_capacity_notifications:
             for item_id, entry in fold.active_notifications.items():
-                if item_id in self._suppressed_ids or entry.data.get("display_only") is True:
+                if item_id in self._suppressed_ids or not is_waking_notification(entry.data):
                     continue
                 messages = entry.data.get("message_ids") if entry.data.get("kind") == "project_inbox" else None
                 if messages:

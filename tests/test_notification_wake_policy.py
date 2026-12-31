@@ -66,6 +66,8 @@ async def test_passive_routine_note_without_display_only_never_wakes_and_deliver
             note_id = produced.entries[0].id
             assert wakes == []
             assert not flow.has_pending_edge
+            # not a new wake input, so it cannot re-admit a stalled inbox wake
+            assert flow.wake_inputs() == frozenset()
             assert loop.notification_system_message() is None
             assert not loop.schedule_notification_turn()
             flow.capacity_changed()
