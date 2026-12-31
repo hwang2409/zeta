@@ -1022,6 +1022,27 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             }, closed=True),
         ]},
     },
+    "role_open": {
+        "params": _params({"role_id": _HEX_ID}, {"new": BOOLEAN, "switch_id": _HEX_ID}),
+        "result": _object({
+            "session": _ref("SessionMetadata"), "role_id": _HEX_ID,
+            "took_over": {"oneOf": [{"type": "null"}, _object({"surface": STRING, "pid": INTEGER}, closed=True)]},
+        }, {
+            "attached": {"const": "live_turn"}, "session_tree_budget": _ref("SessionTreeBudget"),
+            "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),
+        }),
+    },
+    "state_roles": {
+        "params": _params(),
+        "result": _object({"roles": _array(_object({
+            "role_id": _HEX_ID, "current_root": _HEX_ID, "generation": INTEGER,
+            "brief": {"type": ["string", "null"]}, "hosted_by": {"type": ["string", "null"]},
+        }, closed=True))}, closed=True),
+    },
+    "role_release": {
+        "params": _params({"role_id": _HEX_ID, "root_id": _HEX_ID}),
+        "result": _object({"released": {"const": True}}, closed=True),
+    },
     "resident_health": {
         "params": _params({"session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),
         "result": _ref("ResidentHealth"),

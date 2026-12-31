@@ -191,10 +191,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="resume a session by id, or choose one from the recent-session picker",
     )
     session_group.add_argument(
+        "--role",
+        metavar="ROLE_ID",
+        help="host a durable role: open its current root and take it over from a releasable host",
+    )
+    session_group.add_argument(
         "--no-session",
         dest="no_session",
         action="store_true",
         help="run one ephemeral session; nothing is written to the sessions store",
+    )
+    parser.add_argument(
+        "--new",
+        action="store_true",
+        help=(
+            "with --role: start the role on a fresh root that inherits its children, lanes and attention. "
+            "--new is not idempotent: a replay after a lane commit returns role_conflict"
+        ),
     )
     parser.add_argument(
         "--force-provider",
@@ -1100,11 +1113,14 @@ def _restart_argv(entrypoint: str, argv: list[str], session_id: str) -> list[str
     index = 0
     while index < len(argv):
         token = argv[index]
-        if token in {"--continue", "-c", "--no-session"}:
+        if token in {"--continue", "-c", "--no-session", "--new"}:
             index += 1
             continue
-        if token.startswith("--resume="):
+        if token.startswith(("--resume=", "--role=")):
             index += 1
+            continue
+        if token == "--role":
+            index += 2
             continue
         if token == "--resume":
             index += 1
@@ -1168,6 +1184,18 @@ def _resume_opener(args: argparse.Namespace) -> Callable[[str], object]:
     return open_session
 
 
+def _role_opener(args: argparse.Namespace) -> Callable[[str], object]:
+    """Open `/role <id>` through the ``--role`` bootstrap (a foreground open), off the event loop."""
+    from ..tui.bootstrap import create_app
+
+    def open_role(role_id: str) -> object:
+        role_args = copy.copy(args)
+        role_args.resume, role_args.continue_session, role_args.role, role_args.new = None, False, role_id, False
+        return create_app(role_args)
+
+    return open_role
+
+
 async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     """Run the main TUI, keeping it live while discussion forks are shown.
 
@@ -1192,6 +1220,7 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
         return await asyncio.to_thread(_build_fork, fork_id)
 
     app.resume_choices.opener = _resume_opener(args)
+    app.resume_choices.role_opener = _role_opener(args)
 
     return await run_fork_stack(app, build_fork)
 
@@ -1432,6 +1461,8 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
     if args.force_provider and args.model is None:
         parser.error("--force-provider requires --model")
+    if args.new and args.role is None:
+        parser.error("--new requires --role")
     if args.prompt is not None:
         from ..runtime.headless import run_headless
         from .process_name import ensure_darwin_process_name_after_admission

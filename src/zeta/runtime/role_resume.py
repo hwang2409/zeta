@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from ..core.session import SessionManager, SessionMetadata
     from ..core.session_execution import SessionExecutionLease
     from ..durable_roles import RoleRecord, RoleRef
+    from ..durable_roles.host import TookOver
     from ..project_registry import ProjectRegistry
     from ..watch.effects import WatchEffects
 
@@ -65,19 +66,19 @@ class RoleResume:
             raise RoleError("role project registry unavailable")
         with ExitStack() as lifetime:
             claim = lifetime.enter_context(claim_role(registry, self.project_id, self.role_id))
-            switch_from = None
             if self.switch is None:
                 record = claim.read()
                 if record is None or record.current_root != self.root_id:
                     raise RoleConflict("role successor changed")
+                leases = claim.bind(
+                    lifetime, record, self.permit, surface=manager._owner_surface, watch_effects=self.watch_effects,
+                )
             else:
                 switch = self.switch
-                record = claim.switch_record(switch.expected, switch.switch_id, self.root_id, switch.refs)
-                switch_from = (switch.expected,)
-            leases = claim.bind(
-                lifetime, record, self.permit, surface=manager._owner_surface, switch_from=switch_from,
-                watch_effects=self.watch_effects,
-            )
+                record, leases = claim.bind_successor(
+                    lifetime, (switch.expected, switch.switch_id, switch.refs), self.root_id, self.permit,
+                    surface=manager._owner_surface, watch_effects=self.watch_effects,
+                )
             refs = frozenset(ref for ref in record.handoff.refs if ref.kind == "child")
             sources = []
             live = True
@@ -114,6 +115,8 @@ class RoleOpenedSession(OpenedSession):
     watches: RoleWatches | None = field(repr=False, compare=False)
     owned_homes: AccountHomes | None = field(repr=False, compare=False)
     _lifetime: ExitStack = field(repr=False, compare=False)
+    # Set by `open_root` when this open took the role over from another host.
+    took_over: TookOver | None = field(default=None, compare=False)
 
     async def watch_receipts(self) -> tuple[dict[str, str], ...]:
         return () if self.watches is None else await run_must_complete_thread_call(self.watches.receipts)

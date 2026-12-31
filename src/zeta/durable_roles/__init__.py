@@ -39,6 +39,7 @@ from ..watch.polling import RateLimited
 from ._validation import RoleConflict, RoleError, check_id, check_revision
 from .lane_commands import (
     CreateLane,
+    EditQueue,
     LaneCommand,
     LanePermit,
     TransferLane,
@@ -74,6 +75,7 @@ from .watch_handoff import (
 )
 
 __all__ = [
+    "LaneConflict",
     "LaneMutationAck",
     "RoleBusy",
     "RoleClaim",
@@ -82,7 +84,11 @@ __all__ = [
     "RoleRecord",
     "RoleRef",
     "SwitchAck",
+    "brief",
     "claim_role",
+    "hosting_key",
+    "mutate_lane",
+    "read_roles",
 ]
 
 _NAME = "durable_roles.json"
@@ -240,9 +246,9 @@ class RoleClaim:
     @contextmanager
     def _document(self, *, exclusive: bool) -> Iterator[tuple[int, dict[str, RoleRecord]]]:
         self._check_active()
-        with self._registry._project_lock(self._project_id, _DOMAIN, exclusive=exclusive) as fd:
+        with _role_document(self._registry, self._project_id, exclusive=exclusive) as (fd, roles):
             self._check_claim(fd)
-            yield fd, _read_document(fd, self._project_id)
+            yield fd, roles
 
     def read(self) -> RoleRecord | None:
         with self._document(exclusive=False) as (_, roles):
@@ -305,6 +311,38 @@ class RoleClaim:
             lanes=expected.lanes if expected else (),
         )
 
+    def bind_successor(
+        self, lifetime: ExitStack, switch: tuple[RoleRecord | None, str, tuple[RoleRef, ...]], new_root: str,
+        permit: Permit, *, surface: OwnerSurface, watch_effects: WatchEffects | None = None,
+    ) -> tuple[RoleRecord, dict[str, SessionExecutionLease]]:
+        """Bind the staged successor of `switch` = (expected, switch_id, refs).
+
+        A lane commit that wins the CAS (same generation, new revision) is
+        reread and the switch retried with fresh leases, the same switch id and
+        the same staged root, at most three times. A changed generation or
+        handoff conflicts.
+        """
+        expected, switch_id, refs = switch
+        for _ in range(3):
+            record = self.switch_record(expected, switch_id, new_root, refs)
+            with ExitStack() as attempt:
+                try:
+                    leases = self.bind(
+                        attempt, record, permit, surface=surface, switch_from=(expected,), watch_effects=watch_effects,
+                    )
+                except RoleConflict:
+                    fresh = self.read()
+                    if (
+                        expected is None or fresh is None or hosting_key(fresh) != hosting_key(expected)
+                        or fresh.revision == expected.revision
+                    ):
+                        raise
+                    expected = fresh
+                    continue
+                lifetime.enter_context(attempt.pop_all())
+                return record, leases
+        raise RoleConflict("role CAS conflict")
+
     @staticmethod
     def anchors(record: RoleRecord) -> tuple[str, ...]:
         return (record.handoff.source_root, record.current_root)
@@ -325,16 +363,21 @@ class RoleClaim:
             raise RoleConflict("invalid role successor")
         authorize_roots(anchors, refs, permit)
         current = self.read()
+        # Lane commits change only revision and lanes, without the claim. Hosting
+        # compares the hosting key, so a concurrent lane commit never fails a
+        # plain open and a plain open never republishes (erases) it. A committed
+        # switch replay has equal keys and takes the plain path.
+        switching = switch_from is not None and hosting_key(current) != hosting_key(record)
         if record.role_id != self._role_id or (
-            current != record and (
-                switch_from is None or current != switch_from[0]
-                or current is not None and current.handoff.switch_id == record.handoff.switch_id
+            hosting_key(current) != hosting_key(record) if not switching else (
+                hosting_key(current) != hosting_key(switch_from[0])
+                or (current is not None and current.revision != switch_from[0].revision)
             )
         ):
             raise RoleConflict("role CAS conflict")
         # The previous anchor is needed for the transition, not for a cold
         # incarnation after commit when no reference retains it.
-        owned_roots = (record.current_root,) if current == record else anchors
+        owned_roots = anchors if switching else (record.current_root,)
         fds = lifetime.enter_context(open_roots(self._home, self._project_id, owned_roots, refs, permit))
         leases = {}
         child_sources = {ref.source_root for ref in refs if ref.kind == "child"}
@@ -354,7 +397,7 @@ class RoleClaim:
         if protected and (watch_effects is None or watch_effects.resolve_reference is None or current is None):
             raise RoleError("role reference unavailable")
         with ExitStack() as publication:
-            if current is not None and current != record:
+            if switching and current is not None:
                 root = current.current_root
                 leases[root].assert_owned()
                 try:
@@ -377,118 +420,167 @@ class RoleClaim:
             for lease in leases.values():
                 lease.assert_owned()
             with self._document(exclusive=True) as (fd, roles):
-                if roles.get(self._role_id) != current:
-                    raise RoleConflict("role CAS conflict")
-                if current != record:
-                    self._publish(fd, roles, record)
+                latest = roles.get(self._role_id)
+                if switching:
+                    if (None if latest is None else latest.revision) != (None if current is None else current.revision):
+                        raise RoleConflict("role CAS conflict")
+                    _publish(fd, self._project_id, roles, record)
                 else:
+                    if hosting_key(latest) != hosting_key(current):
+                        raise RoleConflict("role CAS conflict")
                     os.fsync(fd)
         return leases
 
-    def mutate_lane(
-        self,
-        *,
-        lane_id: str,
-        expected_revision: int,
-        operation_id: str,
-        command: LaneCommand,
-        permit: LanePermit,
-    ) -> LaneMutationAck:
-        """Commit one typed lane intent, or acknowledge the latest matching retry.
 
-        Use <role-id>:<expected-revision>:<32 lowercase hex nonce> and retain
-        the exact request for retries. Every accepted intent consumes a
-        revision, even if its state transition is a no-op. Once the role has
-        changed again, retrying an older operation conflicts. This returns a
-        minimal acknowledgement, never a full role snapshot or permission to
-        replay effects. A transfer atomically updates both roles and
-        acknowledges the source role revision.
+def hosting_key(record: RoleRecord | None) -> tuple[str, str, int, Handoff] | None:
+    """What hosting depends on; lane commits never change it."""
+    if record is None:
+        return None
+    return record.role_id, record.current_root, record.generation, record.handoff
 
-        The trusted adapter must authorize the exact command, resolve ticket
-        IDs, and verify any worktree, spawn or stopped/finish facts at their
-        existing owners before permitting the intent. A typed fact alone is
-        not proof. The role store performs no execution or original record I/O.
-        """
-        check_id(lane_id)
-        check_revision(expected_revision)
-        check_operation_id(operation_id, self._role_id, expected_revision)
-        receipt = LaneMutationReceipt(operation_id, intent_hash(lane_id, command))
-        transfer = command if isinstance(command, TransferLane) else None
-        target_id = transfer.owner_role if transfer is not None else None
-        if target_id == self._role_id:
-            raise RoleConflict("lane already belongs to this role")
-        with self._document(exclusive=False) as (_, roles):
-            current = roles.get(self._role_id)
-            target = roles.get(target_id) if target_id is not None else None
-        if current is None or (target_id is not None and target is None):
-            raise RoleError("lane role unavailable")
-        access = [(current, current.current_root, None)]
+
+@contextmanager
+def _role_document(
+    registry: ProjectRegistry, project_id: str, *, exclusive: bool,
+) -> Iterator[tuple[int, dict[str, RoleRecord]]]:
+    """The one claim-free path to the role document: the domain lock, nothing else held under it."""
+    require_off_loop_lock("durable role document", RoleError)
+    validate_project_id(project_id)
+    if not feature_enabled(registry._storage_lease.observed_epoch, StorageFeature.PROJECT_LOCKS):
+        raise RoleError("durable roles require named project locks")
+    with registry._project_lock(project_id, _DOMAIN, exclusive=exclusive) as fd:
+        yield fd, _read_document(fd, project_id)
+
+
+def read_roles(registry: ProjectRegistry, project_id: str) -> dict[str, RoleRecord]:
+    """A snapshot of every role in the project; no claim. Call off-loop."""
+    with _role_document(registry, project_id, exclusive=False) as (_, roles):
+        return roles
+
+
+def _publish(fd: int, project_id: str, roles: dict[str, RoleRecord], record: RoleRecord) -> None:
+    roles[record.role_id] = record
+    atomic_publish_file(fd, _NAME, encode(project_id, roles), sync_directory=True)
+
+
+class LaneConflict(RoleConflict):
+    """A full-replacement intent lost its CAS. It is never retried; this carries the fresh state."""
+
+    def __init__(self, revision: int, queue: tuple[str, ...] | None) -> None:
+        super().__init__("role CAS conflict")
+        self.revision = revision
+        self.queue = queue
+
+
+def mutate_lane(
+    registry: ProjectRegistry,
+    project_id: str,
+    role_id: str,
+    *,
+    lane_id: str,
+    expected_revision: int,
+    operation_id: str,
+    command: LaneCommand,
+    permit: LanePermit,
+) -> LaneMutationAck:
+    """Commit one typed lane intent, or acknowledge the latest matching retry.
+
+    Use <role-id>:<expected-revision>:<32 lowercase hex nonce> and retain
+    the exact request for retries. Every accepted intent consumes a
+    revision, even if its state transition is a no-op. Once the role has
+    changed again, retrying an older operation conflicts. This returns a
+    minimal acknowledgement, never a full role snapshot or permission to
+    replay effects. A transfer atomically updates both roles and
+    acknowledges the source role revision.
+
+    The trusted adapter must authorize the exact command, resolve ticket
+    IDs, and verify any worktree, spawn or stopped/finish facts at their
+    existing owners before permitting the intent. A typed fact alone is
+    not proof. The role store performs no execution or original record I/O.
+    """
+    check_id(role_id)
+    check_id(lane_id)
+    check_revision(expected_revision)
+    check_operation_id(operation_id, role_id, expected_revision)
+    receipt = LaneMutationReceipt(operation_id, intent_hash(lane_id, command))
+    transfer = command if isinstance(command, TransferLane) else None
+    target_id = transfer.owner_role if transfer is not None else None
+    if target_id == role_id:
+        raise RoleConflict("lane already belongs to this role")
+    with _role_document(registry, project_id, exclusive=False) as (_, roles):
+        current = roles.get(role_id)
+        target = roles.get(target_id) if target_id is not None else None
+    if current is None or (target_id is not None and target is None):
+        raise RoleError("lane role unavailable")
+    access = [(current, current.current_root, None)]
+    if target is not None:
+        access.append((target, target.current_root, None))
+    source = source_access(command)
+    if source is not None:
+        root, ref = source
+        if root != current.current_root:
+            access.append((current, root, None))
+        if ref is not None:
+            access.append((current, root, ref))
+    if any(permit(role.role_id, lane_id, command, root, ref) is not True for role, root, ref in access):
+        raise RoleError("lane mutation unavailable")
+
+    # Claim-free: the domain lock and the revision CAS are the only authority.
+    # A transfer CASes and publishes both roles under this one exclusive lock.
+    with _role_document(registry, project_id, exclusive=True) as (fd, roles):
+        latest = roles.get(role_id)
+        if latest != current or (target is not None and roles.get(target.role_id) != target):
+            raise _lane_conflict(command, latest, lane_id)
+        if current.lane_receipt is not None and current.lane_receipt.operation_id == operation_id:
+            if current.lane_receipt != receipt:
+                raise RoleConflict("lane operation intent mismatch")
+            os.fsync(fd)
+            return _lane_ack(current, lane_id, receipt)
+        if current.revision != expected_revision or (
+            target is not None and transfer is not None and target.revision != transfer.expected_revision
+        ):
+            raise _lane_conflict(command, current, lane_id)
+
+        lanes = {lane.lane_id: lane for lane in current.lanes}
+        lane = lanes.get(lane_id)
+        if isinstance(command, CreateLane):
+            if lane is not None or command.lane.lane_id != lane_id or command.lane.owner_role != current.role_id:
+                raise RoleConflict("invalid new lane identity or owner")
+            lane = command.lane
+        else:
+            if lane is None:
+                raise RoleConflict("lane is not owned by this role")
+            lane = transition(lane, command, current.current_root)
         if target is not None:
-            access.append((target, target.current_root, None))
-        source = source_access(command)
-        if source is not None:
-            root, ref = source
-            if root != current.current_root:
-                access.append((current, root, None))
-            if ref is not None:
-                access.append((current, root, ref))
-        if any(permit(role.role_id, lane_id, command, root, ref) is not True for role, root, ref in access):
-            raise RoleError("lane mutation unavailable")
-
-        with ExitStack() as claims:
-            destination = (
-                claims.enter_context(claim_role(self._registry, self._project_id, target.role_id))
-                if target is not None else None
+            del lanes[lane_id]
+            roles[target.role_id] = replace(
+                target, revision=target.revision + 1,
+                lanes=tuple(sorted((*target.lanes, lane), key=attrgetter("lane_id"))), lane_receipt=None,
             )
-            with self._document(exclusive=True) as (fd, roles):
-                if destination is not None:
-                    destination._check_claim(fd)
-                if roles.get(self._role_id) != current or (target is not None and roles.get(target.role_id) != target):
-                    raise RoleConflict("role CAS conflict")
-                if current.lane_receipt is not None and current.lane_receipt.operation_id == operation_id:
-                    if current.lane_receipt != receipt:
-                        raise RoleConflict("lane operation intent mismatch")
-                    os.fsync(fd)
-                    return _lane_ack(current, lane_id, receipt)
-                if current.revision != expected_revision or (
-                    target is not None and transfer is not None and target.revision != transfer.expected_revision
-                ):
-                    raise RoleConflict("role CAS conflict")
+        else:
+            lanes[lane_id] = lane
+        next_record = replace(
+            current, revision=current.revision + 1,
+            lanes=tuple(lanes[key] for key in sorted(lanes)), lane_receipt=receipt,
+        )
+        _publish(fd, project_id, roles, next_record)
+        return _lane_ack(next_record, lane_id, receipt)
 
-                lanes = {lane.lane_id: lane for lane in current.lanes}
-                lane = lanes.get(lane_id)
-                if isinstance(command, CreateLane):
-                    if lane is not None or command.lane.lane_id != lane_id or command.lane.owner_role != current.role_id:
-                        raise RoleConflict("invalid new lane identity or owner")
-                    lane = command.lane
-                else:
-                    if lane is None:
-                        raise RoleConflict("lane is not owned by this role")
-                    lane = transition(lane, command, current.current_root)
-                if target is not None:
-                    del lanes[lane_id]
-                    roles[target.role_id] = replace(
-                        target, revision=target.revision + 1,
-                        lanes=tuple(sorted((*target.lanes, lane), key=attrgetter("lane_id"))), lane_receipt=None,
-                    )
-                else:
-                    lanes[lane_id] = lane
-                next_record = replace(
-                    current, revision=current.revision + 1,
-                    lanes=tuple(lanes[key] for key in sorted(lanes)), lane_receipt=receipt,
-                )
-                self._publish(fd, roles, next_record)
-                return _lane_ack(next_record, lane_id, receipt)
 
-    def _publish(self, fd: int, roles: dict[str, RoleRecord], record: RoleRecord) -> None:
-        roles[self._role_id] = record
-        atomic_publish_file(fd, _NAME, encode(self._project_id, roles), sync_directory=True)
+def _lane_conflict(command: LaneCommand, latest: RoleRecord | None, lane_id: str) -> RoleConflict:
+    if not isinstance(command, EditQueue) or latest is None:
+        return RoleConflict("role CAS conflict")
+    lane = next((lane for lane in latest.lanes if lane.lane_id == lane_id), None)
+    return LaneConflict(latest.revision, None if lane is None else lane.queue)
 
-    def brief(self, permit: Permit) -> RoleBrief:
-        record = self.read()
-        if record is None:
-            raise RoleError("role does not exist")
-        refs = record.handoff.refs
-        with open_roots(self._home, self._project_id, (record.current_root,), refs, permit) as fds:
-            facts = resolve_refs(fds, refs, self._project_id)
-        return render_brief(record, facts)
+
+def brief(registry: ProjectRegistry, project_id: str, role_id: str, permit: Permit) -> RoleBrief:
+    """Render a bounded role brief from the original records; no claim. Call off-loop."""
+    check_id(role_id)
+    record = read_roles(registry, project_id).get(role_id)
+    if record is None:
+        raise RoleError("role does not exist")
+    refs = record.handoff.refs
+    with open_roots(registry._storage_lease.home, project_id, (record.current_root,), refs, permit) as fds:
+        facts = resolve_refs(fds, refs, project_id)
+    return render_brief(record, facts)

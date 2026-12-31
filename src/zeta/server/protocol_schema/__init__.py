@@ -269,6 +269,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`session_interaction_join`'
     ),
     FeatureDescriptor.PROCESS_STATUS_V1: 'enables the independent live `process_status` snapshot',
+    FeatureDescriptor.DURABLE_ROLES_V1: (
+        'protocol 1.2: enables [durable roles](#durable-roles-durable_roles_v1-feature): `role_open`, '
+        '`state_roles`, and the Unix-only `role_release` takeover'
+    ),
     FeatureDescriptor.RESUME_CANDIDATES_V1: (
         'enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions '
         'the TUI first screen offers to resume'

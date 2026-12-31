@@ -83,6 +83,7 @@ class _OwnedLease:
     # The previous incarnation ended without a clean close, or this process re-exec'd to resume it.
     resume_pending: bool = False
     resume_decided: bool = False
+    drained: bool = False
 
 
 _REGISTRY: dict[tuple[int, int], _OwnedLease] = {}
@@ -283,8 +284,10 @@ class SessionExecutionLease:
                 raise
             epoch = uuid.uuid4().hex
             try:
+                # Consume the re-exec marker first so an unclean end cannot leave it for a later lease.
+                restarted = _consume_restart(session_id)
                 # A clean close truncates the lease; any record left is an unclean end.
-                resume_pending = os.fstat(fd).st_size > 0 or _consume_restart(session_id)
+                resume_pending = os.fstat(fd).st_size > 0 or restarted
                 _publish_owner(fd, owner, epoch)
             except BaseException:
                 os.close(fd)
@@ -414,6 +417,14 @@ class SessionExecutionLease:
             if self._owned.relay_owner is owner:
                 self._owned.relay_owner = None
 
+    def mark_resume_pending(self) -> None:
+        """An upgrade drain stopped this root: its next incarnation shows the resume line."""
+        owned = self._owned
+        with owned.mutation_lock:
+            self.assert_owned()
+            owned.resume_pending = owned.drained = True
+            owned.resume_decided = False
+
     def claim_resume_notice(self, *, children: int, watches: int) -> bool:
         """Decide the resume line once per lease incarnation; True only when it carries information.
 
@@ -479,7 +490,10 @@ class SessionExecutionLease:
             release_fd = -1
             if not owned.refs:
                 # A recovery opener does not activate the root, so it hands an unclean end on.
-                carry = owned.state == "recovery" and owned.resume_pending and not owned.resume_decided
+                # So does a drained root (`mark_resume_pending`).
+                carry = owned.resume_pending and not owned.resume_decided and (
+                    owned.state == "recovery" or owned.drained
+                )
                 owned.state = "releasing"
                 release_fd = owned.fd
                 try:

@@ -63,6 +63,9 @@ class ErrorDescriptor(Enum):
         -32603, "session_tree_budget_storage_error", "session tree budget storage failure",
     )
     WATCH_ACCESS_REFUSED = (-32012, "watch_access_refused", "watch is unavailable to this caller")
+    ROLE_BUSY = (-32004, "role_busy", "another process hosts the role and cannot be taken over now")
+    ROLE_CONFLICT = (-32005, "role_conflict", "the role changed; reread it and decide again")
+    ROLE_ROOT_SUPERSEDED = (-32005, "role_root_superseded", "this root handed its role to a newer root")
     NOTIFICATION_CONTEXT_INVALID = (-32602, "notification_context_invalid", "invalid notification context registration")
     NOTIFICATION_CONTEXT_TOO_LARGE = (-32602, "notification_context_too_large", "notification context is too large")
     NOTIFICATION_CONTEXT_WORK_NOT_FOUND = (-32012, "notification_context_work_not_found", "notification context work was not found")
@@ -438,6 +441,7 @@ class FeatureDescriptor(StrEnum):
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
     RESUME_CANDIDATES_V1 = "resume_candidates_v1"
+    DURABLE_ROLES_V1 = "durable_roles_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -455,6 +459,7 @@ if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDesc
 # hello offers each of these only on a home whose epoch has the stored feature it needs
 STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProxyType({
     FeatureDescriptor.WATCH_V1: StorageFeature.CHILD_PARK,
+    FeatureDescriptor.DURABLE_ROLES_V1: StorageFeature.PROJECT_LOCKS,
     FeatureDescriptor.DELIVERY_TOOL_POLICY_V1: StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE,
     FeatureDescriptor.NOTIFICATION_CONTEXT_V1: StorageFeature.NOTIFICATION_CONTEXT,
     FeatureDescriptor.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION_V1: (

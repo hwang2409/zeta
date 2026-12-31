@@ -186,6 +186,15 @@ def drain_kind(loop: AgentLoop) -> DrainKind:
     return DrainKind("parked_recoverable", True)
 
 
+def mark_drained(loop: AgentLoop) -> None:
+    """The upgrade drain calls this for each root it stops, so the root's next start shows the resume line.
+
+    It marks the root's execution lease `resume_pending`; the mark survives the
+    clean close that follows. May block (lease mutex): call off-loop.
+    """
+    loop.store.execution_lease.mark_resume_pending()
+
+
 class RoleHost:
     """The upgrade fence for the roles this host owns: pause stops autonomous starts.
 
@@ -215,4 +224,7 @@ class RoleHost:
             watches.resume_collection()
 
 
-__all__ = ["MAX_TREE_CHILDREN", "ROLE_RECOVERABILITY", "DrainKind", "RoleHost", "RoleRecoverability", "drain_kind"]
+__all__ = [
+    "MAX_TREE_CHILDREN", "ROLE_RECOVERABILITY", "DrainKind", "RoleHost", "RoleRecoverability", "drain_kind",
+    "mark_drained",
+]

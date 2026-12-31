@@ -44,6 +44,8 @@ from ..core.session_tree_budget import (
     UtcWindowClock,
 )
 from ..core.store import TranscriptLoadError
+from ..durable_roles import RoleBusy, RoleError
+from ..durable_roles.host import open_root
 from ..project_errors import ProjectNotFoundError, ProjectRegistryError
 from ..project_registry import Project
 from ..project_schema import PROJECT_ID_PATTERN
@@ -53,6 +55,7 @@ from ..relay.message import address_project
 from ..runtime.composition import BackendBuilder, RuntimeComposition, compose_runtime
 from ..runtime.loop import AgentLoop
 from ..runtime.prompt_resume import resume_prompt
+from ..runtime.role_resume import close_opened
 from ..storage_format import (
     StorageFeature,
     StorageFormatError,
@@ -277,12 +280,12 @@ def _validate_resident_target(
             raise ResidentStartupError(detail, exit_code=EXIT_STORAGE_EPOCH)
 
         try:
-            opened = manager.open(session_id)
-        except SessionOwnedError as exc:
+            opened = open_root(manager, session_id, foreground=False)
+        except (SessionOwnedError, RoleBusy) as exc:
             raise ResidentStartupError(str(exc), exit_code=EXIT_SESSION_OWNED) from exc
         except SessionNotFoundError as exc:
             raise ResidentStartupError(str(exc), exit_code=EXIT_SESSION_INVALID) from exc
-        except (SessionError, TranscriptLoadError, ConversationIntegrityError, OSError) as exc:
+        except (SessionError, TranscriptLoadError, ConversationIntegrityError, OSError, RoleError) as exc:
             raise ResidentStartupError(str(exc), exit_code=EXIT_SESSION_INVALID) from exc
 
         metadata = opened.metadata
@@ -442,7 +445,7 @@ def _validate_resident_target(
     except BaseException:
         if opened is not None:
             with suppress(Exception):
-                opened.store.close()
+                close_opened(opened)
         _release_manager_leases(manager)
         raise
 
@@ -804,7 +807,7 @@ class ResidentSession:
     @staticmethod
     async def _release_validated_target(target: _ValidatedResidentTarget) -> None:
         with suppress(Exception):
-            await asyncio.to_thread(target.opened.store.close)
+            await asyncio.to_thread(close_opened, target.opened)
         await asyncio.to_thread(_release_manager_leases, target.manager)
 
     @property
@@ -1230,7 +1233,7 @@ class ResidentSession:
         finally:
             # 4. Release session execution lease and home writer leases AFTER owned cleanup.
             with suppress(Exception):
-                await asyncio.to_thread(self._composition.opened.store.close)
+                await asyncio.to_thread(close_opened, self._composition.opened)
             await asyncio.to_thread(_release_manager_leases, self._manager)
             self._closed = True
             self._exit_code = exit_code

@@ -25,10 +25,10 @@ _zeta() {
     while (( command_index <= $#original_words )); do
         token=$original_words[command_index]
         case $token in
-            --provider|--model|--resume|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|-p|--print)
+            --provider|--model|--resume|--role|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|-p|--print)
                 (( command_index += 2 ))
                 ;;
-            --provider=*|--model=*|--resume=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|-p*)
+            --provider=*|--model=*|--resume=*|--role=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|-p*)
                 (( command_index++ ))
                 ;;
             --)
@@ -47,9 +47,11 @@ _zeta() {
     done
     _arguments -C \
         '(-h --help)'{-h,--help}'[show help]' \
-        '(-c --continue --resume --no-session)'{-c,--continue}'[resume the most recent session]' \
-        '(-c --continue --resume --no-session)--resume=[resume a session]:session id:' \
-        '(-c --continue --resume --no-session)--no-session[run without persistence]' \
+        '(-c --continue --resume --role --no-session)'{-c,--continue}'[resume the most recent session]' \
+        '(-c --continue --resume --role --no-session)--resume=[resume a session]:session id:' \
+        '(-c --continue --resume --role --no-session)--role=[host a durable role]:role id:' \
+        '(-c --continue --resume --role --no-session)--no-session[run without persistence]' \
+        '--new[with --role: start the role on a fresh root]' \
         '--provider=[completion provider]:provider:(claude codex ollama openai)' \
         '--model=[provider model override]:model:' \
         '--force-provider[allow provider or model overrides during resume]' \
@@ -188,14 +190,14 @@ def bash_script() -> str:
     while (( index < COMP_CWORD )); do
         token="${COMP_WORDS[index]}"
         case "$token" in
-            --provider|--model|--resume|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|--socket|--port|--ws|--ws-discovery|--ws-origin|--cwd|--approval-reconnect-grace|-p|--print)
+            --provider|--model|--resume|--role|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|--socket|--port|--ws|--ws-discovery|--ws-origin|--cwd|--approval-reconnect-grace|-p|--print)
                 if [[ "${COMP_WORDS[index+1]:-}" == "=" ]]; then
                     (( index += 3 ))
                 else
                     (( index += 2 ))
                 fi
                 ;;
-            --provider=*|--model=*|--resume=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|--socket=*|--port=*|--ws=*|--ws-discovery=*|--ws-origin=*|--cwd=*|--approval-reconnect-grace=*|-p*)
+            --provider=*|--model=*|--resume=*|--role=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|--socket=*|--port=*|--ws=*|--ws-discovery=*|--ws-origin=*|--cwd=*|--approval-reconnect-grace=*|-p*)
                 (( index++ ))
                 ;;
             --)
@@ -219,7 +221,7 @@ def bash_script() -> str:
     if (( command_index > 0 && COMP_CWORD > command_index + 1 )); then
         verb="${COMP_WORDS[command_index+1]}"
     fi
-    local top_flags="-h --help --provider --model --continue -c --resume --no-session --force-provider --verbose --yolo --no-yolo --auto-memory --no-auto-memory --token-budget --tools --disallowed-tools --require-tools --allow-hooks --max-turns --print -p --format --system-prompt --append-system-prompt"
+    local top_flags="-h --help --provider --model --continue -c --resume --role --new --no-session --force-provider --verbose --yolo --no-yolo --auto-memory --no-auto-memory --token-budget --tools --disallowed-tools --require-tools --allow-hooks --max-turns --print -p --format --system-prompt --append-system-prompt"
     local commands="login accounts decisions serve subscription-proxy session project inbox mcp otel stalls storage-format remote relay resident completion"
 
     if (( command_index == 0 )); then

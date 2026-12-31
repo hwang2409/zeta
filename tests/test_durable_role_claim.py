@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -441,9 +441,9 @@ def test_brief_is_bounded_stable_and_rechecks_current_permission(authority):
         assert claim.read() is None
         _adopt(claim, tuple(reversed(refs)))
         with pytest.raises(RoleError, match="reference unavailable"):
-            claim.brief(lambda _root, ref: ref != refs[-1])
-        brief = claim.brief(allow)
-        assert brief == claim.brief(allow)
+            role_module.brief(registry, project, ROLE, lambda _root, ref: ref != refs[-1])
+        brief = role_module.brief(registry, project, ROLE, allow)
+        assert brief == role_module.brief(registry, project, ROLE, allow)
         assert len(brief.text.encode("utf-8")) <= 4096
         assert "attention open: 64" in brief.text
         assert "do not copy" not in brief.text
@@ -512,7 +512,7 @@ def test_v1_role_reads_without_rewrite_and_first_lane_command_upgrades(authority
         assert original.revision == original.generation == 3
         assert original.lanes == ()
         assert document.read_bytes() == legacy
-        ack = claim.mutate_lane(**_mutation(original, CreateLane(_lane())))
+        ack = role_module.mutate_lane(registry, project, ROLE, **_mutation(original, CreateLane(_lane())))
         committed = claim.read()
         assert type(ack) is LaneMutationAck
         assert (ack.role_id, ack.lane_id, ack.revision) == (ROLE, LANE, original.revision + 1)
@@ -529,9 +529,9 @@ def test_malformed_lane_document_fails_closed(authority, change):
     document = registry.root / project / "durable_roles.json"
     with claim_role(registry, project, ROLE) as claim:
         _adopt(claim)
-        claim.mutate_lane(**_mutation(claim.read(), CreateLane(_lane())))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), CreateLane(_lane())))
         created = claim.read()
-        claim.mutate_lane(**_mutation(created, ReserveLead()))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(created, ReserveLead()))
         doc = json.loads(document.read_bytes())
         role = doc["roles"][ROLE]
         lane = role["lanes"][0]
@@ -555,7 +555,7 @@ def test_malformed_lane_document_fails_closed(authority, change):
         with pytest.raises(RoleError, match="invalid durable role document"):
             claim.read()
         with pytest.raises(RoleError, match="invalid durable role document"):
-            claim.mutate_lane(**_mutation(created, EditQueue(())))
+            role_module.mutate_lane(registry, project, ROLE, **_mutation(created, EditQueue(())))
         assert document.read_bytes() == bad
 
 
@@ -565,7 +565,7 @@ def test_lane_replay_is_authorized_and_never_rewrites_or_rebases(authority, monk
         _adopt(claim)
         adopted = claim.read()
         create = _mutation(adopted, CreateLane(_lane()))
-        created_ack = claim.mutate_lane(**create)
+        created_ack = role_module.mutate_lane(registry, project, ROLE, **create)
         created = claim.read()
         assert type(created_ack) is LaneMutationAck
         assert created_ack.revision == created.revision == adopted.revision + 1
@@ -582,19 +582,19 @@ def test_lane_replay_is_authorized_and_never_rewrites_or_rebases(authority, monk
         with monkeypatch.context() as patch:
             patch.setattr(role_module, "atomic_publish_file", unexpected_publish)
             with pytest.raises(RoleError, match="mutation unavailable"):
-                claim.mutate_lane(**dict(create, permit=lambda *_: False))
-            assert claim.mutate_lane(**create) == created_ack
+                role_module.mutate_lane(registry, project, ROLE, **dict(create, permit=lambda *_: False))
+            assert role_module.mutate_lane(registry, project, ROLE, **create) == created_ack
             with pytest.raises(RoleConflict, match="intent mismatch"):
-                claim.mutate_lane(**dict(create, command=ReserveLead()))
+                role_module.mutate_lane(registry, project, ROLE, **dict(create, command=ReserveLead()))
             with pytest.raises(RoleConflict, match="CAS conflict"):
-                claim.mutate_lane(**_mutation(adopted, ReserveLead(), nonce="2"))
+                role_module.mutate_lane(registry, project, ROLE, **_mutation(adopted, ReserveLead(), nonce="2"))
             with pytest.raises(RoleConflict, match="ID must match"):
-                claim.mutate_lane(**dict(create, expected_revision=created.revision))
-        edited_ack = claim.mutate_lane(**_mutation(created, EditQueue((SECOND,))))
+                role_module.mutate_lane(registry, project, ROLE, **dict(create, expected_revision=created.revision))
+        edited_ack = role_module.mutate_lane(registry, project, ROLE, **_mutation(created, EditQueue((SECOND,))))
         edited = claim.read()
         assert edited_ack.revision == edited.revision
         with pytest.raises(RoleConflict, match="CAS conflict"):
-            claim.mutate_lane(**create)
+            role_module.mutate_lane(registry, project, ROLE, **create)
         assert claim.read() == edited
 
 
@@ -602,10 +602,10 @@ def test_switch_preserves_lane_and_finish_replay_does_not_advance_twice(authorit
     registry, project, _ = authority
     with claim_role(registry, project, ROLE) as claim:
         _adopt(claim)
-        claim.mutate_lane(**_mutation(claim.read(), CreateLane(_lane())))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), CreateLane(_lane())))
         created = claim.read()
         reserve = _mutation(created, ReserveLead())
-        reserve_ack = claim.mutate_lane(**reserve)
+        reserve_ack = role_module.mutate_lane(registry, project, ROLE, **reserve)
         pending = claim.read()
         assert reserve_ack.revision == pending.revision
         old = pending.lanes[0].pending_spawn
@@ -619,78 +619,77 @@ def test_switch_preserves_lane_and_finish_replay_does_not_advance_twice(authorit
         assert switched.lanes == pending.lanes
         assert claim.switch(**args) == switch_ack
         with pytest.raises(RoleConflict, match="CAS conflict"):
-            claim.mutate_lane(**reserve)
+            role_module.mutate_lane(registry, project, ROLE, **reserve)
     with claim_role(registry, project, ROLE) as claim:
         assert claim.read() == switched
-        claim.mutate_lane(**_mutation(switched, SetLeadHold(old, HoldReason.MANUAL)))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(switched, SetLeadHold(old, HoldReason.MANUAL)))
         held = claim.read()
         assert held.lanes[0].lead.hold_reason is HoldReason.MANUAL
         assert held.lanes[0].pending_spawn is None
-        claim.mutate_lane(**_mutation(held, SetLeadHold(old, None)))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(held, SetLeadHold(old, None)))
         released = claim.read()
         assert released.lanes[0].pending_spawn == old
         binding = SpawnBinding(old, old.operation_id, f"{SOURCE}:1")
         confirm = _mutation(released, ConfirmLead(binding))
         with pytest.raises(RoleError, match="mutation unavailable"):
-            claim.mutate_lane(**dict(confirm, permit=lambda _role, _lane, _intent, _root, ref: ref is None))
-        confirm_ack = claim.mutate_lane(**confirm)
+            role_module.mutate_lane(registry, project, ROLE, **dict(confirm, permit=lambda _role, _lane, _intent, _root, ref: ref is None))
+        confirm_ack = role_module.mutate_lane(registry, project, ROLE, **confirm)
         active = claim.read()
-        assert claim.mutate_lane(**confirm) == confirm_ack
+        assert role_module.mutate_lane(registry, project, ROLE, **confirm) == confirm_ack
         wrong_binding = SpawnBinding(old, old.operation_id, f"{SOURCE}:2")
         with pytest.raises(RoleConflict, match="intent mismatch"):
-            claim.mutate_lane(**dict(confirm, command=ConfirmLead(wrong_binding)))
+            role_module.mutate_lane(registry, project, ROLE, **dict(confirm, command=ConfirmLead(wrong_binding)))
         done = FinishLead(FinishReceipt(binding, stopped=True, report=FinishReport.DONE))
         finish = _mutation(active, done)
-        finish_ack = claim.mutate_lane(**finish)
+        finish_ack = role_module.mutate_lane(registry, project, ROLE, **finish)
         advanced = claim.read()
-        assert claim.mutate_lane(**finish) == finish_ack
+        assert role_module.mutate_lane(registry, project, ROLE, **finish) == finish_ack
         assert advanced.lanes[0].queue == (SECOND,)
         next_spawn = advanced.lanes[0].pending_spawn
         assert next_spawn.source_root == TARGET
         assert next_spawn.attempt == old.attempt + 1
         with pytest.raises(RoleConflict, match="intent mismatch"):
-            claim.mutate_lane(**dict(finish, command=FinishLead(replace(done.receipt, report=FinishReport.FAILED))))
-        claim.mutate_lane(**_mutation(advanced, done))
+            role_module.mutate_lane(registry, project, ROLE, **dict(finish, command=FinishLead(replace(done.receipt, report=FinishReport.FAILED))))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(advanced, done))
         unchanged = claim.read()
         assert unchanged.lanes == advanced.lanes
         with pytest.raises(RoleConflict, match="CAS conflict"):
-            claim.mutate_lane(**finish)
+            role_module.mutate_lane(registry, project, ROLE, **finish)
         assert claim.read() == unchanged
 
 
-def test_vacant_lane_transfer_claims_and_commits_both_roles(authority):
+def test_vacant_lane_transfer_commits_both_roles(authority):
     registry, project, _ = authority
     with claim_role(registry, project, OTHER_ROLE) as other:
         other.switch(expected=None, switch_id=ADOPT, new_root=TARGET, refs=(), permit=allow)
         target = other.read()
     with claim_role(registry, project, ROLE) as claim:
         _adopt(claim)
-        claim.mutate_lane(**_mutation(claim.read(), CreateLane(_lane())))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), CreateLane(_lane())))
         created = claim.read()
         transfer = _mutation(created, TransferLane(OTHER_ROLE, target.revision))
         with pytest.raises(RoleError, match="mutation unavailable"):
-            claim.mutate_lane(**dict(transfer, permit=lambda role, *_: role == ROLE))
-        with claim_role(registry, project, OTHER_ROLE) as other:
-            with pytest.raises(RoleBusy):
-                claim.mutate_lane(**transfer)
-            assert other.read() == target
+            role_module.mutate_lane(registry, project, ROLE, **dict(transfer, permit=lambda role, *_: role == ROLE))
         with pytest.raises(RoleConflict, match="CAS conflict"):
-            claim.mutate_lane(**dict(transfer, command=TransferLane(OTHER_ROLE, target.revision + 1)))
+            role_module.mutate_lane(registry, project, ROLE, **dict(transfer, command=TransferLane(OTHER_ROLE, target.revision + 1)))
         assert claim.read() == created
-        moved_ack = claim.mutate_lane(**transfer)
+        # The target's host keeps its claim: a lane transfer needs only the document lock.
+        with claim_role(registry, project, OTHER_ROLE) as hosted:
+            moved_ack = role_module.mutate_lane(registry, project, ROLE, **transfer)
+            assert hosted.read().lanes == (_lane().change_owner(OTHER_ROLE),)
         moved = claim.read()
         assert moved.lanes == ()
         assert moved_ack.revision == moved.revision == created.revision + 1
-        assert claim.mutate_lane(**transfer) == moved_ack
+        assert role_module.mutate_lane(registry, project, ROLE, **transfer) == moved_ack
     with claim_role(registry, project, OTHER_ROLE) as other:
         received = other.read()
         assert received.lanes == (_lane().change_owner(OTHER_ROLE),)
         assert received.revision == target.revision + 1
         assert received.generation == target.generation
-        other.mutate_lane(**_mutation(received, ReserveLead()))
+        role_module.mutate_lane(registry, project, OTHER_ROLE, **_mutation(received, ReserveLead()))
         occupied = other.read()
         with pytest.raises(RoleConflict, match="cannot transfer an occupied lane"):
-            other.mutate_lane(**_mutation(occupied, TransferLane(ROLE, moved.revision)))
+            role_module.mutate_lane(registry, project, OTHER_ROLE, **_mutation(occupied, TransferLane(ROLE, moved.revision)))
         assert other.read() == occupied
 
 
@@ -712,24 +711,24 @@ def test_operation_acks_exclude_unrelated_lanes_carried_refs_and_private_fields(
     lane_a = _lane()
     with claim_role(registry, project, ROLE) as claim:
         _adopt(claim, carried_refs)
-        claim.mutate_lane(**_mutation(claim.read(), CreateLane(lane_a)))
-        claim.mutate_lane(**{**_mutation(claim.read(), CreateLane(lane_b)), "lane_id": other_lane_id})
-        claim.mutate_lane(**{**_mutation(claim.read(), ReserveLead()), "lane_id": other_lane_id})
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), CreateLane(lane_a)))
+        role_module.mutate_lane(registry, project, ROLE, **{**_mutation(claim.read(), CreateLane(lane_b)), "lane_id": other_lane_id})
+        role_module.mutate_lane(registry, project, ROLE, **{**_mutation(claim.read(), ReserveLead()), "lane_id": other_lane_id})
         b_res = next(lane for lane in claim.read().lanes if lane.lane_id == other_lane_id).pending_spawn
         b_binding = SpawnBinding(b_res, b_res.operation_id, f"{SOURCE}:7")
-        claim.mutate_lane(**{**_mutation(claim.read(), ConfirmLead(b_binding)), "lane_id": other_lane_id})
-        claim.mutate_lane(**_mutation(claim.read(), ReserveLead()))
+        role_module.mutate_lane(registry, project, ROLE, **{**_mutation(claim.read(), ConfirmLead(b_binding)), "lane_id": other_lane_id})
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), ReserveLead()))
         a_res = next(lane for lane in claim.read().lanes if lane.lane_id == LANE).pending_spawn
         a_binding = SpawnBinding(a_res, a_res.operation_id, f"{SOURCE}:8")
-        claim.mutate_lane(**_mutation(claim.read(), ConfirmLead(a_binding)))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), ConfirmLead(a_binding)))
         before_edit = claim.read()
 
         def permit_lane_a_only(role_id, lane_id, _command, root, ref):
             return role_id == ROLE and lane_id == LANE and root == SOURCE and ref is None
 
         edit = _mutation(before_edit, EditQueue((FIRST, "ZETA-631")), permit=permit_lane_a_only)
-        ack = claim.mutate_lane(**edit)
-        replay_ack = claim.mutate_lane(**edit)
+        ack = role_module.mutate_lane(registry, project, ROLE, **edit)
+        replay_ack = role_module.mutate_lane(registry, project, ROLE, **edit)
         assert type(ack) is LaneMutationAck
         assert replay_ack == ack
         assert not isinstance(ack, RoleRecord)
@@ -808,7 +807,7 @@ def test_lane_reserve_and_finish_retry_syncs_on_reopen_without_double_effect(aut
     queue = (FIRST, SECOND, "ZETA-631")
     with claim_role(registry, project, ROLE) as claim:
         _adopt(claim)
-        claim.mutate_lane(**_mutation(claim.read(), CreateLane(replace(_lane(), queue=queue))))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), CreateLane(replace(_lane(), queue=queue))))
         created = claim.read()
 
     # test-contract: seam observe the real project-domain lock at directory fsync.
@@ -821,22 +820,22 @@ def test_lane_reserve_and_finish_retry_syncs_on_reopen_without_double_effect(aut
         if failure_mode == "lost-reply":
             monkeypatch.setattr(role_module, "atomic_publish_file", lost_reply)
             with pytest.raises(OSError, match="lost reply"):
-                claim.mutate_lane(**reserve)
+                role_module.mutate_lane(registry, project, ROLE, **reserve)
         else:
             fail_fsync = 2
             with pytest.raises(OSError, match="directory fsync failed"):
-                claim.mutate_lane(**reserve)
+                role_module.mutate_lane(registry, project, ROLE, **reserve)
 
     monkeypatch.setattr(role_module, "atomic_publish_file", unexpected_publish)
     with claim_role(registry, project, ROLE) as claim:
         fsyncs_before_deny = len(dir_fsyncs)
         with pytest.raises(RoleError, match="mutation unavailable"):
-            claim.mutate_lane(**dict(reserve, permit=lambda *_: False))
+            role_module.mutate_lane(registry, project, ROLE, **dict(reserve, permit=lambda *_: False))
         assert len(dir_fsyncs) == fsyncs_before_deny
         if failure_mode == "fsync-failure":
             with pytest.raises(OSError, match="directory fsync failed"):
-                claim.mutate_lane(**reserve)
-        reserve_ack = claim.mutate_lane(**reserve)
+                role_module.mutate_lane(registry, project, ROLE, **reserve)
+        reserve_ack = role_module.mutate_lane(registry, project, ROLE, **reserve)
         reserved = claim.read()
         assert type(reserve_ack) is LaneMutationAck
         assert reserve_ack.revision == reserved.revision == created.revision + 1
@@ -853,7 +852,7 @@ def test_lane_reserve_and_finish_retry_syncs_on_reopen_without_double_effect(aut
     with claim_role(registry, project, ROLE) as claim:
         pending = reserved.lanes[0].pending_spawn
         binding = SpawnBinding(pending, pending.operation_id, f"{SOURCE}:1")
-        claim.mutate_lane(**_mutation(reserved, ConfirmLead(binding)))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(reserved, ConfirmLead(binding)))
         active = claim.read()
 
     finish = _mutation(active, FinishLead(FinishReceipt(binding, stopped=True, report=FinishReport.DONE)))
@@ -862,23 +861,23 @@ def test_lane_reserve_and_finish_retry_syncs_on_reopen_without_double_effect(aut
         if failure_mode == "lost-reply":
             monkeypatch.setattr(role_module, "atomic_publish_file", lost_reply)
             with pytest.raises(OSError, match="lost reply"):
-                claim.mutate_lane(**finish)
+                role_module.mutate_lane(registry, project, ROLE, **finish)
         else:
             fail_fsync = 2
             with pytest.raises(OSError, match="directory fsync failed"):
-                claim.mutate_lane(**finish)
+                role_module.mutate_lane(registry, project, ROLE, **finish)
 
     monkeypatch.setattr(role_module, "atomic_publish_file", unexpected_publish)
     with claim_role(registry, project, ROLE) as claim:
         bound_child = RoleRef("child", SOURCE, binding.run_id)
         fsyncs_before_deny = len(dir_fsyncs)
         with pytest.raises(RoleError, match="mutation unavailable"):
-            claim.mutate_lane(**dict(finish, permit=lambda _role, _lane, _command, _root, ref: ref != bound_child))
+            role_module.mutate_lane(registry, project, ROLE, **dict(finish, permit=lambda _role, _lane, _command, _root, ref: ref != bound_child))
         assert len(dir_fsyncs) == fsyncs_before_deny
         if failure_mode == "fsync-failure":
             with pytest.raises(OSError, match="directory fsync failed"):
-                claim.mutate_lane(**finish)
-        finish_ack = claim.mutate_lane(**finish)
+                role_module.mutate_lane(registry, project, ROLE, **finish)
+        finish_ack = role_module.mutate_lane(registry, project, ROLE, **finish)
         advanced = claim.read()
         assert type(finish_ack) is LaneMutationAck
         assert finish_ack.revision == advanced.revision == active.revision + 1
@@ -933,7 +932,7 @@ def test_revoked_switch_retry_refusal_is_identical_before_and_after_lane_mutatio
         assert dir_fsyncs == 1
 
         monkeypatch.setattr(role_module, "atomic_publish_file", real_publish)
-        claim.mutate_lane(**_mutation(switched, CreateLane(_lane())))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(switched, CreateLane(_lane())))
         mutated = claim.read()
         assert mutated.revision == switched.revision + 1
         assert mutated.handoff == switched.handoff
@@ -957,7 +956,7 @@ def digest_lane(authority):
     registry, project, home = authority
     with claim_role(registry, project, ROLE) as claim:
         _adopt(claim)
-        claim.mutate_lane(**_mutation(claim.read(), CreateLane(replace(_lane(), name="[lane](url)"))))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), CreateLane(replace(_lane(), name="[lane](url)"))))
     return registry, project, home / "scratch" / "lanes" / "generated" / project / f"{LANE}.md"
 
 
@@ -1003,7 +1002,7 @@ def test_digest_interrupted_publish_is_whole_and_repairs(digest_lane, monkeypatc
     refresh_lane_digest(registry, project, LANE, permit=permit)
     before = path.read_bytes()
     with claim_role(registry, project, ROLE) as claim:
-        ack = claim.mutate_lane(**_mutation(claim.read(), EditQueue((SECOND,))))
+        ack = role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), EditQueue((SECOND,))))
     real_replace = os.replace
     real_fsync = os.fsync
     replaced = False
@@ -1050,7 +1049,7 @@ def test_staged_digest_cannot_replace_a_newer_committed_projection(digest_lane, 
         nonlocal newer
         with real_stage(*args) as publish:
             with claim_role(registry, project, ROLE) as claim:
-                ack = claim.mutate_lane(**_mutation(claim.read(), EditQueue((SECOND,))))
+                ack = role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), EditQueue((SECOND,))))
             monkeypatch.setattr(digest_publish, "stage_session_file", real_stage)
             newer = refresh_lane_digest(registry, project, LANE, permit=permit)
             assert newer.role_revision == ack.revision
@@ -1164,7 +1163,7 @@ def test_digest_refresh_syncs_role_directory_inside_final_fence_after_role_fsync
         claim_role(registry, project, ROLE) as claim,
         pytest.raises(OSError, match="role directory fsync failed"),
     ):
-        claim.mutate_lane(**_mutation(claim.read(), EditQueue((SECOND,))))
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), EditQueue((SECOND,))))
     committed = (role_dir / "durable_roles.json").read_bytes()
     assert events == [("role-fsync", ((project, "durable-roles", True),))]
     events.clear()
@@ -1269,7 +1268,7 @@ def test_digest_refresh_rechecks_permit_at_final_fence_before_side_effects(diges
     retired = path.with_name(f"{absent_lane}.md")
     if mode == "publish":
         with claim_role(registry, project, ROLE) as claim:
-            claim.mutate_lane(**_mutation(claim.read(), EditQueue((SECOND,))))
+            role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), EditQueue((SECOND,))))
         target_lane = LANE
         expected_args = (project, LANE, ROLE, SOURCE)
     else:
@@ -1336,3 +1335,96 @@ def test_digest_refresh_rechecks_permit_at_final_fence_before_side_effects(diges
         assert retired.read_bytes() == b"obsolete cache"
         assert path.exists()
     assert (registry.root / project / "durable_roles.json").read_bytes() == committed
+
+
+def _commit_lane(home, project, command_name):
+    """Commit one lane intent from this process without any role claim (the subprocess side)."""
+    with open_writer(Path(home)) as writer:
+        registry = ProjectRegistry(Path(home) / "projects", _storage_lease=writer)
+        record = role_module.read_roles(registry, project)[ROLE]
+        command = CreateLane(_lane()) if command_name == "create" else ReserveLead()
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(record, command))
+
+
+def _commit_elsewhere(home, project, command_name):
+    program = "import sys; from tests.test_durable_role_claim import _commit_lane; _commit_lane(*sys.argv[1:])"
+    subprocess.run(
+        [sys.executable, "-c", program, str(home), project, command_name],
+        check=True, timeout=hang_guard(), env={**os.environ, "ZETA_HOME": str(home)},
+    )
+
+
+def test_plain_open_binds_over_lane_commits_from_another_process(authority, monkeypatch):
+    registry, project, home = authority
+    document = registry.root / project / "durable_roles.json"
+    real_resolve = role_module.resolve_refs
+    raced = []
+
+    def resolve_then_race(*args, **kwargs):
+        facts = real_resolve(*args, **kwargs)
+        if not raced:
+            # After bind's read and before its final CAS.
+            raced.append(True)
+            _commit_elsewhere(home, project, "reserve")
+        return facts
+
+    with claim_role(registry, project, ROLE) as claim:
+        _adopt(claim)
+        stale = claim.read()
+        # A lane commit lands between this open's read and its bind.
+        _commit_elsewhere(home, project, "create")
+        monkeypatch.setattr(role_module, "resolve_refs", resolve_then_race)
+        with ExitStack() as lifetime:
+            leases = claim.bind(lifetime, stale, allow, surface="tui")
+            assert set(leases) == {SOURCE}
+        committed = document.read_bytes()
+        hosted = claim.read()
+    assert raced
+    assert role_module.hosting_key(hosted) == role_module.hosting_key(stale)
+    assert hosted.revision == stale.revision + 2
+    assert hosted.lanes[0].pending_spawn is not None
+    # The plain open never republished the stale record.
+    assert document.read_bytes() == committed
+
+
+def test_switch_racing_a_lane_commit_retries_with_the_same_ids(authority, monkeypatch):
+    registry, project, home = authority
+    real_resolve = role_module.resolve_refs
+    raced = []
+
+    def resolve_then_race(*args, **kwargs):
+        facts = real_resolve(*args, **kwargs)
+        if not raced:
+            raced.append(True)
+            _commit_elsewhere(home, project, "create")
+        return facts
+
+    with claim_role(registry, project, ROLE) as claim:
+        _adopt(claim)
+        expected = claim.read()
+        monkeypatch.setattr(role_module, "resolve_refs", resolve_then_race)
+        with ExitStack() as lifetime:
+            record, leases = claim.bind_successor(lifetime, (expected, REPLACE, ()), TARGET, allow, surface="tui")
+            assert set(leases) == {SOURCE, TARGET}
+        switched = claim.read()
+    assert raced
+    assert switched == record
+    assert (switched.current_root, switched.handoff.switch_id, switched.generation) == (
+        TARGET, REPLACE, expected.generation + 1,
+    )
+    assert switched.lanes == (_lane(),)
+    assert switched.revision == expected.revision + 2
+
+
+def test_edit_queue_conflict_returns_the_fresh_queue_and_is_not_retried(authority):
+    registry, project, _ = authority
+    with claim_role(registry, project, ROLE) as claim:
+        _adopt(claim)
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), CreateLane(_lane())))
+        before = claim.read()
+        role_module.mutate_lane(registry, project, ROLE, **_mutation(before, EditQueue((SECOND,)), nonce="2"))
+        current = claim.read()
+        with pytest.raises(role_module.LaneConflict) as caught:
+            role_module.mutate_lane(registry, project, ROLE, **_mutation(before, EditQueue((FIRST,)), nonce="3"))
+        assert (caught.value.revision, caught.value.queue) == (current.revision, (SECOND,))
+        assert claim.read() == current

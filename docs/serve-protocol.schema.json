@@ -7042,6 +7042,54 @@
       "data_code": "result_too_large",
       "meaning": "not even one item fits one frame"
     },
+    "role_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "role_busy"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "role_busy",
+      "meaning": "another process hosts the role and cannot be taken over now"
+    },
+    "role_conflict": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "role_conflict"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "role_conflict",
+      "meaning": "the role changed; reread it and decide again"
+    },
+    "role_root_superseded": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "role_root_superseded"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "role_root_superseded",
+      "meaning": "this root handed its role to a newer root"
+    },
     "secret_detected": {
       "code": -32602,
       "data": {
@@ -11625,6 +11673,10 @@
       "requires": []
     },
     "delivery_tool_policy_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "durable_roles_v1": {
       "implies": [],
       "requires": []
     },
@@ -16815,6 +16867,117 @@
       },
       "since": "1.1"
     },
+    "role_open": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "new": {
+            "type": "boolean"
+          },
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "switch_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "attached": {
+            "const": "live_turn"
+          },
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionMetadata"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
+          },
+          "session_tree_budget_window": {
+            "$ref": "#/$defs/SessionTreeBudgetWindow"
+          },
+          "took_over": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "pid": {
+                    "type": "integer"
+                  },
+                  "surface": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pid",
+                  "surface"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "role_id",
+          "session",
+          "took_over"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
+    "role_release": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "root_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role_id",
+          "root_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "released": {
+            "const": true
+          }
+        },
+        "required": [
+          "released"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
     "run_work_list": {
       "access": "controller_read",
       "control_lane": false,
@@ -18861,6 +19024,64 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "state_roles": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "roles": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "brief": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "current_root": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "generation": {
+                  "type": "integer"
+                },
+                "hosted_by": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "role_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "brief",
+                "current_root",
+                "generation",
+                "hosted_by",
+                "role_id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roles"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "state_session": {
       "access": "read",

@@ -1,5 +1,6 @@
 """Serve resource families, each with a local feature flag and method list."""
 
+from .. import roles
 from . import (
     account_list,
     agent_catalog,
@@ -50,4 +51,5 @@ FAMILIES = (
     session_compact,
     watch,
     resume_candidates,
+    roles,
 )

@@ -19,18 +19,21 @@ from rich.text import Text
 from .._unix_permissions import private_temp_parent
 from ..accounts import AccountId, AccountStore
 from ..accounts.home import AccountHome, AccountHomes
-from ..config.settings import SettingsError
+from ..config.settings import SettingsError, load_settings
 from ..core import session as session_paths
 from ..core.project_context import (
     PromptArgumentError,
     associate_project_discovery,
+    discover_project,
     load_project_context,
     project_context_projection_for_discovery,
+    resolve_project_context,
     resolve_project_context_from_projects,
     resolve_prompt_argument,
 )
 from ..core.resume_candidates import project_filter, read_projects, resume_candidates
 from ..core.session import (
+    OpenedSession,
     SessionError,
     SessionManager,
     SessionMetadata,
@@ -40,6 +43,8 @@ from ..core.session import (
     format_relative_age,
     persist_metadata_change,
 )
+from ..durable_roles import RoleError
+from ..durable_roles.host import open_root, role_target, unhosted_role_notices
 from ..first_run import LaunchInput, NeedsSetup, Ready, Resume, SetupRequired, check
 from ..models.catalog import REMOVED_PROVIDER_ERROR
 from ..project_context.projection import compose_with_stable_projection
@@ -49,7 +54,7 @@ from ..runtime import compose_runtime
 from ..runtime.backend_state import PreparedBackendState, prepare_session_budget
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
-from ..runtime.role_resume import RoleResume, close_opened
+from ..runtime.role_resume import close_opened
 from ..runtime.update_notice import subscribe_tui_update_notice
 from ..skills import (
     discover_session_skills,
@@ -249,7 +254,6 @@ def create_app(
     args: argparse.Namespace, *, account_homes: AccountHomes | None = None,
     guide: Callable[[LaunchInput, NeedsSetup], Ready] | None = None,
     before_writers: Callable[[Path], None] | None = None,
-    role_resume: RoleResume | None = None,
 ) -> TUIApp:
     home = env_home()
     launch = LaunchInput(
@@ -274,7 +278,7 @@ def create_app(
     try:
         with ExitStack() as cleanup:
             app = _create_app_with_root(
-                args, launch, ready, guide, ephemeral_root, cleanup, account_warnings, account_homes, role_resume,
+                args, launch, ready, guide, ephemeral_root, cleanup, account_warnings, account_homes,
             )
             cleanup.pop_all()
             return app
@@ -284,6 +288,45 @@ def create_app(
 
             shutil.rmtree(ephemeral_root, ignore_errors=True)
         raise
+
+
+def _open_root(
+    manager: SessionManager, root_id: str, foreground: bool, homes: AccountHomes | None,
+) -> OpenedSession:
+    try:
+        return open_root(manager, root_id, foreground=foreground, effects=manager.watch_effects, homes=homes)
+    except RoleError as exc:
+        raise SessionError(str(exc)) from None
+
+
+def _open_role_root(
+    manager: SessionManager, args: argparse.Namespace, cwd: Path, foreground: bool, homes: AccountHomes | None,
+) -> OpenedSession:
+    """`zeta --role <id> [--new]`: the role's project comes from this directory."""
+    registry = manager.project_registry
+    if registry is None:
+        raise SessionError("--role needs the project registry")
+    try:
+        project = resolve_project_context(discover_project(str(cwd), user_home=manager.user_home), registry)
+        if project is None:
+            raise SessionError("--role needs a registered project in this directory")
+        target = role_target(
+            manager, project.project_id, args.role, new=bool(getattr(args, "new", False)), cwd=str(cwd),
+            launch=(getattr(args, "provider", None), getattr(args, "model", None)),
+        )
+        return open_root(
+            manager, target.root_id, foreground=foreground, effects=manager.watch_effects, homes=homes, target=target,
+        )
+    except RoleError as exc:
+        raise SessionError(str(exc)) from None
+
+
+def _role_notices(manager: SessionManager, opened: OpenedSession | None, project_id: str | None) -> tuple[str, ...]:
+    took_over = getattr(opened, "took_over", None)
+    record = getattr(opened, "record", None)
+    own = (took_over.notice(record.role_id),) if took_over is not None and record is not None else ()
+    root = opened.metadata.session_id if opened is not None else None
+    return own + unhosted_role_notices(manager, project_id, root)
 
 
 def _interactive() -> bool:
@@ -311,7 +354,6 @@ def _create_app_with_root(
     cleanup: ExitStack,
     account_warnings: Sequence[str] = (),
     account_homes: AccountHomes | None = None,
-    role_resume: RoleResume | None = None,
 ) -> TUIApp:
     # Resolve TUIApp and build_backend lazily to avoid a circular import with
     # ``zeta.tui.app`` (and preserve ``zeta.tui.app.build_backend`` patches).
@@ -345,9 +387,25 @@ def _create_app_with_root(
     resume_id = getattr(args, "resume", None)
     resuming = continue_session or resume_id is not None
     explicit_resume = resume_id is not None
-    if role_resume is not None and (not explicit_resume or ephemeral):
-        raise SessionError("a role requires an exact durable resume target")
-    if resuming:
+    role_id = getattr(args, "role", None)
+    headless = getattr(args, "prompt", None) is not None
+    # Only an interactive TUI takes a role over; `zeta -p` reports the holder.
+    foreground = not headless
+    if resuming or role_id is not None:
+        # Watch authority is home-level; a role root's open needs it before the claim.
+        watch_gate = DeploymentGate.tui(runtime_home, interactive=not headless and _interactive())
+        try:
+            home_settings = load_settings(home=runtime_home).settings
+        except SettingsError as exc:
+            raise SessionError(str(exc)) from exc
+        manager.watch_effects = host_watch_effects(home_settings, watch_gate)
+    if role_id is not None:
+        if ephemeral:
+            raise SessionError("--role cannot run with --no-session")
+        opened = _open_role_root(manager, args, invocation_cwd, foreground, account_homes)
+        resume_id = opened.metadata.session_id
+        resuming = explicit_resume = True
+    if role_id is None and resuming:
         if resume_id == "":
             if guide is None:
                 raise SessionError("--resume requires a session ID without a terminal")
@@ -371,15 +429,10 @@ def _create_app_with_root(
                 raise SessionError("invalid resume session selection") from exc
         if resume_id is not None:
             resume_id = manager.resolve_id(resume_id, min_prefix_length=4)
-            if role_resume is not None:
-                if role_resume.root_id != resume_id:
-                    raise SessionError("role resume target mismatch")
-                opened = role_resume.open(manager, account_homes)
-            else:
-                opened = manager.open(resume_id)
         else:
-            recent = manager.find_most_recent(cwd=invocation_cwd)
-            opened = manager.open(recent.session_id)
+            resume_id = manager.find_most_recent(cwd=invocation_cwd).session_id
+        opened = _open_root(manager, resume_id, foreground, account_homes)
+    if resuming:
         cleanup.callback(close_opened, opened)
         metadata = opened.metadata
         if metadata.provider == "fake":
@@ -390,7 +443,7 @@ def _create_app_with_root(
         )), guide)
     assert ready is not None
     discovery, loaded_settings, config = ready.discovery, ready.loaded_settings, ready.config
-    watch_gate = DeploymentGate.tui(runtime_home, interactive=getattr(args, "prompt", None) is None and _interactive())
+    watch_gate = DeploymentGate.tui(runtime_home, interactive=not headless and _interactive())
     manager.watch_effects = host_watch_effects(loaded_settings.settings, watch_gate)
     watch_notice = host_watch_notice(loaded_settings.settings, watch_gate)
     effective_cwd = discovery.cwd
@@ -660,6 +713,9 @@ def _create_app_with_root(
         + external_tools.notices
         + theme_notices
         + tuple(filter(None, (missing_runtime_notice(), watch_notice)))
+        + _role_notices(manager, opened, metadata.project_id if resuming else (
+            session_project.project_id if session_project is not None else None
+        ))
     )
     startup_warnings = (
         tuple(loaded_settings.warnings) + external_tools.warnings + account_warnings
