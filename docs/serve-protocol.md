@@ -4799,8 +4799,10 @@ for 30 s, counted from when its close finished.
 15 s one worker reads the roles with a live or queued lead and, for each role no
 process hosts, opens its current root headless once the root's execution lease has
 been free on 2 consecutive ticks. The open takes the role claim; a role another
-process claimed first is skipped. The re-hosted root is a resident record with no
-client; `resume` attaches to it. A root that cannot open adds `role <id> could not
+process claimed first is skipped. The re-hosted root is a parked record with no
+client, kept while its role has a live or queued lead (a returning legacy controller
+does not close it); `resume` attaches to it. A pair of this serve that is opening a
+root (`resume`, `role_open`) is never raced by the tick. A root that cannot open adds `role <id> could not
 reopen: <reason>` to `hello.notices`. The upgrade fence pauses the worker; an open in
 flight when the fence closes is closed without being admitted.
 

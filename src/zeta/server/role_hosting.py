@@ -62,7 +62,8 @@ class ServeRoleHosting:
     # ReopenHost
     def hosted_roots(self) -> frozenset[str]:
         controllers = self._server.controllers
-        return controllers.resident_session_ids() | frozenset(controllers.closing_session_ids())
+        opening = {record.runtime.opening_session_id for record in controllers.records()} - {None}
+        return controllers.resident_session_ids() | frozenset(controllers.closing_session_ids()) | opening
 
     async def open_root(self, root_id: str) -> SessionUse:
         server = self._server

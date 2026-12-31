@@ -23,7 +23,7 @@ from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountId
 from zeta.cli.main import build_parser
 from zeta.core.session import SessionManager
-from zeta.durable_roles import LaneConflict, claim_role, host, read_roles
+from zeta.durable_roles import LaneConflict, RoleConflict, claim_role, host, read_roles
 from zeta.durable_roles.lane_commands import EditQueue, SkipTicket
 from zeta.durable_roles.lane_control import (
     LaneCommandError,
@@ -38,7 +38,7 @@ from zeta.tui.render import tool_summary
 from zeta.worktrees import Repo
 from zeta.worktrees import create as create_worktree
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.platform, pytest.mark.asyncio]
 ROLE = "a" * 32
 MODEL = "gpt-5.6-sol"
 
@@ -149,8 +149,10 @@ def _create(env, tickets, **args):
     )
 
 
-async def _supervise(stack, env, loop):
+async def _supervise(stack, env, loop, *, interval=None):
     supervisor = LaneSupervisor(loop, env.project, ROLE)
+    if interval is not None:
+        supervisor.interval = interval
     loop._lane_supervisor = supervisor
     stack.push_async_callback(supervisor.close)
     supervisor.start()
@@ -301,10 +303,11 @@ async def test_skip_revalidates_its_ticket_and_queue_edits_never_retry(lanes):
         )
     assert conflict.value.queue == ("ZETA-2", "ZETA-3")
     # A skip whose ticket is no longer the head is refused, not applied to the new head.
-    with pytest.raises(LaneConflict):
+    with pytest.raises(RoleConflict) as stale_skip:
         await asyncio.to_thread(
             commit_lane, env.registry, env.project, stale, lane.lane_id, SkipTicket("ZETA-1", None), retries=1,
         )
+    assert type(stale_skip.value) is RoleConflict
     _, lane = await asyncio.to_thread(_lane, env)
     assert lane.queue == ("ZETA-2", "ZETA-3")
 
@@ -314,9 +317,8 @@ async def test_an_outside_commit_is_seen_by_the_document_scan(lanes):
     await asyncio.to_thread(_create, env, [])
     loop = _RootLoop(env)
     async with AsyncExitStack() as stack:
-        supervisor = await _supervise(stack, env, loop)
+        supervisor = await _supervise(stack, env, loop, interval=0.01)
         assert env.spawned == {}
-        supervisor.interval = 0.01
         _, lane = await asyncio.to_thread(_lane, env)
         supervisor.settled.clear()
         # Another process edits the queue; nobody pokes this supervisor.
@@ -327,7 +329,7 @@ async def test_an_outside_commit_is_seen_by_the_document_scan(lanes):
         while not env.spawned:
             await await_or_fail(supervisor.settled.wait(), what="scan sees the outside commit")
             supervisor.settled.clear()
-    assert list(env.spawned.values()) == [f"{env.root}:1"]
+    assert list(env.spawned.values()) == [f"{env.root}:1"], (env.spawned, loop.notices)
 
 
 async def test_a_paused_host_starts_nothing_until_resume(lanes):

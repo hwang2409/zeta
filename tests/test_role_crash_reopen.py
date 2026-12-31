@@ -11,6 +11,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from contextlib import AsyncExitStack
 from types import SimpleNamespace
 
@@ -58,7 +59,7 @@ def _lane(lane_id: str, role_id: str) -> LaneState:
         lane_id, "lane", ("ZETA-1",), role_id,
         LaneWorktree(
             RepositoryIdentity("/private/repo", "/private/repo/.git", 1, 2),
-            WorktreeReservation("lead", "/private/repo/.worktrees/lead", "topic", "main", "4" * 40),
+            WorktreeReservation(lane_id[:8], f"/private/repo/.worktrees/{lane_id[:8]}", "topic", "main", "4" * 40),
             "5" * 64,
         ),
         "lead", "profile", "default",
@@ -243,8 +244,14 @@ async def test_released_root_is_not_rehosted_in_the_grace_and_the_tui_takeover_w
 
 async def test_serve_role_open_takes_over_a_resident_while_ticks_run(role_home, monkeypatch):
     env = role_home
+    proving = threading.Event()
+
+    def proved(_home, _root, pid):
+        proving.set()
+        return pid == child.pid
+
     # test-contract: seam the resident health record; the signal and lease wait are real.
-    monkeypatch.setattr(host, "_resident_proved", lambda _home, _root, pid: pid == child.pid)
+    monkeypatch.setattr(host, "_resident_proved", proved)
     with child_handshake() as handshake:
         child = await asyncio.to_thread(_hold, handshake, env.home, env.root, "headless")
         try:
@@ -252,11 +259,12 @@ async def test_serve_role_open_takes_over_a_resident_while_ticks_run(role_home, 
                 server = await _serve(stack, env)
                 client = await _client(stack, server)
                 request = asyncio.create_task(client.request(2, "role_open", {"role_id": ROLE}))
+                await await_or_fail(asyncio.to_thread(proving.wait, hang_guard()), what="takeover started")
                 # Ticks forced while the takeover waits for the resident to exit.
                 for _ in range(3):
                     await server.role_hosting.reopen.tick()
                 reply = await await_or_fail(request, what="role_open")
-                assert reply["result"]["took_over"] == {"surface": "headless", "pid": child.pid}, reply
+                assert reply.get("result", {}).get("took_over") == {"surface": "headless", "pid": child.pid}, reply
                 await _ticks(server, 3)
                 assert env.opens == []
             assert await asyncio.to_thread(child.wait, hang_guard()) == -signal.SIGTERM

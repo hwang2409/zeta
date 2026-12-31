@@ -253,6 +253,7 @@ class ServerRuntime:
 
     # one shared object: sibling() copies the reference
     _launch_scope: ReadScope | _LaunchScopeState = _LaunchScopeState.NOT_CAPTURED
+    opening_session_id: str | None = None
 
     def __init__(
         self,
@@ -864,6 +865,20 @@ class ServerRuntime:
         role_target: RoleTarget | None = None,
     ) -> SessionMetadata:
         """`role_target` (serve `role_open`) is a foreground role open: it may take the role over."""
+        # Serve's role re-host tick leaves a root alone while any pair of this serve opens it.
+        self.opening_session_id = session_id
+        try:
+            return await self._resume_session(
+                session_id, force=force, budget_limits=budget_limits, window_policy=window_policy,
+                assignment_limit=assignment_limit, role_target=role_target,
+            )
+        finally:
+            self.opening_session_id = None
+
+    async def _resume_session(
+        self, session_id: str, *, force: bool, budget_limits: BudgetLimits | None,
+        window_policy: BudgetWindowPolicy | None, assignment_limit: int | None, role_target: RoleTarget | None,
+    ) -> SessionMetadata:
         if self._state is not None and self._state.session_id == session_id:
             if not force:
                 await self._session_cwd(self.metadata)

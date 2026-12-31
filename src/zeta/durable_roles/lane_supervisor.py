@@ -76,6 +76,8 @@ class LaneSupervisor:
         self._bound: frozenset[str] = frozenset()
         self._task: asyncio.Task[None] | None = None
         self.interval = ROLE_DOC_SCAN_INTERVAL
+        # The role has a live or queued lead: a serve host keeps this root resident. True until a rescan says no.
+        self.live = True
         # Test seam: set once a rescan finishes with nothing left to commit.
         self.settled = asyncio.Event()
 
@@ -128,7 +130,9 @@ class LaneSupervisor:
         while conflicts < _MAX_CONFLICTS:
             record = (await asyncio.to_thread(read_roles, registry, self._project_id)).get(self._role_id)
             if record is None or record.current_root != self._root:
+                self.live = False
                 return  # the role moved on; its new host supervises it
+            self.live = any(lane.lead is not None or lane.queue for lane in record.lanes)
             self._bound = frozenset(
                 lane.lead.run_id for lane in record.lanes if lane.lead is not None and lane.lead.run_id is not None
             )
