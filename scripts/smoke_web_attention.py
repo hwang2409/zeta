@@ -1,9 +1,24 @@
 """Synthetic approvals and project queue scenarios for smoke_web_wheel.py."""
 
 import json
+import re
+import subprocess
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
 
 from playwright.sync_api import expect
+
+_HEX32 = re.compile(r"\b[0-9a-f]{32}\b")
+_WHY = "Choose <b>cache</b> & route\nSecond line with <script>window.__pwn=1</script>"
+_OPTIONS = ["<i>route A</i>", "route B & fallback"]
+_RECOMMENDATION = "<b>route A</b> for latency"
+_LONG_WHY = ("L" + "长问题文本" * 20 + "\n") * 260  # > 64 KiB UTF-8, < 32,000 chars
 
 
 def seed(home):
@@ -22,10 +37,23 @@ def seed(home):
                 continue
             owner = session.store.session_id
             store = AttentionStore(session.store.session_dir, writer_epoch=WRITER_EPOCH)
-            records = [store.request(session_id=owner, project_id=project.project_id, entry_id=None,
-                                     entry_seq=None, title=title, why="Synthetic queue detail", kind=kind)
-                       for title, kind in (("Pick a route", "decision"), ("Read this FYI", "answer"),
-                                           ("Waiting for reply", "decision"))]
+            for idx in range(1, 23):
+                store.request(session_id=owner, project_id=project.project_id, entry_id=None,
+                              entry_seq=None, title=f"Bulk FYI {idx:02d}",
+                              why=f"Bulk detail {idx:02d}", kind="answer")
+            records = [
+                store.request(session_id=owner, project_id=project.project_id, entry_id=None,
+                              entry_seq=None, title="Pick a route", why=_WHY,
+                              options=_OPTIONS, recommendation=_RECOMMENDATION, kind="decision"),
+                store.request(session_id=owner, project_id=project.project_id, entry_id=None,
+                              entry_seq=None, title="Read this FYI", why="Synthetic queue detail", kind="answer"),
+                store.request(session_id=owner, project_id=project.project_id, entry_id=None,
+                              entry_seq=None, title="Waiting for reply", why="Synthetic queue detail", kind="decision"),
+                store.request(session_id=owner, project_id=project.project_id, entry_id=None,
+                              entry_seq=None, title="Long why decision", why=_LONG_WHY,
+                              options=["Option one " + "o" * 300, "Option two"],
+                              recommendation="Recommend option two " + "r" * 200, kind="decision"),
+            ]
         finally:
             session.store.close()
     return project.project_id, root, owner, [item.id for item in records]
@@ -54,63 +82,139 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     rows = inbox(page, project)
     expect(rows.get_by_text("Pick a route", exact=True)).to_be_visible()
     expect(rows.get_by_text("Read this FYI", exact=True)).to_have_count(0)
-    page.get_by_role("button", name="Review actions: Pick a route").click()
+    # M3 + Minor 7: relative age on rows, no raw 32-hex ids in row meta.
+    first_meta = rows.locator("> li .meta").first
+    expect(first_meta.locator("time")).to_be_visible()
+    assert not _HEX32.search(first_meta.inner_text()), f"raw id in action row meta: {first_meta.inner_text()!r}"
+    # m2 + m3 + m4 + Nit 3: truncated note sits right after cut why, options/rec are capped, Escape closes.
+    long_btn = page.get_by_role("button", name="Review actions: Long why decision")
+    long_li = rows.locator("> li", has=long_btn)
+    long_btn.click()
+    expect(long_li.locator("#inbox-compose")).to_be_visible()
+    long_question = long_li.locator("#inbox-question")
+    expect(long_question.locator(".question-why + .question-truncated")).to_have_text(
+        "Question cut at 64 KiB. Open it in the zeta TUI to read the rest."
+    )
+    assert "Serve" not in long_question.inner_text(), long_question.inner_text()
+    for selector in (".question-options", ".question-recommendation"):
+        style = long_question.locator(selector).evaluate(
+            "el => ({overflowY: getComputedStyle(el).overflowY, maxHeight: getComputedStyle(el).maxHeight})"
+        )
+        assert style["overflowY"] == "auto" and style["maxHeight"] != "none", (selector, style)
+    page.keyboard.press("Escape")
+    expect(page.locator("#inbox-compose")).to_be_hidden()
+    expect(long_btn).to_be_focused()
+
+    pick_btn = page.get_by_role("button", name="Review actions: Pick a route")
+    pick_li = rows.locator("> li", has=pick_btn)
+    pick_btn.click()
+    expect(pick_li.locator("#inbox-compose")).to_be_visible()
+    # M3: Review shows stored why, options, and recommendation literally, including markup characters.
+    question = page.locator("#inbox-question")
+    expect(question).to_be_visible()
+    expect(question.locator(".question-why")).to_have_text(_WHY)
+    expect(question.locator(".question-options li")).to_have_text(_OPTIONS)
+    expect(question.locator(".question-recommendation")).to_have_text(_RECOMMENDATION)
+    expect(question.locator("b, i, script")).to_have_count(0)
+    assert page.evaluate("window.__pwn === undefined")
+    expect(page.locator("#inbox-write-status")).to_have_text("")
     expect(page.get_by_role("button", name="Dismiss", exact=True)).to_be_hidden()
     # Minor 8: Message kind and title are hidden for Reply and close.
     expect(page.locator("#inbox-kind")).to_be_hidden()
     expect(page.locator("#inbox-title")).to_be_hidden()
-    expect(page.locator("#inbox-write-sender")).to_contain_text(root)
+    expect(page.locator("#inbox-write-sender")).to_have_text("Sending as Approval owner")
+    assert not _HEX32.search(page.locator("#inbox-write-sender").inner_text())
     reply_text = "Pick <b>route A</b>\nSecond line of reply"
     page.get_by_label("Message body").fill(reply_text)
     page.get_by_role("button", name="Reply and close").click()
     expect(rows.get_by_text("Pick a route", exact=True)).to_have_count(0)
     stored = json.loads((home / "zeta" / "sessions" / owner_id / "attention" / f"{ids[0]}.json").read_text())
     assert stored["decision"] == reply_text, f"stored decision lost line 2: {stored['decision']!r}"
-    expect(page.locator("#inbox-feedback")).to_have_text("replied to 1 attention item(s)")
+    expect(page.locator("#inbox-feedback")).to_have_text("Replied to Pick a route")
+    assert not _HEX32.search(page.locator("#inbox-feedback").inner_text())
     page.get_by_label("View", exact=True).select_option("fyi")
+    # Minor 7: FYI rows show "FYI" (not "answer") and no raw 32-hex ids.
+    fyi_meta = rows.locator("> li .meta").first.inner_text()
+    assert "FYI" in fyi_meta and "answer" not in fyi_meta and not _HEX32.search(fyi_meta), fyi_meta
     page.get_by_role("button", name="Review actions: Read this FYI").click()
+    expect(page.locator("#inbox-write-status")).to_have_text("")
+    expect(page.locator("#inbox-correlation")).to_contain_text("closes this FYI when delivered")
     expect(page.get_by_role("button", name="Dismiss", exact=True)).to_be_visible()
     # B1: New project message right after an FYI Review form must not keep Dismiss or FYI help.
     page.get_by_role("button", name="New project message").click()
+    expect(page.locator("#inbox-question")).to_be_hidden()
     expect(page.get_by_role("button", name="Dismiss", exact=True)).to_be_hidden()
     expect(page.locator("#inbox-write-help")).not_to_contain_text("FYI")
-    expect(page.locator("#inbox-write-sender")).to_contain_text(root)
+    expect(page.locator("#inbox-write-sender")).to_have_text("Sending as Approval owner")
+    assert not _HEX32.search(page.locator("#inbox-write-sender").inner_text())
     expect(page.locator("#inbox-kind")).to_be_visible()
     expect(page.locator("#inbox-title")).to_be_visible()
     expect(page.locator("#inbox-title")).to_be_enabled()
     page.get_by_role("button", name="Cancel", exact=True).click()
     page.get_by_role("button", name="Review actions: Read this FYI").click()
     page.get_by_role("button", name="Dismiss", exact=True).click()
-    expect(page.locator("#inbox-feedback")).to_have_text(f"dismissed {ids[1]}")
+    expect(page.locator("#inbox-feedback")).to_have_text("Dismissed Read this FYI")
+    assert not _HEX32.search(page.locator("#inbox-feedback").inner_text())
     page.get_by_label("View", exact=True).select_option("done")
     expect(rows.get_by_text("Pick a route", exact=True)).to_be_visible()
     expect(rows.get_by_text("Read this FYI", exact=True)).to_be_visible()
     expect(rows.get_by_text("Closed by message", exact=False)).to_have_count(1)
+    assert not _HEX32.search(rows.inner_text()), f"raw id in done rows: {rows.inner_text()!r}"
     assert [call for method, call in writes if method == "slash_run"] == [
         {"session_id": root, "text": f"/decisions batch {json.dumps([{'id': ids[0], 'reply': reply_text}], separators=(',', ':'))}"},
         {"session_id": root, "text": f"/decisions dismiss {ids[1]}"},
     ]
+
+    # Minor 9: dismiss on page 2 keeps page 2 loaded and keeps position.
+    page.get_by_label("View", exact=True).select_option("fyi")
+    expect(rows.locator("> li")).to_have_count(20)
+    expect(page.locator("#inbox-more")).to_be_visible()
+    page.locator("#inbox-more").click()
+    expect(rows.locator("> li")).to_have_count(22)
+    expect(page.locator("#inbox-status")).to_have_text("22 shown")
+    page2_item = rows.locator("> li").nth(20)
+    page2_title = page2_item.locator("strong").inner_text()
+    page2_item.get_by_role("button", name=f"Review actions: {page2_title}").click()
+    expect(page2_item.locator("#inbox-compose")).to_be_visible()
+    page.get_by_role("button", name="Dismiss", exact=True).click()
+    expect(page.locator("#inbox-feedback")).to_have_text(f"Dismissed {page2_title}")
+    assert not _HEX32.search(page.locator("#inbox-feedback").inner_text())
+    expect(rows.locator("> li")).to_have_count(21)
+    expect(page.locator("#inbox-status")).to_have_text("21 shown")
+    expect(rows.locator("> li").nth(20).locator("button")).to_be_focused()
 
     page.get_by_label("View", exact=True).select_option("action")
     page.get_by_role("button", name="Review actions: Waiting for reply").click()
     page.get_by_label("Message body").fill("<b>literal inbox body</b>")
     page.get_by_role("button", name="Send correlated message").click()
     expect(page.locator("#inbox-feedback")).to_contain_text("Message sent")
+    assert not _HEX32.search(page.locator("#inbox-feedback").inner_text())
     sent, = [call for method, call in writes if method == "project_inbox_send"]
     assert sent["project_id"] == project and sent["mutation"]["in_reply_to"] == ids[2]
     assert sent["mutation"]["delivery_id"] and "to_session" not in sent["mutation"]
     page.get_by_label("View", exact=True).select_option("inbox")
+    # Minor 7 + Minor 10: project name instead of p_... id; detail opens inside clicked row, focused, with sender/kind/time.
+    inbox_row_meta = rows.locator("> li .meta").first.inner_text()
+    assert "Browser fixture" in inbox_row_meta and project not in inbox_row_meta, inbox_row_meta
     button = page.get_by_role("button", name="Read message: Re: Waiting for reply", exact=True)
+    clicked_li = rows.locator("> li", has=button)
     button.click()
-    detail = page.locator("#inbox-detail")
+    detail = clicked_li.locator("#inbox-detail")
+    expect(detail).to_be_visible()
     expect(detail.locator("pre")).to_have_text("<b>literal inbox body</b>")
     expect(detail.locator("b")).to_have_count(0)
+    expect(detail.locator(".meta")).to_contain_text("Browser fixture")
+    expect(detail.locator(".meta")).to_contain_text("Reply")
+    expect(detail.locator(".meta time")).to_be_visible()
+    assert page.evaluate("document.getElementById('inbox-detail').contains(document.activeElement)")
     page.screenshot(path=artifacts / "07-project-inbox-light.png")
 
     # B1: owner opens New project message twice and sends both with no pageerror.
     for idx in (1, 2):
         page.get_by_role("button", name="New project message").click()
-        expect(page.locator("#inbox-write-sender")).to_contain_text(root)
+        expect(page.locator("#inbox-write-status")).to_have_text("")
+        expect(page.locator("#inbox-write-sender")).to_have_text("Sending as Approval owner")
+        assert not _HEX32.search(page.locator("#inbox-write-sender").inner_text())
         expect(page.get_by_role("button", name="Dismiss", exact=True)).to_be_hidden()
         expect(page.locator("#inbox-kind")).to_be_visible()
         expect(page.locator("#inbox-title")).to_be_visible()
@@ -120,6 +224,7 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
         page.get_by_label("Message body").fill(f"Owner note body {idx}")
         page.get_by_role("button", name="Send message", exact=True).click()
         expect(page.locator("#inbox-feedback")).to_contain_text("Message sent")
+        assert not _HEX32.search(page.locator("#inbox-feedback").inner_text())
     assert not page_errors, f"B1 pageerror: {page_errors!r}"
 
     inbox(observer, project, "inbox")
@@ -128,6 +233,377 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     observer.get_by_role("button", name="New project message").click()
     expect(observer.get_by_role("button", name="Send message", exact=True)).to_be_disabled()
     expect(observer.locator("#inbox-write-help")).to_contain_text("Observers")
+    observer.get_by_label("View", exact=True).select_option("fyi")
+    obs_btn = observer.locator("#inbox-rows > li button").first
+    expect(obs_btn).to_have_text("View")
+    obs_btn.click()
+    expect(observer.locator("#inbox-question")).to_have_text("Question details require controller access.")
+
+
+def check_missing_detail_feature(context, base, tokens, project):
+    legacy = context.new_page()
+
+    def strip_detail(client):
+        upstream = client.connect_to_server()
+        hello_id = None
+
+        def request(raw):
+            nonlocal hello_id
+            frame = json.loads(raw)
+            if frame.get("method") == "hello":
+                hello_id = frame["id"]
+            upstream.send(raw)
+
+        def response(raw):
+            frame = json.loads(raw)
+            if hello_id is not None and frame.get("id") == hello_id and "result" in frame:
+                caps = frame["result"].get("capabilities", {})
+                caps["features"] = [f for f in caps.get("features", []) if f != "state_attention_detail_v1"]
+                caps["requests"] = [m for m in caps.get("requests", []) if m != "state_attention_detail"]
+                client.send(json.dumps(frame))
+                return
+            client.send(raw)
+
+        client.on_message(request)
+        upstream.on_message(response)
+
+    legacy.route_web_socket("**/web/socket", strip_detail)
+    login(legacy, base, tokens)
+    inbox(legacy, project, "fyi")
+    legacy.locator("#inbox-rows > li button").first.click()
+    expect(legacy.locator("#inbox-question")).to_have_text(
+        "This server cannot show the question; open it in the zeta TUI."
+    )
+    legacy.close()
+
+
+def check_question_switch_race(context, base, tokens, project, item_a_id):
+    race = context.new_page()
+    held = None
+
+    def delay_first(client):
+        nonlocal held
+        upstream = client.connect_to_server()
+        delayed_id = None
+
+        def request(raw):
+            nonlocal delayed_id
+            frame = json.loads(raw)
+            if frame.get("method") == "state_attention_detail" and frame.get("params", {}).get("attention_id") == item_a_id:
+                delayed_id = frame["id"]
+            upstream.send(raw)
+
+        def response(raw):
+            nonlocal held, delayed_id
+            frame = json.loads(raw)
+            if delayed_id is not None and frame.get("id") == delayed_id:
+                delayed_id = None
+                held = (client, raw)
+                return
+            client.send(raw)
+
+        client.on_message(request)
+        upstream.on_message(response)
+
+    race.route_web_socket("**/web/socket", delay_first)
+    login(race, base, tokens)
+    inbox(race, project, "action")
+    race.get_by_role("button", name="Review actions: Pick a route").click()
+    expect(race.locator("#inbox-question")).to_have_text("Loading question…")
+    race.get_by_role("button", name="Review actions: Waiting for reply").click()
+    expect(race.locator("#inbox-question .question-why")).to_have_text("Synthetic queue detail")
+    assert held is not None, "delayed state_attention_detail reply for item A did not arrive"
+    held_client, held_raw = held
+    held_client.send(held_raw)
+    # Trigger a quick round-trip on the socket so the released frame is processed before asserting.
+    race.evaluate("() => new Promise(resolve => setTimeout(resolve, 150))")
+    expect(race.locator("#inbox-question .question-why")).to_have_text("Synthetic queue detail")
+    race.close()
+
+
+def check_unknown_session_fallback(context, base, tokens, project):
+    unknown_sid = "abcdef0123456789abcdef0123456789"
+    page = context.new_page()
+
+    def rewrite_session(client):
+        upstream = client.connect_to_server()
+        att_ids = set()
+
+        def request(raw):
+            frame = json.loads(raw)
+            if frame.get("method") == "state_attention":
+                att_ids.add(frame["id"])
+            upstream.send(raw)
+
+        def response(raw):
+            frame = json.loads(raw)
+            if frame.get("id") in att_ids and "result" in frame:
+                att_ids.discard(frame["id"])
+                items = frame["result"].get("items") or []
+                if items:
+                    items[0]["session_id"] = unknown_sid
+                client.send(json.dumps(frame))
+                return
+            client.send(raw)
+
+        client.on_message(request)
+        upstream.on_message(response)
+
+    page.route_web_socket("**/web/socket", rewrite_session)
+    login(page, base, tokens)
+    rows = inbox(page, project, "action")
+    first_meta = rows.locator("> li .meta").first
+    expect(first_meta).to_be_visible()
+    meta_text = first_meta.inner_text()
+    assert unknown_sid not in meta_text and not _HEX32.search(meta_text), f"raw id leaked in row meta: {meta_text!r}"
+    page.close()
+
+
+def _wait_discovery(path: Path, server: subprocess.Popen) -> dict:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            raise RuntimeError(f"bg serve exited before discovery (status {server.returncode})")
+        if path.is_file():
+            return json.loads(path.read_text())
+        time.sleep(0.05)
+    raise TimeoutError("bg serve did not publish discovery")
+
+
+@contextmanager
+def _bg_model():
+    child_started = Event()
+    release_child = Event()
+
+    class BgModel(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            body = b'{"models":[{"name":"fixture:1"}]}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/api/show":
+                body = b'{"model_info": {"llama.context_length": 200000}, "capabilities": ["completion", "tools"]}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path != "/api/chat":
+                self.send_error(404)
+                return
+            req = json.loads(raw)
+            msgs = req.get("messages", [])
+            tools = [t["function"]["name"] for t in req.get("tools", [])]
+            last = msgs[-1] if msgs else {}
+            users = [
+                m for m in msgs
+                if m.get("role") == "user" and not (m.get("content") or "").startswith("[harness-injected")
+            ]
+            utext = (users[-1].get("content") or "") if users else ""
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            try:
+                last_user_idx = max((i for i, m in enumerate(msgs) if m in users), default=-1)
+                is_injected = (
+                    last.get("role") == "user"
+                    and (last.get("content") or "").startswith("[harness-injected")
+                    and any(m.get("role") == "assistant" for m in msgs[last_user_idx + 1:])
+                )
+                if "BGCHILD" in utext and not is_injected:
+                    child_started.set()
+                    self.wfile.write(b'{"message":{"content":"Working"},"done":false}\n')
+                    self.wfile.flush()
+                    release_child.wait(30)
+                    self.wfile.write(b'{"message":{"content":" done."},"done":true,"done_reason":"stop"}\n')
+                    return
+                if "TOOLCALL BGAGENT" in utext and last.get("role") != "tool" and not is_injected and "agent" in tools:
+                    call = {
+                        "function": {
+                            "name": "agent",
+                            "arguments": {"prompt": "BGCHILD", "description": "bg child", "background": True},
+                        }
+                    }
+                    payload = {"message": {"content": "", "tool_calls": [call]}, "done": True, "done_reason": "stop"}
+                    self.wfile.write((json.dumps(payload) + "\n").encode())
+                    return
+                self.wfile.write(b'{"message":{"content":"Background started."},"done":true,"done_reason":"stop"}\n')
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), BgModel) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", child_started, release_child
+        finally:
+            release_child.set()
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def _seed_bg(home: Path):
+    from zeta.attention_records import AttentionStore
+    from zeta.core.session import SessionManager
+    from zeta.storage_format import WRITER_EPOCH
+
+    manager = SessionManager(home / "zeta", user_home=home)
+    project = manager.project_registry.create_project("Background fixture", "BG work queue", str(home.resolve()))
+    for name in ("Background owner", "Background fallback"):
+        session = manager.create(
+            provider="ollama", model="fixture:1", cwd=home, auto_project=False,
+            project_id=project.project_id, name=name,
+        )
+        try:
+            if name != "Background owner":
+                continue
+            owner_id = session.store.session_id
+            store = AttentionStore(session.store.session_dir, writer_epoch=WRITER_EPOCH)
+            store.request(
+                session_id=owner_id, project_id=project.project_id, entry_id=None, entry_seq=None,
+                title="Background decision", why="Wait for child before replying.", kind="decision",
+            )
+            store.request(
+                session_id=owner_id, project_id=project.project_id, entry_id=None, entry_seq=None,
+                title="Background FYI", why="FYI while child runs.", kind="answer",
+            )
+        finally:
+            session.store.close()
+    return project.project_id
+
+
+def check_background_work(browser):
+    with TemporaryDirectory(prefix="zeta-web-bg-") as raw_home, _bg_model() as (endpoint, child_started, release_child):
+        home = Path(raw_home)
+        (home / "zeta").mkdir(mode=0o700, parents=True, exist_ok=True)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            project = executor.submit(_seed_bg, home).result(timeout=15)
+        server_path = Path(sys.executable).with_name("zeta")
+        env = {
+            "HOME": str(home), "ZETA_HOME": str(home / "zeta"),
+            "PATH": f"{server_path.parent}:/usr/bin:/bin",
+            "XDG_CONFIG_HOME": str(home / "config"), "XDG_CACHE_HOME": str(home / "cache"),
+            "OLLAMA_HOST": endpoint,
+        }
+        with (home / "serve.log").open("w") as log, subprocess.Popen(
+            [str(server_path), "serve", "--web", "--provider", "ollama", "--model", "fixture:1",
+             "--no-auto-memory", "--cwd", str(home)],
+            cwd=home, env=env, stdout=log, stderr=log,
+        ) as server:
+            try:
+                tokens = _wait_discovery(home / "zeta/run/serve.ws.json", server)
+                base = f"http://127.0.0.1:{tokens['port']}/"
+                with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+                    page = ctx.new_page()
+                    login(page, base, tokens)
+                    page.get_by_role("button", name="Background owner", exact=True).click()
+                    expect(page.locator("#access")).to_have_text("Stored · read-only")
+                    page.get_by_role("button", name="Resume session").click(timeout=5000)
+                    expect(page.locator("#access")).to_have_text("Live · owner")
+                    draft = page.get_by_role("textbox", name="Message", exact=True)
+                    draft.fill("TOOLCALL BGAGENT start child")
+                    expect(page.locator("#send")).to_be_enabled()
+                    draft.press("Control+Enter")
+                    assert child_started.wait(15), "background child did not start"
+                    expect(page.locator("#session-status")).to_have_text(
+                        "Ready · 1 background task running", timeout=10000
+                    )
+                    inbox(page, project, "action")
+                    page.get_by_role("button", name="Review actions: Background decision").click()
+                    expect(page.get_by_role("button", name="Reply and close")).to_be_disabled()
+                    expect(page.locator("#inbox-write-help")).to_have_text(
+                        "Background work is running; you can reply when it ends, or use Send correlated message."
+                    )
+                    page.get_by_label("View", exact=True).select_option("fyi")
+                    page.get_by_role("button", name="Review actions: Background FYI").click()
+                    expect(page.get_by_role("button", name="Reply and close")).to_be_disabled()
+                    expect(page.get_by_role("button", name="Dismiss", exact=True)).to_be_disabled()
+                    expect(page.locator("#inbox-write-help")).to_have_text(
+                        "Background work is running; you can reply when it ends, or use Send correlated message."
+                    )
+                    page.get_by_label("View", exact=True).select_option("action")
+                    page.get_by_role("button", name="Review actions: Background decision").click()
+                    expect(page.get_by_role("button", name="Reply and close")).to_be_disabled()
+                    release_child.set()
+                    expect(page.locator("#session-status")).to_have_text("Ready", timeout=20000)
+                    expect(page.get_by_role("button", name="Reply and close")).to_be_enabled(timeout=20000)
+                    expect(page.locator("#inbox-write-help")).to_have_text("", timeout=10000)
+                    expect(page.locator("#inbox-write-status")).to_have_text("")
+                    page.get_by_label("Message body").fill("bg child finished")
+                    page.get_by_role("button", name="Reply and close").click()
+                    expect(page.locator("#inbox-feedback")).to_have_text("Replied to Background decision")
+
+                    # Fallback when state_agents/state_background_tasks are unavailable:
+                    # keep existing behavior + -32004 refusal text, and keep focus on the clicked button (m5).
+                    child_started.clear()
+                    release_child.clear()
+                    fallback = ctx.new_page()
+
+                    def strip_bg_reads(client):
+                        upstream = client.connect_to_server()
+                        hello_id = None
+
+                        def req(raw):
+                            nonlocal hello_id
+                            frame = json.loads(raw)
+                            if frame.get("method") == "hello":
+                                hello_id = frame["id"]
+                            upstream.send(raw)
+
+                        def resp(raw):
+                            frame = json.loads(raw)
+                            if hello_id is not None and frame.get("id") == hello_id and "result" in frame:
+                                caps = frame["result"].get("capabilities", {})
+                                caps["requests"] = [
+                                    m for m in caps.get("requests", [])
+                                    if m not in {"state_agents", "state_background_tasks"}
+                                ]
+                                client.send(json.dumps(frame))
+                                return
+                            client.send(raw)
+
+                        client.on_message(req)
+                        upstream.on_message(resp)
+
+                    fallback.route_web_socket("**/web/socket", strip_bg_reads)
+                    login(fallback, base, tokens)
+                    fallback.get_by_role("button", name="Background fallback", exact=True).click()
+                    fallback.get_by_role("button", name="Resume session").click(timeout=5000)
+                    expect(fallback.locator("#access")).to_have_text("Live · owner")
+                    fb_draft = fallback.get_by_role("textbox", name="Message", exact=True)
+                    fb_draft.fill("TOOLCALL BGAGENT start child")
+                    expect(fallback.locator("#send")).to_be_enabled()
+                    fb_draft.press("Control+Enter")
+                    assert child_started.wait(15), "fallback background child did not start"
+                    expect(fallback.locator("#session-status")).to_have_text("Ready", timeout=10000)
+                    inbox(fallback, project, "fyi")
+                    fallback.get_by_role("button", name="Review actions: Background FYI").click()
+                    reply_btn = fallback.get_by_role("button", name="Reply and close")
+                    expect(reply_btn).to_be_enabled()
+                    fallback.get_by_label("Message body").fill("refused while bg runs")
+                    reply_btn.click()
+                    expect(fallback.locator("#inbox-write-status")).to_contain_text("running background work")
+                    expect(reply_btn).to_be_focused()
+                    release_child.set()
+                    fallback.close()
+                log_text = (home / "serve.log").read_text()
+                if any(tokens[key] in log_text for key in ("controller_token", "observer_token")):
+                    raise AssertionError("bg serve printed a credential")
+            finally:
+                release_child.set()
+                server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
 
 
 def check_attention(browser, base, tokens, home, artifacts):
@@ -197,10 +673,20 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(cards.locator("b")).to_have_count(0)
         expect(owner.locator("#session-status")).to_contain_text("1 approval waiting · review in Pending approvals above")
         expect(owner.locator("details.tool summary span").last).to_have_text("Waiting for approval")
-        request_id = cards.locator(".meta").inner_text()
+        # M2: no fabricated approval time on the card; raw id stays in details, skip link jumps from draft to Approve.
+        request_id = cards.locator(".approval-id code").inner_text()
+        expect(cards.locator(".meta time")).to_have_count(0)
+        expect(cards.locator(".meta")).to_have_count(0)
+        assert request_id not in cards.locator("strong").inner_text()
+        expect(owner.locator("#approval-jump")).to_be_visible()
+        draft.focus()
+        owner.keyboard.press("Shift+Tab")
+        expect(owner.locator("#approval-jump")).to_be_focused()
+        owner.locator("#approval-jump").press("Enter")
+        expect(cards.get_by_role("button", name="Approve once")).to_be_focused()
         owner.get_by_role("button", name="Reload transcript").click()
         expect(cards).to_have_count(1)
-        expect(cards.locator(".meta")).to_have_text(request_id)
+        expect(cards.locator(".approval-id code")).to_have_text(request_id)
         expect(cards.get_by_role("button", name="Approve once")).to_be_enabled()
         expect(owner.locator("#session-status")).to_contain_text("1 approval waiting · review in Pending approvals above")
         expect(owner.locator("details.tool summary span").last).to_have_text("Waiting for approval")
@@ -214,7 +700,7 @@ def check_attention(browser, base, tokens, home, artifacts):
         peer = context.new_page()
         login(peer, base, tokens)
         peer.get_by_role("button", name="Approval owner", exact=True).click()
-        expect(peer.locator("#approval-cards .meta")).to_have_text(request_id)
+        expect(peer.locator("#approval-cards .approval-id code")).to_have_text(request_id)
         expect(peer.get_by_role("button", name="Deny", exact=True)).to_be_disabled()
         peer.reload()
         login(peer, base, tokens)
@@ -240,7 +726,7 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(owner.locator("#send")).to_be_enabled()
         draft.press("Control+Enter")
         expect(cards).to_have_count(1)
-        long_id = cards.locator(".meta").inner_text()
+        long_id = cards.locator(".approval-id code").inner_text()
         assert long_id != request_id
         # M4: previous notice ("Another tab or device already denied this.") is gone above the new card.
         expect(owner.locator("#approval-status")).to_have_text("")
@@ -277,7 +763,7 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(owner.locator("#send")).to_be_enabled()
         draft.press("Control+Enter")
         expect(cards).to_have_count(1)
-        m4_id = cards.locator(".meta").inner_text()
+        m4_id = cards.locator(".approval-id code").inner_text()
         expect(owner.locator("#approval-status")).to_have_text("")
 
         context.set_offline(True)
@@ -317,7 +803,7 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(owner.locator("#send")).to_be_enabled()
         draft.press("Control+Enter")
         expect(cards).to_have_count(1)
-        m6_id = cards.locator(".meta").inner_text()
+        m6_id = cards.locator(".approval-id code").inner_text()
         expect(owner.locator("#approval-status")).to_have_text("")
         drop_approve_reply = True
         before_m6 = len(writes)
@@ -332,7 +818,10 @@ def check_attention(browser, base, tokens, home, artifacts):
 
         observer = context.new_page()
         login(observer, base, tokens, observer=True)
+        check_question_switch_race(context, base, tokens, project, ids[0])
+        check_unknown_session_fallback(context, base, tokens, project)
         check_queue(owner, observer, project, root, owner_id, ids, writes, home, artifacts, page_errors)
+        check_missing_detail_feature(context, base, tokens, project)
         # A detached control retained across selection must not send to the old
         # root or to a newly opened one, regardless of its disabled DOM state.
         draft.fill("Fixture approval")
@@ -349,4 +838,5 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(owner.locator("#access")).to_have_text("Stored · read-only")
         assert writes == before
         assert not page_errors, f"unexpected pageerror: {page_errors!r}"
-    print("attention smoke: literal approval and inbox text, reload, decision race, root switch, action/FYI/done and correlated write passed")
+    check_background_work(browser)
+    print("attention smoke: literal approval and inbox text, reload, decision race, root switch, action/FYI/done, background work and correlated write passed")

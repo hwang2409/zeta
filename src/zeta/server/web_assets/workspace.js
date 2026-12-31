@@ -50,7 +50,12 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   let joinSeq = 0;
   let reclaimTimer;
   let participantTimer;
+  let bgTimer;
+  let bgSeq = 0;
+  let bgPolls = 0;
   const reclaimMaxTries = 6;
+  const bgPollIntervalMs = 10000;
+  const bgMaxPolls = 360;
   const notifyLink = () => sessionLinkChanged?.(Boolean(selected?.reclaiming));
   const cancelReclaim = () => {
     clearTimeout(reclaimTimer);
@@ -63,6 +68,12 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   const cancelParticipantCheck = () => {
     clearTimeout(participantTimer);
     participantTimer = undefined;
+  };
+  const cancelBackgroundCheck = () => {
+    clearTimeout(bgTimer);
+    bgTimer = undefined;
+    bgSeq++;
+    bgPolls = 0;
   };
   function setActionDisabled(el, disabled) {
     if (!disabled) {
@@ -108,10 +119,46 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   const controller = () => catalog?.role === "controller";
   const close = () => {
     cancelParticipantCheck();
+    cancelBackgroundCheck();
     const prior = link;
     link = receiver = undefined;
     prior?.rpc.close();
   };
+  async function checkBackgroundWork(s, target, {fromTimer = false} = {}) {
+    if (!active(s) || link !== target || !s.live || s.authority !== "owner" || s.turn !== "idle") return;
+    const canAgents = has(target, "state_agents", "state_read_v1");
+    const canTasks = has(target, "state_background_tasks", "state_read_v1");
+    if (!canAgents && !canTasks) return;
+    clearTimeout(bgTimer);
+    bgTimer = undefined;
+    if (!fromTimer) bgPolls = 0;
+    const seq = ++bgSeq;
+    const epoch = generation;
+    const params = {session_id: s.session_id, status: "running", limit: 200};
+    const calls = [];
+    if (canAgents) calls.push(target.rpc.call("state_agents", params));
+    if (canTasks) calls.push(target.rpc.call("state_background_tasks", params));
+    const settled = await Promise.allSettled(calls);
+    if (seq !== bgSeq || epoch !== generation || !active(s) || link !== target ||
+        !s.live || s.authority !== "owner" || s.turn !== "idle") return;
+    const fulfilled = settled.filter((r) => r.status === "fulfilled");
+    if (!fulfilled.length) {
+      if (s.backgroundWork) { s.backgroundWork = 0; paint(); }
+      return;
+    }
+    const count = fulfilled.reduce((sum, r) => sum + (Array.isArray(r.value?.items) ? r.value.items.length : 0), 0);
+    if (s.backgroundWork !== count) {
+      s.backgroundWork = count;
+      paint();
+    }
+    if (count > 0 && $("project-inbox")?.open && bgPolls < bgMaxPolls) {
+      bgPolls++;
+      bgTimer = setTimeout(() => {
+        bgTimer = undefined;
+        void checkBackgroundWork(s, target, {fromTimer: true});
+      }, bgPollIntervalMs);
+    }
+  }
   function action(s) {
     if (!controller() || !s || !canReplay(catalog) || !reclaimable(catalog) || s.authority) return null;
     if (s.reclaiming) return null;
@@ -134,8 +181,14 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const s = selected;
     const write = Boolean(!busy && s?.live && s.authority && link && reclaimable(link));
     const actionable = write && !s?.stopping;
-    accessChanged?.(actionable && s.authority === "owner" ? {id: s.session_id, project: s.project_id,
-      link, idle: s.turn === "idle"} : null);
+    accessChanged?.(actionable && s.authority === "owner" ? {
+      id: s.session_id, name: s.name || "", project: s.project_id, link,
+      idle: s.turn === "idle", backgroundWork: s.backgroundWork ?? 0,
+      syncBackground: (open) => {
+        if (!open) cancelBackgroundCheck();
+        else if (active(s) && link && s.live && s.authority === "owner" && s.turn === "idle") void checkBackgroundWork(s, link);
+      },
+    } : null);
     childrenChanged?.(s ? {
       id: s.session_id, name: s.name, row: s.row, live: s.live,
       authority: s.authority, catalog, instance: catalog?.instance,
@@ -182,7 +235,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     if (next) $("acquire").textContent = next[0];
     $("reload-history").hidden = !catalog || !s.session_id || s.interrupted;
     setActionDisabled($("reload-history"), busy);
-    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · review in Pending approvals above` : ""}` : "");
+    const bg = !running && s.backgroundWork > 0 ?
+      ` · ${s.backgroundWork} ${s.backgroundWork === 1 ? "background task" : "background tasks"} running` : "";
+    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · review in Pending approvals above` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
     $("transcript-nav").hidden = !s.transcript;
@@ -419,14 +474,21 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (s.pendingApprovals === feed.pendingApprovals) s.approvals = feed.pendingApprovals.size;
       s.eventRevision = (s.eventRevision ?? 0) + 1;
       if (!frame.agent_instance_id && !frame.data?.agent_instance_id && !frame.delegated) {
-        if (["agent_start", "turn_start"].includes(frame.event)) { s.turn = "running"; cancelParticipantCheck(); }
+        if (["agent_start", "turn_start"].includes(frame.event)) {
+          s.turn = "running"; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
+        }
         if (["agent_end", "turn_aborted", "served_turn_end"].includes(frame.event)) {
           s.turn = "idle";
           if (installed && s.transcript?.hasUnreconciledTools) void reconcileSettledTools(s, target);
+          if (installed && s.authority === "owner") void checkBackgroundWork(s, target);
         }
-        if (frame.event === "tool_start") { s.turn = "tool"; cancelParticipantCheck(); }
+        if (frame.event === "tool_start") {
+          s.turn = "tool"; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
+        }
         if (frame.event === "tool_end" && s.turn === "tool") s.turn = "running";
-        if (frame.event === "user_message" && frame.mode === "send") { s.turn = "running"; cancelParticipantCheck(); }
+        if (frame.event === "user_message" && frame.mode === "send") {
+          s.turn = "running"; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
+        }
         delivery.event(id, frame);
         if (installed && ["agent_end", "served_turn_end"].includes(frame.event)) {
           if (s.authority === "owner" && has(target, "delivery_status", "delivery_id")) {
@@ -459,7 +521,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     }
     const livePage = setPage(s, page, "live");
     Object.assign(s, livePage, {turn: page.status.state, mode: "live", newest: livePage.next,
-      older: null, cursors: [], note: "", interrupted: false, reclaiming: false,
+      older: null, cursors: [], note: "", interrupted: false, reclaiming: false, backgroundWork: 0,
       reclaimable: kind === "reader" ? Boolean(resident(s) && s.reclaimable) : false});
     feed.install(page);
     if (invalid) {
@@ -498,6 +560,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       }
     }
     paint(true, anchor);
+    if (s.authority === "owner" && s.turn === "idle") void checkBackgroundWork(s, target);
     const canCheck = kind === "owner" && has(target, "delivery_status", "delivery_id");
     if (canCheck) {
       delivery.reconcile(id, page.messages, {checkPending: false, idle: false});
@@ -779,7 +842,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     if ($(method).disabled || $("composer").hidden) return;
     const s = selected;
     s.note = "";
-    if (method === "send") s.turn = "running";
+    if (method === "send") { s.turn = "running"; s.backgroundWork = 0; cancelBackgroundCheck(); }
     const source = link;
     void delivery.submit(targetDelivery(), s.draft, method).then(async () => {
       if (active(s) && !$("composer").hidden && !$("draft").disabled) {
@@ -795,6 +858,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
             s.transcript?.settleTools();
             delivery.turnEnded(s.session_id);
             void reconcileSettledTools(s, source);
+            if (s.authority === "owner") void checkBackgroundWork(s, source);
           }
           paint();
           if (s.turn === "idle" && s.authority === "participant" && s.draft?.pending?.state === "uncertain") {
@@ -831,6 +895,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           s.transcript?.settleTurn(true);
           delivery.turnEnded(s.session_id);
           void reconcileSettledTools(s, source);
+          if (s.authority === "owner") void checkBackgroundWork(s, source);
         }
         s.note = result?.aborted ? "Turn stopped." : "No running turn to stop.";
       }

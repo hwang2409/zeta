@@ -310,6 +310,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
+    FeatureDescriptor.STATE_ATTENTION_DETAIL_V1: (
+        'adds controller-only `state_attention_detail`: one attention item with its `why`, `options`, and '
+        '`recommendation`; see [project state](#project-state-state_read_v1-feature)'
+    ),
 }
 
 

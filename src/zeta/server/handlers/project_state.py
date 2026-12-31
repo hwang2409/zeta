@@ -29,7 +29,7 @@ _FILTERS = {
     "inbox": ("status", _STATUSES),
     "attention": ("status", ("open", "done")),
 }
-_DETAILS = {"memory_detail": "memory_id", "inbox_detail": "message_id"}
+_DETAILS = {"memory_detail": "memory_id", "inbox_detail": "message_id", "attention_detail": "attention_id"}
 
 
 def request(collection: str, params: dict[str, Any], profile_kinds: bool) -> tuple[tuple, Resume | None, int]:
@@ -46,6 +46,8 @@ def request(collection: str, params: dict[str, Any], profile_kinds: bool) -> tup
             raise InvalidParams("invalid detail params")
         if collection == "inbox_detail" and not _valid_message_id(ident):
             raise InvalidParams("invalid message id")
+        if collection == "attention_detail" and not attention_records.is_attention_id(ident):
+            raise InvalidParams("invalid attention id")
         return (collection, project_id, ident), None, 0
     value = None
     if collection in _FILTERS:
@@ -110,7 +112,7 @@ def snapshot(home: Path, scope: tuple, stable: Callable, profile_kinds: bool) ->
                     stamps([registry.root, *projects, *(p / "sessions.jsonl" for p in projects)]),
                     tuple((memory.state_generation(p.name), inbox.state_generation(p.name)) for p in projects),
                 )
-            elif collection == "attention":
+            elif collection.startswith("attention"):
                 state = attention_records.state_attention_home_generation(sessions, include_owner=open_queue)
             else:
                 owner = memory if collection.startswith("memory") else inbox
@@ -131,6 +133,8 @@ def snapshot(home: Path, scope: tuple, stable: Callable, profile_kinds: bool) ->
                 return inbox.state_rows(project_id, status=selector)
             if collection == "inbox_detail":
                 return inbox.state_rows(project_id, message_id=selector)
+            if collection == "attention_detail":
+                return attention_records.state_attention_detail(sessions, epoch, project_id, selector)
             if open_queue:
                 return [
                     item.record.state_row()

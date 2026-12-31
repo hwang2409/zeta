@@ -300,6 +300,13 @@ _STATE = {
     ),
     "state_memory_detail": _project_detail("memory_id", "memory"),
     "state_inbox_detail": _project_detail("message_id", "message"),
+    "state_attention_detail": (
+        _params({"project_id": _PROJECT_ID, "attention_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),
+        _object({
+            "attention": OBJECT, "why": STRING, "options": _array(STRING),
+            "recommendation": _nullable(STRING), "truncated": BOOLEAN,
+        }),
+    ),
     "state_settings": _home_page("mcp", "redacted_keys"),
     "state_accounts": _home_page("accounts", "warnings"),
     "state_storage": _home_page(),
