@@ -47,7 +47,10 @@ def seed(home):
                 continue
             owner = session.store.session_id
             store = AttentionStore(session.store.session_dir, writer_epoch=WRITER_EPOCH)
-            for idx in range(1, 23):
+            # A note written now is auto-acknowledged at creation; the FYI view still lists it, oldest last.
+            store.request(session_id=owner, project_id=project.project_id, entry_id=None, entry_seq=None,
+                          title="Auto noted FYI", why="Noted at creation", kind="answer")
+            for idx in range(1, 22):
                 _open_note(store, session_id=owner, project_id=project.project_id, entry_id=None,
                            entry_seq=None, title=f"Bulk FYI {idx:02d}", why=f"Bulk detail {idx:02d}")
             records = [
@@ -68,7 +71,23 @@ def seed(home):
             (store.directory / f"{records[-1].id}.json").write_bytes(encode_record(records[-1]))
         finally:
             session.store.close()
+    _retired_message(manager, project.project_id, root)
     return project.project_id, root, owner, [item.id for item in records]
+
+
+def _retired_message(manager, project_id, sender):
+    """One message to a gone session, retired the way `zeta inbox maintain apply` does it."""
+    from zeta.project_inbox import ProjectInbox
+    from zeta.project_inbox_retirement import maintenance
+
+    inbox = ProjectInbox(manager.project_registry, sessions_root=manager.sessions_dir)
+    gone = "d" * 32
+    message_id = inbox.send_user(from_project=project_id, from_session=sender, to_project=project_id,
+                                 kind="question", title="Stranded question", body="b", to_session=gone)
+    row, = [row for row in maintenance.preview(inbox, project_id)["rows"] if row["id"] == message_id]
+    result, = maintenance.apply(inbox, project_id, action="retire-exact", items=[(message_id, row["token"])],
+                                reason="Synthetic gone root", retired_session=gone)
+    assert result["result"] == "applied", result
 
 
 def login(page, base, tokens, observer=False):
@@ -245,6 +264,15 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     expect(rows.locator("> li")).to_have_count(21)
     expect(page.locator("#inbox-status")).to_have_text("21 shown")
     expect(rows.locator("> li").nth(20).locator("button")).to_be_focused()
+    # The FYI view lists the auto-acknowledged note like the TUI FYI panel: labeled noted, read only.
+    noted = rows.locator("> li", has_text="Auto noted FYI")
+    expect(noted.locator(".meta").first).to_contain_text("FYI · noted")
+    expect(noted.get_by_role("button", name="Review actions: Auto noted FYI")).to_have_count(0)
+    noted.get_by_role("button", name="View: Auto noted FYI").click()
+    expect(noted.locator("#inbox-detail")).to_be_visible()
+    expect(noted.locator("#inbox-detail .meta")).to_contain_text("noted")
+    expect(page.get_by_role("button", name="Dismiss", exact=True)).to_have_count(0)
+    noted.get_by_role("button", name="Close", exact=True).click()
 
     page.get_by_label("View", exact=True).select_option("action")
     page.get_by_role("button", name="Review actions: Waiting for reply").click()
@@ -270,6 +298,8 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     expect(detail.locator(".meta")).to_contain_text("Reply")
     expect(detail.locator(".meta time")).to_be_visible()
     assert page.evaluate("document.getElementById('inbox-detail').contains(document.activeElement)")
+    retired = rows.locator("> li", has_text="Stranded question")
+    expect(retired.get_by_text("retired: Synthetic gone root", exact=True)).to_be_visible()
     page.screenshot(path=artifacts / "07-project-inbox-light.png")
 
     # B1: owner opens New project message twice and sends both with no pageerror.
@@ -291,6 +321,10 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     assert not page_errors, f"B1 pageerror: {page_errors!r}"
 
     inbox(observer, project, "inbox")
+    # an observer sees that a message was retired, never the operator's free-text reason
+    observer_retired = observer.locator("#inbox-rows > li", has_text="Stranded question")
+    expect(observer_retired.get_by_text("retired", exact=True)).to_be_visible()
+    expect(observer_retired).not_to_contain_text("Synthetic gone root")
     observer.get_by_role("button", name="Read message: Re: Waiting for reply", exact=True).click()
     expect(observer.locator("#inbox-detail")).to_have_text("Message bodies require controller access.")
     observer.get_by_role("button", name="New project message").click()

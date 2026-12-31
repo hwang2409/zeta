@@ -56,6 +56,29 @@ def _send(inbox: ProjectInbox, alpha: str, beta: str, **fields) -> str:
     )
 
 
+async def _served_done_rows(tmp_path: Path, home: Path, project_id: str) -> list[dict]:
+    """The `state_inbox` done row read through serve as a controller, then as an observer."""
+    from tests.support.owned import await_or_fail
+    from tests.support.sockets import short_socket_path
+    from tests.test_state_catalog import _connect
+    from zeta.server import ZetaServer
+
+    server = ZetaServer(home=tmp_path / "serve", socket_path=short_socket_path(home), ws_port=0,
+                        ws_discovery=tmp_path / "websocket.json", provider="codex")
+    await await_or_fail(server.start(), what="serve start")
+    server.home = home
+    rows = []
+    try:
+        for observer in (False, True):
+            async with _connect(server, observer=observer) as client:
+                read = client.request("read", "state_inbox", {"project_id": project_id, "status": "done"})
+                (row,) = (await await_or_fail(read, what="state_inbox"))["result"]["items"]
+                rows.append(row)
+    finally:
+        await await_or_fail(server.close(), what="serve close")
+    return rows
+
+
 def test_operator_retires_a_message_addressed_to_a_gone_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -82,6 +105,13 @@ def test_operator_retires_a_message_addressed_to_a_gone_session(
     assert retired["disposition"] == "undeliverable"
     assert retired["retire_reason"] == "root session was removed"
     assert "claimer_session" not in retired
+    # serve state rows (the web inbox) carry the retirement too; the free-text reason is controller-only
+    controller_row, observer_row = asyncio.run(_served_done_rows(tmp_path, home, beta))
+    assert (controller_row["disposition"], controller_row["retire_reason"]) == (
+        "undeliverable", "root session was removed",
+    )
+    assert observer_row["disposition"] == "undeliverable"
+    assert "retire_reason" not in observer_row, "an observer must not read the operator's retire reason"
     # The bare listing shows the same terminal state.
     code, out, _err = _zeta("--project", "beta")
     assert code == 0

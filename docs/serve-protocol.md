@@ -842,7 +842,9 @@ A message the operator retired with `zeta inbox maintain apply` is in `done`
 and carries `disposition` (`undeliverable` for a message that can never reach
 its addressed session, or `discarded` for a dropped information message) and
 `retire_reason`, the operator's free-text reason. Display `retire_reason` as
-data (at most 500 characters). A retired message was not delivered and has no
+data (at most 500 characters). `state_inbox` and `state_inbox_detail` rows of a
+retired message carry `disposition`; a controller's rows also carry
+`retire_reason`, capped at 512 UTF-8 bytes. A retired message was not delivered and has no
 `claimer_session`. Messages without a retirement omit both fields.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
@@ -2233,6 +2235,10 @@ owner's origin and authority rules, not from the message text. Relay rows in
 list and detail include `origin: "relay"` and `relay_message_id` (equal to
 `message_id`). Their `sender` is the relay address, and `trusted_assignment`
 reflects the current relay authority of the addressed session.
+A retired message's row (in `done`) adds `disposition`, as in
+[`project_inbox`](#project_inbox-projects-feature); other rows omit it. The
+free-text `retire_reason` is on controller rows only: an observer's row has
+`disposition` and no `retire_reason`.
 With `inbox_reply_cause_v1`, a relay row also has `reply_cause` when the
 stored message has one, and never `null`. It is the sending machine's reported
 provider cause of a resident terminal reply: `{"code": "logged_out"}`,
@@ -6210,7 +6216,12 @@ child with no owner process whose recovery is still possible shows
 last update. Arguments are refused with `usage: /brief`.
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
-items, or `list: "fyi"` for open answers and decided notes. With
+items, or `list: "fyi"` for open answers and decided notes. A connection
+that negotiated `attention_fyi_noted_v1` also gets auto-acknowledged answer
+and decided notes (stored resolved at creation, with no reply and no
+decision) in the `list: "fyi"` rows, the same notes the TUI FYI panel and
+`/decisions fyi` list. Such a row has `status: "done"`; it is already
+acknowledged, so a client offers no dismiss or reply for it. With
 `status: "open"` or a `list` selector, it uses the same project queue as
 `list_attention`, including open items from dead top-level predecessors.
 Supply `project_id` to scope to one project. The rows expose `requires_action`
@@ -6370,6 +6381,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `model_successor_v1` | none | none | adds the `model_successor` event: a configured default model no account can serve runs on its successor; see [model successor](#model-successor-model_successor_v1-feature) |
 | `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 | `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
+| `attention_fyi_noted_v1` | `state_read_v1` | none | `state_attention` `list: "fyi"` also lists auto-acknowledged answer and decided notes (`status: "done"`), the same notes the TUI FYI panel and `/decisions fyi` list |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 <!-- /generated:features -->
