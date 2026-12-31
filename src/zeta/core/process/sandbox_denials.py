@@ -291,9 +291,7 @@ class DenialMonitor:
             )
         except OSError as exc:
             logger.warning("sandbox denial monitor: log stream did not start: %s", exc)
-            with self._lock:
-                self._starting = False
-            self._fail()
+            self._fail()  # marks it dead and clears `_starting` in one block, so no watch() starts a second stream
             return
         reader = threading.Thread(target=self._read, args=(process,), name="zeta-sandbox-denials", daemon=True)
         # One block: a watch() between clearing `_starting` and setting `_process` would start a second stream.
@@ -373,6 +371,7 @@ class DenialMonitor:
     def _fail(self) -> None:
         with self._lock:
             self.dead = True
+            self._starting = False
             process, self._process = self._process, None
             waiters, self._header_waiters = self._header_waiters, []
             if self._idle_timer is not None:
