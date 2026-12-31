@@ -93,7 +93,7 @@ AUTHORIZE_URL = "https://claude.ai/oauth/authorize"
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 API_URL = "https://api.anthropic.com/v1/messages"
 # Request bodies above this size go to the official endpoint gzip-compressed.
-# Level 1 keeps ~90% of level 6's byte savings at a third of the CPU on real bodies.
+# Level 1 keeps ~92% of level 6's byte savings at under half its CPU on real bodies.
 REQUEST_GZIP_MIN_BYTES = 16 * 1024
 REQUEST_GZIP_LEVEL = 1
 # Set once the endpoint rejects a gzip body; identity bodies for the rest of the process.
