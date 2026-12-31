@@ -118,6 +118,8 @@ _RAW_PUBLICATION = {
     ("attention_replies.py", "_prepare_locked", "os.replace"),
     # Per-process runtime marker of a producer whose captures no receiver records; lives with the process.
     ("telemetry/receiver/process.py", "_write_marker", "os.replace"),
+    # The receiver lock owner publishes one per-home write budget arm or cooldown.
+    ("telemetry/receiver/write_guard.py", "_write", "os.replace"),
     # Stable macOS executable alias under ZETA_HOME/run/process-name; not stored session or project data.
     ("cli/process_name.py", "_materialize_alias", "os.replace"),
 }
@@ -170,6 +172,9 @@ _RAW_DELETION = {
     ("telemetry/receiver/process.py", "_home_id", "unlink"),
     # The transient receiver-startup progress mark, removed by the writer that made it.
     ("telemetry/receiver/paths.py", "close", "unlink"),
+    # The receiver lock owner removes its staging file and disarms on clean shutdown.
+    ("telemetry/receiver/write_guard.py", "_write", "unlink"),
+    ("telemetry/receiver/write_guard.py", "finish", "unlink"),
     # Producer markers: own temp and files at exit, and a dead producer's files (free lock) by readers.
     ("telemetry/receiver/process.py", "_unlink", "unlink"),
     # Ephemeral capture socket and receiver-owned 0600 spool files only.

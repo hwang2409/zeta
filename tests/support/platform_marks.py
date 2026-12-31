@@ -69,9 +69,11 @@ _MODULES = {
     "zeta.remote.update": PROCESSES,
     "zeta.remote_sync.ssh": PROCESSES,
     "scripts.bench.telemetry_capture_gate": PROCESSES,
+    "zeta.telemetry.receiver.app": SIGNALS,
     "zeta.telemetry.receiver.autostart": PROCESSES,
     "zeta.telemetry.health": PROCESSES,
     "zeta.telemetry.receiver.process": PROCESSES,
+    "zeta.telemetry.receiver.write_guard": PROCESSES,
     "zeta.telemetry.receiver.reclaim": FILE_LOCKS,
     "zeta.telemetry.spool": FILESYSTEM,
     "zeta.telemetry.attempt_output": SOCKETS,
@@ -111,6 +113,7 @@ _MODULES = {
     "zeta.server.diagnostics": SOCKETS,
     "zeta.tools._atomic_replace": FILESYSTEM,
     "zeta.tools._shared.sandbox": FILESYSTEM,
+    "zeta.tools.websearch": SOCKETS,
     "zeta.tui.stderr_capture": EVENT_LOOP,
 }
 # Product modules that use a platform primitive but whose tests need no macOS run, each

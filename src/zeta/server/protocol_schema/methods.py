@@ -998,7 +998,10 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             {"kind": _enum(*sorted(KINDS)), "title": _TEXT, "body": STRING, "delivery_id": STRING},
             {"to_session": STRING, "in_reply_to": STRING},
         )}),
-        "result": _data({"message_id": STRING, "pending": BOOLEAN}),
+        "result": _data(
+            {"message_id": STRING, "pending": BOOLEAN},
+            {"close_status": _enum("pending", "failed")},
+        ),
     },
     "project_init": {
         "params": _params({"directory": _TEXT}, {"name": _nullable(STRING)}),
