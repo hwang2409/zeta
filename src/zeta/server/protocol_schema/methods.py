@@ -1056,6 +1056,18 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             }, closed=True),
         ]},
     },
+    "device_pair_complete": {
+        "params": _params({"label": STRING}),
+        "result": _object({"device_id": STRING, "device_token": STRING}, closed=True),
+    },
+    "device_pair_start": {"params": _params(), "result": _object({"code": STRING, "expires_at": STRING}, closed=True)},
+    "device_list": {"params": _params(), "result": _object({"devices": _array(_object({
+        "device_id": STRING, "label": STRING, "created_at": STRING, "last_seen_at": STRING, "current": BOOLEAN,
+    }, closed=True))}, closed=True)},
+    "device_revoke": {
+        "params": {"oneOf": [_params({"device_id": STRING}), _params({"all": {"const": True}})]},
+        "result": _object({"revoked": INTEGER}, closed=True),
+    },
     "resident_health": {
         "params": _params({"session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),
         "result": _ref("ResidentHealth"),

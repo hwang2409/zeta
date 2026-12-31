@@ -1419,6 +1419,10 @@ def _register_builtins(
         registry.register(
             safe("remote", delegate("slash_remote"), "attach to a remote session", reason=native)
         )
+        registry.register(safe(
+            "devices", delegate("slash_devices"), "web devices: /devices [list | pair | revoke <device_id>|all]",
+            reason="awaits its devices-file work on the slash lock's off-loop reader",
+        ))
         registry.register(
             safe("detach", delegate("slash_detach"), "return to the local session", reason=loop_owned)
         )

@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 from ... import attention_forms
+from .. import devices
 from ...resource_protocol import Access, ResourceMethod
 from . import (
     account_list,
@@ -68,4 +69,5 @@ FAMILIES = (
     session_compact,
     resume_candidates,
     usage,
+    devices,
 )
