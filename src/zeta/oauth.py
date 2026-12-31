@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote_plus
 
+from .locking import open_created
+
 DEFAULT_STREAM_STALL_SECONDS = 90.0
 
 OAUTH_REFRESH_TIMEOUT_SECONDS = DEFAULT_STREAM_STALL_SECONDS
@@ -599,7 +601,7 @@ def credential_file_lock(path: str | Path) -> Iterator[None]:
     credential_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(credential_path.parent, 0o700)
     lock_path = credential_path.with_name(f".{credential_path.name}.lock")
-    with lock_path.open("a+") as handle:
+    with open(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as handle:
         os.chmod(lock_path, 0o600)
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:

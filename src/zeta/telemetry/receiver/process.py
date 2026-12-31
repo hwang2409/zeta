@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ...locking import open_created
 from .. import AUTHORITY, HOST, PORT, ReceiverState
 from ..health import receiver_health
 from ..spool import CAPTURE_PROTOCOL
@@ -40,7 +41,7 @@ _HOME_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 def open_receiver_lock(directory: Path) -> int:
     """Open the same lock inode for receiver startup and explicit offline maintenance."""
-    fd = os.open(directory / "receiver.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = open_created(directory / "receiver.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
         os.close(fd)
@@ -373,7 +374,7 @@ def _write_marker(home: Path, entry: _Unsupervised, protocol: int) -> bool:
     pid = os.getpid()
     try:
         if entry.lock_fd < 0:
-            fd = os.open(f"{pid}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+            fd = open_created(f"{pid}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 # a reader that found the lock free may have unlinked it before this flock

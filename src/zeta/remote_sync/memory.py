@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from .._unix_permissions import private_temp_parent
+from ..locking import open_created
 from ..memory.entry_store import state_digest
 from ..memory.entry_sync import (
     EntryMemoryExport,
@@ -1151,9 +1152,8 @@ def _machine_id(home: Path) -> str:
     lock_path = home / f"{_MACHINE_ID}.lock"
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path.touch(mode=0o600, exist_ok=True)
-        lock_path.chmod(0o600)
-        with lock_path.open("a+") as lock:
+        with open(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as lock:
+            lock_path.chmod(0o600)
             fcntl.flock(lock, fcntl.LOCK_EX)
             value = path.read_text(encoding="ascii").strip() if path.exists() else ""
             if _valid_machine_id(value):
