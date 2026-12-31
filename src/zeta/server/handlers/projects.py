@@ -78,6 +78,8 @@ _KNOWN_OPTIONAL_MESSAGE_FIELDS = frozenset(
         "claimer_session",
         "claimed_at",
         "recovery_note",
+        "disposition",
+        "retire_reason",
         "outcome",
         "done_at",
         "reply",

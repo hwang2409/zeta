@@ -62,6 +62,9 @@ SENT_PAGE_LIMIT = 100
 _SENT_TRACKING_FILE = "project-inbox-sent.json"
 SENT_STATUS_EVENT = "project_inbox_sent_status"
 KINDS = frozenset(str(value) for value in CLOSED_VARIANTS["inbox.kind"])
+# An operator-retired row is terminal without a consumer: it stays in done as the
+# replay fence for its id, so a retry with the same id is never delivered again.
+DISPOSITIONS = frozenset(str(value) for value in CLOSED_VARIANTS["inbox.disposition"])
 AGENT_ORIGIN = "agent"
 USER_ORIGIN = "user"
 LEGACY_LOCAL_ORIGIN = "local"
@@ -102,6 +105,25 @@ class InboxInvalidError(InboxError):
 
 class InboxDeliveryPendingError(InboxError):
     """The message is saved as a durable intent and is re-published later; do not resend."""
+
+
+class InboxDeliveryRetiredError(InboxError):
+    """The id names a row the operator retired; this send was not delivered."""
+
+    def __init__(self, message_id: str, disposition: str) -> None:
+        self.message_id = message_id
+        self.disposition = disposition
+        super().__init__(f"not delivered: inbox delivery was {retired_label(disposition)}")
+
+
+def retired_label(disposition: str) -> str:
+    return "discarded" if disposition == "discarded" else "retired"
+
+
+def disposition(record: Mapping[str, Any]) -> str | None:
+    """The operator disposition of a retired row, or None for an ordinary row."""
+    value = record.get("disposition")
+    return value if isinstance(value, str) else None
 
 
 class InboxReplyCloseError(InboxError):
@@ -217,9 +239,16 @@ def _validate_inbox_fields(value: dict[str, Any]) -> None:
     _text(value.get("created_at"), "created_at")
     if "claimer_session" in value:
         _id(value["claimer_session"], "claimer session")
-    for field in ("claimed_at", "recovery_note", "outcome", "done_at"):
+    for field in ("claimed_at", "recovery_note", "outcome", "done_at", "retire_reason"):
         if field in value:
             _text(value[field], field)
+    if "disposition" in value:
+        try:
+            require_closed_variant("inbox.disposition", value["disposition"])
+        except ValueError as exc:
+            raise InboxError("invalid inbox disposition") from exc
+        if "done_at" not in value or "retire_reason" not in value or "claimer_session" in value:
+            raise InboxError("invalid retired inbox record")
     if "reply" in value and value["reply"] is not None:
         _text(value["reply"], "reply", empty=True)
     if "reply_id" in value and value["reply_id"] is not None:
@@ -295,6 +324,14 @@ def _remove_terminal_body(bodies_fd: int, message_id: str) -> None:
     if not stat.S_ISREG(body_info.st_mode) or body_info.st_nlink != 1:
         raise InboxError("unsafe done history body")
     os.unlink(body_name, dir_fd=bodies_fd)
+
+
+def _logical_buckets(result: dict[str, list[dict[str, Any]]]) -> None:
+    """A retired row whose move to done was interrupted is already logically done."""
+    staged = [record for record in result["new"] if disposition(record) is not None]
+    if staged:
+        result["new"] = [record for record in result["new"] if disposition(record) is None]
+        result["done"].extend(staged)
 
 
 class InboxSender(TypedDict):
@@ -573,7 +610,7 @@ class ProjectInbox:
         *,
         recipient_project: str,
         recipient_session: str,
-    ) -> Literal["imported", "duplicate"]:
+    ) -> Literal["imported", "duplicate", "retired"]:
         """Validate and import one relay message for the locally joined session."""
         recipient_session = _id(recipient_session, "target session")
         with _storage_errors(), reference_publication(
@@ -595,8 +632,12 @@ class ProjectInbox:
         message_id: str,
         body: str,
         record: dict[str, Any],
-    ) -> Literal["imported", "duplicate"]:
-        """Publish one message; the caller already holds the target inbox authority."""
+    ) -> Literal["imported", "duplicate", "retired"]:
+        """Publish one message; the caller already holds the target inbox authority.
+
+        ``retired`` means the operator retired this exact message: it is not delivered
+        again, and the caller must not wake anyone for it.
+        """
         new_fd, claimed_fd, done_fd, bodies_fd, _wake_fd, inbox_fd = dirs
         name = f"{message_id}.json"
         states = (new_fd, claimed_fd, done_fd)
@@ -612,7 +653,7 @@ class ProjectInbox:
             sources = tuple(fd for fd in states if fd != directory_fd)
             for fd in (bodies_fd, directory_fd, *sources, inbox_fd):
                 os.fsync(fd)
-            return "duplicate"
+            return "retired" if disposition(existing) is not None else "duplicate"
         body_bytes = body.encode("utf-8")
         if len(body_bytes) > BODY_SPILL_BYTES:
             body_name = f"{message_id}.txt"
@@ -623,6 +664,25 @@ class ProjectInbox:
             os.fsync(inbox_fd)  # Persist the new/bodies entries without a generation write.
         self._publish_record(new_fd, name, record)
         return "imported"
+
+    def _retired_match(
+        self, dirs: tuple[int, int, int, int, int, int], message_id: str, record: dict[str, Any],
+    ) -> str | None:
+        """The disposition when ``message_id`` names a retired row with this content.
+
+        A different message under the same id still raises the conflict error.
+        """
+        name = f"{message_id}.json"
+        for directory_fd in dirs[:3]:
+            try:
+                existing = self._read_record(directory_fd, name, dirs[3])
+            except FileNotFoundError:
+                continue
+            value = disposition(existing)
+            if value is not None:
+                self._check_duplicate(existing, record)
+            return value
+        return None
 
     @staticmethod
     def _check_duplicate(existing: dict[str, Any], expected: dict[str, Any]) -> None:
@@ -657,6 +717,7 @@ class ProjectInbox:
                 ),
                 "invalid": invalid,
             }
+        _logical_buckets(result)
         if session_id is not None:
             session_id = _id(session_id, "session id")
             for status in ("new", "claimed", "done"):
@@ -709,7 +770,9 @@ class ProjectInbox:
     def _receipts_for_session(self, session_id: str) -> tuple[tuple[str, str], ...]:
         return self.receipts
 
-    def snapshot(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
+    def snapshot(
+        self, project_id: str, *, bodies: bool = True
+    ) -> dict[str, list[dict[str, Any]]]:
         """Read ``list()``'s view of one canonical project without creating storage.
 
         No lock, inbox directory, or session metadata lock is created, and no claim
@@ -720,7 +783,7 @@ class ProjectInbox:
             for _ in range(_SNAPSHOT_ATTEMPTS):
                 before = self.state_generation(project_id)
                 try:
-                    result = self._snapshot_once(project_id)
+                    result = self._snapshot_once(project_id, bodies=bodies)
                 except (InboxError, OSError):
                     if self.state_generation(project_id) == before:
                         raise
@@ -731,19 +794,21 @@ class ProjectInbox:
                 raise InboxBusyError("inbox changed during read; retry")
         return result
 
-    def _snapshot_once(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
+    def _snapshot_once(self, project_id: str, *, bodies: bool) -> dict[str, list[dict[str, Any]]]:
         invalid: list[dict[str, str]] = []
         with self.registry.state_project_fd(project_id) as project_fd:
             try:
                 with self._directory_handles(project_fd, create=False) as dirs:
                     result = {
                         status: self._read_directory(
-                            dirs[index], dirs[3], status=status, invalid=invalid
+                            dirs[index], dirs[3], status=status, invalid=invalid,
+                            resolve_body=bodies,
                         )
                         for index, status in enumerate(("new", "claimed", "done"))
                     }
             except _InboxNotFound:
                 return {"new": [], "claimed": [], "done": [], "invalid": []}
+        _logical_buckets(result)
         result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
         delegations = self._delegations(project_id)
         for status in ("new", "claimed", "done"):
@@ -795,9 +860,12 @@ class ProjectInbox:
                         decorated = decorate(
                             self.registry, project_id, record, delegations, self.sessions_root, snapshot=True
                         )
+                        if disposition(record) is not None and state == status == "new":
+                            continue  # an interrupted retirement is logically done
                         row = {
                             "message_id": record["id"], "project_id": project_id,
-                            "kind": record["kind"], "status": state,
+                            "kind": record["kind"],
+                            "status": "done" if disposition(record) is not None else state,
                             "sender": record["from"]["project"], "summary": clip(record["title"], 512)[0],
                             "created_ns": timestamp_ns(record["created_at"]),
                             "updated_ns": timestamp_ns(record.get("done_at", record.get("claimed_at", record["created_at"]))),
@@ -845,7 +913,9 @@ class ProjectInbox:
                                 )
                             except FileNotFoundError:
                                 continue
-                            found[message_id] = (status, record)
+                            found[message_id] = (
+                                "done" if disposition(record) is not None else status, record
+                            )
                             break
             except _InboxNotFound:
                 pass
@@ -927,6 +997,8 @@ class ProjectInbox:
             except InboxError as exc:
                 self._report_invalid([], new_fd, "new", name, exc)
                 return None
+            if disposition(record) is not None:
+                return None  # retired; its move to done was interrupted
             # claiming only acknowledges a message; the result keeps its
             # authority, so claimed information is still never an assignment.
             target_session = record.get("to_session")
@@ -960,7 +1032,7 @@ class ProjectInbox:
                 )
                 sender = record["from"]
                 assert isinstance(sender, dict)
-                if (
+                if disposition(record) is None and (
                     sender["session"] in remove_ids
                     or record.get("to_session") in remove_ids
                     or record.get("claimer_session") in remove_ids
@@ -1489,11 +1561,12 @@ class ProjectInbox:
             if not name.endswith(".json"):
                 continue
             try:
-                self._read_record(done_fd, name, bodies_fd, resolve_body=False)
+                record = self._read_record(done_fd, name, bodies_fd, resolve_body=False)
             except InboxError as exc:
                 self._report_invalid(invalid, done_fd, "done", name, exc)
                 continue
-            valid_names.append(name)
+            if disposition(record) is None:  # a retired row is a fence, never history
+                valid_names.append(name)
         names = sorted(
             valid_names,
             key=lambda name: (

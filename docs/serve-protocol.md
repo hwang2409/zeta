@@ -4750,6 +4750,12 @@ resend it (a resend with the same `delivery_id` is still one message).
 If a reply was delivered but its inbox auto-close did not finish, the result
 has `pending: false` and `close_status: "pending"` (automatic retry) or
 `close_status: "failed"` (no automatic retry). Do not resend the reply.
+If the local operator retired the message (`zeta inbox maintain apply`), a
+retry with the same `delivery_id` and payload returns `-32602` with
+`data.reason` `delivery_retired` and `data.detail` `not delivered: inbox
+delivery was retired` (or `discarded`). The message is not delivered, nobody
+is woken, and a retired message is never pruned, so the same `delivery_id`
+never delivers it later.
 
 With the `inbox_reply_to_v1` feature (it requires `project_writes_v1`),
 `mutation` also accepts `in_reply_to`: the 32-hex id of the attention item or

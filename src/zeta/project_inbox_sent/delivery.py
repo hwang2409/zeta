@@ -35,6 +35,7 @@ class SentDelivery:
         from ..project_inbox import (
             InboxConflictError,
             InboxDeliveryPendingError,
+            InboxDeliveryRetiredError,
             InboxError,
             InboxReplyCloseError,
         )
@@ -65,6 +66,12 @@ class SentDelivery:
             # durable intent is written while the lock is held, so a crash
             # between the intent and the publish still recovers to one delivery.
             with inbox._directories(target, create=True) as dirs:
+                # A retry of a message the operator retired is not delivered and
+                # wakes no one; check before any new intent exists.
+                retired = inbox._retired_match(dirs, message_id, record)
+                if retired is not None:
+                    tracker.settle_retired(message_id, target, _storage_lease=lease)
+                    raise InboxDeliveryRetiredError(message_id, retired)
                 if durable:
                     # A broken sender ledger saves no intent, so there is nothing
                     # to retry; drop the durable promise and let a failed publish
@@ -145,7 +152,10 @@ class SentDelivery:
                     referenced_ids=(sender, to_session) if to_session else (sender,),
                 ):
                     with inbox._directories(target, create=True) as dirs:
-                        inbox._publish_outgoing(dirs, message_id, body, record)
+                        published = inbox._publish_outgoing(dirs, message_id, body, record)
+                    if published == "retired":
+                        tracker.settle_retired(message_id, target, _storage_lease=lease)
+                        continue
                     self._close_replied_message(record, body)
                     tracker.record(message_id, target, _storage_lease=lease)
             except (OSError, SessionError, InboxError, ValueError) as exc:
@@ -260,7 +270,7 @@ class SentDelivery:
         source_session: str,
         receipt_map: dict[str, set[str]],
     ) -> list[dict[str, Any]]:
-        from ..project_inbox import _InboxNotFound
+        from ..project_inbox import _InboxNotFound, disposition
 
         inbox = self._inbox
         invalid: list[dict[str, str]] = []
@@ -280,7 +290,10 @@ class SentDelivery:
                                 "project": source_project,
                                 "session": source_session,
                             }:
-                                rows.append(self._broken_row(record, status, project_id, project_name, source_session, receipt_map))
+                                rows.append(self._broken_row(
+                                    record, disposition(record) or status, project_id, project_name,
+                                    source_session, receipt_map,
+                                ))
             except _InboxNotFound:
                 return
         # Identity ranks before the inbox lock, so resolve the name first.
@@ -331,6 +344,8 @@ class SentDelivery:
         source_session: str,
         tracked: tuple[dict[str, Any], ...],
     ) -> list[dict[str, Any]]:
+        from ..project_inbox import disposition
+
         inbox = self._inbox
         sent: list[dict[str, Any]] = []
         for item in tracked:
@@ -343,6 +358,7 @@ class SentDelivery:
             if found is None:
                 continue
             status, record = found
+            status = disposition(record) or status
             try:
                 target_name = inbox.registry.show_project(item["target_project"]).name
             except ProjectNotFoundError:
