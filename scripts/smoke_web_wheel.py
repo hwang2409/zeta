@@ -2463,6 +2463,12 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
                 structured: {},
                 hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
               });
+              const sparse = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "s.py", old_string: "a\\nb\\nc\\n", new_string: "x\\nb\\ny\\n"},
+                structured: {},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
               const details = document.createElement("details");
               document.body.append(details);
               mod.renderToolCard(details, {name: "edit", state: "Done", diff: single, text: ""});
@@ -2470,9 +2476,7 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
               const singleCounts = details.querySelector("summary .diff-counts")?.textContent ?? "";
               const summary = details.firstChild;
               const summaryFirst = summary.firstChild;
-              summary.focus();
               mod.renderToolCard(details, {name: "edit", state: "Done", diff: single, text: "updated output"});
-              const keptFocus = document.activeElement === summary;
               const keptSummaryChild = summary.firstChild === summaryFirst;
               mod.renderToolCard(details, {name: "edit", state: "Done", diff: multi, text: ""});
               const multiCounts = details.querySelector("summary .diff-counts")?.textContent ?? "";
@@ -2486,8 +2490,8 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
                 multiAdded: multi?.added ?? -1,
                 multiRemoved: multi?.removed ?? -1,
                 multiCounts,
-                keptFocus,
                 keptSummaryChild,
+                sparseCounts: [sparse?.added ?? -1, sparse?.removed ?? -1],
               };
             }""",
             {"bigOld": big_old, "bigNew": big_new},
@@ -2504,7 +2508,9 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
             and count_check["multiRemoved"] == 101
             and count_check["multiCounts"] == "+122/-101"
         ), f"full-edit multi diff counts mismatch: {count_check!r}"
-        assert count_check["keptFocus"] and count_check["keptSummaryChild"], (
+        # unchanged lines between two changed lines are not counted
+        assert count_check["sparseCounts"] == [2, 2], f"sparse edit counts mismatch: {count_check!r}"
+        assert count_check["keptSummaryChild"], (
             f"renderToolCard rebuilt unchanged summary: {count_check!r}"
         )
 

@@ -357,6 +357,34 @@ function capDiffLines(lines) {
   return [visible, Math.max(0, lines.length - visible.length)];
 }
 
+// Exact +/- line counts for the changed region; past COUNT_DIFF_LINES, the region bounds.
+const COUNT_DIFF_LINES = 2000;
+
+function regionLines(value, start, end) {
+  const lines = [];
+  let index = 0;
+  for (const line of iterCardLines(value)) {
+    if (index >= end) break;
+    if (index >= start) lines.push(line);
+    index++;
+  }
+  return lines;
+}
+
+function changeCounts(oldStr, newStr, prefix, oldChangeEnd, newChangeEnd) {
+  if (oldChangeEnd - prefix > COUNT_DIFF_LINES || newChangeEnd - prefix > COUNT_DIFF_LINES) {
+    return [newChangeEnd - prefix, oldChangeEnd - prefix];
+  }
+  let added = 0;
+  let removed = 0;
+  const opcodes = getOpcodes(regionLines(oldStr, prefix, oldChangeEnd), regionLines(newStr, prefix, newChangeEnd));
+  for (const [tag, i1, i2, j1, j2] of opcodes) {
+    if (tag === "replace" || tag === "delete") removed += i2 - i1;
+    if (tag === "replace" || tag === "insert") added += j2 - j1;
+  }
+  return [added, removed];
+}
+
 function boundedUnifiedDiffDetailed(oldStr, newStr) {
   if (oldStr === newStr) return {lines: [], omitted: 0, added: 0, removed: 0};
   const [prefix, oldChangeEnd, newChangeEnd] = changedLineBounds(oldStr, newStr);
@@ -376,8 +404,7 @@ function boundedUnifiedDiffDetailed(oldStr, newStr) {
   lines = lines.map((line) => (line.startsWith("@@") ? offsetHunkHeader(line, oldStart, newStart) : line));
   if (oldStart || newStart) lines.splice(1, 0, OMITTED_LINE);
   if (oldEnd < oldCount || newEnd < newCount) lines.push(OMITTED_LINE);
-  const added = newChangeEnd - prefix;
-  const removed = oldChangeEnd - prefix;
+  const [added, removed] = changeCounts(oldStr, newStr, prefix, oldChangeEnd, newChangeEnd);
   const [visible, omitted] = capDiffLines(lines);
   return {lines: visible, omitted, added, removed};
 }
