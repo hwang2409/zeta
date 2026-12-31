@@ -230,21 +230,26 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
         assert _hash_params(page.url).get("session") == [stored_sid], f"expected session hash, got {page.url!r}"
         assert tokens["controller_token"] not in page.url
 
-        # M1: Approvals button visible at 1440 and shows non-live note when opened.
+        # M1 + n5: Approvals button visible at 1440 and shows stored-session note when opened.
         open_approvals = page.locator("#open-approvals")
         expect(open_approvals).to_be_visible()
         open_approvals.click()
         expect(page.locator("#approval-panel")).to_be_visible()
         expect(page.locator("#approval-empty")).to_have_text(
-            "Approvals for a session owned by another process are not visible here."
+            "This session is not running. Approvals show only for live sessions."
         )
         assert _hash_params(page.url).get("panel") == ["approvals"], f"expected approvals panel hash, got {page.url!r}"
 
-        # Also verify M1 button visibility and note at 390px.
+        # m14: at 1440 when connected, the connection rail is folded into the masthead.
+        expect(page.locator(".rail")).to_be_hidden()
+        expect(page.locator("#masthead-meta")).to_be_visible()
+        expect(page.locator("#masthead-disconnect")).to_be_visible()
+
+        # Also verify n5 button visibility and note at 390px.
         page.set_viewport_size({"width": 390, "height": 844})
         expect(page.locator("#approval-panel")).to_be_visible()
         expect(page.locator("#approval-empty")).to_have_text(
-            "Approvals for a session owned by another process are not visible here."
+            "This session is not running. Approvals show only for live sessions."
         )
 
         # Back closes approvals panel without disconnecting.
@@ -262,12 +267,16 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
         expect(page.locator("#rows")).to_be_visible()
         assert not urlsplit(page.url).fragment, f"expected empty hash on list, got {page.url!r}"
 
-        # Forward returns to the session without disconnecting.
+        # Forward returns to the session without disconnecting, then Forward again replays approvals panel (N2).
         page.go_forward()
         expect(page.locator("#connection")).to_have_text("Connected")
         expect(page.locator("#transcript")).to_be_visible()
         expect(page.locator("#session-meta")).to_contain_text(stored_sid)
         assert _hash_params(page.url).get("session") == [stored_sid]
+        assert "panel" not in _hash_params(page.url)
+        page.go_forward()
+        expect(page.locator("#approval-panel")).to_be_visible()
+        assert _hash_params(page.url).get("panel") == ["approvals"], f"N2: Forward lost approvals panel: {page.url!r}"
         assert not page.evaluate("localStorage.length + sessionStorage.length")
 
     # 2. M6 hash deep link opens the target session after connect.
@@ -317,5 +326,67 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
 
     check_ownership_table(browser, base, tokens, live_sid)
     check_route_history(browser, base, tokens)
+    check_slow_refresh_stale(browser, base, tokens)
+    check_inbox_list_default(browser, base, tokens)
     assert not page_errors, f"nav-inbox smoke page errors: {page_errors!r}"
-    print("nav-inbox smoke: M6 history/deep-link, ownership table, M1 non-live approvals note, and m8 stop parity checks passed")
+    print("nav-inbox smoke: N2/N3/m4/m6/n5/m14, M6 history/deep-link, ownership table, and m8 stop parity checks passed")
+
+
+def check_slow_refresh_stale(browser, base: str, tokens: dict) -> None:
+    """N3: Refresh failure keeps the last loaded rows marked stale and offers Retry."""
+    from playwright.sync_api import expect
+
+    fail_next = False
+
+    with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+
+        def route(client):
+            upstream = client.connect_to_server()
+            fail_ids: set = set()
+
+            def request(raw):
+                nonlocal fail_next
+                frame = json.loads(raw)
+                if fail_next and frame.get("method") == "list_sessions":
+                    fail_next = False
+                    fail_ids.add(frame["id"])
+                    client.send(json.dumps({
+                        "jsonrpc": "2.0", "id": frame["id"],
+                        "error": {"code": -32000, "message": "synthetic list timeout"},
+                    }))
+                    return
+                upstream.send(raw)
+
+            client.on_message(request)
+            upstream.on_message(client.send)
+
+        page.route_web_socket("**/web/socket", route)
+        _connect(page, base, tokens["controller_token"])
+        initial_count = page.locator("#rows > li").count()
+        assert initial_count > 0, "expected initial session rows before Refresh"
+
+        fail_next = True
+        page.get_by_role("button", name="Refresh", exact=True).click()
+        expect(page.locator("#rows")).to_have_attribute("data-stale", "true", timeout=15000)
+        expect(page.locator("#rows > li")).to_have_count(initial_count)
+        expect(page.locator("#list-status")).to_contain_text("stale")
+        retry = page.locator("#list-retry")
+        expect(retry).to_be_visible()
+
+        retry.click()
+        expect(page.locator("#rows")).not_to_have_attribute("data-stale", "true", timeout=15000)
+        expect(retry).to_be_hidden(timeout=15000)
+        expect(page.locator("#rows > li")).to_have_count(initial_count)
+        expect(page.locator("#list-status")).to_contain_text("Showing")
+
+
+def check_inbox_list_default(browser, base: str, tokens: dict) -> None:
+    """m6: opening inbox from the session list auto-selects the most recent session's project."""
+    from playwright.sync_api import expect
+
+    with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        _connect(page, base, tokens["controller_token"])
+        page.locator("#project-inbox summary").click()
+        expect(page.locator("#inbox-project")).not_to_have_value("", timeout=15000)

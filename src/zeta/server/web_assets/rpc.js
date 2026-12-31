@@ -5,6 +5,11 @@ export function openSocket(token, onClose, onEvent) {
   const socket = new WebSocket(url, ["zeta.v1", `zeta.bearer.${token}`]);
   const pending = new Map();
   const timeout = 10000;
+  const listReadTimeout = 30000;
+  const listReadMethods = new Set([
+    "list_sessions", "list_projects", "child_run_list",
+    "state_projects", "state_sessions", "state_attention", "state_inbox",
+  ]);
   let sequence = 0;
   const ready = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -55,15 +60,16 @@ export function openSocket(token, onClose, onEvent) {
   return {
     ready,
     close: () => socket.close(),
-    call(method, params) {
+    call(method, params, {timeoutMs} = {}) {
       if (socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error("Offline"));
       const id = ++sequence;
+      const limit = timeoutMs ?? (listReadMethods.has(method) ? listReadTimeout : timeout);
       return new Promise((resolve, reject) => {
         socket.send(JSON.stringify({jsonrpc: "2.0", id, method, params}));
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error("Request timed out"));
-        }, timeout);
+        }, limit);
         pending.set(id, {resolve, reject, timer});
       });
     },

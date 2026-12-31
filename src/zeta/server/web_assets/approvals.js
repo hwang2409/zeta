@@ -90,9 +90,11 @@ export function approvalView(reconcile, onPanelChange = null) {
       .find((button) => !button.disabled && button.getAttribute("aria-disabled") !== "true");
   }
 
-  const emptyTextFor = (pending) => pending == null ?
-    "Approvals for a session owned by another process are not visible here." :
-    "No pending approvals.";
+  const emptyTextFor = (state) => {
+    if (state?.pending != null) return "No pending approvals.";
+    if (state?.inUseElsewhere) return "Approvals for a session owned by another process are not visible here.";
+    return "This session is not running. Approvals show only for live sessions.";
+  };
 
   function closePanel(focusTarget = "trigger", {fromHistory = false} = {}) {
     if (!panelOpen && layout?.dataset.panel !== "approvals") return;
@@ -118,7 +120,7 @@ export function approvalView(reconcile, onPanelChange = null) {
     trigger?.setAttribute("aria-expanded", "true");
     if (panel) panel.hidden = false;
     if (emptyNote) {
-      emptyNote.textContent = emptyTextFor(scope?.pending);
+      emptyNote.textContent = emptyTextFor(scope);
       emptyNote.hidden = cards.size > 0 || Boolean(scope?.truncated);
     }
     if (!fromHistory && !wasOpen) onPanelChange?.("approvals");
@@ -335,7 +337,7 @@ export function approvalView(reconcile, onPanelChange = null) {
     }
     status.textContent = notice?.text ?? "";
     if (emptyNote) {
-      emptyNote.textContent = emptyTextFor(pending);
+      emptyNote.textContent = emptyTextFor(next);
       emptyNote.hidden = cards.size > 0 || Boolean(next.truncated);
     }
     $("approval-panel").hidden = !cards.size && !next.truncated && !panelOpen;
