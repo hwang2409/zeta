@@ -1417,7 +1417,7 @@ def test_switch_racing_a_lane_commit_retries_with_the_same_ids(authority, monkey
 
 
 def test_edit_queue_conflict_returns_the_fresh_queue_and_is_not_retried(authority):
-    registry, project, home = authority
+    registry, project, _ = authority
     with claim_role(registry, project, ROLE) as claim:
         _adopt(claim)
         role_module.mutate_lane(registry, project, ROLE, **_mutation(claim.read(), CreateLane(_lane())))
