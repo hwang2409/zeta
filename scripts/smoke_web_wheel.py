@@ -211,6 +211,39 @@ def offline_model():
                     else:
                         self.frame({"content": "Diff live fixture complete"}, True)
                     return
+                if "DIFF_EXPAND_FIXTURE" in utext:
+                    last_exp_idx = max(
+                        i for i, item in enumerate(msgs)
+                        if item.get("role") == "user" and "DIFF_EXPAND_FIXTURE" in (item.get("content") or "")
+                    )
+                    after_exp = msgs[last_exp_idx + 1 :]
+                    exp_tools = sum(1 for item in after_exp if item.get("role") == "tool")
+                    write_128 = "\n".join(
+                        f"line_{i:03d} = {'x' * 260 if i == 5 else '<img onerror=1>' if i == 128 else f'val_{i}'}"
+                        for i in range(1, 129)
+                    ) + "\n"
+                    pure_ins_old = "def helper_1():\n    return 1\n\ndef a(x):\n    return x + 1\n"
+                    pure_ins_new = (
+                        "def helper_1():\n    return 1\n\n"
+                        + "\n".join(f"def b_{i}(x): return x + {i}" for i in range(1, 24))
+                        + "\ndef a(x):\n    return x + 1\n"
+                    )
+                    exp_calls = [
+                        {"function": {"name": "write", "arguments": {
+                            "path": "expand_demo.py",
+                            "content": write_128,
+                        }}},
+                        {"function": {"name": "edit", "arguments": {
+                            "path": "pure_ins.py",
+                            "old_string": pure_ins_old,
+                            "new_string": pure_ins_new,
+                        }}},
+                    ]
+                    if exp_tools < len(exp_calls):
+                        self.frame({"tool_calls": [exp_calls[exp_tools]]}, True)
+                    else:
+                        self.frame({"content": "Diff expand fixture complete"}, True)
+                    return
                 if "SPAWN_CHILD_DIFF" in utext:
                     last_spawn_idx = max(
                         i for i, item in enumerate(msgs)
@@ -2309,6 +2342,11 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
 
     release.set()
     (home / "big_diff.txt").write_text("header_old\n" + _DIFF_BIG_PAD, encoding="utf-8")
+    (home / "pure_ins.py").write_text(
+        "".join(f"# pad {i}\n" for i in range(1, 51))
+        + "def helper_1():\n    return 1\n\ndef a(x):\n    return x + 1\n",
+        encoding="utf-8",
+    )
 
     def assert_five_diff_cards(page, phase):
         cards = page.locator("#entries details.tool")
@@ -2540,6 +2578,141 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
             f"renderToolCard rebuilt unchanged summary: {count_check!r}"
         )
 
+        # Full diff expansion unit checks: 128-line write, pure-insertion edit (n1), 5000-line cap, long-line-only edit.
+        expand_unit = page.evaluate(
+            """async () => {
+              const mod = await import("/web/diff.js");
+              const write128 = Array.from({length: 128}, (_, i) => {
+                const n = i + 1;
+                if (n === 5) return `line_005 = ${"x".repeat(260)}`;
+                if (n === 128) return "line_128 = <img onerror=1>";
+                return `line_${String(n).padStart(3, "0")} = val_${n}`;
+              }).join("\\n") + "\\n";
+              const wDiff = mod.buildToolDiff({
+                name: "write",
+                args: {path: "big_128.py", content: write128},
+                structured: {was_overwritten: false},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dWrite = document.createElement("details");
+              dWrite.open = true;
+              document.body.append(dWrite);
+              mod.renderToolCard(dWrite, {name: "write", state: "Done", diff: wDiff, text: ""});
+              const wPreviewCount = dWrite.querySelectorAll(".diff-line").length;
+              const wPreviewBtn = dWrite.querySelector("button.diff-expand");
+              const wPreviewLabel = wPreviewBtn?.textContent ?? "";
+              wPreviewBtn.click();
+              const wFullAdd = dWrite.querySelectorAll(".diff-line.diff-add").length;
+              const wFullRem = dWrite.querySelectorAll(".diff-line.diff-remove").length;
+              const wFullCodes = [...dWrite.querySelectorAll(".diff-code")].map((n) => n.textContent);
+              const wFullNums = [...dWrite.querySelectorAll(".diff-ln")].map((n) => n.textContent);
+              const wFullBtnLabel = dWrite.querySelector("button.diff-expand")?.textContent ?? "";
+              const wInjected = dWrite.querySelectorAll("img, script").length;
+              dWrite.querySelector("button.diff-expand").click();
+              const wCollapsedBack = dWrite.querySelectorAll(".diff-line").length;
+              dWrite.remove();
+
+              const pureOld = "def helper_1():\\n    return 1\\n\\ndef a(x):\\n    return x + 1\\n";
+              const pureNew = "def helper_1():\\n    return 1\\n\\n" +
+                Array.from({length: 23}, (_, i) => `def b_${i + 1}(x): return x + ${i + 1}`).join("\\n") +
+                "\\ndef a(x):\\n    return x + 1\\n";
+              const eDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "child_runs.py", old_string: pureOld, new_string: pureNew},
+                structured: {start_line: 602},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dEdit = document.createElement("details");
+              dEdit.open = true;
+              document.body.append(dEdit);
+              mod.renderToolCard(dEdit, {name: "edit", state: "Done", diff: eDiff, text: ""});
+              const ePreviewHasArtifact = [...dEdit.querySelectorAll(".diff-line.diff-remove")].length > 0;
+              dEdit.querySelector("button.diff-expand").click();
+              const eFullAdd = dEdit.querySelectorAll(".diff-line.diff-add").length;
+              const eFullRem = dEdit.querySelectorAll(".diff-line.diff-remove").length;
+              const eFullCodes = [...dEdit.querySelectorAll(".diff-code")].map((n) => n.textContent);
+              const eFullNums = [...dEdit.querySelectorAll(".diff-ln")].map((n) => n.textContent);
+              dEdit.remove();
+
+              const hugeWrite = Array.from({length: 5050}, (_, i) => `row_${i + 1}`).join("\\n") + "\\n";
+              const hDiff = mod.buildToolDiff({
+                name: "write",
+                args: {path: "huge.txt", content: hugeWrite},
+                structured: {was_overwritten: false},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dHuge = document.createElement("details");
+              dHuge.open = true;
+              document.body.append(dHuge);
+              mod.renderToolCard(dHuge, {name: "write", state: "Done", diff: hDiff, text: ""});
+              dHuge.querySelector("button.diff-expand").click();
+              const hFullLines = dHuge.querySelectorAll(".diff-line").length;
+              const hCapNote = dHuge.querySelector(".diff-omitted")?.textContent ?? "";
+              dHuge.remove();
+
+              const longLine = "z".repeat(275);
+              const lDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "long.txt", old_string: "a\\n" + longLine + "OLD\\n", new_string: "a\\n" + longLine + "NEW\\n"},
+                structured: {start_line: 1},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dLong = document.createElement("details");
+              dLong.open = true;
+              document.body.append(dLong);
+              mod.renderToolCard(dLong, {name: "edit", state: "Done", diff: lDiff, text: ""});
+              const lCanExpand = Boolean(dLong.querySelector("button.diff-expand"));
+              dLong.querySelector("button.diff-expand").click();
+              const lFullCodes = [...dLong.querySelectorAll(".diff-code")].map((n) => n.textContent);
+              dLong.remove();
+
+              return {
+                wPreviewCount, wPreviewLabel, wFullAdd, wFullRem,
+                wLine5Len: wFullCodes.find((l) => l.startsWith("+line_005"))?.length ?? 0,
+                wLastCode: wFullCodes.at(-1) ?? "",
+                wLastNum: wFullNums.at(-1) ?? "",
+                wFullBtnLabel, wInjected, wCollapsedBack,
+                eCounts: [eDiff.added, eDiff.removed],
+                ePreviewHasArtifact, eFullAdd, eFullRem,
+                eHunk: eFullCodes[0] ?? "",
+                eHasContextDefA: eFullCodes.includes(" def a(x):"),
+                eLastNum: eFullNums.at(-1) ?? "",
+                hFullLines, hCapNote,
+                lCanExpand,
+                lHasFullNew: lFullCodes.includes("+" + longLine + "NEW"),
+              };
+            }""",
+        )
+        assert (
+            expand_unit["wPreviewCount"] == 15
+            and expand_unit["wPreviewLabel"] == "Show full diff"
+            and expand_unit["wFullAdd"] == 128
+            and expand_unit["wFullRem"] == 0
+            and expand_unit["wLine5Len"] > 260
+            and expand_unit["wLastCode"] == "+line_128 = <img onerror=1>"
+            and expand_unit["wLastNum"] == "128"
+            and expand_unit["wFullBtnLabel"] == "Show preview"
+            and expand_unit["wInjected"] == 0
+            and expand_unit["wCollapsedBack"] == 15
+        ), f"128-line write expand unit check failed: {expand_unit!r}"
+        assert (
+            expand_unit["eCounts"] == [23, 0]
+            and expand_unit["ePreviewHasArtifact"]
+            and expand_unit["eFullAdd"] == 23
+            and expand_unit["eFullRem"] == 0
+            and expand_unit["eHunk"] == "@@ -602,5 +602,28 @@"
+            and expand_unit["eHasContextDefA"]
+            and expand_unit["eLastNum"] == "629"
+        ), f"pure-insertion edit expand unit check failed: {expand_unit!r}"
+        assert (
+            expand_unit["hFullLines"] == 5000
+            and "5000-line display limit" in expand_unit["hCapNote"]
+            and "53 more omitted" in expand_unit["hCapNote"]
+        ), f"5000-line cap check failed: {expand_unit!r}"
+        assert expand_unit["lCanExpand"] and expand_unit["lHasFullNew"], (
+            f"long-line-only expand check failed: {expand_unit!r}"
+        )
+
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         root_id = page.locator("#session-meta").inner_text().split(" · ")[0]
@@ -2573,6 +2746,48 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.get_by_text("Diff live fixture complete", exact=True)).to_be_visible(timeout=15000)
         assert_five_diff_cards(page, "reload")
+
+        # Live 128-line write and pure-insertion edit full-diff expansion check (reusing the same session).
+        draft = page.get_by_role("textbox", name="Message")
+        draft.fill("DIFF_EXPAND_FIXTURE")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.get_by_text("Diff expand fixture complete", exact=True)).to_be_visible(timeout=20000)
+        expect(page.locator("#session-status")).to_have_text("Ready", timeout=15000)
+        exp_cards = page.locator("#entries details.tool")
+        expect(exp_cards).to_have_count(7, timeout=15000)
+
+        w128 = exp_cards.nth(5)
+        expect(w128.locator("summary .diff-path")).to_have_text("expand_demo.py")
+        expect(w128.locator("summary .diff-counts")).to_have_text("+128/-0")
+        w128.locator("summary").click()
+        expect(w128.locator(".diff-omitted")).to_have_text("… +116 diff lines")
+        w128.get_by_role("button", name="Show full diff").click()
+        expect(w128.get_by_role("button", name="Show preview")).to_be_visible()
+        expect(w128.locator(".diff-line.diff-add")).to_have_count(128)
+        expect(w128.locator(".diff-line.diff-remove")).to_have_count(0)
+        w128_codes = w128.locator(".diff-code").all_text_contents()
+        assert w128_codes[-1] == "+line_128 = <img onerror=1>", f"128-line write tail: {w128_codes[-3:]!r}"
+        assert any(code.startswith("+line_005 = ") and len(code) > 260 for code in w128_codes), "long line truncated in full view"
+
+        pins = exp_cards.nth(6)
+        expect(pins.locator("summary .diff-path")).to_have_text("pure_ins.py:54-76")
+        expect(pins.locator("summary .diff-counts")).to_have_text("+23/-0")
+        pins.locator("summary").click()
+        pins.get_by_role("button", name="Show full diff").click()
+        expect(pins.get_by_role("button", name="Show preview")).to_be_visible()
+        expect(pins.locator(".diff-line.diff-add")).to_have_count(23)
+        expect(pins.locator(".diff-line.diff-remove")).to_have_count(0)
+        pins_codes = pins.locator(".diff-code").all_text_contents()
+        assert pins_codes[0] == "@@ -51,5 +51,28 @@", f"pure-insertion hunk: {pins_codes[:5]!r}"
+        assert " def a(x):" in pins_codes, f"pure-insertion missing trailing context: {pins_codes[-5:]!r}"
+        assert page.evaluate("() => document.querySelectorAll('#entries img, #entries script').length") == 0
+
+        # Verify no horizontal viewport overflow at 390px dark with full diffs expanded.
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.emulate_media(color_scheme="dark")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "expanded full diff overflowed 390px viewport"
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.emulate_media(color_scheme="light")
 
         # Child pane inline diff check.
         draft = page.get_by_role("textbox", name="Message")
