@@ -1391,12 +1391,9 @@ class AsyncDurableWritesMixin:
     async def terminal_transition(self: ConversationStore) -> str | None:
         return await self._commit_storage_command(_TerminalTransitionCommand())
 
-    async def mark_agent_canceled_async(
-        self: ConversationStore, parent_tool_call_id: str, *, reason: str | None, current_step: str
-    ) -> None:
-        await self._commit_storage_command(
-            _MarkAgentCanceledCommand(tool_call_id=parent_tool_call_id, reason=reason, current_step=current_step)
-        )
+    async def mark_agent_canceled_async(self: ConversationStore, parent_tool_call_id: str, *, reason: str | None, current_step: str) -> None:
+        command = _MarkAgentCanceledCommand(tool_call_id=parent_tool_call_id, reason=reason, current_step=current_step)
+        await self._commit_storage_command(command)
 
     async def idle_nudge_eligible(
         self: ConversationStore, notification_ids: frozenset[str]
