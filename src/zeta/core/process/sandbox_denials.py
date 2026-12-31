@@ -26,7 +26,7 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import IO, Literal
+from typing import IO, Literal, Protocol
 
 from .os_sandbox import TOKEN_PREFIX, OsSandbox
 
@@ -150,6 +150,17 @@ def nested_sandbox(exit_code: int, stderr: str) -> bool:
     return exit_code in _NESTED_EXIT_CODES or any(text in stderr for text in _NESTED_STDERR)
 
 
+class _Timer(Protocol):
+    def cancel(self) -> None: ...
+
+
+def _start_timer(seconds: float, callback: Callable[[], None]) -> _Timer:
+    timer = threading.Timer(seconds, callback)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 @dataclass(slots=True)
 class DenialWatch:
     loop: asyncio.AbstractEventLoop
@@ -166,7 +177,7 @@ class DenialMonitor:
         self,
         command: Sequence[str] | None = None,
         *,
-        idle_stop: float = IDLE_STOP,
+        timer: Callable[[float, Callable[[], None]], _Timer] = _start_timer,
         header_timeout: float = HEADER_TIMEOUT,
         fence_timeout: float = FENCE_TIMEOUT,
     ) -> None:
@@ -174,7 +185,7 @@ class DenialMonitor:
             "/usr/bin/log", "stream", "--style", "ndjson",
             "--predicate", f'eventMessage CONTAINS "{TOKEN_PREFIX}"',
         )
-        self.idle_stop = idle_stop
+        self._timer = timer
         self.header_timeout = header_timeout
         self.fence_timeout = fence_timeout
         self.dead = False
@@ -183,7 +194,7 @@ class DenialMonitor:
         self._ready = threading.Event()
         self._header_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._watches: dict[str, DenialWatch] = {}
-        self._idle_timer: threading.Timer | None = None
+        self._idle_timer: _Timer | None = None
         self._starting = False
         self._reader: threading.Thread | None = None
         self.starts = 0
@@ -262,9 +273,7 @@ class DenialMonitor:
                 return
             if self._idle_timer is not None:
                 self._idle_timer.cancel()
-            self._idle_timer = threading.Timer(self.idle_stop, self._stop_if_idle)
-            self._idle_timer.daemon = True
-            self._idle_timer.start()
+            self._idle_timer = self._timer(IDLE_STOP, self._stop_if_idle)
 
     def _start(self) -> None:
         # The shell wrapper ends the stream when zeta's end of its stdin closes, so a crashed

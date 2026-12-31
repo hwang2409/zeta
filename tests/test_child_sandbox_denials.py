@@ -240,10 +240,10 @@ async def test_first_spawn_reports_a_denial_and_a_concurrent_child_sees_none(lay
     target = layout.checkout / "x"
     process_monitor = sandbox_denials.denial_monitor()
     assert process_monitor is not None and not process_monitor.running
-    [denied], [clean] = await asyncio.gather(
+    [denied], [clean] = await await_or_fail(asyncio.gather(
         child_bash(layout.t / "s1", denied_scope, denied_work, [f"sleep 0.2; touch {target}"]),
         child_bash(layout.t / "s2", clean_scope, clean_work, ["sleep 0.3; touch ./ok"]),
-    )
+    ), what="two concurrent children")
     record = sandbox_of(denied)
     assert record["source"] == "kernel" and record["complete"] is True, record
     assert record["denials"] == [{"op": "file-write-create", "path": str(target), "process": "touch", "count": 1}]
@@ -287,6 +287,7 @@ async def test_bounds_fence_time_and_the_loop_stays_free(layout: Layout, monitor
     async def heartbeat() -> None:
         last = time.monotonic()
         while not stop.is_set():
+            # test-contract: latency the loop's tick gap is what this row measures
             await asyncio.sleep(0.01)
             now = time.monotonic()
             gaps.append(now - last)
@@ -323,6 +324,7 @@ def test_a_monitor_whose_header_never_comes_falls_back_within_two_seconds(layout
     elapsed = time.monotonic() - started
     record = sandbox_of(result)
     assert record["source"] == "stderr" and paths(record) == [str(layout.checkout / "x")]
+    # test-contract: latency the header wait is bounded at 2 s, then the classifier answers
     assert elapsed < 2 + 1.5, elapsed
     assert "zeta sandbox probably denied 1 write" in result["content"][0]["text"]
 
@@ -353,6 +355,7 @@ async def test_a_fence_that_is_never_reported_returns_incomplete_within_the_boun
     assert watch is not None
     started = time.monotonic()
     denials = await fake.finish(payload, watch)
+    # test-contract: latency the fence wait is bounded at 200 ms
     assert time.monotonic() - started < 0.2 + 0.1
     assert denials.complete is False and denials.source == "kernel"
 
@@ -360,18 +363,28 @@ async def test_a_fence_that_is_never_reported_returns_incomplete_within_the_boun
 @darwin
 @pytest.mark.platform
 def test_the_monitor_stops_when_idle_and_restarts_for_the_next_spawn(layout: Layout, monitor) -> None:
-    """S4-j: the stream stops after the idle time (shortened here) and the next spawn starts it
-    again and still reports its denial with `complete: true`."""
-    fake = monitor(DenialMonitor(idle_stop=0.2))
+    """S4-j (fake clock): the stream stops 30 s after the last sandboxed command ends, and the
+    next sandboxed spawn starts it again and still reports its denial with `complete: true`."""
+    timers: list[tuple[float, object]] = []
+
+    class FakeTimer:
+        def __init__(self, seconds: float, callback) -> None:
+            self.cancelled = False
+            timers.append((seconds, self))
+            self.callback = callback
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    fake = monitor(DenialMonitor(timer=FakeTimer))
     work, scope = work_scope(layout)
 
     async def scenario() -> list[dict]:
         [first] = await child_bash(layout.t / "s1", scope, work, [f"touch {layout.checkout}/x"])
-        assert fake.running
-        deadline = time.monotonic() + hang_guard(10)
-        while fake.running:
-            assert time.monotonic() < deadline, "the idle stream did not stop"
-            await asyncio.sleep(0.05)
+        seconds, timer = timers[-1]
+        assert seconds == 30 and not timer.cancelled and fake.running
+        await asyncio.to_thread(timer.callback)  # the clock reaches 30 s idle
+        assert not fake.running
         [second] = await child_bash(layout.t / "s2", scope, work, [f"touch {layout.checkout}/y"])
         return [first, second]
 
