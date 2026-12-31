@@ -97,14 +97,17 @@ class ObserverSnapshotMixin:
         """Validate and install only rows appended after the validated prefix.
 
         Runs only on a proven pure append: the same file, the old end on a row
-        boundary, the whole validated prefix unchanged, and complete new rows
-        that extend the active tip. Any other case returns False and the caller
-        runs the full validation, which owns every error report.
+        boundary, the whole validated prefix unchanged, a suffix at most a
+        quarter of that prefix, and complete new rows that extend the tip. Any
+        other case returns False and the caller runs the full validation, which
+        owns every error report.
         """
         offset = getattr(self, "_log_offset", 0)
         if not (
             self._resident_rows.rows
             and 0 < offset < g0.st_size
+            # A large append validates faster in one full pass than row by row.
+            and (len(raw) - offset) * 4 <= offset
             and raw.endswith(b"\n")
             and raw[offset - 1 : offset] == b"\n"
             and self._observer_prefix_unchanged(g0, raw)

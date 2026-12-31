@@ -168,13 +168,18 @@ def _run(tmp_path: Path, seed: int, steps: int) -> list[str]:
         observer = _observer(observed_root)
         for step in range(steps):
             op = rng.choices(
-                ["grow", "rejected", "torn", "edit", "truncate", "replace", "restore"],
-                weights=[10, 2, 2, 1, 1, 1, 3],
+                [
+                    "grow", "burst", "rejected", "torn", "edit", "truncate",
+                    "replace", "restore",
+                ],
+                weights=[10, 1, 2, 2, 1, 1, 1, 3],
             )[0]
             ops.append(op)
             current = path.read_bytes()
-            if op == "grow":
-                _grow(writer, rng, pending)
+            if op in {"grow", "burst"}:
+                # A burst appends more than a quarter of the file at once.
+                for _ in range(1 if op == "grow" else 20):
+                    _grow(writer, rng, pending)
                 source = writer.path.read_bytes()
                 with path.open("ab") as handle:
                     handle.write(source[cursor:])
@@ -233,7 +238,7 @@ def test_refreshed_observer_matches_a_fresh_observer(
         ops += _run(tmp_path / str(seed), seed, steps=30)
 
     assert set(ops) == {
-        "grow", "rejected", "torn", "edit", "truncate", "replace", "restore"
+        "grow", "burst", "rejected", "torn", "edit", "truncate", "replace", "restore"
     }
     assert suffix_installs[0] >= 30, suffix_installs[0]
 
