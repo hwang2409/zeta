@@ -1092,7 +1092,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     },
     "role_release": {
         "params": _params({"role_id": _HEX_ID, "root_id": _HEX_ID}),
-        "result": _object({"released": {"const": True}}, closed=True),
+        "result": _object({"released": BOOLEAN}, closed=True),
     },
     "state_lanes": {
         "params": _params(),

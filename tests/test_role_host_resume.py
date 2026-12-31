@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 from contextlib import AsyncExitStack
+from pathlib import Path
 
 import pytest
 
@@ -80,6 +81,16 @@ async def role_home(tmp_path, monkeypatch):
     return home, manager, project, root, record, create, switch
 
 
+async def _serve_on(stack, home, tmp_path, socket_path):
+    server = await asyncio.to_thread(
+        ZetaServer, home=home, cwd=tmp_path, socket_path=socket_path, backend_factory=backend,
+        provider="codex", model=MODEL,
+    )
+    stack.push_async_callback(server.close)
+    await server.start()
+    return server
+
+
 async def _serve(stack, home, tmp_path):
     socket_path = short_socket_path(home)
     server = await asyncio.to_thread(
@@ -88,7 +99,7 @@ async def _serve(stack, home, tmp_path):
     )
     stack.push_async_callback(server.close)
     await server.start()
-    # The takeover requester dials <home>/run/serve.sock; point it at the short test socket.
+    # The default address <home>/run/serve.sock; point it at the short test socket.
     run = home / "run"
     run.mkdir(mode=0o700, exist_ok=True)
     (run / "serve.sock").symlink_to(socket_path)
@@ -116,8 +127,8 @@ async def _host_on_serve(stack, server, root):
 
 
 def _as_external_serve(monkeypatch):
-    # test-contract: seam the serve host runs in this process; name it as the external serve it stands for.
-    monkeypatch.setattr(host, "_holder", lambda _sessions, _root: ("serve", os.getpid()))
+    # test-contract: seam the serve host runs in this process; its lease reads as another process's.
+    monkeypatch.setattr(host, "execution_owner_state", lambda _fd: "external")
 
 
 async def test_superseded_root_refuses_on_tui_and_serve(role_home, tmp_path):
@@ -157,6 +168,51 @@ async def test_tui_takes_the_role_over_from_serve(role_home, tmp_path, monkeypat
         # The released root was serve's legacy default; a new legacy client still connects.
         later = await _client(stack, server)
         assert "error" not in await later.request(2, "state_roles", {})
+
+
+async def test_takeover_reaches_the_serve_on_its_own_socket_never_another_serve(role_home, tmp_path, monkeypatch):
+    home, manager, _, root, _, _, _ = role_home
+    async with AsyncExitStack() as stack:
+        # A serve on the default address that does not host the role, and one on `--socket <path>` that does.
+        default = await _serve(stack, home, tmp_path)
+        custom = await _serve_on(stack, home, tmp_path, short_socket_path(home, "custom"))
+        await _host_on_serve(stack, custom, root)
+        _as_external_serve(monkeypatch)
+        try:
+            opened = await asyncio.to_thread(open_root, manager, root, foreground=True)
+        except RoleHeld as held:
+            opened = held
+        try:
+            assert getattr(opened, "took_over", opened) == host.TookOver("serve", os.getpid())
+            assert custom.controllers.resident(root) is None
+            # A serve asked to release a root it does not host never says released.
+            stray = await _client(stack, default)
+            reply = await stray.request(2, "role_release", {"role_id": ROLE, "root_id": root})
+            assert reply.get("result") == {"released": False}, reply
+        finally:
+            if not isinstance(opened, RoleHeld):
+                await asyncio.to_thread(opened.close)
+
+
+@pytest.mark.parametrize(("control", "recorded"), [
+    ("/s/serve.sock", "/s/serve.sock"), ("relative/serve.sock", None), ("/" + "s" * 1024, None), (None, None),
+])
+async def test_serve_lease_records_only_a_bounded_absolute_socket(tmp_path, control, recorded):
+    from zeta.core.session_execution import publish_serve_control, session_owner_address
+
+    directory = tmp_path / "session"
+    directory.mkdir()
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    publish_serve_control(None if control is None else Path(control))
+    try:
+        lease = SessionExecutionLease.acquire(fd, session_id="c" * 32, owner=OwnerHint("serve"), home=tmp_path)
+        try:
+            assert session_owner_address(fd) == ("serve", os.getpid(), recorded)
+        finally:
+            lease.close()
+    finally:
+        publish_serve_control(None)
+        os.close(fd)
 
 
 @pytest.mark.parametrize("multi", [False, True])
@@ -385,7 +441,7 @@ async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, mon
             "take one over: /role <name>",
         ]
         assert await app.slash_role("Orchestrator") == (
-            "role unchanged: invalid role: expected a name ([a-z][a-z0-9-], up to 64) or a 32-hex role id"
+            "role unchanged: invalid role: expected a name ([a-z][a-z0-9-]*, up to 64 characters) or a 32-hex role id"
         )
         app.resume_choices.role_opener = _role_opener(args)
         exits = []

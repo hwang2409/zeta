@@ -2075,6 +2075,12 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset({"code"}),
         ),
         *_watch_shape_cases(tmp_path),
+        ShapeCase(
+            "runtime_lease_owner",
+            lambda record: _lease_owner_read(tmp_path, record),
+            {"execution_epoch": "e" * 32, "pid": 1, "process_start": None, "surface": "serve", "control": "/tmp/s.sock"},
+            frozenset(),
+        ),
     ]
 
     try:
@@ -2107,6 +2113,18 @@ def test_strict_production_validators_are_bound_to_registry(
     finally:
         os.close(account_fd)
         store.close()
+
+
+def _lease_owner_read(tmp_path: Path, record: dict[str, object]) -> bool:
+    from zeta.core.session_execution import _owner_record
+
+    path = tmp_path / "runtime.lease"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return _owner_record(fd) is not None
+    finally:
+        os.close(fd)
 
 
 def _watch_shape_cases(tmp_path: Path) -> list[ShapeCase]:
