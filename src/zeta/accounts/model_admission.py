@@ -26,6 +26,7 @@ from ..models.catalog import (
 )
 from ..protocol.terminal_error import MODEL_NOT_FOUND
 from ..protocol.types import ErrorInfo, StreamEvent, StreamEventType
+from .model_listings import hydrate_listing
 from .registry import AccountError, AccountId
 from .static import StaticCredentials
 from .store import AccountStore
@@ -58,15 +59,22 @@ def select_new_account(
 def account_refusal(
     store: AccountStore, home: Path, provider: str, model: str, account: AccountId | None
 ) -> ModelUnavailable | None:
-    """Refuse ``model`` only when ``account``'s fresh complete listing omits it."""
-    if account is None or not may_refuse(provider):
-        return None  # no fresh complete listing can decide: read nothing
+    """Refuse ``model`` only when ``account``'s fresh complete listing omits it.
+
+    Off the event loop. A process that has published no decisive listing yet (a new
+    serve or root that built no backend) first loads the route's stored listing, so
+    the file another process fetched decides here too.
+    """
+    if account is None:
+        return None
     try:
         endpoint = None
         if provider == "openai":
             settings = openai_endpoint(home, model)
             endpoint = EndpointSource(OpenAIModelName.parse(model).profile, settings.catalog, settings.base_url)
         route = store.catalog_route(account, endpoint=endpoint)
+        if route is not None and not may_refuse(provider):
+            hydrate_listing(store, route)
     except (AccountError, OSError, ValueError):
         return None  # an unknown route never refuses
     return model_refusal(route, model)

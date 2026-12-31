@@ -36,7 +36,12 @@ from zeta.accounts.model_admission import (
     serving_refusal,
 )
 from zeta.accounts.model_fetch import refresh_listings
-from zeta.accounts.model_listings import read_cached_listing, write_cached_listing
+from zeta.accounts.model_listings import (
+    CachedListing,
+    ListedModel,
+    read_cached_listing,
+    write_cached_listing,
+)
 from zeta.agent import child_context, runner
 from zeta.agent.child_run_owner import ChildControlError
 from zeta.core.child_spawn_operation import (
@@ -302,11 +307,23 @@ def _one_account(tmp_path: Path) -> tuple[Path, AccountId]:
     return home, FIRST
 
 
+def _store_listing(home: Path, account: AccountId, *models: str) -> None:
+    """Write a fresh complete listing to ``models.json`` only, as another process's refresher did."""
+    store = AccountStore(home)
+    route = store.catalog_route(account)
+    assert route is not None
+    now = time.time()
+    stored = CachedListing(route, "a" * 64, True, now - 10, now + 600, tuple(ListedModel(m) for m in models))
+    assert write_cached_listing(store, stored)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("typed", [True, False])
-async def test_serve_new_session_refuses_before_creating_the_session(tmp_path: Path, typed: bool) -> None:
+@pytest.mark.parametrize("seed", [_list, _store_listing], ids=["published", "stored_only"])
+async def test_serve_new_session_refuses_before_creating_the_session(tmp_path: Path, typed: bool, seed) -> None:
     home, account = await asyncio.to_thread(_one_account, tmp_path)
-    await asyncio.to_thread(_list, home, account, LISTED)
+    # stored_only: a new serve process has built no backend, so only the file can decide
+    await asyncio.to_thread(seed, home, account, LISTED)
     server = ZetaServer(home=home, cwd=tmp_path, provider="codex", socket_path=short_socket_path(home))
     async with AsyncExitStack() as cleanup:
         await server.start()

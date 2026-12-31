@@ -19,7 +19,7 @@ from tests.test_model_admission import _list, _one_account
 from tests.test_tui import _test_tui_app
 from zeta.accounts import model_admission
 from zeta.agent.presets import AgentPreset
-from zeta.config.settings import ResolvedConfig
+from zeta.config.settings import Settings, resolve
 from zeta.core.store import ConversationStore
 from zeta.models import catalog
 from zeta.models.catalog import (
@@ -72,6 +72,19 @@ def test_successor_same_provider_family_newest() -> None:
     _decisive("anthropic:work", "claude-opus-4-7", "claude-opus-5", "claude-sonnet-5")
     found = model_successor("claude-opus-4-5", now=NOW)
     assert found is not None and (found.successor, found.account) == ("claude-opus-5", "anthropic:work")
+
+    # a trailing 8-digit token is a date, compared after the version and never inside it:
+    # an old dated id and its `-0` alias never outrank a newer version
+    _decisive(
+        "anthropic:work", "claude-opus-4-20250514", "claude-opus-4", "claude-opus-4-0",
+        "claude-opus-4-1-20250805", "claude-opus-4-1", "claude-opus-4-7",
+    )
+    found = model_successor("claude-opus-4-5", now=NOW)
+    assert found is not None and found.successor == "claude-opus-4-7", found
+    assert catalog.suggested_model_names(["claude"], now=NOW) == (
+        "claude-opus-4-7", "claude-opus-4-1-20250805", "claude-opus-4-1",
+        "claude-opus-4-20250514", "claude-opus-4", "claude-opus-4-0",
+    )
 
 
 def test_no_successor_across_family_or_provider() -> None:
@@ -144,13 +157,13 @@ async def test_explicit_model_never_substituted(tmp_path: Path, monkeypatch: pyt
     finally:
         await _close(loop, opened)
 
-    # a --model or serve-client model is named, so a new session never substitutes it
-    config = ResolvedConfig(provider="codex", model="gpt-5.6-sol", yolo=False, token_budget=None, theme=None,
-                            approval_allow=(), approval_deny=(), approval_ask=(), keybindings={},
-                            configured_model="gpt-5.6-sol")
+    # a --model or serve-client model is named, so a new session never substitutes it,
+    # even when it names the settings model
+    settings = Settings(provider="codex", model="gpt-5.6-sol")
+    config = resolve(settings, cli_provider=None, cli_model=None, cli_yolo=None, cli_token_budget=None)
     assert _configured_source(None, None, config, "codex", "gpt-5.6-sol") == "settings"
-    named = dataclasses.replace(config, model_explicit=True)
-    assert _configured_source(None, None, named, "codex", "gpt-5.6-sol") is None
+    named = resolve(settings, cli_provider=None, cli_model="gpt-5.6-sol", cli_yolo=None, cli_token_budget=None)
+    assert _configured_source(None, None, named, "codex", "gpt-5.6-sol") is None, "--model is explicit"
 
 
 @pytest.mark.asyncio
@@ -199,3 +212,7 @@ async def test_serve_default_start_runs_on_successor_and_maps_notice(tmp_path: P
             }]
         else:
             assert sent == [], "a client without model_successor_v1 gets no new event"
+        # naming only the provider still runs the configured default: no preflight refuses it
+        created = await client.request(4, "new_session", {"provider": "codex"})
+        assert "result" in created, created
+        assert server.controllers.attached().runtime.model == "gpt-6.2-luna"
