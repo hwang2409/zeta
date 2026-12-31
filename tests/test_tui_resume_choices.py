@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import os
 import shutil
 import sys
 import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -461,14 +464,36 @@ def test_a_scan_bound_returns_whole_rows_and_says_it_stopped(
     _session(manager, tmp_path, "newer", ("c", "running"), auto_project=False)
     full = resume_candidates(manager, visible=_visible_here(tmp_path))
     assert [row.name for row in full.sessions] == ["newer", "older"] and full.complete
-    # one unit per root listed (2), then one per child: the newer row fits, the older does not
+    # one unit per root metadata read (2), then one per child: the newer row fits, the older does not
     monkeypatch.setattr(candidates_module, "SCAN_WORK_BUDGET", 4)
     bounded = resume_candidates(manager, visible=_visible_here(tmp_path))
     assert [(row.name, row.unfinished_children) for row in bounded.sessions] == [("newer", 1)]
     assert bounded.complete is False
-    # out of work while listing roots: no row can be known newest
+    # out of work while reading root metadata: no row can be known newest
     monkeypatch.setattr(candidates_module, "SCAN_WORK_BUDGET", 1)
     assert resume_candidates(manager, visible=_visible_here(tmp_path)) == ResumeScan((), False)
+
+
+def test_rows_come_back_past_two_thousand_older_roots_over_the_byte_budget(tmp_path: Path) -> None:
+    manager = SessionManager(tmp_path / "home")
+    sessions = manager.sessions_dir
+    template = json.loads((sessions / _session(manager, tmp_path, "template", auto_project=False) / "meta.json").read_text())
+    shutil.rmtree(sessions / template["session_id"])
+    # 2,000 older roots of 61 KB metadata: reading them all spends the 64 MiB byte budget
+    week_ago = datetime.now(UTC) - timedelta(days=7)
+    for index in range(2000):
+        updated = week_ago - timedelta(minutes=index)
+        directory = sessions / f"old{index:04d}"
+        directory.mkdir()
+        value = dict(template, session_id=directory.name, updated_at=updated.isoformat(), system_prompt="p" * 61_000)
+        (directory / "meta.json").write_text(json.dumps(value))
+        os.utime(directory / "meta.json", (updated.timestamp(), updated.timestamp()))
+    assert 2000 * 61_000 > candidates_module.SCAN_BYTE_BUDGET
+    for name in ("first", "second", "third"):
+        _session(manager, tmp_path, name, (f"{name} lead", "running"), auto_project=False)
+    scan = resume_candidates(manager, visible=_visible_here(tmp_path))
+    assert [row.name for row in scan.sessions] == ["third", "second", "first"], scan
+    assert scan.complete
 
 
 def test_every_scanner_read_is_byte_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
