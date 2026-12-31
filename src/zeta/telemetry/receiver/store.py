@@ -50,6 +50,7 @@ from .capacity import (
     CapacityMonitor,
     CapacitySnapshot,
     CapacityTimer,
+    probe_db_layout,
 )
 from .paths import MAX_BYTES, RAW_DAYS, ROLLUP_DAYS, STARTUP_PROGRESS, StartupProgress
 from .projector import EVENT_COLUMNS, SPAN_COLUMNS, root_session_id
@@ -457,24 +458,6 @@ def storage_usage(connection: sqlite3.Connection, oldest_raw_ns: int | None, now
     }
 
 
-def _probe_layout(path: Path) -> tuple[int, int, int] | None:
-    if not path.exists():
-        return None
-    try:
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)
-    except sqlite3.Error:
-        return None
-    try:
-        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
-        return user_version, schema_version, page_size
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
-
-
 class Writer:
     """The receiver's one writer thread: it migrates, catches up retention, then commits ingest batches."""
 
@@ -503,6 +486,7 @@ class Writer:
         self._step_lock = threading.Lock()
         self._reclaim_wake = threading.Event()
         self._reclaim_pending_blobs: list[str] = []
+        self._reclaim_fact_limit: int | None = None
         self._owner_req_lock = threading.Lock()
         self._owner_sweep_requested = False
         self._stalled_bytes: int | None = None  # in memory only: a restart may try one size victim again
@@ -565,6 +549,11 @@ class Writer:
     def alive(self) -> bool:
         """True while the writer thread runs and is not stopping; the receiver is not ready without it."""
         return self._thread.is_alive() and not self._exited.is_set() and not self._stopping.is_set()
+
+    @property
+    def stopped(self) -> bool:
+        """True only once neither the writer nor its capacity timer can write."""
+        return not self._thread.is_alive() and not self._capacity_timer.running
 
     def start(self) -> None:
         """Start the writer thread and block until it has migrated and caught up; call it off the event loop."""
@@ -844,7 +833,7 @@ class Writer:
         progress = StartupProgress(self._path.parent / STARTUP_PROGRESS)
         progress.touch()
         try:
-            pre_layout = _probe_layout(self._path)
+            pre_layout = probe_db_layout(self._path)
             if pre_layout is not None:
                 self._capacity.observe_db_layout(
                     user_version=pre_layout[0],
@@ -1079,6 +1068,12 @@ class Writer:
                 self._connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
 
     def _observe_capacity(self, snap: CapacitySnapshot) -> None:
+        if snap.episode_started_ns is None:
+            self._reclaim_fact_limit = None
+        elif self._reclaim_fact_limit is None or snap.episode_started_ns != self._fact_capacity.episode_started_ns:
+            # Freeze the victim set before writing the first observation. Facts produced by this
+            # episode must not count as size-reclaim progress, even on a timer retry after stalling.
+            self._reclaim_fact_limit = facts.last_operation_sequence(self._connection)
         if self._fact_capacity.capacity_state != snap.capacity_state:
             try:
                 facts.capacity(self._connection, self._home, self._fact_capacity, snap)
@@ -1200,7 +1195,8 @@ class Writer:
             self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), snap_content)
             return
 
-        if deleted_operations := facts.prune(self._connection, None):
+        fact_limit = self._reclaim_fact_limit
+        if fact_limit is not None and (deleted_operations := facts.prune_through(self._connection, fact_limit)):
             self._last_prune_ns = now_ns
             self._reclaim_pages(before_bytes=after_cp.used_bytes, deleted_rows=deleted_operations)
             self._volume.observe_post_checkpoint(self._connection, self._clock_ns(), self._capacity.snapshot())

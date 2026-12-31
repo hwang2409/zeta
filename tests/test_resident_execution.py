@@ -9,6 +9,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import httpx
@@ -16,6 +17,7 @@ import pytest
 
 from tests.support.fake_relay import ORIGIN, FakeRelay
 from tests.support.owned import await_or_fail, hang_guard
+from tests.support.serve_contract import ServeContract
 from tests.test_resident_lifecycle import (
     _create_resident_fixture_async,
     _enroll_relay,
@@ -46,6 +48,7 @@ from zeta.protocol.types import (
     ToolUseContent,
 )
 from zeta.providers.completion import CompletionControl, CompletionRun
+from zeta.relay.bridge import RelayBridge
 from zeta.relay.client import Join, RelayClient, exchange_enrollment
 from zeta.resident import (
     EXIT_OK,
@@ -59,6 +62,7 @@ from zeta.resident import (
 )
 from zeta.resident._execution import terminal_reply_title
 from zeta.runtime._async_close import CloseOutcome
+from zeta.tui.slash_handlers import SlashHandlerMixin
 
 _SENDER_PROJECT = "p_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 _SENDER_SESSION = "e" * 32
@@ -345,6 +349,7 @@ async def test_authorized_sender_wakes_once_executes_turn_replies_and_does_not_r
         assert len(replies) == 1
         assert replies[0]["in_reply_to"] == assignment_id
         assert replies[0]["body"] == "all done"
+        assert "reply_cause" not in replies[0], "a normal turn's reply has no provider cause"
 
         # Duplicate wake causes zero extra calls or charges.
         resident.wake_inbox()
@@ -670,6 +675,7 @@ async def test_pre_barrier_token_limit_and_provider_unavailable_never_start_and_
         assert len(replies) == 1
         assert replies[0]["id"] == resident_reply_id(tok_aid)
         assert replies[0]["body"] == render_resident_reply_body("token_limit", "2027-07-01")
+        assert "reply_cause" not in replies[0], "a budget refusal has no provider cause"
         snap = await asyncio.to_thread(_read_inbox_snapshot, home_tok, pid_tok)
         assert snap["done"][0]["outcome"] == "token_limit"
         assert snap["done"][0]["reply"] is None
@@ -766,6 +772,163 @@ async def test_pre_barrier_token_limit_and_provider_unavailable_never_start_and_
     finally:
         await resident_p.close("done")
         await sender_p.aclose()
+
+
+_INBOX_ROW_KEYS = {
+    "message_id", "project_id", "kind", "status", "sender", "summary", "created_ns", "updated_ns",
+    "trusted_assignment", "has_body", "origin", "relay_message_id",
+}
+
+
+@pytest.mark.asyncio
+async def test_logged_out_terminal_relay_reply_has_typed_cause(tmp_path: Path) -> None:
+    """A logged-out node's terminal reply reaches the host's inbox, serve, and /inbox with its cause."""
+    host_home, _, host_sid, host_pid, host_address = await _create_resident_fixture_async(
+        tmp_path / "host", relay_machine="ctrl", relay_name="lead", senders=(), with_v3_budget=False,
+    )
+    node_home, _, node_sid, node_pid, node_address = await _create_resident_fixture_async(
+        tmp_path / "node", settings_toml=_ALLOW_INBOX_RELAY_TOML, senders=(host_address,),
+    )
+    wire = _RelayWire()
+    await _enroll_relay(node_home, wire)
+    await _enroll_relay(host_home, wire, machine="ctrl")
+
+    # The host is a real relay bridge that imports into its project inbox.
+    host_registry = ProjectRegistry(host_home / "projects")
+    host_inbox = ProjectInbox(host_registry, sessions_root=host_home / "sessions")
+    imported = asyncio.Event()
+    bridge = RelayBridge(
+        host_home, host_inbox, project_id=host_pid, session_id=host_sid,
+        notify=imported.set, notice=lambda _notice: None, transport=wire,
+    )
+    aid = _hex_id(621)
+    try:
+        assert await bridge.join("lead") == host_address
+        await asyncio.to_thread(
+            _publish_relay_inbox_message, node_home, node_pid, node_sid, node_address,
+            message_id=aid, sender_address=host_address, sender_session=host_sid,
+        )
+        ran_model = 0
+
+        async def never(*_args: Any) -> AsyncIterator[StreamEvent]:
+            nonlocal ran_model
+            ran_model += 1
+            yield StreamEvent(type=StreamEventType.MESSAGE_START)
+
+        # No account was ever written: the node is logged out.
+        resident = await ResidentSession.open(
+            node_home, node_sid, node_pid,
+            backend_builder=_make_backend_builder(never, []),
+            relay_transport=wire, clock=_MutableClock(_DAY_1),
+        )
+        try:
+            await await_or_fail(resident.wait_until_idle(), what="logged-out terminal reply")
+        finally:
+            await resident.close("done")
+        assert ran_model == 0
+        replies = _sent_replies(wire.fake, host_address)
+        assert len(replies) == 1
+        reply = replies[0]
+        assert reply.get("reply_cause") == {"code": "logged_out"}, "terminal reply carries no typed cause"
+        assert reply["id"] == resident_reply_id(aid)
+        # Title and body stay the bytes every old peer reads.
+        assert reply["title"] == terminal_reply_title("provider_unavailable")
+        assert reply["body"] == render_resident_reply_body("provider_unavailable", "2027-07-01")
+
+        await await_or_fail(imported.wait(), what="host relay import")
+    finally:
+        await bridge.aclose()
+        host_registry._storage_lease.close()
+
+    record = (await asyncio.to_thread(_read_inbox_snapshot, host_home, host_pid))["new"][0]
+    assert record["id"] == resident_reply_id(aid)
+    assert record["reply_cause"] == {"code": "logged_out"}
+
+    # TUI: the real /inbox slash handler shows the stored field.
+    tui_registry = ProjectRegistry(host_home / "projects")
+    try:
+        tui = SimpleNamespace(loop=SimpleNamespace(
+            project_registry=tui_registry,
+            session_metadata=SimpleNamespace(project_id=host_pid, session_id=host_sid),
+        ))
+        listed = json.loads(await SlashHandlerMixin.slash_inbox(tui, ""))
+    finally:
+        tui_registry._storage_lease.close()
+    assert listed["new"][0]["reply_cause"] == {"code": "logged_out"}
+
+    # Serve: a real `zeta serve` on the host home projects the field only when negotiated.
+    contract = await ServeContract.start(tmp_path / "host", "websocket")
+    try:
+        client = await contract.connect()
+        assert "result" in await client.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["state_read_v1", "inbox_reply_cause_v1"],
+        })
+        params = {"project_id": host_pid}
+        rows = (await client.request("list", "state_inbox", params))["result"]["items"]
+        assert [row["reply_cause"] for row in rows] == [{"code": "logged_out"}]
+        assert rows[0]["trusted_assignment"] is False, "the cause never grants trust"
+        detail = (await client.request("detail", "state_inbox_detail", {
+            **params, "message_id": rows[0]["message_id"],
+        }))["result"]
+        assert detail["message"] == rows[0]
+
+        old = await contract.connect("observer")
+        assert "result" in await old.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["state_read_v1", "serve_observers"], "role": "observer",
+        })
+        old_rows = (await old.request("old-list", "state_inbox", params))["result"]["items"]
+        assert [set(row) for row in old_rows] == [_INBOX_ROW_KEYS], "an old client sees today's exact row"
+    finally:
+        await contract.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("epoch", [27, 28])
+async def test_logged_out_reply_cause_survives_restart_and_is_epoch_gated(tmp_path: Path, epoch: int) -> None:
+    home, _, sid, pid, address = await _create_resident_fixture_async(
+        tmp_path, settings_toml=_ALLOW_INBOX_RELAY_TOML, epoch=epoch,
+    )
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+    aid = _hex_id(622)
+    await asyncio.to_thread(_publish_relay_inbox_message, home, pid, sid, address, message_id=aid)
+
+    async def open_until_idle() -> None:
+        resident = await ResidentSession.open(
+            home, sid, pid, backend_builder=_make_backend_builder(_never_called, []),
+            relay_transport=wire, clock=_MutableClock(_DAY_1),
+        )
+        try:
+            await await_or_fail(resident.wait_until_idle(), what="terminal reply staged")
+        finally:
+            await resident.close("done")
+
+    # The sender is not joined yet, so the staged reply cannot be sent before the restart.
+    await open_until_idle()
+    ledger = json.loads((home / "sessions" / sid / "session_tree_budget.json").read_text())
+    (row,) = ledger["resident_reconciliation"]
+    assert row["state"] == "reply_intent"
+    assert row.get("cause") == ({"code": "logged_out"} if epoch >= 28 else None)
+
+    sender, _ = await _join_sender(wire)
+    try:
+        await open_until_idle()
+    finally:
+        await sender.aclose()
+    assert len(_sent_replies(wire.fake, _SENDER_ADDRESS)) == 1
+    expected = {
+        "id": resident_reply_id(aid), "to": _SENDER_ADDRESS, "kind": "reply",
+        "title": terminal_reply_title("provider_unavailable"),
+        "body": render_resident_reply_body("provider_unavailable", "2027-07-01"), "in_reply_to": aid,
+    }
+    if epoch >= 28:
+        expected["reply_cause"] = {"code": "logged_out"}
+    assert wire.fake._messages[resident_reply_id(aid)].request == expected, "a home below 28 sends today's bytes"
+
+
+async def _never_called(*_args: Any) -> AsyncIterator[StreamEvent]:
+    raise AssertionError("a logged-out node never calls the model")
+    yield  # pragma: no cover
 
 
 @pytest.mark.asyncio
