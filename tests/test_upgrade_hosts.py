@@ -312,7 +312,7 @@ async def test_reopen_names_a_root_whose_activation_fails(upgrade_home):  # noqa
 
 @pytest.mark.asyncio
 async def test_serve_request_declines_a_drain_then_an_idle_serve_closes_and_parks(tmp_path, monkeypatch, fresh_host):
-    from zeta.server.upgrade_host import drain_serve
+    from zeta.upgrade.serve_host import drain_serve
 
     home = tmp_path.resolve() / "home"
     home.mkdir(mode=0o700)

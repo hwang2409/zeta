@@ -35,6 +35,7 @@ from ..storage_format import (
 )
 from ..telemetry import Telemetry, TelemetryError
 from ..upgrade.hooks import serve_request_admission, serve_startup
+from ..upgrade.serve_host import reopen_root, watch_upgrades
 from . import (
     accounts,
     login,
@@ -81,7 +82,6 @@ from .session_controllers import (
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
-from .upgrade_host import reopen_root, watch_upgrades
 from .web import configure_web
 
 logger = logging.getLogger(__name__)

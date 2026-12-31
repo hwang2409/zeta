@@ -24,15 +24,14 @@ from ..remote.update import add_remote_parser, run_remote_update
 from ..storage_format import (
     StorageFeature,
     StorageFormatError,
-    advance,
     feature_enabled,
-    writer_epoch,
 )
 from ..upgrade.host import park_finished
 from ..upgrade.lifecycle import RecoveryRequired
 from .relay import add_relay_parser
 from .resident import add_resident_parser
 from .retention import create_tui_app
+from .storage_format import add_storage_format_parser
 from .upgrade.command import add_upgrade_parser
 
 if TYPE_CHECKING:
@@ -503,17 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_relay_parser(commands)
     add_resident_parser(commands)
     add_upgrade_parser(commands)
-    storage_format_parser = commands.add_parser(
-        "storage-format", help="manage the home stored-format gate"
-    )
-    storage_format_commands = storage_format_parser.add_subparsers(
-        dest="storage_format_action", required=True
-    )
-    storage_format_advance = storage_format_commands.add_parser("advance")
-    storage_format_advance.add_argument("--expected-epoch", type=int, required=True)
-    storage_format_advance.add_argument(
-        "--target-epoch", type=int, default=writer_epoch()
-    )
+    add_storage_format_parser(commands)
     completion_parser = commands.add_parser(
         "completion",
         help="print a static shell completion script",
@@ -1460,17 +1449,7 @@ def _main(
     if args.command == "remote":
         return run_remote_update(args.host)
     if args.command == "storage-format":
-        try:
-            advance(
-                env_home(),
-                expected_epoch=args.expected_epoch,
-                target_epoch=args.target_epoch,
-            )
-        except StorageFormatError as exc:
-            print(f"zeta storage-format: {exc}", file=sys.stderr)
-            return 2
-        print(f"stored format advanced to epoch {args.target_epoch}")
-        return 0
+        return args.storage_format_handler(args)
     if args.command == "completion":
         print(completion_script(args.shell), end="")
         return 0
