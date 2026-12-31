@@ -96,3 +96,30 @@ async def test_session_host_commands_reach_run_background_spawns(
         )
     finally:
         await registry.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_run_background_validates_limits_before_spawn(tmp_path: Path) -> None:
+    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty())
+    try:
+        for key, values in (
+            ("timeout", [None, True, 0, -1, 3601, "1", float("inf"), float("nan")]),
+            ("max_output", [None, True, 3, 1048577, 4.0, "4"]),
+        ):
+            for value in values:
+                result = await registry.execute(ToolCall(
+                    "invalid-limit", "run_background", {"command": "true", key: value}
+                ))
+                assert result.get("isError") is True
+                assert not registry.background_tasks.records
+                with pytest.raises((ValueError, TypeError), match=key):
+                    await registry.background_tasks.start("true", tmp_path, **{key: value})
+        result = await registry.execute(ToolCall(
+            "valid-limits", "run_background",
+            {"command": "printf abcdef", "timeout": 3600, "max_output": 4},
+        ))
+        assert result.get("isError") is not True
+        assert await _output(registry, result["structuredContent"]["task_id"]) == "abcd"
+    finally:
+        await registry.close()

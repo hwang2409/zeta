@@ -53,6 +53,7 @@ from ...core.transcript_recovery.runtime import (
     TranscriptRepairRequiresUpgrade,
     repair_transcript_for_runtime,
 )
+from ...fleet_brief import child_run_id_for_path, read_fleet_brief, render_brief
 from ...memory.user_authorization import MemoryMutationAuthorization
 from ...model_input import ModelInputEnvelope
 from ...project_inbox import InboxError, ProjectInbox
@@ -77,14 +78,15 @@ from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
 from .permissions import publish_permissions
-from .telemetry_panel import TelemetryPanelMixin, version_notes
+from .telemetry_panel import version_notes
+from .usage_panel import UsagePanelMixin
 
 
 def _validate_model_name(provider: str, model: str) -> None:
     validate_model_name(provider, model)
 
 
-class SlashHandlerMixin(TelemetryPanelMixin):
+class SlashHandlerMixin(UsagePanelMixin):
     """Serve the session-state slash commands the registry dispatches."""
 
     @functools.cached_property
@@ -1157,6 +1159,31 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             f"{result.retained_last_sequence}"
         )
 
+    async def slash_brief(self, args: str) -> str:
+        if args.strip():
+            return "usage: /brief"
+        path = self._viewed_session_path()
+        owner = self.loop._background_owner
+        root = self.loop.store.session_dir
+        root_id = self._decisions_session_id
+        if path == root:
+            loop, view, scope = self.loop, f"session {self.loop.store.session_id[:8]}", "project queue"
+        else:
+            # Child store ids are parent-local numbers; only the full run id names one child.
+            run_id = child_run_id_for_path(root, path)
+            loop = owner.loop_for_run(run_id) if run_id is not None else None
+            if loop is None or loop.store.session_dir.absolute() != path.absolute():
+                return (
+                    f"brief · child {run_id or path.name}: not live in this process, "
+                    "so its children cannot be read here; its parent's /brief shows this child's own state"
+                )
+            view, scope = f"child {run_id}", f"project queue of root session {root_id[:8]}"
+        brief = await asyncio.to_thread(
+            read_fleet_brief, loop.store, running_handles=owner.active_instance_ids,
+            home=self._home, root_session_id=root_id,
+        )
+        return render_brief(view, brief, attention_scope=scope)
+
     async def slash_inbox(self, args: str) -> str:
         registry = self.loop.project_registry
         project_id = self.loop.session_metadata.project_id
@@ -1174,6 +1201,9 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             )
         except (InboxError, OSError) as exc:
             return f"project inbox unavailable: {exc}"
+        notify = getattr(self.loop, "notify_project_inbox_publication", None)
+        if notify is not None and state.startswith("inbox message sent: "):
+            notify()
         return state
 
     async def slash_relay_authority(self, args: str) -> str:

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import event_contract
 from ..handlers import validation
-from ..handlers.history import replay_history
+from ..handlers.history import LegacyJoinCaller, replay_history
 from ..protocol import (
     Access,
     ErrorDescriptor,
@@ -53,6 +53,38 @@ class _OutputFrame:
 
 class ReplayOutput:
     """ConnectionRegistry's replay transitions: reserve, evict, admit, discard, release."""
+
+    def publish_notice(self, owner: Any | None, session_id: str, data: dict[str, object]) -> None:
+        """Offer the operator notice to the owner and peers joined to this root.
+
+        A sideband beside the event stream: no replay coverage, seq, ledger charge, or
+        queue charge, so it cannot change what mandatory frames are admitted or when.
+        Each peer holds one: a newer notice replaces an unsent one. The writer sends it
+        only when its queue is empty and the peer is still ready, so it never waits
+        ahead of a mandatory frame, and overflow, release, or close drops it.
+        """
+        event, scope = EventDescriptor.OPERATOR_NOTIFICATION, ReplayScopeId.top(session_id)
+        for state in tuple(self._connections.values()):
+            connection, output = state.connection, state.output
+            if connection is not owner and (
+                self.replay.scope_for(connection) != scope or self.replay.is_pending(connection)
+            ):
+                continue
+            if (state.paused or state.role is None or output is None or output.phase != "ready"
+                    or output.overflowed or self._feature_rejected(state, event, None, {})):
+                continue
+            frame = connection.codec.notification(event, session_id, data=data)
+            if frame is not None:
+                output.notice = frame
+                output.wake.set()
+
+    async def _write_notice(self, state: Any, output: Any) -> bool:
+        """Write the held notice if the peer is ready with an empty queue; else drop it."""
+        notice, output.notice = output.notice, None
+        if notice is None or output.queue or output.phase != "ready" or output.overflowed or output.released:
+            return False
+        await self._write_physical(state.connection, notice)
+        return True
 
     def _publish_replay_subscribers(
         self,
@@ -629,10 +661,14 @@ class ReplayOutput:
         """Read the newest history page and its stable frontier row off-loop."""
         store = validation.active(controller.runtime, {"session_id": session_id})
         pinned = SimpleNamespace(opened=SimpleNamespace(store=store))
-        features = history_features(self._connections[connection].features)
+        state = self._connections[connection]
+        caller = LegacyJoinCaller(state.protocol_version, state.role, session_id, state.features)
+        features = history_features(state.features)
+
         def read() -> tuple[dict[str, object], int, str | None]:
             history, frontier_seq, frontier_row_id = replay_history(
                 pinned,
+                legacy_caller=caller,
                 include_delivery_id={
                     "delivery_id", "user_message_event", "user_message_delivery_id"
                 } <= features,

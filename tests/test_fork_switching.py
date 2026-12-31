@@ -16,6 +16,7 @@ from tests.support.owned import await_or_fail
 from zeta.accounts.home import AccountHomes
 from zeta.core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 from zeta.core.store import ConversationStore
+from zeta.mcp.forms import SessionForms
 from zeta.protocol.types import TextContent, ToolCall
 from zeta.runtime.foreground_events import ForegroundEventPublisher
 from zeta.runtime.loop import AgentLoop
@@ -27,6 +28,7 @@ from zeta.tui.fork_session import (
     OwnedApproval,
 )
 from zeta.tui.paste_runtime import PasteRuntime
+from zeta.tui.runtime.resume_choices import ResumeChoices
 from zeta.tui.runtime_close import RuntimeCloseMixin
 from zeta.tui.slash_handlers.fork_view import ForkContext, ForkViewMixin
 from zeta.tui.transcript import TranscriptWidget
@@ -162,6 +164,7 @@ def test_tui_run_replays_transcript_only_on_initial_start(
     async def driver() -> None:
         app = object.__new__(TUIApp)
         app._paste_runtime = PasteRuntime(weakref.proxy(app))
+        app.resume_choices = ResumeChoices()
         replay_count = 0
         read_count = 0
         watchdog_events: list[tuple[str, str]] = []
@@ -186,6 +189,7 @@ def test_tui_run_replays_transcript_only_on_initial_start(
 
         class Loop:
             store = SimpleNamespace(session_id="test-session")
+            tool_registry = SimpleNamespace(mcp_forms=SessionForms())
 
             async def activate(self) -> None:
                 pass
@@ -268,6 +272,7 @@ def test_tui_run_releases_ui_ownership_before_restoring_terminal(
     async def driver() -> None:
         app = object.__new__(TUIApp)
         app._paste_runtime = PasteRuntime(weakref.proxy(app))
+        app.resume_choices = ResumeChoices()
         app._startup_submissions = []
         app._key_prompt = KeyPrompt()
         app._picker_loading = None
@@ -284,6 +289,7 @@ def test_tui_run_releases_ui_ownership_before_restoring_terminal(
 
         class Loop:
             store = SimpleNamespace(session_id="test-session")
+            tool_registry = SimpleNamespace(mcp_forms=SessionForms())
 
             async def activate(self) -> None:
                 pass
@@ -347,6 +353,7 @@ def test_fork_suspend_continues_after_failed_draft_save(
 ) -> None:
     async def driver() -> None:
         app = object.__new__(TUIApp)
+        app.resume_choices = ResumeChoices()
         errors: list[BaseException] = []
 
         class Watchdog:
@@ -355,6 +362,7 @@ def test_fork_suspend_continues_after_failed_draft_save(
 
         class Loop:
             store = SimpleNamespace(session_id="test-session")
+            tool_registry = SimpleNamespace(mcp_forms=SessionForms())
 
             async def activate(self) -> None:
                 pass

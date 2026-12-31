@@ -19,6 +19,8 @@ def task_status(task: BackgroundTaskInfo, phase: str | None = None) -> str:
         return "stopping"
     if task.running:
         return "running"
+    if task.terminal_phase == "task_timeout":
+        return "failed"
     if task.terminal_phase in {"task_kill", "session_shutdown"}:
         return "killed"
     if task.exit_code not in {None, 0}:

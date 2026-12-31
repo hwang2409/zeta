@@ -9,13 +9,14 @@ from zeta.tools import ToolRegistry
 from zeta.tools.bash import _OutputCapture
 
 
-def test_capture_keeps_later_chunk_when_split_character_does_not_fit() -> None:
+@pytest.mark.asyncio
+async def test_capture_keeps_later_chunk_when_split_character_does_not_fit() -> None:
     capture = _OutputCapture(3, 7)
     try:
         chunks = [b'a\xe2\x98', b'\x83x', b'b', b'\xff\xe2']
         for chunk in chunks:
-            capture.append(chunk)
-        capture.finish()
+            await capture.append_async(chunk)
+        await capture.finish_async()
         assert capture.data == b'ab'
         assert capture.truncated
         assert capture.full_size == len(b''.join(chunks))
@@ -25,7 +26,7 @@ def test_capture_keeps_later_chunk_when_split_character_does_not_fit() -> None:
         assert capture.full_output.read() == b''.join(chunks)[:7]
         assert capture.saved_size == 7
     finally:
-        capture.close()
+        await capture.aclose()
     assert capture.full_output.closed
 
 

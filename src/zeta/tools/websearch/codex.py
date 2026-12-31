@@ -34,6 +34,10 @@ CODEX_SEARCH_MAX_SOURCES = 20
 CODEX_SEARCH_MAX_SEEN_SOURCES = 512
 
 
+class SearchStreamError(CodexStreamError):
+    """Invalid search stream, with a static diagnostic (never upstream text)."""
+
+
 @dataclass(frozen=True)
 class CodexSearchResult:
     answer: str
@@ -97,27 +101,27 @@ class _SearchAccumulator:
             if isinstance(citation, dict):
                 self.add_source(citation)
         elif event_type in {"error", "response.failed", "response.incomplete"}:
-            raise CodexStreamError("Codex search stream failed")
+            raise SearchStreamError("Codex search stream failed")
         for source in _source_values(event):
             self.add_source(source)
         if event_type in {"response.completed", "response.done"}:
             status = event.get("response", event).get("status", "completed")
             if status not in {"completed", "succeeded"}:
-                raise CodexStreamError(
+                raise SearchStreamError(
                     "Codex search stream did not complete successfully"
                 )
             self.completed += 1
             if self.completed > 1:
-                raise CodexStreamError(
+                raise SearchStreamError(
                     "Codex search returned multiple completion events"
                 )
 
     def result(self) -> CodexSearchResult:
         if self.completed != 1:
-            raise CodexStreamError("Codex search stream ended before completion")
+            raise SearchStreamError("Codex search stream ended before completion")
         answer = "".join(self.answer_parts).strip()
         if not answer:
-            raise CodexStreamError("Codex search returned no answer")
+            raise SearchStreamError("Codex search returned no answer")
         return CodexSearchResult(
             answer=answer,
             sources=self.sources,
@@ -141,7 +145,7 @@ async def _events(
         try:
             event = json.loads(value)
         except json.JSONDecodeError as exc:
-            raise CodexStreamError("Codex search returned invalid SSE data") from exc
+            raise SearchStreamError("Codex search returned invalid SSE data") from exc
         if isinstance(event, dict):
             yield event
 
@@ -221,6 +225,7 @@ async def search(
             read=read,
             timeout=CODEX_SEARCH_TIMEOUT,
             deadline=CODEX_SEARCH_DEADLINE,
+            endpoint_class="websearch",
             serializer_version="codex-websearch-v1",
             adapter="codex-websearch",
             model=CODEX_SEARCH_MODEL,

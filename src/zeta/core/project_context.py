@@ -133,6 +133,13 @@ class ProjectDiscovery:
     registry_busy: bool = False
     git_unavailable: bool = False  # distinct from a successful discovery outside a repository
 
+    is_linked_checkout: bool = False
+
+    @property
+    def instruction_root(self) -> Path:
+        """Walk the active checkout, falling back to cwd if Git discovery failed."""
+        return self.repo_root if self.is_linked_checkout or self.primary_root is not None else self.cwd
+
 
 def _run_discovery_git(
     directory: Path, arguments: list[str], *, deadline: float
@@ -168,7 +175,7 @@ def _run_discovery_git(
             "git project discovery failed for %s (exit %s)", directory, exc.returncode
         )
         return None, "git-error"
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         logging.getLogger(__name__).warning(
             "git project discovery failed for %s (%s)", directory, type(exc).__name__
         )
@@ -215,7 +222,8 @@ def discover_project(
         Path(line).expanduser().resolve() for line in lines
     )
     primary = repo_root
-    if git_dir != common_dir:
+    is_linked_checkout = git_dir != common_dir
+    if is_linked_checkout:
         worktrees, _ = _run_discovery_git(
             directory, ["worktree", "list", "--porcelain"], deadline=deadline
         )
@@ -238,7 +246,7 @@ def discover_project(
             )
             return ProjectDiscovery(
                 directory, repo_root, common_dir, None, home, root, False,
-                git_unavailable=True,
+                git_unavailable=True, is_linked_checkout=True,
             )
         primary = Path(first.removeprefix("worktree ")).expanduser().resolve()
         # A separate Git directory can be reported instead of its checkout.
@@ -246,39 +254,54 @@ def discover_project(
             primary = repo_root
     eligible = primary not in {home, root}
     return ProjectDiscovery(
-        directory, repo_root, common_dir, primary, home, root, eligible
+        directory, repo_root, common_dir, primary, home, root, eligible,
+        is_linked_checkout=is_linked_checkout,
     )
 
 
 def _checkout_common_dir(path: Path) -> Path | None:
-    """Read a checkout's .git pointer without spawning another Git process."""
+    """Read a checkout's Git metadata without spawning another Git process."""
 
     marker = path / ".git"
-    if marker.is_dir():
-        return marker.resolve()
     try:
-        line = marker.read_text(encoding="utf-8").strip()
-    except OSError:
+        mode = marker.stat().st_mode
+        if stat.S_ISDIR(mode):
+            git_dir = marker.resolve(strict=True)
+        elif stat.S_ISREG(mode):
+            line = marker.read_text(encoding="utf-8").strip()
+            if not line.startswith("gitdir: "):
+                return None
+            git_dir = (path / line.removeprefix("gitdir: ")).resolve(strict=True)
+            if not git_dir.is_dir():
+                return None
+        else:
+            return None
+        commondir = git_dir / "commondir"
+        try:
+            mode = commondir.lstat().st_mode
+        except FileNotFoundError:
+            return git_dir
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) or not commondir.is_file():
+            return None
+        target = commondir.read_text(encoding="utf-8").strip()
+        if not target:
+            return None
+        common_dir = (git_dir / target).resolve(strict=True)
+        return common_dir if common_dir.is_dir() else None
+    except (OSError, ValueError, RuntimeError):
+        # Unreadable or malformed metadata is not a repository identity.
         return None
-    if not line.startswith("gitdir: "):
-        return None
-    target = Path(line.removeprefix("gitdir: "))
-    target = (
-        (marker.parent / target).resolve()
-        if not target.is_absolute()
-        else target.resolve()
-    )
-    if target.parent.name == "worktrees":
-        return target.parent.parent
-    return target
 
 
 def _repository_identity(directory: Path) -> Path | None:
     """Return the Git common dir of the checkout that holds directory, from its `.git` marker."""
 
     for candidate in (directory, *directory.parents):
-        if _present(candidate / ".git"):
-            return _checkout_common_dir(candidate)
+        try:
+            if _present(candidate / ".git"):
+                return _checkout_common_dir(candidate)
+        except OSError:
+            return None
     return None
 
 
@@ -712,11 +735,19 @@ def _default_stop_at(cwd: Path, home: Path) -> Path:
 
 
 def _walk_bound(
-    working_dir: Path, repo_root: str | Path | None, cwd_project: Project | None
+    working_dir: Path,
+    repo_root: str | Path | None,
+    cwd_project: Project | None,
+    project_discovery: ProjectDiscovery | None,
 ) -> Path:
-    """Bound the AGENTS.md walk at the repo root, or the directory project root above it."""
+    """Use the discovered checkout, allowing ordinary directory-project widening."""
 
-    if repo_root is not None:
+    if project_discovery is not None:
+        stop_at = project_discovery.instruction_root
+        # Linked checkout geometry is authoritative even without a registry match.
+        if project_discovery.is_linked_checkout:
+            return stop_at
+    elif repo_root is not None:
         stop_at = Path(repo_root).expanduser().resolve()
     else:
         stop_at = _default_stop_at(working_dir, Path.home().expanduser().resolve())
@@ -918,34 +949,77 @@ def project_instructions_editor_command(path: Path) -> tuple[str, ...]:
 REPO_AGENTS_IGNORED_NOTICE = "warning: repository AGENTS.md files were ignored by project settings"
 
 
+@dataclass(frozen=True, slots=True)
+class _RootInstructionPresence:
+    """Root instruction-file presence captured during discovery without extra reads."""
+
+    root: Path
+    entries: tuple[tuple[str, Path | None, str | None], ...]
+
+
+def _format_root_instruction_presence(
+    presence: _RootInstructionPresence,
+    loaded: set[Path],
+    skipped: set[Path],
+) -> str:
+    lines: list[str] = []
+    for filename, resolved, reason in presence.entries:
+        if resolved is None:
+            lines.append(f"- {filename}: present=no, loaded=no")
+        elif resolved in loaded:
+            lines.append(f"- {filename}: present=yes, loaded=yes")
+        else:
+            detail = reason or ("skipped: byte cap" if resolved in skipped else None)
+            suffix = f" ({detail})" if detail else ""
+            lines.append(f"- {filename}: present=yes, loaded=no{suffix}")
+    root_escaped = escape(str(presence.root), quote=True)
+    body = "\n".join(lines)
+    return (
+        f'<zeta-root-instructions root="{root_escaped}">\n'
+        f"Checked root: {root_escaped}\n"
+        f"{body}\n"
+        "Use this injected result for this root instead of probing root AGENTS.md or CLAUDE.md. "
+        "Check nested instruction files when entering an uncovered subtree, and do not assume "
+        "this snapshot holds after switching roots.\n"
+        "</zeta-root-instructions>"
+    )
+
+
 def _instruction_files(
     working_dir: Path,
     stop_at: Path,
     home: Path,
     private_project: Project | None,
-) -> tuple[list[Path], bool]:
-    """Return the instruction files and whether project settings dropped any."""
+) -> tuple[list[Path], bool, _RootInstructionPresence]:
+    """Return the instruction files, whether project settings dropped any, and root presence."""
     candidates = _walk_up_agents_files(working_dir, stop_at)
     stop_agents = stop_at / AGENTS_FILENAME
-    if _instruction_file(stop_agents):
+    stop_claude = stop_at / CLAUDE_FILENAME
+    agents_present = _instruction_file(stop_agents)
+    claude_present = _instruction_file(stop_claude)
+    agents_resolved = stop_agents.resolve() if agents_present else None
+    claude_resolved = stop_claude.resolve() if claude_present else None
+    if agents_present:
         candidates.append(stop_agents)
-    else:
-        claude = stop_at / CLAUDE_FILENAME
-        if _instruction_file(claude):
-            candidates.append(claude)
+    elif claude_present:
+        candidates.append(stop_claude)
 
     seen: set[Path] = set()
     files: list[Path] = []
     home_agents = (home / AGENTS_FILENAME).resolve()
     ignored: dict[Path, bool] = {}
+
+    def _is_ignored(directory: Path) -> bool:
+        if directory not in ignored:
+            ignored[directory] = repo_agents_ignored_at(private_project, directory)
+        return ignored[directory]
+
     dropped = False
     for path in candidates:
         resolved = path.resolve()
         if resolved == home_agents or resolved in seen:
             continue
-        if resolved.parent not in ignored:
-            ignored[resolved.parent] = repo_agents_ignored_at(private_project, resolved.parent)
-        if ignored[resolved.parent]:
+        if _is_ignored(resolved.parent):
             dropped = True
             continue
         seen.add(resolved)
@@ -956,13 +1030,36 @@ def _instruction_files(
         )
         if _instruction_file(private_agents):
             files.append(private_agents.resolve())
-    return files, dropped
+    def _root_reason(resolved: Path | None, *, shadowed: bool = False) -> str | None:
+        if resolved is None:
+            return None
+        if resolved == home_agents:
+            return "already loaded as home identity"
+        if _is_ignored(resolved.parent):
+            return "ignored by project settings"
+        if shadowed:
+            return f"shadowed by {AGENTS_FILENAME}"
+        return None
+
+    root_presence = _RootInstructionPresence(
+        root=stop_at,
+        entries=(
+            (AGENTS_FILENAME, agents_resolved, _root_reason(agents_resolved)),
+            (
+                CLAUDE_FILENAME,
+                claude_resolved,
+                _root_reason(claude_resolved, shadowed=agents_resolved is not None),
+            ),
+        ),
+    )
+    return files, dropped, root_presence
 
 
 def compose_project_context(
     *,
     cwd: str | Path | None = None,
     repo_root: str | Path | None = None,
+    project_discovery: ProjectDiscovery | None = None,
     zeta_home: str | Path | None = None,
     home_identity_text: str,
     home_instruction_revision: str | None = None,
@@ -981,7 +1078,7 @@ def compose_project_context(
 
     working_dir = Path(cwd or Path.cwd()).expanduser().resolve()
     home = Path(zeta_home or Path.home() / ".zeta").expanduser().resolve()
-    stop_at = _walk_bound(working_dir, repo_root, cwd_project)
+    stop_at = _walk_bound(working_dir, repo_root, cwd_project, project_discovery)
 
     if system_override is None:
         system_override = _read_optional(home / SYSTEM_FILENAME)
@@ -1010,7 +1107,9 @@ def compose_project_context(
         sections = [identity_fragment.text, runtime_guidance]
         # A private per-project file is outside the repository and is loaded
         # after repository instructions, so it wins on conflicts.
-        deduped, dropped = _instruction_files(working_dir, stop_at, home, cwd_project)
+        deduped, dropped, root_presence = _instruction_files(
+            working_dir, stop_at, home, cwd_project
+        )
         if dropped and REPO_AGENTS_IGNORED_NOTICE not in notices:
             notices.append(REPO_AGENTS_IGNORED_NOTICE)
 
@@ -1033,6 +1132,12 @@ def compose_project_context(
         for path, section in reversed(kept):
             sections.append(section)
             loaded.append(path)
+        sections.insert(
+            2,
+            _format_root_instruction_presence(
+                root_presence, set(loaded), set(skipped)
+            ),
+        )
         if skipped:
             joined = ", ".join(str(path) for path in reversed(skipped))
             notices.append(
@@ -1200,6 +1305,7 @@ def load_project_context(
     *,
     cwd: str | Path | None = None,
     repo_root: str | Path | None = None,
+    project_discovery: ProjectDiscovery | None = None,
     zeta_home: str | Path | None = None,
     system_override: str | None = None,
     system_append: str | None = None,
@@ -1226,6 +1332,7 @@ def load_project_context(
     return compose_project_context(
         cwd=cwd,
         repo_root=repo_root,
+        project_discovery=project_discovery,
         zeta_home=home,
         home_identity_text=home_identity,
         home_instruction_revision=revision_out[0] if revision_out else None,

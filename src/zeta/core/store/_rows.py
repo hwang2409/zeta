@@ -28,6 +28,7 @@ from ._client_delivery import (
 from ._delivery_fold import staged_notification_ids
 from .eviction_view import MAX_VIEW_BASE_DEPTH, drop_resolved_view
 
+_REGISTRATION_ROW = "notification_context_registered"
 _SENT_STATUS_EVENT = "project_inbox_sent_status"
 _MESSAGE_ID = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -386,6 +387,7 @@ class ResidentRows:
 
     def __init__(self, entries: Iterable[ConversationEntry] = ()) -> None:
         self.rows: list[RowRef] = []
+        self._registration_count: int | None = 0
         self._rows_by_id: dict[str, RowRef] = {}
         self._branch_refs: list[RowRef] = []
         self._unresolved_notices: dict[str, NotificationEvidence] = {}
@@ -506,6 +508,8 @@ class ResidentRows:
             row_facts(entry, message_json),
         )
         self.rows.append(row)
+        if row.type == _REGISTRATION_ROW and self._registration_count is not None:
+            self._registration_count += 1
         self._rows_by_id[row.id] = row
         self._store_payload(row, entry)
         return previous, row
@@ -531,6 +535,8 @@ class ResidentRows:
         removed = self.rows[length:]
         del self.rows[length:]
         for row in removed:
+            if row.type == _REGISTRATION_ROW and self._registration_count is not None:
+                self._registration_count -= 1
             self._drop_payload(row.seq)
         self._rows_by_id = {row.id: row for row in self.rows}
         self._rebuild_branch()
@@ -547,6 +553,9 @@ class ResidentRows:
         payload_entries: Iterable[ConversationEntry],
     ) -> ResidentRows:
         rows = cls()
+        # A warm sidecar is not physical ingestion. Do not use it to prove
+        # registration absence, even after appending validated rows to it.
+        rows._registration_count = None
         for raw in raw_rows:
             seq, entry_id, parent_id, lane, entry_type, offset, length, facts = raw
             rows.rows.append(
@@ -572,6 +581,7 @@ class ResidentRows:
     def clone(self) -> ResidentRows:
         rows = type(self).__new__(type(self))
         rows.rows = list(self.rows)
+        rows._registration_count = self._registration_count
         rows._rows_by_id = dict(self._rows_by_id)
         rows._branch_refs = list(self._branch_refs)
         rows._unresolved_notices = dict(self._unresolved_notices)
@@ -866,10 +876,14 @@ class ResidentRows:
             self._payload_lru.move_to_end(ref.seq)
         return entry
 
-    def lazy_branch(self, tail: Sequence[ConversationEntry] = ()) -> Sequence[ConversationEntry]:
-        """Branch rows plus an unpublished tail, decoded only when indexed, so a
-        history-index catch-up reads O(missed rows) instead of the whole branch."""
-        return _LazyBranch(self, self.rows, len(self.rows), tail)
+    def lazy_branch(
+        self, tail: Sequence[ConversationEntry] = (), *, tail_validated: bool = False,
+    ) -> _LazyBranch:
+        """Pin physical rows and the unpublished tail without decoding the prefix."""
+        registration_free = self._registration_count == 0 and (
+            not tail or (tail_validated and not any(e.type == _REGISTRATION_ROW for e in tail))
+        )
+        return _LazyBranch(self, self.rows, len(self.rows), tail, registration_free)
 
     def stream_rows(
         self, refs: Iterable[RowRef], *, batch: int = 256
@@ -959,13 +973,25 @@ class _LazyBranch(Sequence[ConversationEntry]):
         refs: list[RowRef],
         count: int,
         tail: Sequence[ConversationEntry],
+        registration_free: bool,
     ) -> None:
         # ``count`` pins the branch as of creation: a catch-up that runs after
         # the append lock is released must not see rows appended since.
         self._rows, self._refs, self._count, self._tail = rows, refs, count, tail
+        self._registration_free = registration_free
 
     def __len__(self) -> int:
         return self._count + len(self._tail)
+
+    def proves_no_registrations(self) -> bool:
+        return self._registration_free and len(self._refs) >= self._count
+
+    def physical_ref(self, seq: int) -> RowRef | None:
+        """Look up a pinned physical prefix row without decoding it or reading the tail."""
+        if not 1 <= seq <= min(self._count, len(self._refs)):
+            return None
+        ref = self._refs[seq - 1]
+        return ref if ref.seq == seq else None
 
     def __getitem__(self, index):
         if isinstance(index, slice):

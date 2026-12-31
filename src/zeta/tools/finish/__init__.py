@@ -51,7 +51,8 @@ def register(registry: ToolRegistry, *, child_loop: Any = None) -> None:
             return _error(report)
         if child_loop._explicit_finish_report is not None:
             return _error("child is finishing")
-        refusal = await submit_report(child_loop, report)
+        owner = child_loop._child_run_owner
+        refusal = await owner.accept_finish(report, return_unread_follow_ups=True)
         flow = child_loop.step_delivery
         if refusal is not None:
             if refusal in _ENDING_REFUSALS:
@@ -70,10 +71,15 @@ def register(registry: ToolRegistry, *, child_loop: Any = None) -> None:
                 + "\nyour report is kept; after this, call finish with an empty "
                 "summary to send it unchanged"
             )
+        accepted = owner.recovered_report()
+        assert accepted is not None
+        child_loop._explicit_finish_report = accepted
+        if flow is not None:
+            flow.finish_admitted()
         return {
             "content": [text_block("finish accepted; no more work or prose is needed")],
             "isError": False,
-            "structuredContent": report,
+            "structuredContent": accepted,
         }
 
     registry.register_session_tool(

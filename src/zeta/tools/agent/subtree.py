@@ -706,6 +706,7 @@ def read_status_result(
     max_bytes: int,
     running_handles: frozenset[str] | None = None,
     account_context: SessionAccountContext | None = None,
+    sandbox_states: Mapping[str, Mapping[str, str | None]] | None = None,
 ) -> dict[str, object]:
     from . import (
         _AGENT_STATES_REQUIRING_OWNER,
@@ -789,6 +790,8 @@ def read_status_result(
                 )
                 if follow_ups is not None:
                     item["follow_ups"] = follow_ups
+                if sandbox_states and (sandbox := sandbox_states.get(handle)) is not None:
+                    item["sandbox"] = dict(sandbox)
             else:
                 raise TypeError("unknown lifecycle read result")
         except Exception as exc:  # noqa: BLE001 - damage is isolated per leaf
