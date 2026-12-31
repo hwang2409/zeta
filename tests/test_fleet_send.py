@@ -107,7 +107,7 @@ async def test_real_tui_and_serve_socket_fleet_send_provenance_retry_activation_
                 "features": ["fleet_read_v1"],
             },
         )
-        assert fc_read_hello["result"]["capabilities"]["requests"] == ["fleet.list"]
+        assert fc_read_hello["result"]["capabilities"]["requests"] == ["fleet.brief", "fleet.list"]
         assert (await fc_read.request("fc-read-send", "fleet.send", {}))["error"]["code"] == -32601
         await fc_read.close()
 
@@ -415,7 +415,7 @@ async def test_fleet_send_rejects_scoped_interaction_participant_observer_bearer
                 "features": ["fleet_read_v1", "fleet_send_v1"],
             },
         )
-        assert fc_hello["result"]["capabilities"]["requests"] == ["fleet.list", "fleet.send"]
+        assert fc_hello["result"]["capabilities"]["requests"] == ["fleet.brief", "fleet.list", "fleet.send"]
         listed = await _wait_for_fleet_list(
             fc,
             lambda page: any(item["session_id"] == sid for item in page["items"]),
@@ -499,7 +499,7 @@ async def test_fleet_send_rejects_scoped_interaction_participant_observer_bearer
                 "features": ["fleet_read_v1", "fleet_send_v1"],
             },
         )
-        assert old_hello["result"]["capabilities"]["requests"] == ["fleet.list"]
+        assert old_hello["result"]["capabilities"]["requests"] == ["fleet.brief", "fleet.list"]
         assert "fleet_send_v1" not in old_hello["result"]["capabilities"]["features"]
         assert "fleet_send_v1" in old_hello["result"]["storage_upgrade"]["unavailable_features"]
         assert (await fc_old.request("old-send", "fleet.send", {}))["error"]["code"] == -32601

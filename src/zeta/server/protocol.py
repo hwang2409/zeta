@@ -299,6 +299,9 @@ class ErrorDescriptor(Enum):
         "fleet send operation already has a different target or payload",
     )
     FLEET_SPOOL_FULL = (-32005, "fleet_spool_full", "fleet send spool capacity reached")
+    FLEET_REMOTE_ROOT = (
+        -32602, "fleet_remote_root", "the fleet root is on another machine; read it through that machine's serve",
+    )
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
