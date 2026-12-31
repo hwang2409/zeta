@@ -377,7 +377,7 @@ def test_darwin_process_name_reopens_lock_after_create_race(
     assert exec_paths[0].is_relative_to(home.resolve())
     assert exec_paths[0].read_bytes() == payload
     first, second = lock_opens
-    assert second == (first[0] & ~os.O_CREAT, first[1])
+    assert second == first, "the loser retries the same create-open on the winner's lock"
 
 
 @pytest.mark.platform

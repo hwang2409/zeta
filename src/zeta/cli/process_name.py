@@ -14,6 +14,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..locking import open_created
 from ..upgrade.hooks import cli_startup
 
 _ORIGINAL_PYTHON = "_ZETA_ORIGINAL_PYTHON"
@@ -167,13 +168,7 @@ def _enter_private_subdir(stack: ExitStack, parent_fd: int, name: str) -> int:
 
 def _acquire_alias_lock(alias_root_fd: int) -> int:
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-    try:
-        fd = os.open(_LOCK_NAME, flags | os.O_CREAT, 0o600, dir_fd=alias_root_fd)
-    except FileNotFoundError:
-        # Darwin can report ENOENT from O_CREAT when another launcher creates
-        # the lock concurrently. Open the winner's file without creating a
-        # second one; if it is absent, publication cannot proceed safely.
-        fd = os.open(_LOCK_NAME, flags, dir_fd=alias_root_fd)
+    fd = open_created(_LOCK_NAME, flags | os.O_CREAT, 0o600, dir_fd=alias_root_fd)
     try:
         info = os.fstat(fd)
         if (

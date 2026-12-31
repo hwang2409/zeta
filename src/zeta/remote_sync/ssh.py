@@ -237,12 +237,12 @@ with _project_authority(home, ident, identity=False, exclusive=False, nonblockin
 
 _IDENTITY_SCRIPT = r'''
 import fcntl, os, pathlib, secrets, sys, tempfile
+''' + _REMOTE_OPEN_CREATED + r'''
 path = pathlib.Path(os.path.expanduser(sys.argv[1])) / ".machine-id"
 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 lock_path = path.with_name(path.name + ".lock")
-lock_path.touch(mode=0o600, exist_ok=True)
-lock_path.chmod(0o600)
-with lock_path.open("a+") as lock:
+with os.fdopen(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as lock:
+    lock_path.chmod(0o600)
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         value = path.read_text(encoding="ascii").strip()

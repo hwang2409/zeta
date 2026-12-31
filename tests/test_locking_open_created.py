@@ -118,3 +118,61 @@ def test_open_created_table(
         assert len(calls) == opens, case
     finally:
         os.close(directory_fd)
+
+
+
+def _receiver_lock(home: Path) -> Path:
+    from zeta.telemetry.receiver.process import open_receiver_lock
+
+    os.close(open_receiver_lock(home))
+    return home / "receiver.lock"
+
+
+def _transcript_index_lock(home: Path) -> Path:
+    import fcntl
+
+    from zeta.transcript_search.index import _ProjectFileGuard
+
+    with _ProjectFileGuard(home, "p", home / "index.lock", fcntl.LOCK_EX):
+        pass
+    return home / "index.lock"
+
+
+def _attention_resolution_lock(home: Path) -> Path:
+    from zeta.attention_replies import AttentionReplies
+
+    replies = AttentionReplies(home, "s")
+    with replies._lock():
+        pass
+    return replies.attention_dir / ".resolution.lock"
+
+
+@pytest.mark.parametrize(
+    "site",
+    [_receiver_lock, _transcript_index_lock, _attention_resolution_lock],
+    ids=["telemetry receiver.lock", "transcript index lock", "attention resolution lock"],
+)
+def test_real_lock_sites_survive_the_darwin_create_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: Callable[[Path], Path]
+) -> None:
+    """The loser of a concurrent first create opens the winner's lock instead of failing."""
+    real_open = os.open
+    raced: list[str] = []
+
+    def racing_open(path, open_flags, mode=0o777, *, dir_fd=None):
+        name = os.fspath(path)
+        if name.endswith(".lock") and open_flags & os.O_CREAT and not raced:
+            # Darwin reports ENOENT to the loser even though the winner's file exists
+            raced.append(name)
+            os.close(real_open(path, os.O_RDWR | os.O_CREAT, 0o600, dir_fd=dir_fd))
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+        return real_open(path, open_flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", racing_open)
+    failure = None
+    try:
+        lock = site(tmp_path)
+    except FileNotFoundError as exc:
+        failure = exc
+    assert failure is None, f"the loser of the create race failed: {failure}"
+    assert raced == [os.fspath(lock)], "the injected race did not hit the site's lock"

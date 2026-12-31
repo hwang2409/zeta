@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit, urlunsplit
 
+from ..locking import open_created
 from . import connection as mcp_connection
 from .client import safe_close
 from .config import (
@@ -460,7 +461,11 @@ class MCPManagementService:
                 lock_path = path.with_name(f".{path.name}.lock")
                 self._ensure_open()
                 try:
-                    handle = lock_path.open("a+" if write or project_root is None else "r")
+                    handle = (
+                        os.fdopen(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o666), "r+")
+                        if write or project_root is None
+                        else lock_path.open("r")
+                    )
                 except FileNotFoundError:
                     if project_root is None:
                         raise

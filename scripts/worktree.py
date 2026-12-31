@@ -58,7 +58,6 @@ from __future__ import annotations
 import argparse
 import calendar
 import hashlib
-import importlib.util
 import os
 import stat
 import subprocess
@@ -66,13 +65,12 @@ import sys
 import time
 from pathlib import Path
 
-# The generic core (receipts, flock, create, remove) is zeta's own worktree module, loaded by path
-# so this script runs without the zeta install.
-_CORE = Path(__file__).resolve().parents[1] / "src" / "zeta" / "worktrees" / "__init__.py"
-_spec = importlib.util.spec_from_file_location("zeta_worktrees_core", _CORE)
-assert _spec is not None and _spec.loader is not None
-core = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(core)
+# The generic core (receipts, flock, create, remove) is zeta's own worktree module, imported from
+# this checkout's src/ so the script runs without the zeta install. zeta/__init__ is lazy, so this
+# loads only zeta.worktrees and the stdlib-only zeta.locking.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from zeta import worktrees as core
+
 Refused, Repo, git, remove, GIT_TIMEOUT, USAGE = core.Refused, core.Repo, core.git, core.remove, core.GIT_TIMEOUT, core.USAGE
 
 SYNC_COMMAND = ("uv", "sync", "--locked")

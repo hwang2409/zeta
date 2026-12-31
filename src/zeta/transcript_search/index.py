@@ -39,6 +39,7 @@ from zeta.transcript_search.source import (
 
 logger = logging.getLogger(__name__)
 
+from zeta.locking import open_created
 from zeta.transcript_search.render import (
     MAX_UNIT_BYTES,  # noqa: F401 - compatibility re-export
     TranscriptUnit,
@@ -1136,7 +1137,7 @@ class _ProjectFileGuard:
         if not self.thread_lock.acquire(blocking=not self.mode & fcntl.LOCK_NB):
             raise BlockingIOError("transcript index lock is held")
         try:
-            self.fd = os.open(
+            self.fd = open_created(
                 self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
             )
             fcntl.flock(self.fd, self.mode)
