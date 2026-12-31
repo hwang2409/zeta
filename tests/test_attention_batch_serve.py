@@ -323,7 +323,7 @@ async def test_serve_decisions_batch_is_one_message_per_item_and_rejects_conflic
         conflict_payload = json.dumps(
             [{"id": conflict.id, "reply": "other"}], separators=(",", ":")
         )
-        error = (
+        conflict_result = (
             await _request(
                 reader,
                 writer,
@@ -334,8 +334,11 @@ async def test_serve_decisions_batch_is_one_message_per_item_and_rejects_conflic
                     "text": f"/decisions batch {conflict_payload}",
                 },
             )
-        )[-1]["error"]
-        assert "staged reply in a TUI decisions popup" in error["message"]
+        )[-1]["result"]
+        assert conflict_result["text"] == (
+            f"{conflict.id}: attention {conflict.id} has a staged reply in a TUI "
+            "decisions popup; finish or exit that popup before acting on it here"
+        )
 
         malformed = (
             await _request(

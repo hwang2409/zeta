@@ -305,9 +305,7 @@ class ServerSlashSession:
                     group,
                     from_session,
                 )
-            except (ReplyConflict, ValueError, FileNotFoundError) as exc:
-                if len(grouped) == 1 and not refusals:
-                    raise
+            except ReplyConflict as exc:
                 detail = " ".join(str(exc).splitlines()).strip() or type(exc).__name__
                 for attention_id, _ in group:
                     refusals.append(f"{attention_id}: {detail}")
