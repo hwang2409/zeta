@@ -1063,7 +1063,9 @@ class ConversationLogMixin:
                         payloads = [
                             ConversationEntry.from_dict(row) for row in raw_payloads
                         ]
-                        resident = type(self._resident_rows).warm(raw_rows, payloads)
+                        resident = type(self._resident_rows).warm(
+                            raw_rows, payloads, marker_facts_digest_checked=True,
+                        )
                     except (ConversationIntegrityError, KeyError, TypeError, ValueError):
                         snapshot = None
                     simple_messages = snapshot is not None and all(
@@ -1084,7 +1086,8 @@ class ConversationLogMixin:
                             str(facts["prefix_digest"])
                         )
                         for entry in payloads:
-                            self._delivery_fold.apply(entry)
+                            if entry.type == "message":
+                                self._delivery_fold.apply(entry)
                         self._task_notification_ids = set()
                         self._sent_message_receipts = []
                         # Warm snapshots exclude delivery rows and delivery metadata.
