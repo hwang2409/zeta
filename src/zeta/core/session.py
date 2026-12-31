@@ -1246,6 +1246,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             raise SessionError(
                 f"session {full_id} could not be deleted: {exc}"
             ) from exc
+        from ..fleet_board import discard_board
+
+        discard_board(self.sessions_dir, full_id)
         if project_id is None or self.project_registry is None:
             return None
         warnings = []

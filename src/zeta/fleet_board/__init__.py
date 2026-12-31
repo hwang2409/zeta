@@ -17,7 +17,7 @@ from ._ci import (
     read_ci,
     reserve_ci,
 )
-from ._projection import SourceWatermark, refresh_board
+from ._projection import SourceWatermark, discard_board, refresh_board
 from ._read import (
     BOARD_PAGE_LIMIT,
     BoardCursor,
@@ -36,5 +36,5 @@ __all__ = [
     'BOARD_PAGE_LIMIT', 'MAX_CI_CHECKS', 'BoardCursor', 'BoardPage', 'BoardStatus',
     'ChildBoardEntry', 'CiCheck', 'CiCheckState', 'CiObservation', 'CiPublishResult', 'CiScope',
     'CiSnapshot', 'Hold', 'Issue', 'Lifecycle', 'Question', 'RowSource', 'SourceWatermark',
-    'publish_ci', 'read_board', 'read_ci', 'refresh_board', 'reserve_ci',
+    'discard_board', 'publish_ci', 'read_board', 'read_ci', 'refresh_board', 'reserve_ci',
 ]

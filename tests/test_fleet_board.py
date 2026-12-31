@@ -24,6 +24,7 @@ from zeta.fleet_board import (
     refresh_board,
     reserve_ci,
 )
+from zeta.fleet_board._projection import board_path
 from zeta.storage_format import open_writer
 
 pytestmark = pytest.mark.platform  # Pinned session folders, atomic files and flock.
@@ -350,7 +351,7 @@ def test_board_rebuilds_stale_projection_version(
                               'description': 'd', 'text': 'private', 'child_category': 'blocker'}),
         ))
         assert refresh_board(root)
-        with sqlite3.connect(root / 'fleet-board-v1.sqlite3') as db:
+        with sqlite3.connect(board_path(root)) as db:
             db.execute('PRAGMA user_version = 0')
             db.execute("UPDATE child SET issue = NULL WHERE child_id = 'root:1'")
             db.commit()
@@ -421,7 +422,7 @@ def test_grandchild_facts_in_a_lead_transcript_reach_the_root_board(tmp_path: Pa
         assert entry.questions == ()
 
         # Replay from committed history alone rebuilds the same nested facts.
-        (root / 'fleet-board-v1.sqlite3').unlink()
+        board_path(root).unlink()
         _refreshed(root)
         page = read_board(root)
         assert page.status is BoardStatus.CURRENT
@@ -476,7 +477,7 @@ def test_handoff_replay_matches_incremental_across_batches(
         assert entry.lifecycle is not None and entry.lifecycle.source == RowSource(recovered.seq, recovered.id)
         assert entry.issue is None
 
-        (root / 'fleet-board-v1.sqlite3').unlink()
+        board_path(root).unlink()
         _refreshed(root)
         rebuilt = read_board(root)
         assert rebuilt.children == incremental.children, 'cold replay restored a pre-adoption fact'
@@ -564,7 +565,7 @@ def test_terminal_receipt_provenance_survives_replay(
         expected = RowSource(rows[target].seq, rows[target].id)
         for phase in ('incremental', 'cold replay'):
             if phase == 'cold replay':
-                (root / 'fleet-board-v1.sqlite3').unlink()
+                board_path(root).unlink()
             _refreshed(root, batches=8)  # One row per batch, including the late facts.
             page = read_board(root)
             assert page.status is BoardStatus.CURRENT

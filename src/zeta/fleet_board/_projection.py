@@ -13,13 +13,17 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
+from .._unix_permissions import Absent, private_dir
 from ..core import session_files
 from ..core.store._child_runs import child_run_segments
 from ..core.store._history_index import HistoryIndex, HistoryIndexError
 from ..core.store._history_rebuild import recover_closed_history
 from ._ci import child_components
 
-_NAME = 'fleet-board-v1.sqlite3'
+# A home-level derived cache, one file per root, never inside a session tree:
+# retention, fork copy, remote sync and deletion leases never see board work.
+_CACHE = 'fleet-board-v1'
+_SUFFIX = '.sqlite3'
 PROJECTION_VERSION = 5
 ROOT_TRANSCRIPT = ''
 RETRY: Literal['retry'] = 'retry'
@@ -78,13 +82,39 @@ def committed_history(path: Path, fd: int) -> Iterator[tuple[sqlite3.Connection,
         yield history, watermark
 
 
+def board_path(root_path: Path) -> Path:
+    """``<home>/fleet-board-v1/<root>.sqlite3`` for ``<home>/sessions/<root>``."""
+    root_path = root_path.absolute()
+    return root_path.parent.parent / _CACHE / (root_path.name + _SUFFIX)
+
+
+def discard_board(sessions_dir: Path, session_id: str) -> None:
+    """Drop a deleted root's disposable board; a missing cache is already gone."""
+    path = board_path(sessions_dir / session_id)
+    try:
+        supply = private_dir(path.parent, create=False)
+        if isinstance(supply, Absent):
+            return
+        with supply as directory:
+            for name in (path.name, path.name + '-journal'):
+                session_files.unlink_session_file(directory.fd, name)
+    except (OSError, ValueError):
+        pass  # Disposable: an orphan is never read and resets on a reused id.
+
+
 @contextmanager
-def database(path: Path, fd: int, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-    if write:
-        session_files.ensure_private_file(fd, _NAME, read_only=False)
-    elif not session_files.regular_file_exists(fd, _NAME):
-        raise FileNotFoundError(_NAME)
-    uri = (path.absolute() / _NAME).as_uri() + ('?mode=rw' if write else '?mode=ro')
+def database(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    # SQLite opens its journal by pathname: keep it in a verified owner-only directory.
+    cache = board_path(path)
+    supply = private_dir(cache.parent, create=write)
+    if isinstance(supply, Absent):
+        raise FileNotFoundError(cache.name)
+    with supply as directory:
+        if write:
+            session_files.ensure_private_file(directory.fd, cache.name, read_only=False)
+        elif not session_files.regular_file_exists(directory.fd, cache.name):
+            raise FileNotFoundError(cache.name)
+    uri = cache.as_uri() + ('?mode=rw' if write else '?mode=ro')
     with closing(sqlite3.connect(uri, uri=True, timeout=0.25 if write else 0)) as db:
         db.execute('PRAGMA trusted_schema=OFF')
         db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
@@ -356,7 +386,7 @@ def _advance(
 
 def _apply(path: Path, fd: int) -> bool | None | list[str]:
     """One batch per source; return candidates for closed-index recovery when stalled."""
-    with database(path, fd, write=True) as db:
+    with database(path, write=True) as db:
         _prepare(db)
         unindexed = unindexed_live_children(db)
         for child in unindexed[:SOURCE_LIMIT]:
@@ -387,7 +417,10 @@ def _apply(path: Path, fd: int) -> bool | None | list[str]:
 def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> bool | None | Literal['retry']:
     """One batch per transcript: True at every tip, False after progress, RETRY on lock contention, None otherwise."""
     try:
-        with session_files.session_directory(root_path.parent, root_path.name, lifetime=True) as (_, fd):
+        # Pin without a session lease: disposable maintenance that outlives its
+        # store must never make the session look in use to fork, retention or resume.
+        with session_files.session_root(root_path.parent) as sessions_fd, \
+                session_files.child_directory(sessions_fd, root_path.name) as fd:
             stat_ = os.fstat(fd)
             if identity is not None and identity != (stat_.st_dev, stat_.st_ino):
                 return None

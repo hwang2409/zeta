@@ -221,7 +221,7 @@ async def test_live_lead_commits_reach_the_root_board_and_replay(
             await asyncio.to_thread(lead.close)
         await asyncio.to_thread(store.close)
 
-    (root / 'fleet-board-v1.sqlite3').unlink()
+    _projection.board_path(root).unlink()
     ready.clear()
     reopened = await asyncio.to_thread(manager.open, root.name)
     try:
@@ -282,7 +282,7 @@ async def test_restart_recovers_finished_lead_history_without_opening_runtime(
     originals = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (journal, lease)}
     history = lead_path / 'history-index.sqlite3'
     history.unlink()
-    (root / 'fleet-board-v1.sqlite3').unlink(missing_ok=True)
+    _projection.board_path(root).unlink(missing_ok=True)
     assert not await asyncio.to_thread(refresh_board, root)  # Rediscover the lead.
     for lock_path in (lease, lead_path / '.lock'):
         with lock_path.open('r+b') as lock:
@@ -730,3 +730,65 @@ async def test_board_close_cancels_pending_closed_lead_retry(
         advance_now.set()
         if not closed:
             await asyncio.to_thread(store.close)
+
+
+async def test_board_work_stays_out_of_the_session_and_never_holds_it_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready = threading.Event()
+    entered = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    held: list[bool] = []
+    advance = _maintenance.advance_board
+    apply = _projection._apply
+
+    # test-contract: seam signal each finished batch.
+    def observe_advance(path, identity):
+        outcome = advance(path, identity)
+        if outcome is True:
+            ready.set()
+        if held:
+            done.set()
+        return outcome
+
+    # test-contract: seam park one batch inside its pinned directory until the store has closed.
+    def gated_apply(path, fd):
+        if held:
+            entered.set()
+            if not release.wait(hang_guard()):
+                raise TimeoutError('parked board batch was not released')
+        return apply(path, fd)
+
+    monkeypatch.setattr(_maintenance, 'advance_board', observe_advance)
+    monkeypatch.setattr(_projection, '_apply', gated_apply)
+    manager = SessionManager(tmp_path)
+    idle = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    idle_root = idle.store.session_dir
+    try:
+        await _current(idle_root, 0, ready)
+    finally:
+        await asyncio.to_thread(idle.store.close)
+    # The board is a home-level cache: nothing in the session tree, and deletion drops it.
+    assert [path.name for path in idle_root.iterdir() if path.name.startswith('fleet-board')] == []
+    assert _projection.board_path(idle_root).is_file()
+    await asyncio.to_thread(manager.delete, idle_root.name)
+    assert not _projection.board_path(idle_root).exists()
+
+    opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
+    root = opened.store.session_dir
+    try:
+        ready.clear()
+        await _current(root, 0, ready)
+        held.append(True)
+        await opened.store.append_child_run_started_async(f'{root.name}:1', None, None, 'offline', NOW)
+        assert await asyncio.to_thread(entered.wait, hang_guard())
+    finally:
+        await asyncio.to_thread(opened.store.close)
+    try:
+        # A batch that outlives its store must not make the session look in use.
+        await asyncio.to_thread(manager.delete, root.name)
+        assert not root.exists()
+    finally:
+        release.set()
+    assert await asyncio.to_thread(done.wait, hang_guard())

@@ -247,7 +247,7 @@ def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int
     try:
         with (
             session_files.session_directory(root_path.parent, root) as (_, fd),
-            database(root_path, fd) as db,
+            database(root_path) as db,
         ):
             mark = checkpoint(db)
             if mark is not None:
