@@ -85,6 +85,15 @@ class SessionStartupMixin:
     _lane_notices: tuple[str, ...] = ()
     _recovery_source: Any = None
 
+    def show_model_notice(self, event: StreamEvent | None) -> None:
+        """Show a ``model_successor`` notice now, or at the next turn start when no frontend listens yet."""
+        if event is None:
+            return
+        if self._background_event_sink is not None:
+            self._background_event_sink(event)
+        else:
+            self._model_notices.append(event)
+
     async def prepare_session_tree_budget(self) -> SessionTreeBudget | None:
         return await self.configure_session_tree_budget()
 
@@ -447,7 +456,7 @@ class SessionStartupMixin:
         self.session_start()
         account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)
         if account_runtime is not None:
-            account_runtime.start_usage_refresh()
+            account_runtime.start_refresh()
         if self.memory_reconciler is not None:
             self.memory_reconciler.activity()
         await self._activate_project_inbox()

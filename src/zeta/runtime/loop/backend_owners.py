@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from typing import Any
 
+from ...accounts.model_admission import serving_refusal
 from ...models.catalog import OpenAIModelMetadata
+from ...protocol.terminal_error import MODEL_NOT_FOUND
 from ...protocol.types import (
     CompletionBackend,
+    ErrorInfo,
     OwnedCompletionBackend,
+    StreamEvent,
+    StreamEventType,
     is_owned_completion_backend,
 )
 from ...providers.transport import (
@@ -45,6 +51,21 @@ class BackendOwnerMixin:
         self, state: PreparedBackendState
     ) -> OwnedCompletionBackend | None:
         return apply_backend_state(self, state)
+
+    async def _model_gate(self, step_delivery: Any) -> AsyncIterator[StreamEvent]:
+        """Pre-turn model events: pending model notices, or a refusal that ends with AGENT_END.
+
+        A refusal (the serving account cannot use the model) comes before any hook,
+        user row, ack, reservation, or TURN_START.
+        """
+        if (refusal := serving_refusal(self.backend)) is not None:
+            yield StreamEvent(StreamEventType.ERROR, error=ErrorInfo(MODEL_NOT_FOUND, refusal.message()))
+            if self.agent_instance_id is None:
+                await step_delivery.admit_terminal("foreground_end")
+            yield StreamEvent(StreamEventType.AGENT_END)
+            return
+        while self._model_notices:
+            yield self._model_notices.pop(0)
 
     def connection_setup_counts(self) -> tuple[dict[str, Any], ...]:
         return tuple(

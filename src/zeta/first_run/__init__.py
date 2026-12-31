@@ -17,6 +17,7 @@ from ..accounts.inspection import (
     RegistryState,
     inspect,
 )
+from ..accounts.registry import AccountId
 from ..accounts.session import account_provider, api_key_mode
 from ..config import home_settings
 from ..config.settings import (
@@ -75,6 +76,8 @@ class Ready:
     loaded_settings: LoadedSettings
     discovery: ProjectDiscovery
     provider_model_override: bool
+    # the account a serve launch preflight selected and admitted; construction pins it
+    account: AccountId | None = None
 
 
 @dataclass(frozen=True, slots=True)

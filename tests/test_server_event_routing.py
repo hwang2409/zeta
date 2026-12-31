@@ -41,6 +41,7 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
         "session": 55, "connection": 2, "global": 2,
     }
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
+    assert EventDescriptor.MODEL_SUCCESSOR.features == {"model_successor_v1"}
     assert EventDescriptor.ATTENTION_FORMS_CHANGED.destination == "session"
     assert EventDescriptor.ATTENTION_FORMS_CHANGED.features == {"attention_form_v1"}
     assert EventDescriptor.ATTENTION_FORMS_CHANGED.access is Access.CONTROLLER_READ

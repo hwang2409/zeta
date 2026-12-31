@@ -296,6 +296,9 @@ class ErrorDescriptor(Enum):
     )
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")
     SECRET_DETECTED = (-32602, "secret_detected", "document looks like it contains a secret")
+    MODEL_UNAVAILABLE = (
+        -32005, "model_unavailable", "the serving account's current model list does not include the requested model",
+    )
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -442,6 +445,8 @@ class FeatureDescriptor(StrEnum):
     )
     REFUSE_SECRETS_V1 = "refuse_secrets_v1"
     SESSION_COMPACT_V1 = "session_compact_v1"
+    MODEL_AVAILABILITY_V1 = "model_availability_v1"
+    MODEL_SUCCESSOR_V1 = "model_successor_v1"
     OPERATOR_NOTIFICATION_V1 = "operator_notification_v1"
     ATTENTION_CARD_V1 = "attention_card_v1", ("state_read_v1",)
     RESUME_CANDIDATES_V1 = "resume_candidates_v1"
@@ -569,6 +574,7 @@ class EventDescriptor(StrEnum):
     CHILD_MESSAGE_DELIVERED = "child_message_delivered"
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
+    MODEL_SUCCESSOR = "model_successor", _EventRoute(("model_successor_v1",))
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"

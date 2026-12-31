@@ -66,8 +66,6 @@ from .composer import (
 from .fork_session import ForkRuntimeMixin, OwnedApproval, own_approvals
 from .hyperlinks import link_wrapped
 from .layout import CONTENT_MARGIN, content_width, status_toolbar
-from .models import MODEL_CATALOGS
-from .models import load_model_catalog as _load_model_catalog
 from .overlay import OverlayControl
 from .paste_runtime import PasteRuntime
 from .runtime.overlay_opener import OverlayOpenerMixin
@@ -185,7 +183,6 @@ class TUIApp(
         vim_mode: bool = True,
         on_vim_mode_change: Callable[[bool], Awaitable[None]] | None = None,
         on_budget_change: Callable[[int], Awaitable[None]] | None = None,
-        model_catalog_loader: Callable[[str], frozenset[str] | None] | None = None,
         startup_notices: Sequence[str] = (),
         startup_warnings: Sequence[str] = (),
         startup_alerts: Sequence[str] = (),
@@ -310,15 +307,6 @@ class TUIApp(
         self.vim_mode = vim_mode
         self._on_vim_mode_change = on_vim_mode_change
         self._on_budget_change = on_budget_change
-        account_context = getattr(loop, "account_context", None)
-        self._model_catalog_loader = model_catalog_loader or (lambda provider: _load_model_catalog(provider, account_context=account_context))
-        self._model_catalog: frozenset[str] | None = MODEL_CATALOGS.get(provider)
-        self._model_catalog_loaded = self._model_catalog is not None
-        self._model_catalog_task: asyncio.Task[None] | None = None
-        self._model_catalog_refresh_requested = False
-        self._model_catalog_load_finished = asyncio.Event()
-        if self._model_catalog_loaded:
-            self._model_catalog_load_finished.set()
         self._model_picker: ModelPicker | None = None
         self._accounts_picker: AccountsPicker | None = None
         self._picker_loading: asyncio.Future[Any] | None = None
@@ -461,39 +449,6 @@ class TUIApp(
     @property
     def approval_policy(self) -> ApprovalPolicy | None:
         return self._approval_policy
-
-    def _start_model_catalog_load(self) -> None:
-        if self._model_catalog_task is not None:
-            self._model_catalog_refresh_requested = True
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        self._model_catalog_loaded = False
-        self._model_catalog_load_finished.clear()
-        self._model_catalog_task = loop.create_task(
-            self._load_model_catalog_in_background()
-        )
-
-    async def _load_model_catalog_in_background(self) -> None:
-        try:
-            catalog = await asyncio.to_thread(
-                self._model_catalog_loader, self.provider
-            )
-            if catalog is not None:
-                self._model_catalog = catalog
-        except Exception:  # noqa: S110 - catalog refresh must not affect the TUI
-            pass
-        finally:
-            self._model_catalog_loaded = True
-            self._model_catalog_task = None
-            self._model_catalog_load_finished.set()
-            if not (self._closing or self._closed):
-                self.refresh_model_picker()
-                if self._model_catalog_refresh_requested:
-                    self._model_catalog_refresh_requested = False
-                    self._start_model_catalog_load()
 
     def _prompt_style(self) -> Style:
         focused = get_app().current_buffer.name == "DEFAULT_BUFFER"
