@@ -153,7 +153,7 @@ async def test_headless_serve_resume_restores_one_relay_owner(tmp_path, monkeypa
                 await asyncio.wait_for(ack.wait(), 10)
                 await asyncio.wait_for(wake_claimed.wait(), 10)
             inbox = ProjectInbox(restarted.manager.project_registry, sessions_root=home / "sessions")
-            imported = (await asyncio.wait_for(asyncio.to_thread(inbox.read, project.project_id), 10))["new"]
+            imported = (await asyncio.wait_for(asyncio.to_thread(inbox.snapshot, project.project_id), 10))["new"]
             assert [(row["id"], row["origin"]) for row in imported] == [("a" * 32, "relay")]
             assert all(ids == ("a" * 32,) for ids, _ in wakes)
             assert sum(outcome is True for _, outcome in wakes) == 1

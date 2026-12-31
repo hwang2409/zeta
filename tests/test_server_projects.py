@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+import zeta.project_inbox_view as project_inbox_view
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
@@ -954,7 +955,7 @@ async def test_project_request_error_classification(
         }
 
         # test-contract: seam an inbox that changes during every lockless read
-        monkeypatch.setattr(ProjectInbox, "_inbox_stamp", lambda *_args: object())
+        monkeypatch.setattr(project_inbox_view, "_stamp", lambda *_args: object())
         busy = await _request(
             reader, writer, 6, "project_inbox", {"project_id": project.project_id}
         )

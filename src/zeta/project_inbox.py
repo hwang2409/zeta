@@ -74,7 +74,6 @@ _MAX_INVALID_REASON_BYTES = 512
 _MAX_INVALID_REPORTS_PER_STATUS = 100
 _MAX_LOGGED_INVALID = 1_000
 _WAKE_CLAIM_SECONDS = 10
-_SNAPSHOT_ATTEMPTS = 3
 _LOG = logging.getLogger(__name__)
 _LOGGED_INVALID: OrderedDict[
     tuple[str, int, int, str, str, str, int, int, int], None
@@ -710,68 +709,10 @@ class ProjectInbox:
         return self.receipts
 
     def snapshot(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
-        """Read ``list()``'s view of one canonical project without creating storage.
+        """Read ``list()``'s view of one canonical project without creating storage."""
+        from .project_inbox_view import snapshot
 
-        No lock, inbox directory, or session metadata lock is created, and no claim
-        is recovered. The read retries while the inbox changes, like the serve state
-        readers, and reports busy instead of a torn view.
-        """
-        with _storage_errors():
-            for _ in range(_SNAPSHOT_ATTEMPTS):
-                before = self._inbox_stamp(project_id)
-                try:
-                    result = self._snapshot_once(project_id)
-                except (InboxError, OSError):
-                    if self._inbox_stamp(project_id) == before:
-                        raise
-                    continue
-                if self._inbox_stamp(project_id) == before:
-                    break
-            else:
-                raise InboxBusyError("inbox changed during read; retry")
-        return result
-
-    def _inbox_stamp(self, project_id: str) -> object:
-        """What a snapshot depends on. Unlike ``state_generation`` it ignores the
-        project directory's own mtime, which other domains' lock and link files
-        change all the time while a session runs."""
-        from .state_snapshot import stamps
-
-        project = self.registry.root / project_id
-        inbox = project / "inbox"
-        try:
-            identity = os.stat(project, follow_symlinks=False).st_ino
-        except FileNotFoundError:
-            identity = None
-        return (
-            self.generation.project_generation(project_id),
-            identity,
-            stamps([project / "project.json", inbox, inbox / "delegations.json",
-                    *(inbox / status for status in ("new", "claimed", "done", "bodies"))]),
-        )
-
-    def _snapshot_once(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
-        invalid: list[dict[str, str]] = []
-        with self.registry.state_project_fd(project_id) as project_fd:
-            try:
-                with self._directory_handles(project_fd, create=False) as dirs:
-                    result = {
-                        status: self._read_directory(
-                            dirs[index], dirs[3], status=status, invalid=invalid
-                        )
-                        for index, status in enumerate(("new", "claimed", "done"))
-                    }
-            except _InboxNotFound:
-                return {"new": [], "claimed": [], "done": [], "invalid": []}
-        result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
-        delegations = self._delegations(project_id)
-        for status in ("new", "claimed", "done"):
-            result[status] = [
-                decorate(self.registry, project_id, item, delegations, self.sessions_root, snapshot=True)
-                for item in result[status]
-            ]
-        result["invalid"] = invalid
-        return result
+        return snapshot(self, project_id)
 
     def state_generation(self, project_id: str) -> object:
         from .state_snapshot import stamps
