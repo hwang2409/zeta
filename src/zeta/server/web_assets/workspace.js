@@ -1,4 +1,4 @@
-import {projection, rememberToolName, replay} from "./replay.js";
+import {projection, rememberToolName, replay, staticSettleState} from "./replay.js";
 import {$, phoneMedia, transcriptView} from "./transcript.js";
 import {deliveries} from "./delivery.js";
 import {approvalView} from "./approvals.js";
@@ -443,8 +443,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           groupKey: group,
         };
         transcript.message(row, undefined, meta);
-        if (row?.event === "served_turn_end") transcript.settleStaticTools("Done");
-        else if (row?.event === "turn_aborted") transcript.settleStaticTools("Stopped");
+        const settled = staticSettleState(row);
+        if (settled) transcript.settleStaticTools(settled);
         if (endsHistoryGroup(row)) group++;
       }
       if (hasNewer) {
@@ -467,8 +467,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         groupKey: storedGroup,
       };
       transcript.message(row, undefined, meta);
-      if (row?.event === "served_turn_end") transcript.settleStaticTools("Done");
-      else if (row?.event === "turn_aborted") transcript.settleStaticTools("Stopped");
+      const settled = staticSettleState(row);
+      if (settled) transcript.settleStaticTools(settled);
       if (endsHistoryGroup(row)) storedGroup++;
     }
     // A snapshot of a session another process still runs may show a tool that is really running.

@@ -1,4 +1,4 @@
-import {projection} from "./replay.js";
+import {projection, staticSettleState} from "./replay.js";
 import {$} from "./transcript.js";
 import {renderToolCard, sameDiff} from "./diff.js";
 
@@ -34,7 +34,7 @@ function assistantSignature(message) {
     if (block?.type === "text" && typeof block.text === "string" && block.text) texts.push(block.text);
     else if (block?.type === "tool_use" && block.tool_call?.id) tools.push(block.tool_call.id);
   }
-  return JSON.stringify([texts, tools]);
+  return JSON.stringify([texts.join(""), tools]);
 }
 
 function markLastAssistantMidStream(model) {
@@ -63,8 +63,8 @@ export function childPage(page, runId, {hasNewer = false, terminal = false, fide
   for (const row of page.messages) {
     if (own(row, runId)) {
       model.message({...row, agent_instance_id: undefined});
-      if (row?.event === "served_turn_end") model.settleStaticTools("Done");
-      else if (row?.event === "turn_aborted") model.settleStaticTools("Stopped");
+      const settled = staticSettleState(row);
+      if (settled) model.settleStaticTools(settled);
     }
   }
   markFollowups(model, page.next_before != null);
