@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from .._unix_permissions import private_temp_parent
-from ..machine_identity import MachineIdError, ensure_machine_id, valid_machine_id
+from ..fleet.machine_identity import MachineIdError, ensure_machine_id, valid_machine_id
 from ..memory.entry_store import state_digest
 from ..memory.entry_sync import (
     EntryMemoryExport,

@@ -112,7 +112,7 @@ _MODULES = {
     "zeta.core.session_execution.lifetime": FILE_LOCKS,
     "zeta.fleet.machine": SOCKETS,
     "zeta.fleet.presence": FILE_LOCKS,
-    "zeta.machine_identity": FILE_LOCKS,
+    "zeta.fleet.machine_identity": FILE_LOCKS,
     "zeta.fleet_board.watch_ci": PROCESSES,
     "zeta.core.store._history_rebuild": FILE_LOCKS,
     "zeta.cli.fleet": SIGNALS,

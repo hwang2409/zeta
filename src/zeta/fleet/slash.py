@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..machine_identity import MachineIdError
 from ..read_page import InvalidParams
+from .machine_identity import MachineIdError
 from .presence import FleetListSnapshot, FleetPresenceError, list_active_fleet_roots
 
 _FLEET_USAGE = "usage: /fleet [list [cursor]]"

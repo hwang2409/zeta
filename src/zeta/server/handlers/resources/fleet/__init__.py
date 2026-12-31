@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from .....core.session import SessionNotFoundError
+from .....fleet.machine_identity import MachineIdError
 from .....fleet.presence import FleetPresenceError, read_fleet_list_page
 from .....fleet_brief import FleetRemoteRoot, parse_root_address, read_fleet_brief_page
-from .....machine_identity import MachineIdError
 from .....read_page import InvalidParams, TooLarge
 from ....resource_protocol import Access, ResourceMethod, require_params
 

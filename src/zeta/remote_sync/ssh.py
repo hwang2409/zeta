@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import unquote, urlparse
 
-from .. import machine_identity, memory_migration_plan, project_schema, storage_format
+from .. import memory_migration_plan, project_schema, storage_format
 from ..core import session_operation, session_publication, session_tree_budget
 from ..core.process_env import subprocess_env
 from ..core.session_execution import RUNTIME_FILES
@@ -29,6 +29,7 @@ from ..core.session_files import (
     quarantine_path,
     reservation_path,
 )
+from ..fleet import machine_identity
 from ..locking import (
     _CREATE_RACE_RETRIES,
     RETENTION_HOME_ID,

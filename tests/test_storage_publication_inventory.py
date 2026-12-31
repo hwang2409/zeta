@@ -95,7 +95,7 @@ _RAW_PUBLICATION = {
     # Lease-checked diagnostic projection, not authoritative session or budget state.
     ("resident/health.py", "write_resident_health", "os.replace"),
     # Ephemeral lease-checked fleet presence and per-home random machine ID, not stored session/project format.
-    ("machine_identity.py", "_publish_id", "os.replace"),
+    ("fleet/machine_identity.py", "_publish_id", "os.replace"),
     ("core/session_execution/lifetime.py", "publish", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
     # Standalone enrollment secret, not session or project stored-format state.
@@ -251,7 +251,7 @@ _RAW_DELETION = {
     ("voice/audio.py", "remove_file", "unlink"),
     ("voice/whisper_cpp.py", "download_model", "unlink"),
     # staged temp-file cleanup on failed atomic fleet presence / machine-id write
-    ("machine_identity.py", "_publish_id", "unlink"),
+    ("fleet/machine_identity.py", "_publish_id", "unlink"),
     ("core/session_execution/lifetime.py", "publish", "unlink"),
 }
 
