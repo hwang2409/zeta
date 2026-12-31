@@ -198,7 +198,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # SESSION_TREE_BUDGET_RESIDENT_CEILINGS; epoch 27 (port + 10) owns MODEL_CATALOG_TERMINAL_ERROR;
     # epoch 28 (port + 11) owns REPLY_CAUSE; epoch 29 (port + 12) owns ATTENTION_DEFAULT;
     # epoch 30 (port + 13) owns CATALOG_LOGIN_ID and MODEL_LISTING; durable-roles holds 31;
-    # the account-autopilot dev epoch 32 (port + 15) owns ACCOUNT_POOL.
+    # the account-autopilot dev epoch 32 (port + 15) owns ACCOUNT_POOL and WEB_DEVICES.
     assert storage_format.writer_epoch() == port + 15
     feature = storage_format.StorageFeature
     shipped = {
@@ -235,6 +235,7 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.CATALOG_LOGIN_ID: port + 13,
         feature.MODEL_LISTING: port + 13,
         feature.ACCOUNT_POOL: port + 15,
+        feature.WEB_DEVICES: port + 15,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -480,6 +481,7 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.CATALOG_LOGIN_ID,
         storage_format.StorageFeature.MODEL_LISTING,
         storage_format.StorageFeature.ACCOUNT_POOL,
+        storage_format.StorageFeature.WEB_DEVICES,
     } == set(upgrade.features)
 
 

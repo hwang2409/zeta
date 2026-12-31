@@ -76,6 +76,7 @@ class StorageFeature(StrEnum):
     CATALOG_LOGIN_ID = "catalog_login_id"
     MODEL_LISTING = "model_listing"
     ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
+    WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -124,6 +125,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     # referencing WRITER_EPOCH here); recheck main+1 at the final merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
+    StorageFeature.WEB_DEVICES: 32,  # dev epoch on feature/account-autopilot; main+1 at the port
 }
 
 

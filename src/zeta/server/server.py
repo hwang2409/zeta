@@ -33,6 +33,7 @@ from ..storage_format import (
 )
 from ..telemetry import Telemetry, TelemetryError
 from ..upgrade.hooks import serve_startup
+from ..web_devices import WebDevices
 from . import (
     accounts,
     login,
@@ -49,6 +50,7 @@ from .attention_forms import (
 from .connections import Admission, ConnectionRegistry
 from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
+from .handlers.devices import pairing_hello
 from .handlers.hello import HelloNegotiation, hello_reply, negotiate_hello
 from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
@@ -212,6 +214,12 @@ class ZetaServer:
                 and resolved_discovery.name.startswith("serve.tcp.")
             ):
                 raise ValueError("WebSocket discovery must not use a reserved TCP discovery path")
+        # None below WEB_DEVICES' epoch: device and pairing handshakes are then refused
+        self.web_devices = (
+            WebDevices(self.home)
+            if feature_enabled(runtime.manager._storage_lease.observed_epoch, StorageFeature.WEB_DEVICES)
+            else None
+        )
         self._websocket = (
             WebSocketServer(
                 port=ws_port,
@@ -221,6 +229,7 @@ class ZetaServer:
                 secure_parent=ws_discovery is None,
                 accept=self._accept,
                 instance_id=self.instance_id,
+                devices=self.web_devices,
             )
             if ws_port is not None
             else None
@@ -679,6 +688,9 @@ class _Client:
         self._attached = False
         self.role: str | None = None
         self.max_role = getattr(reader, "max_role", server._max_role)
+        # web_devices_v1: the paired device of a zeta.device. connection, the code hash of a zeta.pair. one
+        self.device_id: str | None = getattr(reader, "device_id", None)
+        self.pairing_code: str | None = getattr(reader, "pairing_code", None)
         self.protocol_version = "1.0"
         self.features: frozenset[str] = frozenset()
         self._write_lock = asyncio.Lock()
@@ -1234,6 +1246,8 @@ class _Client:
                 raise first
 
     async def _route_hello(self, params: dict[str, Any]) -> tuple[bool, object]:
+        if self.max_role == "pairing":
+            return True, pairing_hello(self, params)
         hello = negotiate_hello(self, params)
         deadline = control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS
         if hello.role == "controller":

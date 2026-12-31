@@ -220,6 +220,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'visible session or for the stored roots in the connection\'s read scope (never the whole home); '
         'no account attribution'
     ),
+    FeatureDescriptor.WEB_DEVICES_V1: (
+        'enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and '
+        '`zeta.device.` WebSocket auth and the `device_*` methods'
+    ),
     FeatureDescriptor.STATE_READ_V1: (
         'enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, '
         '`state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, '

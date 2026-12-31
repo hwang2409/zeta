@@ -132,6 +132,12 @@ origins are rejected. A non-browser client can omit `Origin`, but it must still
 supply a credential. Credential or origin failures are rejected during the HTTP upgrade,
 before any serve protocol message is read.
 
+On a home whose storage epoch includes `web_devices`, two more credential
+kinds are accepted in `Sec-WebSocket-Protocol`, and `ws_auth` adds `device`
+and `pair`: `zeta.device.<device_token>` (a paired device, controller role) and
+`zeta.pair.<code>` (pairing role). See
+[web-device pairing](#web-device-pairing-web_devices_v1-feature).
+
 Minimal browser connection, where the launcher supplied `connection` from the
 discovery file:
 
@@ -631,6 +637,10 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
 | `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
 | `account_pool_status` | `1.0` | `account_pool_v1` | `controller_read` | no |
+| `device_pair_complete` | `1.1` | `web_devices_v1` | `controller_read` | no |
+| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
+| `device_list` | `1.1` | `web_devices_v1` | `controller_read` | no |
+| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -5074,6 +5084,58 @@ A client that negotiates `operator_notification_v1` gets one
 - The same moment runs the `notification` hook (`hooks.toml`,
   `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
 
+### web-device pairing (`web_devices_v1` feature)
+
+| method | since | feature | access |
+| --- | --- | --- | --- |
+| `device_pair_complete` | `1.1` | `web_devices_v1` | pairing connection only |
+| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write`, not device-authenticated |
+| `device_list` | `1.1` | `web_devices_v1` | `controller_read` |
+| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` |
+
+A phone pairs once and then reconnects with no pasted credential, also after a
+serve restart. The host mints a one-time pairing code (`device_pair_start`,
+`zeta serve devices pair`, or TUI `/devices pair`): 8 characters from
+`ABCDEFGHJKMNPQRSTUVWXYZ23456789`, shown as `XXXX-XXXX`, accepted with or
+without the dash in any case, valid for 10 minutes, single use, at most 4
+pending. The client connects with subprotocols `["zeta.v1", "zeta.pair.<code>"]`;
+that connection may send only `hello` and `device_pair_complete {label}`
+(any other method returns `-32001` `unauthorized`). `device_pair_complete`
+consumes the code and returns `{device_id, device_token}`, the only time the
+token is sent. Later connections use `["zeta.v1", "zeta.device.<device_token>"]`
+and get the controller role. Five failed pairing handshakes within 10 minutes
+void every pending code.
+
+| subprotocols | result |
+| --- | --- |
+| `zeta.v1`, `zeta.bearer.<token>` | unchanged |
+| `zeta.v1`, `zeta.device.<device_token>` | controller, bound to that device |
+| `zeta.v1`, `zeta.pair.<code>` | pairing role |
+| more than one credential kind, or an empty value | HTTP 401 |
+| unknown token, expired or used code, home below the epoch | HTTP 401 `Unauthorized` |
+
+The `Origin` check applies to all of them; for `zeta.device.` and `zeta.pair.`
+it runs before the credential check. The `token` query parameter stays
+controller-credential only. `hello` offers `web_devices_v1` only on a home
+whose storage epoch includes `web_devices`.
+
+- `label`: 1–64 UTF-8 bytes of printable text; otherwise `-32602` `invalid_params`.
+- `device_list` returns `{devices: [{device_id, label, created_at, last_seen_at, current}]}`;
+  `current` marks the calling device. `last_seen_at` updates at most once per 10 minutes.
+- `device_revoke {device_id}` or `{all: true}` returns `{revoked}`. Live connections of
+  a revoked device close with WebSocket code `4401` reason `device_revoked`, also when the
+  revoke comes from the CLI or TUI (serve polls the devices file).
+- a device-authenticated connection gets `-32001` `device_cannot_pair` from `device_pair_start`.
+
+Errors: `-32005` `pairing_code_consumed` (the code was used or expired since the
+handshake), `-32005` `device_limit` (32 devices), `-32004` `device_not_found`,
+`-32005` `web_devices_unavailable` (home below the epoch, or the devices file is
+refused). The devices file `$ZETA_HOME/run/web-devices.json` (mode `0600`)
+holds only sha256 hashes of tokens and codes. A malformed, oversized, or unsafe
+file is refused with one warning that names no content; device auth stays off
+until `zeta serve devices revoke --all` resets it. Tokens and codes never appear
+in URLs, events, logs, telemetry, or transcripts.
+
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
@@ -5179,6 +5241,12 @@ Error descriptors are:
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
 | `secret_detected` | `-32602` | `secret_detected` | document looks like it contains a secret |
 | `model_unavailable` | `-32005` | `model_unavailable` | the serving account's current model list does not include the requested model |
+| `unauthorized` | `-32001` | `unauthorized` | the method is not allowed for this connection's role |
+| `device_cannot_pair` | `-32001` | `device_cannot_pair` | a device-authenticated connection cannot mint pairing codes |
+| `pairing_code_consumed` | `-32005` | `pairing_code_consumed` | the pairing code was already used or expired |
+| `device_limit` | `-32005` | `device_limit` | 32 devices are already paired |
+| `device_not_found` | `-32004` | `device_not_found` | no paired device has this id |
+| `web_devices_unavailable` | `-32005` | `web_devices_unavailable` | the home is below the web-devices storage epoch, or its devices file is refused |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -6326,6 +6394,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
 | `account_failover_v1` | none | none | reserved for the account autopilot switch event; no effect yet |
 | `account_login_remote_v1` | none | none | reserved for host-owned remote login; no effect yet |
+| `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
