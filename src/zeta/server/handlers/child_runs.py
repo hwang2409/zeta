@@ -17,6 +17,7 @@ from ...agent.pending_delivery import FollowUpQueued, send_rejection, send_to_ru
 from ...core.child_runs import (
     child_run_for_features,
     child_run_rows,
+    child_slot_count,
     stored_child_run_rows,
 )
 from ...core.session import validate_session_id
@@ -26,6 +27,7 @@ from ...core.session_files import (
     child_directory,
     session_root,
 )
+from ...core.store._child_runs import parse_child_run_id
 from ...protocol.types import MessageOrigin
 from ...storage_format import StorageFormatError, WriterLease, open_reader
 from ..protocol import ErrorDescriptor, ProtocolError, resource_error
@@ -33,8 +35,6 @@ from ..session_visibility import require_visible
 from . import validation
 
 _MAX_PAGE_SIZE = 100
-# the client shows at most this many runs; a stored tree walk stops here
-STORED_RUN_LIMIT = 1000
 
 
 @dataclass(frozen=True)
@@ -84,29 +84,57 @@ def stored_root(server: Any, session_id: str) -> Iterator[ChildRoot]:
         yield ChildRoot(session_id, manager.sessions_dir / session_id, directory_fd, manager._storage_lease)
 
 
-def _stored_rows(server: Any, session_id: str) -> tuple[list[dict[str, Any]], bool]:
-    with stored_root(server, session_id) as root:
+def _parent_run_id(params: dict[str, Any]) -> str | None:
+    parent = params.get("parent_run_id")
+    if parent is not None and (type(parent) is not str or not parent):
+        raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "parent_run_id must be a nonempty string")
+    return parent
+
+
+def level_rows(root: ChildRoot, parent_run_id: str | None) -> list[dict[str, Any]]:
+    """One level of the root's child tree from its lifecycle files (blocking)."""
+    if parent_run_id is not None:
         try:
-            return stored_child_run_rows(root.directory_fd, root.session_dir, session_id, limit=STORED_RUN_LIMIT)
-        except (OSError, ValueError):
-            raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+            parse_child_run_id(root.session_id, parent_run_id)
+        except ValueError:
+            raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid parent run id") from None
+    try:
+        return stored_child_run_rows(root.directory_fd, root.session_dir, root.session_id, parent_run_id)
+    except LookupError:
+        raise ProtocolError(ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found") from None
+    except (OSError, ValueError):
+        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+
+
+def _paged(rows: list[dict[str, Any]], offset: int, limit: int) -> tuple[list[dict[str, Any]], int | None]:
+    page = rows[offset : offset + limit]
+    end = offset + len(page)
+    return page, (end if end < len(rows) else None)
+
+
+def _result(page: list[dict[str, Any]], next_offset: int | None) -> dict[str, object]:
+    result: dict[str, object] = {"runs": page}
+    if next_offset is not None:
+        result["next_offset"] = next_offset
+    return result
 
 
 async def list_stored_runs(client: Any, params: dict[str, Any]) -> dict[str, object]:
     """``child_run_list`` of a root that is not resident on this serve: read-only rows."""
     session_id = validation.required_string(params, "session_id")
+    parent_run_id = _parent_run_id(params)
     offset, limit = _page(params)
-    rows, truncated = await client.connections.run_blocking(lambda: _stored_rows(client.server, session_id))
+
+    def read() -> list[dict[str, Any]]:
+        with stored_root(client.server, session_id) as root:
+            return level_rows(root, parent_run_id)
+
+    rows, next_offset = _paged(await client.connections.run_blocking(read), offset, limit)
     page = [
         {**child_run_for_features(row, child_recovery="child_recovery" in client.features), "accepts_send": False}
-        for row in rows[offset : offset + limit]
+        for row in rows
     ]
-    result: dict[str, object] = {"runs": page}
-    end = offset + len(page)
-    # A cut tree points past its last listed run, so a client can say the list is partial.
-    if end < len(rows) or (truncated and page and end == len(rows)):
-        result["next_offset"] = end
-    return result
+    return _result(page, next_offset)
 
 
 def _page(params: dict[str, Any]) -> tuple[int, int]:
@@ -127,6 +155,7 @@ def _page(params: dict[str, Any]) -> tuple[int, int]:
 async def list_runs(client: Any, params: dict[str, Any], controller) -> dict[str, object]:
     runtime = controller.runtime
     store = validation.active(runtime, params)
+    parent_run_id = _parent_run_id(params)
     offset, limit = _page(params)
     loop = runtime.loop
     running_handles = (
@@ -134,13 +163,21 @@ async def list_runs(client: Any, params: dict[str, Any], controller) -> dict[str
         if loop is not None
         else frozenset()
     )
-    rows = await client.connections.run_read(
-        client, lambda: child_run_rows(store, running_handles=running_handles), controller
-    )
+
+    def read() -> list[dict[str, Any]]:
+        if parent_run_id is not None:  # nested runs: their lifecycle files, as for a stored root
+            return level_rows(ChildRoot.of(store), parent_run_id)
+        return [
+            {**row, "child_count": child_slot_count(store.directory_fd, str(row["run_id"]))}
+            for row in child_run_rows(store, running_handles=running_handles)
+        ]
+
+    rows = await client.connections.run_read(client, read, controller)
     if not isinstance(rows, list):
         raise ProtocolError(
             ErrorDescriptor.STATE_UNAVAILABLE, "child run state is unavailable"
         )
+    rows, next_offset = _paged(rows, offset, limit)
     # Owner state is live and loop-bound, so read it here rather than off-loop.
     markers = store.agent_children()
     page = [
@@ -149,14 +186,10 @@ async def list_runs(client: Any, params: dict[str, Any], controller) -> dict[str
             "accepts_send": loop is not None
             and send_rejection(store, row["run_id"], markers, owner=loop._background_owner) is None,
         }
-        for row in rows[offset : offset + limit]
+        for row in rows
     ]
     page = [project_policy(client, loop, row) for row in page]
-    result: dict[str, object] = {"runs": page}
-    next_offset = offset + len(page)
-    if next_offset < len(rows):
-        result["next_offset"] = next_offset
-    return result
+    return _result(page, next_offset)
 
 
 def project_policy(client: Any, loop: Any, row: dict[str, Any]) -> dict[str, Any]:

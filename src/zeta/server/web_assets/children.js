@@ -8,8 +8,9 @@ const note = (id, text) => { if ($(id).textContent !== text) $(id).textContent =
 const countLabel = (n, singular) => `${n} ${n === 1 ? singular : `${singular}s`}`;
 const preDeliveryRefusal = new Set([-32601, -32602, -32003, -32004, -32005, -32008, -32012, -32014]);
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
-const maxNestedRefresh = 8;
-const discoverHint = "Open a run to discover its nested children.";
+const maxBranchRefresh = 16; // open branches read again per refresh
+const maxLevelPages = 50; // pages of 100 runs per tree level
+const notFoundNotice = "Child run not found.";
 const storedNotice = "Stored child transcript · read-only. Refresh child agents for newer messages.";
 const deliveredNotice = "Follow-up delivered.";
 const readError = (error) => ({
@@ -63,14 +64,6 @@ function formatToolCallStep(toolCall) {
   return desc ? `tool: ${name} · ${desc}` : `tool: ${name}`;
 }
 
-function showsNestedHint(row) {
-  return Boolean(row && (
-    /\btool:\s*agent\b/i.test(row.current_step ?? "") ||
-    row.has_children === true ||
-    (Number.isInteger(row.child_count) && row.child_count > 0)
-  ));
-}
-
 function validatorKey(validator) {
   return validator ? JSON.stringify([validator.end ?? null, validator.entry_id ?? null, validator.repair_generation ?? null]) : "";
 }
@@ -94,23 +87,22 @@ function setActionDisabled(el, disabled) {
 
 export function childrenView(onNavChange = null) {
   const panel = $("children"), draft = $("child-draft"), detail = $("child-detail");
-  const transcript = childTranscript(() => void older());
-  const tree = childTree(select);
+  const sent = new Map(); // run id -> follow-up texts this tab sent
+  const transcript = childTranscript(() => void older(), (text) => Boolean(sent.get(selection?.id)?.has(text)));
+  const tree = childTree({select, expand: (id) => void expand(id)});
   let root, scope, selection;
   let pendingChildId = null;
   let savedRootScroll = null;
-  let shownRows; // the last tree, kept on screen while a reopened panel reads it again
   let fastRefreshTimer;
   const drafts = new Map();
-  const nested = new Map();
-  const staleNested = new Set();
-  const childHints = new Set();
+  // One tree level per parent run id (null: the root). Kept on screen while a reopened panel reads it again.
+  const levels = new Map();
   const paneOpen = () => !panel.hidden;
   const params = (s) => ({session_id: root.id, run_id: s.id});
   const unsupported = () => !root?.catalog?.connected ? "Offline. Connect to read child agents." :
     root.row.in_scope === false ? "The parent is outside this server’s project scope." : "";
-  // Not resident here (stored, or owned by another process): serve reads the whole tree
-  // from stored data, read-only; follow-ups need the parent open on this serve.
+  // Not resident here (stored, or owned by another process): serve reads the tree from
+  // stored data, read-only; follow-ups need the parent open on this serve.
   const storedRoot = () => !(root.live || root.row.resident === true);
   const canFollowUp = () => !storedRoot() && root.catalog?.role === "controller" && has(root.owner, "child_run_send", "child_runs");
 
@@ -144,7 +136,6 @@ export function childrenView(onNavChange = null) {
   function close(focus = false, {fromHistory = false} = {}) {
     pendingChildId = null;
     if (!paneOpen()) return;
-    shownRows = scope?.rows ?? shownRows;
     panel.hidden = true;
     $("transcript").classList.remove("child-view-open");
     if (savedRootScroll != null) {
@@ -177,6 +168,8 @@ export function childrenView(onNavChange = null) {
       if (childId && selection?.id !== childId && known(childId)) {
         pendingChildId = null;
         select(childId, {fromHistory: true});
+      } else if (childId && selection?.id !== childId && scope?.listed) {
+        void revealPending(scope);
       } else if (!childId && panel.dataset.narrow === "detail") {
         panel.dataset.narrow = "tree";
       }
@@ -199,26 +192,28 @@ export function childrenView(onNavChange = null) {
     void refresh();
     return true;
   }
-  const known = (id) => scope?.rows?.get(id) ?? nested.get(id);
-  function discover(s, rows, older = false) {
-    const seen = new Set();
-    for (const frame of rows) {
+  function rowOf(id) {
+    for (const level of levels.values()) {
+      const row = level.rows.get(id);
+      if (row) return row;
+    }
+    return undefined;
+  }
+  const known = rowOf;
+  // A lifecycle frame in a child's history names one of its own nested runs: read the tree
+  // again soon when that run is new or changed, so the branch shows it.
+  function noteNested(s, frames) {
+    for (const frame of frames) {
       const row = frame?.child;
       if (!["child_started", "child_progress", "child_ended"].includes(frame?.event) ||
-        frame.session_id !== root.id || row?.session_id !== root.id || row.parent_run_id !== s.id ||
-        row.run_id !== frame.run_id || typeof row.run_id !== "string" || !row.run_id.startsWith(`${s.id}:`) ||
-        row.run_id.slice(s.id.length + 1).includes(":")) continue;
-      seen.add(row.run_id);
-      const existing = nested.get(row.run_id);
-      if ((older && existing) || (nested.size >= 1000 && !existing)) continue;
-      if (frame.event === "child_started" && existing) continue;
-      if (frame.event === "child_progress" && existing && isTerminal(existing.status)) continue;
-      const {accepts_send: _ignored, ...fact} = row;
-      nested.set(row.run_id, fact); // Lifecycle rows are never write authority.
-      if (isTerminal(fact.status) || frame.event !== "child_started") staleNested.delete(row.run_id);
-      if (showsNestedHint(fact)) childHints.add(row.run_id);
+        row?.parent_run_id !== s.id || typeof row.run_id !== "string") continue;
+      const listed = levels.get(s.id)?.rows.get(row.run_id);
+      const parent = rowOf(s.id);
+      if (!listed ? !(parent?.child_count > 0) || levels.has(s.id) : listed.status !== row.status) {
+        scheduleFastRefresh();
+        return;
+      }
     }
-    return seen;
   }
   function scheduleFastRefresh() {
     if (!scope || fastRefreshTimer || !paneOpen()) return;
@@ -237,7 +232,7 @@ export function childrenView(onNavChange = null) {
       if (scope !== reader || selection !== s || !s.live || !s.stream) return;
       const nextKey = validatorKey(page.history_validator);
       if (nextKey !== s.lastValidatorKey || s.stream.hasUncommittedAssistant()) {
-        discover(s, page.messages);
+        noteNested(s, page.messages);
         s.newest = s.stream.syncHistory(page);
         s.lastValidatorKey = nextKey;
         paint();
@@ -252,7 +247,8 @@ export function childrenView(onNavChange = null) {
     }
   }
   function select(id, {fromHistory = false} = {}) {
-    if (!scope?.rows || !known(id)) return;
+    if (!scope?.listed || !known(id)) return;
+    if ($("child-list-status").textContent === notFoundNotice) note("child-list-status", "");
     if (selection?.id !== id) {
       if (!drafts.has(id)) drafts.set(id, {text: "", revision: 0, notice: "", pending: false, uncertain: false, queued: false});
       selection = {id, draft: drafts.get(id)};
@@ -267,49 +263,34 @@ export function childrenView(onNavChange = null) {
     }
     $("child-title").focus();
   }
-  function hasUndiscoveredNested() {
-    const discoveredParents = new Set();
-    for (const row of nested.values()) {
-      if (row.parent_run_id) discoveredParents.add(row.parent_run_id);
-    }
-    for (const id of childHints) {
-      if (!discoveredParents.has(id)) return true;
-    }
-    return false;
-  }
   function writeScope(s, row) {
     if (storedRoot()) return ""; // the replay status already says the transcript is read-only
-    if (!scope?.rows || !s?.live || !root.catalog?.connected) return "Live child access is required to send.";
+    if (!scope?.listed || !s?.live || !root.catalog?.connected) return "Live child access is required to send.";
     if (root.catalog.role === "observer") return "Observer · read-only. Only the parent owner can send to this child.";
     if (root.authority === "participant") return "Participant · read-only for child follow-ups. Root writes remain available in the parent transcript.";
     if (!has(root.owner, "child_run_send", "child_runs")) return "Only the live parent owner can send follow-ups.";
     if (isTerminal(row?.status) && s.draft.notice === deliveredNotice) return "";
-    if (scope.rows.get(s.id)?.accepts_send !== true) return "This child is not accepting follow-ups now.";
+    if (row?.accepts_send !== true) return "This child is not accepting follow-ups now.";
     return "Queues at the child’s next safe point.";
   }
   function paint(reset = false) {
     if (!paneOpen()) return;
     updateBackRoot();
     setActionDisabled($("child-refresh"), Boolean(scope?.manualListing));
-    if ($("child-list-status").textContent === discoverHint && nested.size > 0 && !hasUndiscoveredNested()) {
-      note("child-list-status", "");
-    }
     const s = selection;
-    const listedRow = scope?.rows?.get(s?.id);
-    const row = listedRow ?? nested.get(s?.id) ?? s?.baseline;
-    tree.update(scope?.rows ?? shownRows, nested, s?.id, {stale: staleNested, hints: childHints, approvals: approvalRunIds()});
+    const row = rowOf(s?.id) ?? s?.baseline;
+    tree.update(levels, s?.id, {approvals: approvalRunIds()});
     detail.hidden = !s;
     $("child-detail-empty").hidden = Boolean(s);
     note("child-detail-empty-help", canFollowUp() ?
       "Select a child run to inspect its transcript and send follow-ups." : "Select a child run to read its transcript.");
     if (!s) return;
     const terminal = isTerminal(row?.status);
-    const stale = !listedRow && !terminal && staleNested.has(s.id);
     note("child-title", row ? childName(row) : s.id);
     note("child-meta", [s.id, row?.agent_type, row?.model, row?.harness].filter(Boolean).join(" · "));
     const step = terminal ? "" : formatStep(s.liveStep ?? row?.current_step);
     note("child-state", row ? [
-      stale ? `last known · ${row.status}` : row.status,
+      row.status,
       step,
       Number.isInteger(row.turns_used) && countLabel(row.turns_used, "turn"),
       Number.isInteger(row.tool_count) && countLabel(row.tool_count, "tool"),
@@ -330,7 +311,7 @@ export function childrenView(onNavChange = null) {
         "Child transcript not connected."));
     const page = s.older ?? s.newest;
     note("child-position", s.older ? "Earlier child history" : page?.model.trimmed ? "Recent child history · preview limited" : page ? "Newest child history" : "");
-    const hasEarlier = Boolean((s.live || s.historyOnly && scope?.rows) && page?.before != null);
+    const hasEarlier = Boolean((s.live || s.historyOnly && scope?.listed) && page?.before != null);
     const canOlder = Boolean(hasEarlier && !s.paging);
     setActionDisabled($("child-older"), !canOlder);
     setActionDisabled($("child-latest"), !s.newest || s.paging);
@@ -342,8 +323,8 @@ export function childrenView(onNavChange = null) {
       s.draft.notice = deliveredNotice;
     }
     const why = writeScope(s, row);
-    const canWrite = scope?.rows && s.live && root.catalog?.connected && root.catalog.role === "controller" &&
-      has(root.owner, "child_run_send", "child_runs") && scope.rows.get(s.id)?.accepts_send === true;
+    const canWrite = scope?.listed && s.live && root.catalog?.connected && root.catalog.role === "controller" &&
+      has(root.owner, "child_run_send", "child_runs") && row?.accepts_send === true;
     $("child-compose").hidden = !canWrite && !s.draft.text && !s.draft.uncertain;
     draft.readOnly = !canWrite || Boolean(s.draft.pending || s.draft.uncertain);
     if (draft.value !== s.draft.text) draft.value = s.draft.text;
@@ -354,51 +335,82 @@ export function childrenView(onNavChange = null) {
   }
   function lost(reader, message) {
     if (scope !== reader) return;
-    if (selection?.id) selection.baseline = reader.rows?.get(selection.id) ?? nested.get(selection.id) ?? selection.baseline;
+    if (selection?.id) selection.baseline = rowOf(selection.id) ?? selection.baseline;
     stopReader();
     note("child-list-status", message);
     paint();
   }
-  async function refreshNested(reader) {
-    if (storedRoot()) return; // a stored listing already has every depth
-    const parents = new Map();
-    for (const row of nested.values()) {
-      if (isTerminal(row.status)) { staleNested.delete(row.run_id); continue; }
-      if (!row.parent_run_id) continue;
-      if (selection?.live && selection.id === row.parent_run_id) { staleNested.delete(row.run_id); continue; }
-      const group = parents.get(row.parent_run_id) ?? [];
-      group.push(row.run_id);
-      parents.set(row.parent_run_id, group);
+  // Every run of one tree level, page by page (bounded). Null when the reader changed.
+  async function readLevel(reader, parentId) {
+    const rows = new Map();
+    let offset = 0, pages = 0;
+    do {
+      const page = await reader.link.rpc.call("child_run_list", {
+        session_id: root.id, ...(parentId === null ? {} : {parent_run_id: parentId}), offset, limit: 100,
+      });
+      if (scope !== reader) return null;
+      if (!Array.isArray(page?.runs) || (page.next_offset != null &&
+        (!Number.isSafeInteger(page.next_offset) || page.next_offset <= offset))) throw new Error("Invalid list");
+      for (const row of page.runs) {
+        if (row.session_id !== root.id || typeof row.run_id !== "string" || !row.run_id ||
+          (row.parent_run_id ?? null) !== parentId) throw new Error("Invalid child scope");
+        rows.set(row.run_id, row);
+      }
+      offset = page.next_offset;
+      pages++;
+    } while (offset != null && pages < maxLevelPages);
+    return {rows, status: "ready", partial: offset != null};
+  }
+  // Read one nested level into the tree; a branch failure stays in that branch.
+  async function loadBranch(reader, parentId) {
+    const prior = levels.get(parentId);
+    if (!prior) levels.set(parentId, {rows: new Map(), status: "loading"});
+    paint();
+    try {
+      const level = await readLevel(reader, parentId);
+      if (!level) return false;
+      levels.set(parentId, level);
+      return true;
+    } catch (error) {
+      if (scope !== reader) return false;
+      levels.set(parentId, error?.code === -32012 ? {rows: new Map(), status: "missing"} :
+        {rows: prior?.rows ?? new Map(), status: "error", error: readError(error)});
+      return false;
+    } finally {
+      if (scope === reader) paint();
     }
-    if (!parents.size) return;
-    const canReadHistory = has(reader.link, "child_run_history", "child_run_history");
-    if (!canReadHistory) {
-      for (const ids of parents.values()) for (const id of ids) staleNested.add(id);
+  }
+  async function expand(id) {
+    const reader = scope;
+    if (!reader?.listed || levels.get(id)?.status === "ready" || levels.get(id)?.status === "loading") return;
+    await loadBranch(reader, id);
+  }
+  // A deep link to a run not shown yet: read each ancestor branch in turn, then select it.
+  async function revealPending(reader) {
+    const target = pendingChildId;
+    if (!target || scope !== reader) return;
+    const prefix = `${root.id}:`;
+    const segments = target.startsWith(prefix) ? target.slice(prefix.length).split(":") : [];
+    let found = segments.length > 0 && segments.every((part) => /^[1-9][0-9]*$/.test(part));
+    for (let depth = 1; found && depth < segments.length; depth++) {
+      const parentId = prefix + segments.slice(0, depth).join(":");
+      if (!rowOf(parentId)) { found = false; break; }
+      tree.open(parentId);
+      if (levels.get(parentId)?.status !== "ready" && !await loadBranch(reader, parentId)) {
+        if (scope !== reader) return;
+        found = false;
+      }
+    }
+    if (scope !== reader || pendingChildId !== target) return;
+    pendingChildId = null;
+    if (found && known(target)) {
+      select(target, {fromHistory: true});
       return;
     }
-    const ordered = [...parents.entries()].sort(([a], [b]) => Number(tree.isCollapsed(a)) - Number(tree.isCollapsed(b)));
-    let checked = 0;
-    for (const [parentId, childIds] of ordered) {
-      if (scope !== reader) return;
-      if (checked >= maxNestedRefresh) {
-        for (const id of childIds) staleNested.add(id);
-        continue;
-      }
-      checked++;
-      try {
-        const page = await reader.link.rpc.call("child_run_history", {session_id: root.id, run_id: parentId});
-        if (scope !== reader) return;
-        const seen = discover({id: parentId}, page.messages);
-        for (const id of childIds) {
-          if (seen.has(id)) staleNested.delete(id);
-        }
-      } catch {
-        for (const id of childIds) {
-          const row = nested.get(id);
-          if (row && !isTerminal(row.status)) staleNested.add(id);
-        }
-      }
-    }
+    note("child-list-status", notFoundNotice);
+    panel.dataset.narrow = "tree";
+    onNavChange?.("children", null, {replace: true}); // the tree stays; the link drops the missing run
+    paint();
   }
   async function refresh(manual = true) {
     const reason = unsupported();
@@ -433,27 +445,24 @@ export function childrenView(onNavChange = null) {
         lost(reader, "Child listing is unsupported for this observer role or server version.");
         return;
       }
-      const rows = new Map();
-      let offset = 0;
-      // Bounded work per refresh, including servers with a large child roster.
-      do {
-        const page = await reader.link.rpc.call("child_run_list", {session_id: root.id, offset, limit: 100});
+      const top = await readLevel(reader, null);
+      if (!top) return;
+      levels.set(null, top);
+      reader.listed = true;
+      // Open branches read again, nearest the selection first, a bounded number per refresh.
+      const branches = tree.openBranches();
+      const ancestors = new Set(branches.filter((id) => selection?.id?.startsWith(`${id}:`)));
+      const ordered = [...ancestors, ...branches.filter((id) => !ancestors.has(id))];
+      for (const id of ordered.slice(0, maxBranchRefresh)) {
+        await loadBranch(reader, id);
         if (scope !== reader) return;
-        if (!Array.isArray(page?.runs) || (page.next_offset != null &&
-          (!Number.isSafeInteger(page.next_offset) || page.next_offset <= offset))) throw new Error("Invalid list");
-        for (const row of page.runs) {
-          if (row.session_id !== root.id || typeof row.run_id !== "string" || !row.run_id) throw new Error("Invalid child scope");
-          rows.set(row.run_id, row);
-          if (showsNestedHint(row)) childHints.add(row.run_id);
-        }
-        offset = page.next_offset;
-      } while (offset != null && offset < 1000);
-      reader.rows = rows;
-      shownRows = undefined;
-      await refreshNested(reader);
+      }
+      for (const id of [...levels.keys()]) {
+        if (id !== null && !rowOf(id)) levels.delete(id); // a branch whose run left the tree
+      }
       if (scope !== reader) return;
       if (selection) {
-        const latestRow = rows.get(selection.id) ?? nested.get(selection.id);
+        const latestRow = rowOf(selection.id);
         if (latestRow) {
           const marker = `${latestRow.status}|${latestRow.last_progress_at ?? ""}|${latestRow.current_step ?? ""}`;
           if (isTerminal(latestRow.status) || marker !== selection.lastRowMarker) {
@@ -462,15 +471,18 @@ export function childrenView(onNavChange = null) {
           }
         }
       }
-      note("child-list-status", rows.size ? (offset != null ? "First 1,000 listed runs shown." :
-        !storedRoot() && (nested.size === 0 || hasUndiscoveredNested()) ? discoverHint : "") : "No child runs under this parent.");
+      const listStatus = $("child-list-status").textContent;
+      if (!(listStatus === notFoundNotice && !manual)) {
+        note("child-list-status", top.rows.size ? (top.partial ? `First ${top.rows.size.toLocaleString()} child runs shown.` : "") :
+          "No child runs under this parent.");
+      }
       if (pendingChildId && known(pendingChildId)) {
         const targetId = pendingChildId;
         pendingChildId = null;
         select(targetId, {fromHistory: true});
-      } else if (pendingChildId && (!rows.size || offset == null)) {
-        pendingChildId = null;
-        onNavChange?.("children", null, {replace: true}); // An unknown child id leaves the link.
+      } else if (pendingChildId) {
+        await revealPending(reader);
+        if (scope !== reader) return;
       }
       if (selection && !known(selection.id)) {
         selection.live = false;
@@ -494,7 +506,7 @@ export function childrenView(onNavChange = null) {
   }
   async function join(s = selection, retry = true) {
     const reader = scope;
-    if (!reader?.rows || !known(s?.id) || s.joining) return;
+    if (!reader?.listed || !known(s?.id) || s.joining) return;
     const current = () => scope === reader && selection === s;
     s.joining = true;
     s.live = s.historyOnly = false;
@@ -511,7 +523,7 @@ export function childrenView(onNavChange = null) {
       if (!s.joining && retry) void join(s, false);
     }, (frame) => {
       if (!current()) return;
-      discover(s, [frame]);
+      noteNested(s, [frame]);
       if (!s.joining) paint();
     }, (info) => {
       if (!current() || s.joining) return;
@@ -544,8 +556,8 @@ export function childrenView(onNavChange = null) {
         if (!has(reader.link, "child_run_history", "child_run_history")) throw {code: -32601};
         const page = await reader.link.rpc.call("child_run_history", query);
         if (!current()) return;
-        s.newest = childPage(page, s.id, {terminal: isTerminal((scope?.rows?.get(s.id) ?? nested.get(s.id))?.status), fidelity});
-        discover(s, page.messages);
+        s.newest = childPage(page, s.id, {terminal: isTerminal(rowOf(s.id)?.status), fidelity});
+        noteNested(s, page.messages);
         s.older = null;
         s.historyOnly = true;
         s.notice = storedRoot() ? storedNotice : "Child history snapshot · live replay is unsupported for this connection.";
@@ -555,18 +567,10 @@ export function childrenView(onNavChange = null) {
       if (!current()) return;
       if (page.child?.run_id !== s.id || page.child.session_id !== query.session_id) throw new Error("Invalid child target");
       const newest = childPage(page, s.id, {terminal: isTerminal(page.child?.status), fidelity});
-      discover(s, page.messages);
+      noteNested(s, page.messages);
       stream.install(page, newest.model);
       if (invalid) throw {code: -32009};
-      if (page.child && !scope?.rows?.has(s.id)) {
-        const existing = nested.get(s.id);
-        if (!existing || !isTerminal(existing.status) || isTerminal(page.child.status)) {
-          const {accepts_send: _ignored, ...fact} = page.child;
-          nested.set(s.id, existing ? {...existing, ...fact} : fact);
-          if (isTerminal(fact.status)) staleNested.delete(s.id);
-        }
-      }
-      const row = scope?.rows?.get(s.id) ?? nested.get(s.id) ?? page.child;
+      const row = rowOf(s.id) ?? page.child;
       const lastRowMarker = row ? `${row.status}|${row.last_progress_at ?? ""}|${row.current_step ?? ""}` : "";
       Object.assign(s, {
         newest, older: null, baseline: page.child, lastRowMarker,
@@ -594,7 +598,6 @@ export function childrenView(onNavChange = null) {
       const response = await reader.link.rpc.call("child_run_history", {...params(s), before: page.before, history_validator: page.validator});
       if (scope === reader && selection === s && (s.live || s.historyOnly)) {
         s.older = childPage(response, s.id, {hasNewer: true, fidelity: hasFeature(reader.link, "session_history_fidelity")});
-        discover(s, response.messages, true);
       }
     } catch (error) {
       if (scope === reader && selection === s) s.notice = error.code === -32009 ?
@@ -610,6 +613,10 @@ export function childrenView(onNavChange = null) {
     const query = {...params(s), text};
     value.pending = true;
     value.notice = "Sending follow-up…";
+    // Recorded before the call: the child transcript can show the text before the reply.
+    const mine = sent.get(s.id) ?? new Set();
+    const already = mine.has(text);
+    sent.set(s.id, mine.add(text));
     paint();
     try {
       const result = await owner.rpc.call("child_run_send", query);
@@ -620,6 +627,7 @@ export function childrenView(onNavChange = null) {
     } catch (error) {
       // Only errors known to precede delivery release the submission lock.
       value.uncertain = !preDeliveryRefusal.has(error?.code);
+      if (!value.uncertain && !already) mine.delete(text);
       value.notice = value.uncertain ? "Delivery not confirmed. Check the child transcript before unlocking this draft; nothing was resent." :
         error.code === -32005 ? "The child no longer accepts this follow-up. Draft kept." : "Serve refused this follow-up. Draft kept.";
     } finally {
@@ -633,6 +641,9 @@ export function childrenView(onNavChange = null) {
   }
 
   $("open-children").onclick = () => open();
+  const applyFilter = () => tree.setFilter({text: $("child-filter").value.trim(), state: $("child-state-filter").value});
+  $("child-filter").addEventListener("input", applyFilter);
+  $("child-state-filter").addEventListener("change", applyFilter);
   $("child-back-root").onclick = () => {
     const hasPending = (root?.pendingApprovals?.size ?? 0) > 0;
     if (!hasPending) {
@@ -702,10 +713,8 @@ export function childrenView(onNavChange = null) {
         close(false, {fromHistory: true});
         selection = undefined;
         drafts.clear();
-        shownRows = undefined;
-        nested.clear();
-        staleNested.clear();
-        childHints.clear();
+        sent.clear();
+        levels.clear();
         tree.reset();
         panel.dataset.narrow = "tree";
       }
