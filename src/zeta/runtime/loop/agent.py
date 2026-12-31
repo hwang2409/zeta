@@ -586,7 +586,7 @@ class AgentLoop(
                     )
                     self.step_delivery = None
                 await self.store._to_thread_store(
-                    self._background_owner.store_leases.close
+                    self._background_owner.close_leases
                 )
         return killed
     async def close(
