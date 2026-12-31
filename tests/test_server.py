@@ -1294,6 +1294,7 @@ class BackgroundChildAndForegroundToolBackend(OfflineBackend):
         self.command = command
         self.child_started = asyncio.Event()
         self.release_child = asyncio.Event()
+        self.child_fails = False
 
     @owned_completion
     async def complete(self, messages, tool_schemas):
@@ -1336,6 +1337,8 @@ class BackgroundChildAndForegroundToolBackend(OfflineBackend):
                 await await_or_fail(
                     self.release_child.wait(), what="release background child"
                 )
+                if self.child_fails:
+                    raise RuntimeError("child failed")
                 blocks = [TextContent("child complete")]
             elif last_user == "run slowly":
                 blocks = [
@@ -2530,10 +2533,16 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
                     params = frame.get("params", {})
                     event = params.get("event")
                     tool_call = params.get("tool_call")
+                    # A root child's cancel is board-only: no parent turn follows, so
+                    # the child's terminal receipt frame closes its lifecycle.
                     if (
                         event == "tool_end"
                         and isinstance(tool_call, dict)
-                        and tool_call.get("id") == "child-call"
+                        and (
+                            tool_call.get("id") == "child-call"
+                            or tool_call.get("id") == agent.id
+                            and "notification_id" in params.get("data", {})
+                        )
                     ) or event in {"turn_end", "turn_aborted", "agent_end"}:
                         break
         except TimeoutError:
@@ -5422,6 +5431,8 @@ async def test_session_swap_reserves_child_completion_during_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend = BackgroundChildAndForegroundToolBackend("unused")
+    # A failed child is urgent at root, so its completion still wakes the parent.
+    backend.child_fails = True
     server = ZetaServer(
         provider="codex",
         home=tmp_path,
@@ -5698,14 +5709,10 @@ async def test_parent_mode_resolves_live_delegated_approvals_independently(
         assert first_result[-1]["result"]["accepted"] is True
         assert second_result[-1]["result"]["accepted"] is True
         terminal_children: set[str] = set()
-        agent_ended = False
 
         def record_progress(frames: list[dict[str, Any]]) -> None:
-            nonlocal agent_ended
             for event in frames:
                 params = event.get("params", {})
-                if params.get("event") == "agent_end":
-                    agent_ended = True
                 if params.get("event") != "tool_end":
                     continue
                 tool_call = params.get("tool_call") or {}
@@ -5723,11 +5730,8 @@ async def test_parent_mode_resolves_live_delegated_approvals_independently(
         while len(terminal_children) < 2:
             record_progress([await _read(reader)])
         # Terminal child notifications can precede parent-turn finalization.
-        # agent_end is published only after the server marks the turn idle.
-        if not agent_ended:
-            await _event(reader, "agent_end")
-        assert server.controllers.attached().runtime.policy is not None
-        assert (await server.controllers.attached().runtime.policy.pending_requests()) == []
+        # A root child success is board-only, so no wake turn follows it: wait
+        # for the parent's own turn to go idle instead of a later agent_end.
         request_id = 6
         async with asyncio.timeout(TIMEOUT):
             while True:
@@ -5736,6 +5740,8 @@ async def test_parent_mode_resolves_live_delegated_approvals_independently(
                     break
                 request_id += 1
                 await asyncio.sleep(0)
+        assert server.controllers.attached().runtime.policy is not None
+        assert (await server.controllers.attached().runtime.policy.pending_requests()) == []
         assert terminal_children == {"agent-one", "agent-two"}
     finally:
         await close_serve(server, writer)
@@ -14171,7 +14177,9 @@ async def test_orphaned_notice_field_in_live_event_and_history(
                     await publish_child_notice(channel, kind, orphan_child, str(worker_store.session_dir))
             finally:
                 owner.unregister(orphan_child)
-        entries = store.agent_notifications()
+        # A recovering hold and a root success are board-only: settled, never pending, but every row
+        # is still stored once and shown on both surfaces.
+        entries = store.agent_notifications(pending_only=False)
         assert [entry.data["kind"] for entry in entries] == list(ORPHAN_NOTICE_KINDS)
 
         if surface == "live":

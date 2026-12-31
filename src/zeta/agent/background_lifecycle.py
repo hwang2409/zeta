@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
+from ..core.child_notice import CHILD_CATEGORY, completion_category
 from ..core.child_runs import marker_supports_recovery
 from ..core.context_parts.code_audit import nested_call_data
 from ..core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision
@@ -314,14 +315,19 @@ def _settle_recovered_child(
         parent.close_child_questions(child_instance_id, reason=reason)
         if notification_store is not parent:
             notification_store.close_child_questions(child_instance_id, reason=reason)
-        notification = _recover_completion_notification(
-            parent, notification_store, child_instance_id, child_lifecycle=terminal,
+        def finalize(receipt: Mapping[str, object]) -> dict[str, object] | None:
+            if run_owner is None:
+                return None
+            run_owner.repair_terminal(
+                str(receipt["status"]), str(receipt["text"]), lost=receipt.get(CHILD_CATEGORY) == "lost",
+            )
+            return run_owner.lifecycle()
+
+        show = loop._background_owner.show_recovered_receipt
+        notification = conversation_channel.recover_completion_mirrors(
+            notification_store, parent, child_instance_id, finalize=finalize, show=show,
         )
         if notification is not None:
-            if run_owner is not None:
-                run_owner.repair_terminal(
-                    notification.data["status"], str(notification.data["text"]),
-                )
             return
         lifecycle = child_store.agent_lifecycle() if child_store is not None else None
         terminal = _background_terminal(
@@ -331,8 +337,6 @@ def _settle_recovered_child(
             child_instance_id=child_instance_id,
             fallback_text="background child canceled when the parent session exited",
         )
-        if run_owner is not None:
-            run_owner.repair_terminal(terminal.status, terminal.text)
         data = ConversationStore._agent_notification_data(
             child_instance_id,
             child_session_path=marker["child_session_path"],
@@ -349,17 +353,24 @@ def _settle_recovered_child(
                 if terminal.status == "error" else None
             ),
         )
+        canceled = child_store is not None and child_store.pending_prompt_queue.terminal_transition() == "cancel"
+        # A lifecycle this recovery finalized for a lost child keeps that outcome,
+        # so an interruption before the receipt cannot make it an ordinary cancel.
+        known_terminal = (
+            (lifecycle or {}).get("state") in {"completed", "failed", "canceled"}
+            and (lifecycle or {}).get("lost") is not True
+        )
+        data[CHILD_CATEGORY] = (
+            "lost" if accepted_report is None and not known_terminal and not canceled
+            else completion_category(data)
+        )
         if run_owner is not None:
             run_owner.run_id = child_instance_id
             data = run_owner.lifecycle_notice(data)
         if (bounds := child_policy_bounds(marker.get("resume", {}))) and parent.deferred_delivery_policy_enabled:
             data[DELIVERY_POLICY_BOUNDS] = [bound.to_stored() for bound in bounds]
-        _recover_completion_notification(
-            parent,
-            notification_store,
-            child_instance_id,
-            data,
-            child_lifecycle=run_owner.lifecycle() if run_owner is not None else None,
+        conversation_channel.recover_completion_mirrors(
+            notification_store, parent, child_instance_id, data, finalize=finalize, show=show,
         )
         return
     existing_result = parent.tool_result(tool_call.id)
@@ -383,22 +394,6 @@ def _settle_recovered_child(
         )
     )
     _publish_recovered_end(child_store, receipt)
-
-def _recover_completion_notification(
-    owner_store: ConversationStore,
-    notification_store: ConversationStore,
-    child_instance_id: str,
-    fallback: dict[str, Any] | None = None,
-    *,
-    child_lifecycle: dict[str, object] | None = None,
-) -> ConversationEntry | None:
-    return conversation_channel.recover_completion_mirrors(
-        notification_store,
-        owner_store,
-        child_instance_id,
-        fallback,
-        child_lifecycle,
-    )
 
 def _publish_recovered_end(
     child_store: ConversationStore | None, receipt: ConversationEntry
@@ -706,6 +701,28 @@ async def finish_background_child(
                 killed_task_count=killed_task_count or None,
                 killed_task_ids_truncated=killed_task_ids_truncated,
                 report=notification_report,
+                announce=publish_terminal,
+            )
+
+        def publish_terminal(notification: ConversationEntry) -> None:
+            # Before the receipt's own client frame, so clients see the tool end first.
+            event_data: dict[str, object] = {
+                "notification_id": notification.id, **nested_call_data(tool_call.id, tool_call.id.rpartition(":code:")[0]),
+            }
+            if agent_instance_id is not None:
+                event_data["agent_instance_id"] = agent_instance_id
+            publish_event(
+                StreamEvent(
+                    StreamEventType.TOOL_EXECUTION_END,
+                    tool_call=tool_call,
+                    tool_result=replace(
+                        validate_result(terminal_payload, tool_call.id),
+                        # the live lifecycle is already unpublished; cards read the durable one
+                        lifecycle_projection=child_store.agent_lifecycle() or {},
+                    ),
+                    data=event_data,
+                    row_seq=notification.seq,
+                )
             )
 
         transition = asyncio.create_task(run_owner.publish_background(lifecycle_state, commit_adopt_publish))
@@ -718,25 +735,7 @@ async def finish_background_child(
                 current = asyncio.current_task()
                 if current is not None:
                     current.uncancel()
-        notification = transition.result()
-        event_data: dict[str, object] = {
-            "notification_id": notification.id, **nested_call_data(tool_call.id, tool_call.id.rpartition(":code:")[0]),
-        }
-        if agent_instance_id is not None:
-            event_data["agent_instance_id"] = agent_instance_id
-        publish_event(
-            StreamEvent(
-                StreamEventType.TOOL_EXECUTION_END,
-                tool_call=tool_call,
-                tool_result=replace(
-                    validate_result(terminal_payload, tool_call.id),
-                    # the live lifecycle is already unpublished; cards read the durable one
-                    lifecycle_projection=child_store.agent_lifecycle() or {},
-                ),
-                data=event_data,
-                row_seq=notification.seq,
-            )
-        )
+        transition.result()
         if deferred_cancel:
             raise asyncio.CancelledError
     finally:

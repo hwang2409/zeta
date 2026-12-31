@@ -451,7 +451,11 @@ async def test_live_terminal_route_publishes_one_child_ended_after_the_receipt(
         top_live = live if watcher is top else []
         if route.nested:
             top_live += await _until(top, "child_ended", direct)
-        top_live += await _until(top, settled)
+        # A root success is board-only: it starts no wake turn, so the root
+        # settles at its own turn's end, which may already be on the stream.
+        board_only = route.background and not route.nested and route.outcome == "completed"
+        if not (board_only and any(event.get("event") == settled for event in top_live)):
+            top_live += await _until(top, settled)
         live += await serve.drain(watcher)
         if watcher is not top:
             top_live += await serve.drain(top)

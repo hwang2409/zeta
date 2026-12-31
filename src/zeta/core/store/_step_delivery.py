@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
+from ..child_notice import board_only
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
@@ -247,16 +248,20 @@ def _commit_delivery_input(
                 return ProducerResult((), False)
         existing = _existing_notification(store, kind, data, item.dedupe_key)
         if existing is not None:
+            pending_mirror = existing.id in store._delivery_fold.active_notifications
             if (
                 existing.data.get("display_only") is True
                 and data.get("display_only") is not True
+                and (pending_mirror or board_only(existing.data))
+                and not (board_only(existing.data) and not board_only(data))
             ):
-                # Upgrade the root's display-only mirror to the model-visible
-                # report (the drain or a sealed retry moved the completion to
-                # root). Ack the mirror and append the real row in one batch.
-                _ack, entry = store._append_many_unlocked(
+                # Upgrade the root's display-only mirror to the recipient's
+                # receipt (the drain or a sealed retry moved the completion to
+                # root). A pending mirror is acked in the same batch; a
+                # board-only mirror was never pending and never becomes a wake.
+                *_ack, entry = store._append_many_unlocked(
                     [
-                        ("notification_ack", {"notification_id": existing.id}),
+                        *([("notification_ack", {"notification_id": existing.id})] if pending_mirror else []),
                         ("notification", data),
                     ]
                 )

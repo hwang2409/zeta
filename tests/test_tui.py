@@ -20368,3 +20368,38 @@ def test_generic_mcp_card_and_checkpoint_replay_visible_response_receipt(
     assert "visible response delivered" not in replayed_open
     assert "auto-memory excluded: 1 span" in replayed_folded
     assert "delivered reply receipt" in replayed_open
+
+
+@pytest.mark.asyncio
+async def test_tui_wakes_for_child_decision_only(tmp_path: Path) -> None:
+    from zeta.agent.pending_delivery import NotificationInput
+
+    store = ConversationStore(tmp_path / "sessions", session_id="root")
+    backend = FakeBackend([ScriptedTurn([TextContent("decision read")])])
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    output = StringIO()
+    app = TUIApp(loop, provider="codex", model="offline", console=Console(file=output, width=160))
+    try:
+        flow = await loop._ensure_step_delivery()
+        channel = loop._background_owner.conversation_channel
+        common = {
+            "child_instance_id": "root:1", "child_session_path": str(tmp_path / "child"),
+            "description": "worker", "status": "child_idle",
+        }
+        await channel.produce_to(None, NotificationInput(
+            "child_idle", {**common, "child_category": "note", "text": "board marker only"},
+        ))
+        assert not flow.has_pending_edge
+        assert not backend.calls
+        await channel.produce_to(None, NotificationInput(
+            "child_idle", {**common, "child_category": "decision", "text": "urgent decision marker"},
+        ))
+        await wait_until(lambda: bool(backend.calls) and not app._submissions.active)
+        (messages, _), = backend.calls
+        assert "urgent decision marker" in repr(messages)
+        assert "urgent decision marker" in output.getvalue()
+        assert "board marker only" not in repr(messages)
+        # The board-only note never reaches the model, but its card shows once.
+        assert output.getvalue().count("board marker only") == 1
+    finally:
+        await close_owned_app(app)
