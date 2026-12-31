@@ -556,6 +556,7 @@ async def _run_child(
         background = arguments.get(
             "background",
             preset.harness is not None or admission.requested_model is not None or preset.model is not None
+            or preset.model_class is not None
             or (preset.source == "packaged" and preset.name == RUN_PRESET.name),
         )
         if type(background) is not bool:
