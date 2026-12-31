@@ -294,7 +294,11 @@ def publish_listing(listing: ModelListing) -> None:
 
 
 def publish_newer_listing(listing: ModelListing) -> bool:
-    """Publish unless the same provider and route already has a listing checked at or after it."""
+    """Publish unless the same provider and route already has a listing at least as new.
+
+    A later check wins; for the same check, the longer decisive window wins, so a
+    listing sync can extend a window that a short hydrate capped.
+    """
 
     global _LISTINGS
     with _LISTINGS_LOCK:
@@ -302,7 +306,14 @@ def publish_newer_listing(listing: ModelListing) -> bool:
         if (
             current is not None
             and current.checked_at is not None
-            and (listing.checked_at is None or current.checked_at >= listing.checked_at)
+            and (
+                listing.checked_at is None
+                or current.checked_at > listing.checked_at
+                or (
+                    current.checked_at == listing.checked_at
+                    and (listing.expires_at or 0.0) <= (current.expires_at or 0.0)
+                )
+            )
         ):
             return False
         _LISTINGS = {**_LISTINGS, (listing.provider, listing.route): listing}

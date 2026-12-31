@@ -15,7 +15,8 @@ import logging
 import math
 import re
 import time
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -95,20 +96,32 @@ def _account(route: CatalogRoute) -> AccountId:
     return AccountId(provider, name)
 
 
-def _enabled(store: AccountStore) -> bool:
+def listings_enabled(store: AccountStore) -> bool:
     with open_writer(store.home, expected_identity=store._expected_identity) as lease:
         return feature_enabled(lease.observed_epoch, StorageFeature.MODEL_LISTING)
 
 
 def _cacheable(store: AccountStore, route: CatalogRoute) -> bool:
     # openai-compatible listings are per endpoint and keep their own cache.
-    return route.endpoint is None and _enabled(store)
+    return route.endpoint is None and listings_enabled(store)
 
 
-def write_cached_listing(store: AccountStore, cached: CachedListing) -> bool:
+@contextmanager
+def listing_lock(store: AccountStore, account: AccountId) -> Iterator[None]:
+    """Hold the account's ``models.lock`` without waiting; AccountLockBusyError when another holds it.
+
+    One holder on the machine fetches and writes an account's listing at a time.
+    """
+
+    with store._home() as home_fd, store._account_lock(home_fd, account, MODEL_LISTING_LOCK, wait=False):
+        yield
+
+
+def write_cached_listing(store: AccountStore, cached: CachedListing, *, locked: bool = False) -> bool:
     """Replace the account's ``models.json``; False when nothing was written.
 
-    Never waits: another writer holding ``models.lock`` means this one skips.
+    Never waits: another writer holding ``models.lock`` means this one skips;
+    ``locked`` means the caller already holds it through ``listing_lock``.
     Writes nothing below MODEL_LISTING's epoch, for a logged-out account, or for
     a login that is no longer current.
     """
@@ -118,8 +131,10 @@ def write_cached_listing(store: AccountStore, cached: CachedListing) -> bool:
     try:
         if not _cacheable(store, route) or not _current(store, route):
             return False  # checked before the lock, so a logged-out account gets no lock directory
-        with store._home() as home_fd, ExitStack() as stack:
-            stack.enter_context(store._account_lock(home_fd, account, MODEL_LISTING_LOCK, wait=False))
+        with ExitStack() as stack:
+            if not locked:
+                stack.enter_context(listing_lock(store, account))
+            home_fd = stack.enter_context(store._home())
             if store._catalog_home(home_fd) != route.home or (
                 store._read_registry(home_fd)["catalog_login_ids"].get(str(account)) != route.login_id
             ):
@@ -197,19 +212,40 @@ def hydrate_listing(store: AccountStore, route: CatalogRoute, *, now: float | No
     publish_newer_listing(cached.listing(expires_at=expires_at))
 
 
-def sync_current_logins(store: AccountStore) -> None:
-    """Drop this process's listings of logins another process replaced or removed."""
+def sync_current_logins(store: AccountStore) -> dict[AccountId, tuple[CatalogRoute, CachedListing | None]]:
+    """Make this process's listings match the home: drop replaced logins, load stored windows.
+
+    Listings of logins another process replaced or removed are dropped. Each current
+    login's stored listing is published with its full decisive window, so a process
+    that runs this sync may refuse from a listing another process fetched. Returns
+    each current anthropic or codex login's route and stored listing.
+    """
 
     try:
         with store._read_home() as home_fd:
             home = store._catalog_home(home_fd)
             current = dict(store._read_registry(home_fd)["catalog_login_ids"])
     except FileNotFoundError:
-        return
+        return {}
     except (AccountError, OSError, StorageFormatError) as exc:
         raise_if_out_of_files(exc, "account registry")
-        return  # an unreadable registry decides nothing; the next sync retries
+        return {}  # an unreadable registry decides nothing; the next sync retries
     retain_current_logins(home, current)
+    routes: dict[AccountId, tuple[CatalogRoute, CachedListing | None]] = {}
+    for key, login_id in current.items():
+        provider, _, name = key.partition(":")
+        if provider not in {"anthropic", "codex"}:
+            continue
+        try:
+            account = AccountId(provider, name)
+            route = CatalogRoute(home, "claude" if provider == "anthropic" else provider, key, login_id)
+        except (AccountError, ValueError):
+            continue
+        cached = read_cached_listing(store, route)
+        if cached is not None:
+            publish_newer_listing(cached.listing())
+        routes[account] = (route, cached)
+    return routes
 
 
 def unlink_cached_listing(home_fd: int, account: AccountId) -> None:

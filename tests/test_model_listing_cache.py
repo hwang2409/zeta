@@ -200,3 +200,18 @@ def test_logout_removes_models_files(tmp_path: Path) -> None:
 
     assert not listing_file(tmp_path).parent.exists()
     assert not locks.exists()
+
+
+def test_hydrated_listing_decides_30s_until_a_sync_loads_its_window(tmp_path: Path) -> None:
+    store, route = logged_in(tmp_path)
+    listing = cached(route, "gpt-a")
+    assert write_cached_listing(store, listing)
+    now = listing.checked_at
+
+    hydrate_listing(store, route, now=now)
+
+    assert model_refusal(route, "gpt-b", now=now + 29) is not None
+    assert model_refusal(route, "gpt-b", now=now + 31) is None, "with no sync, a hydrated listing decides 30 s at most"
+    sync_current_logins(store)
+    assert model_refusal(route, "gpt-b", now=now + 31) is not None, "the sync loads the stored decisive window"
+    assert model_refusal(route, "gpt-b", now=listing.expires_at) is None
