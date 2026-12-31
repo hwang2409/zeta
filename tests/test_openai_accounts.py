@@ -220,6 +220,10 @@ def test_named_openrouter_callback_and_exchange(tmp_path, monkeypatch, result, c
                 finally:
                     writer.close()
                     await writer.wait_closed()
+            if result == "state":
+                await asyncio.sleep(0)
+                assert not task.done(), "wrong-state callback should not complete login"
+                task.cancel()
             if result == "publish_cancel":
                 await await_or_fail(published.wait(), what="durable key publication")
                 task.cancel()
@@ -239,7 +243,7 @@ def test_named_openrouter_callback_and_exchange(tmp_path, monkeypatch, result, c
         login_named_account(tmp_path, "openai", "test", profile="fixture", login=login)
         assert StaticCredentials(AccountStore(tmp_path), ACCOUNT).read() == key, "exchange key was not saved"
     else:
-        error_type = asyncio.CancelledError if result == "cancel" else LoginError
+        error_type = asyncio.CancelledError if result in {"cancel", "state"} else LoginError
         with pytest.raises(error_type) as error:
             login_named_account(tmp_path, "openai", "test", profile="fixture", login=login)
         if key in str(error.value) + caplog.text:

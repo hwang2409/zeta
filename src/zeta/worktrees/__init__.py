@@ -454,6 +454,42 @@ class Repo:
         return "dirty" if git(path, "status", "--porcelain", "--untracked-files=all") else "present"
 
 
+def exclude_from_spotlight(directory: Path, *, create: bool = False) -> None:
+    """On Darwin, mark a managed directory without following links or changing an existing marker."""
+    if sys.platform != "darwin":
+        return
+    marker = ".metadata_never_index"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        parent = directory.parent
+        if parent.resolve() != parent:
+            raise OSError("parent traverses a symbolic link")
+        parent_fd = os.open(parent, flags)
+        try:
+            if create:
+                try:
+                    os.mkdir(directory.name, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+            fd = os.open(directory.name, flags, dir_fd=parent_fd)
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or info.st_dev != os.fstat(parent_fd).st_dev:
+                    raise OSError("directory is not owned by this user or is on a different device")
+                try:
+                    os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd))
+                except FileExistsError:
+                    existing = os.stat(marker, dir_fd=fd, follow_symlinks=False)
+                    if not stat.S_ISREG(existing.st_mode) or existing.st_size != 0:
+                        raise OSError(f"{marker} is not an empty regular file") from None
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent_fd)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("could not mark %s for Spotlight exclusion: %s", directory, exc)
+
+
 def create(
     repo: Repo, name: str, *, branch: str, base: str, owner: str, owner_pid: int,
     verify: Callable[[Path], dict] | None = None,
@@ -467,9 +503,12 @@ def create(
     with repo.locked(name):
         if repo.read_receipt(name) is not None:
             raise Refused(f"{name} already has a receipt; clean it up first")
-        if path.exists():
+        if path.parent.is_symlink():
+            raise Refused(f"{path.parent} is a symbolic link")
+        if path.exists() or path.is_symlink():
             raise Refused(f"{path} already exists without a receipt; this command does not touch it")
         base_sha = git(repo.root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+        exclude_from_spotlight(path.parent, create=True)
         git(repo.root, "worktree", "add", "-b", branch, str(path), base_sha)
         _set_branch_upstream(repo, branch, base)
         extra = verify(path) if verify is not None else {}
@@ -682,6 +721,7 @@ def reserve_or_recover_worktree(
                     "worktree_mismatch",
                     f"branch {target.branch!r} already exists without reserved worktree",
                 )
+            exclude_from_spotlight(worktrees_dir, create=True)
             git(repo.root, "worktree", "add", "-b", target.branch, str(target.path), target.base_sha)
             _set_branch_upstream(repo, target.branch, target.base)
             if after_worktree_add is not None:
@@ -775,13 +815,38 @@ def is_trash(repo: Repo, path: Path) -> bool:
     return path.parent == repo.root / ".worktrees" and path.name.startswith(TRASH_PREFIX)
 
 
+def _check_release_path(path: Path) -> None:
+    """Allow a directory or true absence beneath the canonical repo root, without following links."""
+    try:
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Refused(f"refusing: cannot safely open {path.parent}: {exc.strerror or exc}") from exc
+    try:
+        info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    finally:
+        os.close(parent_fd)
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused(f"refusing: {path} is not a real directory")
+
+
 def remove(
-    repo: Repo, name: str, apply: bool, allowed: Callable[[dict, str], None], *, defer_delete: bool = False,
+    repo: Repo,
+    name: str,
+    apply: bool,
+    allowed: Callable[[dict, str], None],
+    *,
+    automatic_release: bool = False,
+    defer_delete: bool = False,
 ) -> str:
     """The checks every removal shares; allowed(receipt, state) raises Refused for the caller's own refusals.
 
-    defer_delete moves the checked worktree to trash and deletes it in a background process; when
-    the move fails, it removes synchronously as without it. Returns what was (or would be) done.
+    Automatic release also refuses ambiguous paths and ignored data. defer_delete moves the checked
+    worktree to trash and deletes it in a background process; when the move fails, it removes
+    synchronously as without it. Returns what was (or would be) done.
     """
     path = repo.path(name)
     no_receipt = f"{name} has no receipt; this command does not touch worktrees it did not prepare"
@@ -795,6 +860,9 @@ def remove(
             raise Refused(no_receipt)
         if Path(receipt.get("path", "")) != path:
             raise Refused(f"receipt path {receipt.get('path')!r} is not {path}")
+        if automatic_release:
+            # state() resolves paths, so a dangling link could otherwise look genuinely gone.
+            _check_release_path(path)
         state = repo.state(receipt)
         allowed(receipt, state)
         if state == "gone":
@@ -815,6 +883,8 @@ def remove(
         nested = sorted(str(p) for p in registered if p != path.resolve() and p.is_relative_to(path.resolve()))
         if nested:
             raise Refused(f"refusing: {path} contains other worktrees: {', '.join(nested)}")
+        if automatic_release and git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"):
+            raise Refused(f"refusing: {path} contains ignored paths; explicit cleanup required")
         if not apply:
             return f"dry run: would remove {path} (branch {receipt['branch']} stays) and its receipt; add --apply"
         trash = _move_to_trash(repo, path, name) if defer_delete else None
@@ -916,17 +986,19 @@ def _delete_trash_main(argv: list[str]) -> int:
 
 
 def remove_finished(repo: Repo, name: str, owner: str) -> None:
-    """Remove an owner's worktree whose work is safe: clean, and HEAD equal to its base or pushed.
+    """Release a clean owned worktree without ignored data, at its base or with pushed HEAD.
 
     Refused names the reason the worktree stays.
     """
-    path = repo.path(name).resolve()
+    path = repo.path(name)
 
     def finished(receipt: dict, state: str) -> None:
         if receipt.get("owner") != owner:
             raise Refused(f"owned by {receipt.get('owner')!r}, not {owner!r}")
         if state != "present":
             return  # remove refuses every state but present and gone
+        if path.resolve() != path:
+            raise Refused(f"refusing: {path} traverses a symbolic link")
         head = git(path, "rev-parse", "HEAD").strip()
         if head == receipt.get("base"):
             return
@@ -935,7 +1007,7 @@ def remove_finished(repo: Repo, name: str, owner: str) -> None:
             noun = "commit" if unpushed == 1 else "commits"
             raise Refused(f"{unpushed} unpushed {noun} on {receipt['branch']}")
 
-    remove(repo, name, True, finished, defer_delete=True)
+    remove(repo, name, True, finished, automatic_release=True, defer_delete=True)
 
 
 if __name__ == "__main__":

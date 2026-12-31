@@ -54,6 +54,7 @@ from ...core.transcript_recovery.runtime import (
     TranscriptRepairRequiresUpgrade,
     repair_transcript_for_runtime,
 )
+from ...fleet.slash import run_fleet_slash
 from ...fleet_brief import child_run_id_for_path, read_fleet_brief, render_brief
 from ...memory.user_authorization import MemoryMutationAuthorization
 from ...model_input import ModelInputEnvelope
@@ -1222,6 +1223,23 @@ class SlashHandlerMixin(UsagePanelMixin):
     async def slash_resident_health(self, args: str) -> str:
         home = self._zeta_home or env_home()
         return await asyncio.to_thread(run_resident_health_slash, home, args)
+
+    async def slash_fleet(self, args: str) -> str:
+        home = self._zeta_home or env_home()
+        current_session_id = (
+            self.loop.store.session_id
+            if self._viewed_session_path() == self.loop.store.session_dir
+            else None
+        )
+        home_epoch = self.loop.store._storage_lease.observed_epoch
+        return await asyncio.to_thread(
+            run_fleet_slash,
+            home,
+            args,
+            current_session_id=current_session_id,
+            allow_send=True,
+            home_epoch=home_epoch,
+        )
 
     def slash_theme(self, args: str) -> str:
         """Show, list, or switch the active TUI theme."""

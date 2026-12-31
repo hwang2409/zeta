@@ -62,7 +62,7 @@ async def test_recovery_does_not_duplicate_notification_appended_after_indexing(
 
     loop = SimpleNamespace(
         store=store,
-        _background_owner=SimpleNamespace(notification_store=store),
+        _background_owner=SimpleNamespace(notification_store=store, show_recovered_receipt=lambda _entry: None),
     )
     with patch.object(
         store,
@@ -114,7 +114,7 @@ async def test_nested_recovery_refreshes_both_notification_stores_per_child(
 
     loop = SimpleNamespace(
         store=nested_store,
-        _background_owner=SimpleNamespace(notification_store=root_store),
+        _background_owner=SimpleNamespace(notification_store=root_store, show_recovered_receipt=lambda _entry: None),
     )
     with patch.object(
         root_store,
@@ -161,7 +161,7 @@ async def test_nested_recovery_uses_notification_returned_by_second_store(
 
     loop = SimpleNamespace(
         store=nested_store,
-        _background_owner=SimpleNamespace(notification_store=root_store),
+        _background_owner=SimpleNamespace(notification_store=root_store, show_recovered_receipt=lambda _entry: None),
     )
     with patch.object(
         nested_store,
@@ -207,7 +207,7 @@ def test_recovery_notification_index_keeps_first_duplicate(
     recover_agent_children(
         SimpleNamespace(
             store=store,
-            _background_owner=SimpleNamespace(notification_store=store),
+            _background_owner=SimpleNamespace(notification_store=store, show_recovered_receipt=lambda _entry: None),
         ),
         WRITER_EPOCH,
     )
@@ -234,7 +234,7 @@ def test_recovery_uses_point_notification_queries_for_many_children(
 
     loop = SimpleNamespace(
         store=store,
-        _background_owner=SimpleNamespace(notification_store=store),
+        _background_owner=SimpleNamespace(notification_store=store, show_recovered_receipt=lambda _entry: None),
     )
     with (
         patch.object(
