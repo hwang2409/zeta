@@ -52,7 +52,10 @@ def check_turn_error(browser, base: str, tokens: dict, artifacts: Path, *, live_
         live_status = page.locator("#session-status").inner_text()
         page.screenshot(path=artifacts / "turn-error-live.png")
 
+        # Reload rebuilds every entry node; wait until none of the live nodes remain.
+        page.evaluate("document.querySelectorAll('#entries > li').forEach((li) => { li.dataset.beforeReload = '1'; })")
         page.get_by_role("button", name="Reload transcript").click()
+        expect(page.locator("#entries > li[data-before-reload]")).to_have_count(0, timeout=15000)
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.locator("#entries")).to_contain_text("CHILD_FAILHARD please", timeout=15000)
         reloaded = _notices(page)
