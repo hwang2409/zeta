@@ -38,7 +38,17 @@ from ...runtime.backend_state import PreparedBackendState
 from ...runtime.offload import await_joined_offload
 from ...storage_format import StorageFeature
 from ..child_context import _child_model_and_budget, resolve_child_backend
-from .engine import FLAP_GUARD_SECONDS, Cause, Exhausted, Move, Step, Switch, class_walk, decide, plan
+from .engine import (
+    FLAP_GUARD_SECONDS,
+    Cause,
+    Exhausted,
+    Move,
+    Step,
+    Switch,
+    class_walk,
+    decide,
+    plan,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
