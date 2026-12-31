@@ -265,18 +265,22 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   border: 1px solid var(--line); border-radius: var(--radius-control);
   background: var(--surface); font: .8125rem/1.45 var(--mono);
 }
+.diff-lines.diff-lines-full { max-height: min(70vh, 42rem); }
 .diff-line { display: flex; min-width: max-content; }
 .diff-ln {
   flex: none; min-width: 2.5rem; padding: 0 .45rem; text-align: right;
   color: var(--muted); user-select: none; border-inline-end: 1px solid var(--line);
 }
+.diff-lines-full .diff-ln { min-width: 3.25rem; }
 .diff-code { flex: 1; white-space: pre; padding: 0 .5rem; }
 .diff-add { background: var(--diff-add-bg); color: var(--diff-add-ink); }
 .diff-remove { background: var(--diff-del-bg); color: var(--diff-del-ink); }
 .diff-hunk { background: var(--diff-hunk-bg); color: var(--diff-hunk-ink); font-weight: 600; }
 .diff-context { color: var(--ink); }
 .diff-meta { color: var(--muted); }
+.diff-actions { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
 .diff-omitted { font: .75rem/1.4 var(--mono); color: var(--accent); }
+.diff-expand { font-size: .75rem; padding: .2rem .6rem; }
 .diff-note, .diff-result { font: .75rem/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .diff-result { margin-top: .35rem; white-space: pre-wrap; }
 .transcript-nav { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-block: .4rem; }
