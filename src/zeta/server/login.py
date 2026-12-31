@@ -138,22 +138,11 @@ class Logins:
 
         Never formats the URL into text: every refusal is a fixed error.
         """
+        attempt = self._completion_attempt(params)
         url = params["callback_url"]
-        if "login_id" in params:
-            login_id = params["login_id"]
-            if not isinstance(login_id, str) or not 0 < len(login_id) <= _MAX_LOGIN_ID:
-                raise invalid_resource_params()
-            attempt = self.broker.attempt(login_id)
-        else:
-            provider = params["provider"]
-            if provider not in _SUBSCRIPTION_PROVIDERS:
-                raise invalid_resource_params()
-            attempt = self.attempts.get(provider)
         if not isinstance(url, str) or len(url) > MAX_CALLBACK_URL_LENGTH:
             raise invalid_resource_params()
-        outcome = (
-            attempt.slot.offer(url) if attempt is not None and attempt.pending else SubmitOutcome.NOT_OPEN
-        )
+        outcome = self.broker.complete(attempt, url)
         if isinstance(outcome, Rejected):
             raise invalid_resource_params(reason=outcome.value)
         if outcome is SubmitOutcome.NOT_OPEN:
@@ -166,12 +155,24 @@ class Logins:
         # ACCEPTED and DECLINED both reached the login; login_status reports how it ends.
         return {"state": "pending"}
 
+    def _completion_attempt(self, params: dict) -> LoginAttempt | None:
+        if "login_id" in params:
+            return self.broker.attempt(self._login_id(params))
+        provider = params["provider"]
+        if provider not in _SUBSCRIPTION_PROVIDERS:
+            raise invalid_resource_params()
+        return self.attempts.get(provider)
+
+    @staticmethod
+    def _login_id(params: dict) -> str:
+        login_id = params["login_id"]
+        if not isinstance(login_id, str) or not 0 < len(login_id) <= _MAX_LOGIN_ID:
+            raise invalid_resource_params()
+        return login_id
+
     def _attempt(self, params: dict, *, openai_allowed: bool, remote: bool) -> LoginAttempt | None:
         if remote and "login_id" in params and "provider" not in params:
-            login_id = params["login_id"]
-            if not isinstance(login_id, str) or not 0 < len(login_id) <= _MAX_LOGIN_ID:
-                raise invalid_resource_params()
-            return self.broker.attempt(login_id)
+            return self.broker.attempt(self._login_id(params))
         return self.attempts.get(self._provider(params, openai_allowed=openai_allowed))
 
     async def login_status(self, params: dict, *, openai_allowed: bool = False, remote: bool = False) -> dict:

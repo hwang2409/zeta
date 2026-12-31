@@ -29,9 +29,10 @@ from tests.support.server_client import open_serve_tcp
 from tests.test_accounts_exhaustion import _codex_token
 from tests.test_server import _connect
 from tests.test_server_login import rpc
-from zeta.accounts import AccountStore
+from zeta.accounts import AccountLockBusyError, AccountStore
 from zeta.accounts.login import login_named_account
 from zeta.accounts.pool import PoolFact, pool_wake_stamp
+from zeta.accounts.remote_login import LoginBroker
 from zeta.core import login_flow
 from zeta.core.session import account_home
 from zeta.oauth import OAuthTokens
@@ -276,6 +277,59 @@ async def test_a_new_start_cancels_only_the_brokers_own_attempt(
         assert await _settled(server, codex["login_id"]) == {"state": "succeeded"}
     finally:
         await close_serve(server, writer)
+
+
+async def test_a_new_start_never_cancels_an_accepted_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: list[str],
+) -> None:
+    home = await asyncio.to_thread(_home, tmp_path, monkeypatch)
+    release = asyncio.Event()
+    real_exchange = provider_login.exchange_anthropic_authorization_code
+
+    async def held_exchange(*args):
+        await await_or_fail(release.wait(), what="release token exchange")
+        return await real_exchange(*args)
+
+    monkeypatch.setattr(provider_login, "exchange_anthropic_authorization_code", held_exchange)
+    server, reader, writer, _ = await _serve(home)
+    try:
+        started = (await rpc(reader, writer, "login_start", account="anthropic:work", remote=True))["result"]
+        url = _redirect(started["authorize_url"], code="synthetic-code")
+        accepted = await rpc(reader, writer, "login_complete", login_id=started["login_id"], callback_url=url)
+        assert accepted["result"] == {"state": "pending"}
+        again = await rpc(reader, writer, "login_start", account="anthropic:work", remote=True)
+        assert again.get("error") == {
+            "code": -32005, "message": "login is already pending", "data": {"code": "login_in_progress"},
+        }
+        release.set()
+        assert await _settled(server, started["login_id"]) == {"state": "succeeded"}
+    finally:
+        release.set()
+        await close_serve(server, writer)
+    assert len(endpoint) == 1
+
+
+async def test_close_during_a_replacing_start_creates_no_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: list[str],
+) -> None:
+    home = await asyncio.to_thread(_home, tmp_path, monkeypatch)
+    broker = LoginBroker(home)
+    try:
+        first = await broker.start("anthropic", "work")
+        replacing = asyncio.create_task(broker.start("anthropic", "work"))
+        await asyncio.sleep(0)
+        # the replacing start is inside its stop of the first attempt
+        assert first.operation.phase == "cancelled" and first.pending
+        await await_or_fail(broker.close(), what="broker close")
+        with pytest.raises(AccountLockBusyError):
+            await await_or_fail(replacing, what="replacing start")
+        assert broker._attempts == {}
+        lock = AccountStore(account_home(home)).provider_login_lock("anthropic")
+        await asyncio.to_thread(lock.__enter__)
+        await asyncio.to_thread(lock.__exit__, None, None, None)
+    finally:
+        await broker.close()
+    assert endpoint == []
 
 
 async def test_a_login_held_by_another_process_is_in_progress(

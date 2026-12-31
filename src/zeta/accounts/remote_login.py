@@ -195,9 +195,12 @@ class LoginBroker:
             if self._closed:
                 raise AccountLockBusyError("logins are closing")
             for held in [item for item in self._attempts.values() if item.provider == provider and item.pending]:
-                if held.operation.committed:
+                # a delivered callback means the user finished; its exchange must not be cancelled
+                if held.operation.committed or held.slot.settled:
                     raise AccountLockBusyError("a login for this provider is already in progress")
                 await self._stop(held)
+            if self._closed:
+                raise AccountLockBusyError("logins are closing")
             attempt = LoginAttempt(
                 secrets.token_urlsafe(18), provider, account, remote, owner, time.time() + self.timeout,
             )
@@ -219,10 +222,11 @@ class LoginBroker:
 
     async def login_here(
         self, provider: str, label: str, open_url: Callable[[str], Awaitable[None]],
-    ) -> None:
+    ) -> AccountId:
         """Log ``label`` in on this host: re-login an existing account or register a new one.
 
-        Raises the login's cause on failure, so a host view can name it.
+        Returns the account logged in (``label`` may name it by label). Raises the
+        login's cause on failure, so a host view can name it.
         """
         try:
             account, new = await asyncio.to_thread(self.resolve_account, provider, label), False
@@ -242,10 +246,11 @@ class LoginBroker:
             raise attempt.error
         if attempt.status()["state"] != "succeeded":
             raise LoginError("login did not finish")
+        return AccountId(provider, account)
 
-    def complete(self, login_id: str, callback_url: str) -> SubmitOutcome | Rejected:
+    @staticmethod
+    def complete(attempt: LoginAttempt | None, callback_url: str) -> SubmitOutcome | Rejected:
         """Offer a redirect URL to one attempt; never formats the URL into text."""
-        attempt = self.attempt(login_id)
         if attempt is None or not attempt.pending:
             return SubmitOutcome.NOT_OPEN
         return attempt.slot.offer(callback_url)

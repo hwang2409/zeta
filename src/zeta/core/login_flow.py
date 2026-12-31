@@ -334,6 +334,12 @@ class CallbackSlot:
         self._contract: CallbackContract | None = None
         self._result: asyncio.Future[AuthorizationCode] | None = None
         self._closed = False
+        self._accepted = False
+
+    @property
+    def settled(self) -> bool:
+        """A valid callback was accepted: the login now runs its exchange and publication."""
+        return self._accepted
 
     def __repr__(self) -> str:
         return f"CallbackSlot(open={self._result is not None})"
@@ -356,6 +362,7 @@ class CallbackSlot:
             self._result.set_exception(outcome)
             return SubmitOutcome.DECLINED
         self._result.set_result(outcome)
+        self._accepted = True
         return SubmitOutcome.ACCEPTED
 
     def fail(self, error: LoginError) -> None:

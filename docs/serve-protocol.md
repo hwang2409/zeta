@@ -5017,8 +5017,10 @@ same step, which clears the account's pool `login_since` flag.
   (for example `zeta login`) returns `-32005` / `login_in_progress`.
 - the attempt outlives the connection that started it: any controller
   connection can send `login_complete`, `login_status`, or `login_cancel` with
-  `{login_id}`. A finished or unknown id returns `login_not_pending` (complete)
-  or `{"state":"idle"}` (status, cancel).
+  `{login_id}`. An unknown or pruned id returns `login_not_pending` (complete)
+  or `{"state":"idle"}` (status, cancel). A finished id keeps its final state
+  (`succeeded`, `failed`, or `cancelled`) for status and cancel until its TTL,
+  and `login_complete` on it returns `login_not_pending`.
 - after success the account pool shows `login_since: null` for the account.
 
 ### idle-time compaction (`session_compact_v1` feature)

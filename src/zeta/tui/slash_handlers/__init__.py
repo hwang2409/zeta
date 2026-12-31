@@ -413,7 +413,7 @@ class SlashHandlerMixin(DevicesPanelMixin):
             else:
                 if self._host_logins is None:
                     self._host_logins = LoginBroker(context.home)
-                await self._host_logins.login_here(provider, label, self._open_login_browser)
+                account = await self._host_logins.login_here(provider, label, self._open_login_browser)
         except Exception as exc:
             return login_failure_message(exc)
         warning = await asyncio.to_thread(same_identity_warning, context.home, account)
