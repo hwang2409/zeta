@@ -658,19 +658,8 @@ def _history_entry_rows(
 
     message = entry.data["message"]
     content = []
-    text_parts: list[str] = []
-
-    def flush_text() -> None:
-        if text_parts:
-            content.append({"type": "text", "text": bounded("".join(text_parts), 8000)})
-            text_parts.clear()
-
     for index, block in enumerate(message.get("content", [])):
-        block_type = block.get("type")
-        if block_type == "text":
-            text_parts.append(block["text"])
-        elif block_type == "image":
-            flush_text()
+        if block.get("type") == "image":
             content.append(
                 message_image_attachment(
                     block.get("path") or "",
@@ -681,8 +670,9 @@ def _history_entry_rows(
                     content_read=content_read,
                 )
             )
-        elif block_type == "tool_use":
-            flush_text()
+        elif block.get("type") == "text":
+            content.append({"type": "text", "text": bounded(block["text"], 8000)})
+        elif block.get("type") == "tool_use":
             call = block["tool_call"]
             content.append(
                 {
@@ -699,15 +689,13 @@ def _history_entry_rows(
                     },
                 }
             )
-        elif block_type == "thinking":
-            flush_text()
+        elif block.get("type") == "thinking":
             body = block.get("body")
             if type(body) is str and body:
                 body = bounded(body, 8000)
                 content.append({"type": "thinking", "text": body, "body": body})
             else:
                 content.append({"type": "thinking", "text": ""})
-    flush_text()
     result = message.get("tool_result")
     if result:
         result = project_tool_result_data(result)

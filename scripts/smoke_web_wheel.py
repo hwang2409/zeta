@@ -1400,6 +1400,8 @@ def _seed_followup_sessions(zeta_home: Path, user_home: Path) -> str:
     live_split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("run live split bash")]), MessageOrigin.USER))
     live_split.store.append_message(Message(MessageRole.ASSISTANT, [
         TextContent("call prefix A " + ("x" * 7900)),
+        TextContent("call prefix B " + ("x" * 7900)),
+        TextContent("call prefix C " + ("x" * 7900)),
         ToolUseContent(ToolCall(id="live_split_1", name="bash", arguments={"command": "echo live-split"})),
     ]))
     live_split.store.append_message(Message(
@@ -1407,7 +1409,7 @@ def _seed_followup_sessions(zeta_home: Path, user_home: Path) -> str:
     ))
     live_split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("after live split tool")]))
     pad = "p" * 7900
-    for i in range(65):
+    for i in range(64):
         live_split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(f"ls u {i:02d} {pad}")]), MessageOrigin.USER))
         live_split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"ls a {i:02d} {pad}")]))
     live_split.store.close()

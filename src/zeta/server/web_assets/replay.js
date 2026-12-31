@@ -37,6 +37,12 @@ export function rememberToolName(toolNames, id, name) {
   while (toolNames.size > maxToolNames) toolNames.delete(toolNames.keys().next().value);
 }
 
+export function staticSettleState(row) {
+  if (row?.event === "served_turn_end") return row.data?.reason === "user_stop" ? "Stopped" : "Done";
+  if (row?.event === "turn_aborted") return "Stopped";
+  return null;
+}
+
 export function projection(toolNames = null) {
   const entries = new Map();
   const settledWithoutResult = new Set();
@@ -194,7 +200,7 @@ export function projection(toolNames = null) {
       const droppedKey = rowId ? `row:${rowId}:dropped` :
         (typeof row.delivery_id === "string" && row.delivery_id ? `delivery:${row.delivery_id}:dropped` : undefined);
       text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`, droppedKey, baseMeta);
-    } else if ((row.event === "served_turn_end" && row.data?.reason === "user_stop") || row.event === "turn_aborted") {
+    } else if (row.event === "served_turn_end" && row.data?.reason === "user_stop") {
       const stoppedKey = rowId ? `row:${rowId}:stopped` : undefined;
       text("notice", "Stopped", stoppedKey, baseMeta);
     }

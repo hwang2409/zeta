@@ -1,4 +1,4 @@
-import {projection} from "./replay.js";
+import {projection, staticSettleState} from "./replay.js";
 import {$} from "./transcript.js";
 
 export const childFeatures = ["child_runs", "child_run_events", "child_run_history", "child_recovery"];
@@ -50,8 +50,8 @@ export function childPage(page, runId, {hasNewer = false, terminal = false} = {}
   for (const row of page.messages) {
     if (own(row, runId)) {
       model.message({...row, agent_instance_id: undefined});
-      if (row?.event === "served_turn_end") model.settleStaticTools(row.data?.reason === "user_stop" ? "Stopped" : "Done");
-      else if (row?.event === "turn_aborted") model.settleStaticTools("Stopped");
+      const settled = staticSettleState(row);
+      if (settled) model.settleStaticTools(settled);
     }
   }
   if (hasNewer) model.settleStaticTools("Result on newer page");
