@@ -941,7 +941,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         if (row.model !== undefined) selected.model = row.model;
         if (row.project_id !== undefined) selected.project_id = row.project_id;
       };
-      if (selected.authority && selected.live && fresh.resident === true) {
+      // A scheduled owner reclaim keeps the selection; a reader reload here would drop ownership.
+      if (selected.reclaiming || (selected.authority && selected.live && fresh.resident === true)) {
         applyRow(fresh);
         view.show(selected);
         paint();
