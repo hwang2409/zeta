@@ -73,8 +73,6 @@ class RootFailover:
         self._classes = model_classes
         # accounts this session left, with when: the flap guard
         self._left: dict[AccountId, float] = {}
-        # the subscription hold Deciding last ran for; a repeat of it decides only after a pool wake
-        self._hold: tuple[object, object] | None = None
 
     @property
     def _context(self) -> SessionAccountContext | None:
@@ -94,16 +92,9 @@ class RootFailover:
         assert context is not None
         await wait_for_pool(context.store.home, deadline, stamp)
 
-    async def on_hold(self, hold: Mapping[str, Any]) -> StreamEvent | None:
-        """Deciding once per subscription hold, and again on each pool wake; the switch event, if any."""
-        if hold.get("limit") != "subscription":
-            return None
-        key = (hold.get("account"), hold.get("until"))
-        if hold.get("wake") != "pool" and key == self._hold:
-            return None
-        self._hold = key
-        named = hold.get("account")
-        held = AccountId(*named.split(":", 1)) if isinstance(named, str) and ":" in named else None
+    async def on_hold(self, account: object) -> StreamEvent | None:
+        """Deciding for a new subscription hold on ``account``, or a pool wake in one; the switch event, if any."""
+        held = AccountId(*account.split(":", 1)) if isinstance(account, str) and ":" in account else None
         outcome = await self.attempt("usage_limit", held)
         return None if outcome is None else outcome.event
 

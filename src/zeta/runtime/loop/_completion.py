@@ -51,7 +51,8 @@ class ObservedCompletion:
     """Publish steering, then observe failures from the provider iterator only.
 
     A root session's subscription hold runs its failover here, after the hold notice
-    and before the hold waits: a switch ends the hold at its first generation check.
+    and its ``account_limit`` and before the hold waits (again on each pool wake): a
+    switch ends the hold at its first generation check.
     """
 
     def __init__(self, loop: Any = None) -> None:
@@ -68,9 +69,8 @@ class ObservedCompletion:
             async for event in completion:
                 yield event
                 if (
-                    self._root_failover is not None and event.type is StreamEventType.RETRY
-                    and event.data.get("kind") == "provider_rate_limit_hold"
-                    and (switched := await self._root_failover.on_hold(event.data)) is not None
+                    self._root_failover is not None and _starts_deciding(event)
+                    and (switched := await self._root_failover.on_hold(event.data.get("account"))) is not None
                 ):
                     yield switched
         except Exception as exc:
@@ -79,6 +79,17 @@ class ObservedCompletion:
 
     def error_info(self, exc: Exception) -> ErrorInfo:
         return _error_info(exc, provider_error=getattr(exc, "provider_error", exc is self.failure))
+
+
+def _starts_deciding(event: StreamEvent) -> bool:
+    """A new subscription hold (its ``account_limit``, the hold's last event) or a pool wake in one."""
+    if event.type is StreamEventType.ACCOUNT_LIMIT:
+        return True
+    data = event.data
+    return (
+        event.type is StreamEventType.RETRY and data.get("kind") == "provider_rate_limit_hold"
+        and data.get("limit") == "subscription" and data.get("wake") == "pool"
+    )
 
 
 def _is_permission_error(error: BaseException) -> bool:
