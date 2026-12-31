@@ -648,6 +648,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
+| `state_attention_detail` | `1.0` | `state_attention_detail_v1` | `controller_read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -2115,6 +2116,7 @@ requested method. Without feature negotiation the methods return `-32601`.
 | `state_inbox` | `project_id`, `status?`, `limit?`, `cursor?` | Page of Inbox | `created_ns`, `message_id` |
 | `state_inbox_detail` | `project_id`, `message_id` | `{message, body, truncated}` | — |
 | `state_attention` | `project_id?`, `status?`, `list?`, `limit?`, `cursor?` | Page of Attention | `created_ns`, `attention_id` |
+| `state_attention_detail` | `project_id`, `attention_id` | `{attention, why, options, recommendation, truncated}` | — |
 
 Ids are strings. Use `null` or omit a filter to include all values. Memory
 `kind` is `brief`, `decision`, `state`, `backlog`, `changelog`, or `legacy`.
@@ -2169,6 +2171,23 @@ bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;
 `truncated` reports whether any bytes were omitted. Detail bodies are not
 cached. These methods share the state catalog's errors and single snapshot
 retry; invalid ids or a missing detail item return `-32602` `invalid_params`.
+
+`state_attention_detail` needs the `state_attention_detail_v1` feature, which
+requires `state_read_v1`; it is the detail method of `state_attention` and
+follows the same detail rules (controllers only, an observer gets `-32008`
+`observer_read_only`). `attention_id` is 32 lowercase hex characters.
+`attention` is the item's Attention row. `why`, `options` (a list of strings,
+in stored order), and `recommendation` (a string or `null`) are the text the
+TUI decisions view shows for the item; non-decision kinds have no options and
+a `null` recommendation. Each text is capped at 64 KiB on a UTF-8 character
+boundary; `truncated` reports whether any of them lost bytes. The item must
+belong to `project_id`: an unknown id, or an item of another project, returns
+`-32602` `invalid_params`. A broken stored slot with that id returns `-32000`
+`corrupt_state` with `resource: "attention"`.
+
+```json
+{"attention":{"attention_id":"…","project_id":"…","session_id":"…","kind":"decision","requires_action":true,"status":"open","title":"Pick a cache","created_ns":1,"updated_ns":1},"why":"…","options":["redis","memcached"],"recommendation":"redis","truncated":false}
+```
 
 ### session state (`state_read_v1` feature)
 
@@ -5977,6 +5996,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `state_attention_detail_v1` | `state_read_v1` | none | adds controller-only `state_attention_detail`: one attention item with its `why`, `options`, and `recommendation`; see [project state](#project-state-state_read_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
