@@ -502,6 +502,7 @@ def _create_app_with_root(
             store=opened.store,
             home=home,
             repo_root=repo_root,
+            project_discovery=discovery,
             inbox_enabled=config.inbox_enabled,
             session_project=session_project,
             cwd_project=cwd_project,
@@ -527,7 +528,7 @@ def _create_app_with_root(
             projection,
             lambda current_projection: load_project_context(
                 cwd=effective_cwd,
-                repo_root=repo_root,
+                project_discovery=discovery,
                 zeta_home=home,
                 system_override=system_prompt_override,
                 system_append=system_prompt_append,

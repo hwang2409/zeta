@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import io
 import math
 import os
 import re
@@ -12,6 +13,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, BinaryIO, TypedDict
 
@@ -24,6 +26,7 @@ from ...core.process.shell import (
     create_tool_subprocess_argv,
     create_tool_subprocess_shell,
 )
+from ...core.thread_call import run_must_complete_thread_call, run_owned_thread_call
 from ...protocol.types import StructuredToolResult, ToolSchema
 from ...telemetry.effects import (
     ProcessCancelled,
@@ -60,6 +63,8 @@ MAX_TIMEOUT_SECONDS = 3600.0
 _DEFAULT_TIMEOUT_SECONDS = 30.0
 _INNER_TIMEOUT_MARGIN_SECONDS = 5.0
 MAX_OUTPUT_BYTES = 1_048_576
+_IN_MEMORY_SPILL_BYTES = 64 * 1024
+_SPILL_WRITE_BATCH_BYTES = 512 * 1024
 
 
 class BashArguments(TypedDict, total=False):
@@ -77,7 +82,11 @@ class _OutputCapture:
         self.save_limit = save_limit
         self._data = bytearray()
         self._tail = bytearray()
-        self._full = tempfile.TemporaryFile()  # noqa: SIM115 - closed by close()
+        self._memory = io.BytesIO()
+        self._pending = bytearray()
+        self._file: BinaryIO | None = None
+        self._needs_flush = False
+        self._spill_disabled = False
         self.full_size = 0
         self.saved_size = 0
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -89,7 +98,7 @@ class _OutputCapture:
 
     @property
     def full_output(self) -> BinaryIO:
-        return self._full
+        return self._file if self._file is not None else self._memory
 
     @property
     def unsaved_note(self) -> bytes:
@@ -100,23 +109,122 @@ class _OutputCapture:
     def tail_text(self) -> str:
         return self._tail.decode("utf-8", errors="replace")
 
-    def append(self, chunk: bytes) -> None:
+    def _record_chunk(self, chunk: bytes) -> bytes:
         self.full_size += len(chunk)
-        if self.saved_size < self.save_limit:
-            kept = chunk[: self.save_limit - self.saved_size]
-            self._full.write(kept)
-            self.saved_size += len(kept)
+        if self._spill_disabled:
+            kept = b""
+        else:
+            accounted = self.saved_size + len(self._pending)
+            kept = (
+                chunk[: self.save_limit - accounted]
+                if accounted < self.save_limit
+                else b""
+            )
         self._tail.extend(chunk)
         if len(self._tail) > 1_024:
             del self._tail[:-1_024]
         self._append_text(self._decoder.decode(chunk, final=False))
+        return kept
 
-    def finish(self) -> None:
+    @staticmethod
+    def _open_spill_file(buffered: bytes, kept: bytes) -> BinaryIO:
+        handle = tempfile.TemporaryFile()  # noqa: SIM115 - closed by close()/aclose()
+        try:
+            if buffered:
+                handle.write(buffered)
+            if kept:
+                handle.write(kept)
+        except BaseException:
+            handle.close()
+            raise
+        return handle
+
+    async def _flush_pending(self, *, flush_handle: bool = False) -> None:
+        handle = self._file
+        if handle is None:
+            if flush_handle:
+                self._memory.flush()
+            return
+        payload = bytes(self._pending)
+        self._pending.clear()
+        if not payload and (not flush_handle or not self._needs_flush):
+            return
+
+        def _write_and_flush() -> None:
+            pos = handle.tell()
+            try:
+                if payload:
+                    handle.write(payload)
+                if flush_handle:
+                    handle.flush()
+            except OSError:
+                if payload:
+                    with suppress(OSError):
+                        handle.seek(pos)
+                        handle.truncate(pos)
+                raise
+            if payload:
+                self.saved_size += len(payload)
+            self._needs_flush = not flush_handle
+
+        try:
+            await run_must_complete_thread_call(_write_and_flush)
+        except OSError:
+            self._spill_disabled = True
+            self._needs_flush = False
+
+    async def append_async(self, chunk: bytes) -> None:
+        kept = self._record_chunk(chunk)
+        if not kept:
+            return
+        if self._file is None and self.saved_size + len(kept) <= _IN_MEMORY_SPILL_BYTES:
+            self._memory.write(kept)
+            self.saved_size += len(kept)
+            return
+        if self._file is None:
+            buffered = self._memory.getvalue()
+            try:
+                handle = await run_owned_thread_call(
+                    lambda: self._open_spill_file(buffered, kept),
+                    lambda file: file.close(),
+                    close_is_thread_safe=True,
+                )
+            except OSError:
+                self._spill_disabled = True
+                return
+            self._file = handle
+            self._memory.close()
+            self.saved_size += len(kept)
+            self._needs_flush = True
+            return
+        self._pending.extend(kept)
+        if (
+            len(self._pending) >= _SPILL_WRITE_BATCH_BYTES
+            or self.saved_size + len(self._pending) >= self.save_limit
+        ):
+            await self._flush_pending()
+
+    async def flush_async(self) -> None:
+        await self._flush_pending(flush_handle=True)
+
+    async def finish_async(self) -> None:
         self._append_text(self._decoder.decode(b"", final=True))
-        self._full.flush()
+        await self.flush_async()
 
     def close(self) -> None:
-        self._full.close()
+        self._pending.clear()
+        if self._file is not None and not self._file.closed:
+            self._file.close()
+        if not self._memory.closed:
+            self._memory.close()
+
+    async def aclose(self) -> None:
+        self._pending.clear()
+        if self._file is not None and not self._file.closed:
+            handle = self._file
+            await run_must_complete_thread_call(handle.close)
+        if not self._memory.closed:
+            self._memory.close()
 
     def _append_text(self, text: str) -> None:
         remaining = self.limit - len(self._data)
@@ -257,7 +365,7 @@ async def _read_pipe(
 ) -> None:
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     while chunk := await pipe.read(65_536):
-        capture.append(chunk)
+        await capture.append_async(chunk)
         if log_handle is not None:
             log_handle.write(chunk)
             log_handle.flush()
@@ -268,7 +376,7 @@ async def _read_pipe(
     text = decoder.decode(b"", final=True)
     if stream_publisher is not None and not abort_signal.is_set() and text:
         stream_publisher.publish(text, stream)
-    capture.finish()
+    await capture.finish_async()
 
 
 def _read_cwd_channel(read_fd: int, nonce: str) -> str:
@@ -535,6 +643,8 @@ async def _bash(
             hint = sandbox_line if hint is None else f"{hint}; {sandbox_line}"
         hint_suffix = f"\nhint: {hint}" if hint is not None else ""
         if combined_full_size > output_limit:
+            await stdout_capture.flush_async()
+            await stderr_capture.flush_async()
             call_id = (
                 execution_context.tool_call.id
                 if execution_context is not None
@@ -664,24 +774,31 @@ async def _bash(
             raise ValueError(f"could not execute command: {exc}") from exc  # noqa: TRY004 - retain product error
         raise
     finally:
-        for waiter in (abort_wait, timeout_wait):
-            if waiter is not None and not waiter.done():
-                waiter.cancel()
-        await asyncio.gather(*(waiter for waiter in (abort_wait, timeout_wait) if waiter is not None), return_exceptions=True)
-        if log_handle is not None:
-            log_handle.close()
-        stdout_capture.close()
-        stderr_capture.close()
-        if cwd_fd >= 0:
-            os.close(cwd_fd)
-        if write_fd >= 0:
-            os.close(write_fd)
-        os.close(read_fd)
-        if record is not None:
-            if process is None or process.returncode is not None:
-                record.remove()
-            else:
-                record.close_parent_fd()
+        try:
+            for waiter in (abort_wait, timeout_wait):
+                if waiter is not None and not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(
+                *(waiter for waiter in (abort_wait, timeout_wait) if waiter is not None),
+                return_exceptions=True,
+            )
+            await stdout_capture.aclose()
+            await stderr_capture.aclose()
+        finally:
+            if log_handle is not None:
+                log_handle.close()
+            stdout_capture.close()
+            stderr_capture.close()
+            if cwd_fd >= 0:
+                os.close(cwd_fd)
+            if write_fd >= 0:
+                os.close(write_fd)
+            os.close(read_fd)
+            if record is not None:
+                if process is None or process.returncode is not None:
+                    record.remove()
+                else:
+                    record.close_parent_fd()
 
 
 def _process_exit_facts(returncode: int | None) -> tuple[int | None, int | None]:

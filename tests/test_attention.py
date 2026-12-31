@@ -91,9 +91,10 @@ def test_request_attention_writes_atomic_record(
     assert isinstance(definition, ToolDefinition)
     assert definition.description == (
         "Use once per topic to put important user attention in the inbox, then continue work. "
-        "Set kind to decision only when the user must choose; include options and a recommendation when useful. "
+        "Set kind to decision only when the user must choose; include options and a default when useful. "
         "Set kind to answer for a direct answer to an earlier user question, decided for an important decision you made for the user, or deferred for an important issue you left for the user. "
-        "Write why as self-contained context, assuming the user has read nothing since their last message. "
+        "ask is one line of at most 160 characters that the user can act on alone: the question, the answer, the decision, or the action needed. "
+        "why is at most 600 characters of self-contained context, assuming the user has read nothing since their last message. "
         "Do not use this for routine progress, and do not repeat an open item. "
         "The user answers with /decisions reply or a user inbox message whose in_reply_to is the item id; that closes it."
     )
@@ -103,10 +104,10 @@ def test_request_attention_writes_atomic_record(
     result = asyncio.run(
         definition.handler(
             {
-                "title": "Choose database",
+                "ask": "Which database?",
                 "why": "The implementation needs one durable database.",
                 "options": ["SQLite", "Postgres"],
-                "recommendation": "SQLite",
+                "default": "SQLite",
             }
         )
     )
@@ -115,6 +116,7 @@ def test_request_attention_writes_atomic_record(
     assert len(records) == 1
     record = json.loads(records[0].read_text())
     assert result["content"][0]["text"].startswith("Attention requested:")
+    assert (record["title"], record["default"], record["recommendation"]) == ("Which database?", 0, None)
     assert record["entry_id"] == entry.id
     assert record["entry_seq"] == entry.seq
     assert entry_reads == 0
@@ -186,7 +188,7 @@ def _anthropic_tool_ids(messages: list[Message]) -> tuple[set[str], set[str]]:
 def test_parallel_attention_fork_copies_the_complete_tool_batch(tmp_path: Path) -> None:
     opened = _session(tmp_path)
     calls = [
-        ToolCall(f"attention-{index}", "request_attention", {"title": str(index)})
+        ToolCall(f"attention-{index}", "request_attention", {"ask": str(index)})
         for index in range(4)
     ]
     anchor = opened.store.append_message(
@@ -246,7 +248,7 @@ def test_attention_fork_cuts_before_an_incomplete_tool_batch(tmp_path: Path) -> 
         Message(MessageRole.ASSISTANT, [TextContent("before")])
     )
     calls = [
-        ToolCall(f"attention-{index}", "request_attention", {"title": str(index)})
+        ToolCall(f"attention-{index}", "request_attention", {"ask": str(index)})
         for index in range(2)
     ]
     opened.store.append_message(
@@ -281,7 +283,7 @@ def test_attention_fork_cuts_before_an_incomplete_tool_batch(tmp_path: Path) -> 
 
 def test_single_attention_call_fork_cut_is_unchanged(tmp_path: Path) -> None:
     opened = _session(tmp_path)
-    call = ToolCall("attention-one", "request_attention", {"title": "one"})
+    call = ToolCall("attention-one", "request_attention", {"ask": "one"})
     anchor = opened.store.append_message(
         Message(MessageRole.ASSISTANT, [ToolUseContent(call)])
     )
@@ -310,7 +312,7 @@ def test_reused_fork_with_dangling_parallel_calls_is_safe_on_reopen(
 ) -> None:
     opened = _session(tmp_path)
     calls = [
-        ToolCall(f"attention-{index}", "request_attention", {"title": str(index)})
+        ToolCall(f"attention-{index}", "request_attention", {"ask": str(index)})
         for index in range(4)
     ]
     opened.store.append_message(

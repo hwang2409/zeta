@@ -574,25 +574,33 @@ class ChildRunTransitionOwner:
             shown += f", … (+{len(work) - 16} more)"
         return "wait, cancel, or hand off owned work first: " + shown
 
-    async def accept_finish(self, report: dict[str, object]) -> str | None:
+    async def accept_finish(
+        self, report: dict[str, object], *, return_unread_follow_ups: bool = False,
+    ) -> str | None:
         async with self._lock:
             if self._winner == "cancel":
                 return "child is canceled"
             if self._winner is not None or self.quiescing:
                 return "child is finishing"
             await self.reconcile_questions()
-            if self.pending_questions():
+            legacy_question = (
+                return_unread_follow_ups and self._tree is not None and self.run_id
+                and not self.durable_questions
+                and self._tree.conversation_channel.has_pending_question(self.run_id)
+            )
+            if self.pending_questions() or legacy_question:
                 self.finish_waits_for_answer = True
                 return "wait for your parent to answer the pending question before finish"
             if refusal := self.owned_work_refusal():
                 return refusal
-            if self._notification_pending():
+            if not return_unread_follow_ups and self._notification_pending():
                 return "pending notification must be read before finish"
             reason = await self._store.accept_explicit_finish(
                 report,
                 self._persisted_notification_ids(),
                 self._delivering_prompt_id(),
                 question_settlement=self.question_settlement,
+                return_unread_follow_ups=return_unread_follow_ups,
             )
             if reason is None:
                 self._winner = "finish"

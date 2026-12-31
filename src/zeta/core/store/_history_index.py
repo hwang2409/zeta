@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from ...agent.receipt import encode_json
 from .. import history_status, session_files
@@ -20,6 +20,9 @@ from ..checkpoints import ConversationEntry
 from . import _row_history
 from .notification_context import history as association_history
 from .notification_context.fold import AssociationFold
+
+if TYPE_CHECKING:
+    from ._rows import _LazyBranch
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -101,7 +104,9 @@ class HistoryIndex:
 
     PAGE_LIMIT = 128
     PAGE_BYTES = 1024 * 1024
-    SCHEMA_VERSION = 16  # Rebuild derived groups to include committed watch receipts.
+    # Version 15 writers could stamp current transcript facts on stale rows (16);
+    # 17 rebuilds derived groups to include committed watch receipts.
+    SCHEMA_VERSION = 17
     _NAME = "history-index.sqlite3"
     _STAGING_NAME = "history-index.sqlite3.rebuild"
 
@@ -665,107 +670,135 @@ class HistoryIndex:
                     (data["delivery_id"], self._value(accepted)),
                 )
 
+    def _check_ack_predecessor(
+        self,
+        connection: sqlite3.Connection,
+        stored: Mapping[str, object],
+        branch: _LazyBranch,
+        ack_targets: tuple[str, ...],
+        indexed_last_seq: int,
+    ) -> None:
+        # The direct predecessor or checked suffix has already proven the
+        # prefix digest. Check the physical boundary too: MAX(seq) in the
+        # caller guards the tip, and these primary-key probes guard its rows.
+        # This is not an audit for arbitrary damage inside a disposable cache.
+        last_seq = stored.get("last_seq")
+        tip = branch.physical_ref(last_seq) if type(last_seq) is int else None
+        if tip is None or tip.seq != indexed_last_seq or tip.id != stored.get("last_id"):
+            raise HistoryIndexUnavailableError("ack has no validated history index predecessor")
+        for seq in range(max(1, tip.seq - 1), tip.seq + 1):
+            ref = tip if seq == tip.seq else branch.physical_ref(seq)
+            row = connection.execute(
+                "SELECT id,parent_id,lane,type FROM entries WHERE seq=?", (seq,)
+            ).fetchone()
+            if ref is None or row != (ref.id, ref.parent_id, ref.lane, ref.type):
+                raise HistoryIndexUnavailableError("ack does not match history index predecessor rows")
+        if not _row_history.ack_targets_pending(connection, ack_targets):
+            raise HistoryIndexUnavailableError("ack target is not pending in the history index")
+
     def _append_entries(
         self,
         connection: sqlite3.Connection,
         facts: object,
         entries: tuple[object, ...],
+        stored: Mapping[str, object],
+        branch: _LazyBranch,
     ) -> None:
         if not entries:
             return
-        if any(association_history.affects_ownership(entry) for entry in entries):
-            raise HistoryIndexUnavailableError("association ownership requires a rebuild")
         expected_seq = int(
             connection.execute("SELECT COALESCE(MAX(seq),0) + 1 FROM entries").fetchone()[0]
         )
         if expected_seq != self._row(entries[0])[0]:
             raise HistoryIndexUnavailableError("history index delta is not contiguous")
-        stored = history_status.stored_facts(connection) or {}
         if stored.get("schema_version") != self.SCHEMA_VERSION:
             raise HistoryIndexUnavailableError("outdated history index schema")
+        if association_history.requires_rebuild(entries, branch.proves_no_registrations):
+            raise HistoryIndexUnavailableError("association ownership requires a rebuild")
+        ack_targets = tuple(
+            entry.data["notification_id"] for entry in entries if entry.type == "notification_ack"
+        )
+        if ack_targets:
+            # Check before writes: the disposable sidecar uses journal_mode=OFF.
+            self._check_ack_predecessor(connection, stored, branch, ack_targets, expected_seq - 1)
         projected, total, tui_total = self._project_entries(
             entries,
             int(stored.get("history_groups", 0)),
             int(stored.get("tui_groups", 0)),
         )
-        with connection:
-            connection.executemany(
-                "INSERT INTO entries("
-                "seq,id,parent_id,lane,type,data,history_group,tui_group) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    (*self._row(entry), group, tui_group)
-                    for entry, group, tui_group in projected
-                ),
-            )
-            from ._rows import row_facts
+        connection.executemany(
+            "INSERT INTO entries("
+            "seq,id,parent_id,lane,type,data,history_group,tui_group) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                (*self._row(entry), group, tui_group)
+                for entry, group, tui_group in projected
+            ),
+        )
+        from ._rows import row_facts
 
-            lengths = [len(encode_json(entry.to_dict())) + 1 for entry in entries]
-            offset = int(history_status.facts(facts)["byte_boundary"]) - sum(lengths)
-            warm_rows = []
-            for entry, length in zip(entries, lengths, strict=True):
-                warm_rows.append(
-                    (
-                        entry.seq,
-                        offset,
-                        length,
-                        self._value(history_status.warm_facts(row_facts(entry))),
-                    )
+        lengths = [len(encode_json(entry.to_dict())) + 1 for entry in entries]
+        offset = int(history_status.facts(facts)["byte_boundary"]) - sum(lengths)
+        warm_rows = []
+        for entry, length in zip(entries, lengths, strict=True):
+            warm_rows.append(
+                (
+                    entry.seq,
+                    offset,
+                    length,
+                    self._value(history_status.warm_facts(row_facts(entry))),
                 )
-                offset += length
-            connection.executemany(
-                "INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) VALUES(?,?,?,?)",
-                warm_rows,
             )
-            self._write_correlations(connection, entries)
-            self._set_meta(
-                connection, facts, total=total, tui_total=tui_total
-            )
-            self._status_projection = history_status.update(
-                connection, self._status_projection, entries
-            )
+            offset += length
+        connection.executemany(
+            "INSERT INTO warm_rows(seq,byte_offset,byte_length,facts) VALUES(?,?,?,?)",
+            warm_rows,
+        )
+        self._write_correlations(connection, entries)
+        self._set_meta(
+            connection, facts, total=total, tui_total=tui_total
+        )
+        self._status_projection = history_status.update(
+            connection, self._status_projection, entries
+        )
 
     def catch_up_validated(
-        self, source_facts: object, validated_rows: Sequence[object]
+        self, source_facts: object, validated_rows: _LazyBranch
     ) -> bool:
         """Append only rows after a matching indexed boundary."""
         with self._lock:
             return self._catch_up_unlocked(source_facts, validated_rows)
 
     def _catch_up_unlocked(
-        self, source_facts: object, validated_rows: Sequence[object]
+        self, source_facts: object, validated_rows: _LazyBranch
     ) -> bool:
         self._check_open()
         if self._observer:
             return False
         expected = history_status.facts(source_facts)
-        connection: sqlite3.Connection | None = None
         try:
-            connection = self._connection(write=True)
-            self._create_schema(connection)
-            stored = history_status.stored_facts(connection)
-            if stored is None:
-                return False
-            if all(
-                stored.get(key) == value for key, value in expected.items()
-            ) and stored.get("schema_version") == self.SCHEMA_VERSION:
-                self._status_projection = history_status.load(connection)
-                self._available = True
-                return True
-            suffix_start = self._suffix_start(stored, expected, validated_rows)
-            if suffix_start is None:
-                return False
-            self._append_entries(
-                connection, source_facts, tuple(validated_rows[suffix_start:])
-            )
+            with closing(self._connection(write=True)) as connection, connection:
+                self._create_schema(connection)
+                connection.execute("BEGIN IMMEDIATE")
+                stored = history_status.stored_facts(connection)
+                if stored is None:
+                    return False
+                if all(
+                    stored.get(key) == value for key, value in expected.items()
+                ) and stored.get("schema_version") == self.SCHEMA_VERSION:
+                    self._status_projection = history_status.load(connection)
+                else:
+                    suffix_start = self._suffix_start(stored, expected, validated_rows)
+                    if suffix_start is None:
+                        return False
+                    self._append_entries(
+                        connection, source_facts, tuple(validated_rows[suffix_start:]), stored, validated_rows
+                    )
             self._available = True
             return True
         except (HistoryIndexError, OSError, sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
             self._available = False
             return False
-        finally:
-            if connection is not None:
-                connection.close()
 
     def sync_validated(
         self,
@@ -814,6 +847,7 @@ class HistoryIndex:
                     return
             finally:
                 connection.close()
+            # A schema mismatch is a cache miss, even if all log facts match.
             self._rebuild(source_facts, refs, rows())
         except (
             HistoryIndexError,
@@ -841,9 +875,10 @@ class HistoryIndex:
         directory_fd: int,
         facts: Mapping[str, object],
         generation: int,
-        branch: Sequence[object],
+        branch: _LazyBranch,
         entries: tuple[object, ...] = (),
         *,
+        predecessor: Mapping[str, object] | None = None,
         catch_up: bool = True,
         rebuild: RebuildSource | None = None,
     ) -> bool | None:
@@ -854,8 +889,8 @@ class HistoryIndex:
         and None when a later append raced it: it writes only while the log
         still ends at ``facts``, and any mark since ``generation`` keeps the
         index unavailable, so a later append always wins. ``entries`` is a
-        commit's delta; a non-contiguous delta falls through to the suffix
-        catch-up, then to ``rebuild``.
+        commit's delta. Direct apply requires a match with the validated
+        ``predecessor``; otherwise use checked suffix catch-up, then ``rebuild``.
         """
         with self._lock:
             try:
@@ -867,7 +902,11 @@ class HistoryIndex:
                     facts["st_dev"], facts["st_ino"], facts["byte_boundary"]
                 ):
                     return None  # the later append's update owns the index now
-                done = bool(entries) and (self._available or not catch_up) and self._apply_unlocked(facts, entries)
+                done = (
+                    bool(entries) and predecessor is not None
+                    and (self._available or not catch_up)
+                    and self._apply_unlocked(facts, entries, predecessor, branch)
+                )
                 if not done and catch_up:
                     done = self._catch_up_unlocked(facts, branch)
                     if not done and rebuild is not None:
@@ -875,7 +914,7 @@ class HistoryIndex:
                             return None  # a later writer won after the log check
                         refs = rebuild.refs()
                         self._sync_unlocked(rebuild.facts, refs, lambda: rebuild.rows(refs))
-                        done = self._apply_unlocked(facts, entries)
+                        done = self._apply_unlocked(facts, entries, rebuild.facts, branch)
             except HistoryIndexClosedError:
                 return False  # the store closed first; nothing to write
             except Exception:  # derived state never fails the commit
@@ -900,19 +939,30 @@ class HistoryIndex:
         last_seq = stored.get("last_seq") if stored is not None else None
         return isinstance(last_seq, int) and last_seq > facts["last_seq"]  # type: ignore[operator]
 
-    def _apply_unlocked(self, facts: object, entries: tuple[object, ...]) -> bool:
-        """Append a post-fsync delta; False when it does not follow the index."""
-        connection: sqlite3.Connection | None = None
+    def _apply_unlocked(
+        self, facts: object, entries: tuple[object, ...], predecessor: Mapping[str, object],
+        branch: _LazyBranch,
+    ) -> bool:
+        """Prove the predecessor for every direct post-fsync delta.
+
+        Even an ordinary append would bless stale rows by stamping new facts.
+        """
         try:
-            connection = self._connection(write=True)
-            self._append_entries(connection, facts, entries)
+            with closing(self._connection(write=True)) as connection, connection:
+                # A different store can write the sidecar. Keep the prefix check,
+                # physical row checks and delta write in one SQLite transaction.
+                connection.execute("BEGIN IMMEDIATE")
+                stored = history_status.stored_facts(connection) or {}
+                if not all(
+                    key in stored and stored[key] == predecessor[key]
+                    for key in ("st_dev", "st_ino", "repair_generation", "last_seq", "last_id", "prefix_digest")
+                ):
+                    return False
+                self._append_entries(connection, facts, entries, stored, branch)
             self._available = True
             return True
         except (HistoryIndexUnavailableError, OSError, sqlite3.Error, TypeError, ValueError):
             return False
-        finally:
-            if connection is not None:
-                connection.close()
 
     def _page_bounds(
         self, request: Mapping[str, object], total: int

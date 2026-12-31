@@ -202,12 +202,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="run one ephemeral session; nothing is written to the sessions store",
     )
     parser.add_argument(
-        "--new",
-        action="store_true",
-        help=(
-            "with --role: start the role on a fresh root that inherits its children, lanes and attention. "
-            "--new is not idempotent: a replay after a lane commit returns role_conflict"
-        ),
+        "--new", action="store_true",
+        help="with --role: start the role on a fresh root that inherits its children, lanes and attention. "
+        "--new is not idempotent: a replay after a lane commit returns role_conflict",
     )
     parser.add_argument(
         "--force-provider",
@@ -367,11 +364,13 @@ def build_parser() -> argparse.ArgumentParser:
     from .inbox import add_subcommand as _add_inbox_subcommand
     from .project import add_subcommand as _add_project_subcommand
     from .session import add_subcommand as _add_session_subcommand
+    from .usage import add_subcommand as _add_usage_subcommand
 
     _add_session_subcommand(commands)
     _add_project_subcommand(commands)
     _add_inbox_subcommand(commands)
     _add_decisions_subcommand(commands)
+    _add_usage_subcommand(commands)
 
     otel = commands.add_parser("otel", help="OpenTelemetry tools")
     otel_commands = otel.add_subparsers(dest="otel_action", required=True)
@@ -1382,6 +1381,10 @@ def _main(argv: list[str] | None = None) -> int:
         from .session import run as _run_session
 
         return _run_session(args)
+    if args.command == "usage":
+        from .usage import run as _run_usage
+
+        return _run_usage(args)
     if args.command == "project":
         from .project import run as _run_project
 

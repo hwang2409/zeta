@@ -134,7 +134,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
-        resident_health_v1:resident_health resume_candidates_v1:resume_candidates
+        resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
         durable_roles_v1:state_roles durable_roles_v1:state_lanes
     """,
@@ -320,6 +320,7 @@ _OWNER_FAILURE_CASES = {
     ),
     "watch": ("zeta.watch.reader.list_watches", {"session_id": "test-session", "action": "list"}),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
+    "usage_query": ("zeta.server.handlers.usage.query_usage", {"by": "model"}),
     "role_open": ("zeta.server.handlers.roles._launch_project", {"role_id": "a" * 32}),
     "state_roles": ("zeta.server.handlers.roles._hosted_roots", {}),
     "role_release": ("zeta.server.handlers.roles._role_id", {"role_id": "a" * 32, "root_id": "b" * 32}),
@@ -359,7 +360,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
-            controllers=SimpleNamespace(require_current=lambda *_args: None),
+            controllers=SimpleNamespace(require_current=lambda *_args: None, resident=lambda _session_id: None),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
             manager=manager, read_scope=lambda: ReadScope("test-project"),
@@ -662,6 +663,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "resident-health",
         "retention",
         "status",
+        "usage",
         "vim",
     }
     assert all(
@@ -2054,6 +2056,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
         StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
@@ -2068,7 +2071,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS, StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
-        StorageFeature.REPLY_CAUSE,
+        StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1",
@@ -2078,27 +2081,36 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_25.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1", "watch_v1"]
     upgrade_26 = storage_upgrade(26)
     assert upgrade_26 is not None and upgrade_26.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
-        StorageFeature.REPLY_CAUSE,
+        StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["watch_v1"]
     upgrade_27 = storage_upgrade(27)
     assert upgrade_27 is not None and upgrade_27.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.REPLY_CAUSE,
+        StorageFeature.ATTENTION_DEFAULT,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["watch_v1"]
-    # epoch 29 (main+1) owns both CHILD_PARK, which gates watch_v1, and WATCH_INPUT, which gates no serve feature
-    assert FEATURE_EPOCHS[StorageFeature.CHILD_PARK] == FEATURE_EPOCHS[StorageFeature.WATCH_INPUT] == 29
-    assert STORAGE_GATED_FEATURES[FeatureDescriptor.WATCH_V1] is StorageFeature.CHILD_PARK
+    # the attention default changes no negotiated feature: attention_card_v1 reports null below it
     upgrade_28 = storage_upgrade(28)
-    assert upgrade_28 is not None and upgrade_28.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
+    assert upgrade_28 is not None and upgrade_28.features == (
+        StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.ATTENTION_DEFAULT,
+    )
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["watch_v1"]
-    assert storage_upgrade(29) is None
+    # epoch 31 owns both CHILD_PARK, which gates watch_v1, and WATCH_INPUT, which gates no serve feature
+    assert FEATURE_EPOCHS[StorageFeature.CHILD_PARK] == FEATURE_EPOCHS[StorageFeature.WATCH_INPUT] == 31
+    assert STORAGE_GATED_FEATURES[FeatureDescriptor.WATCH_V1] is StorageFeature.CHILD_PARK
+    for epoch in (29, 30):
+        upgrade = storage_upgrade(epoch)
+        assert upgrade is not None and upgrade.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
+        assert storage_upgrade_signal(upgrade)["unavailable_features"] == ["watch_v1"]
+    assert storage_upgrade(31) is None
 
 
 @pytest.mark.asyncio
