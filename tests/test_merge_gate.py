@@ -874,7 +874,9 @@ def test_a_labeled_pr_merges_on_required_checks_and_merge_resolution_while_macos
     resolution.touch()
     assert a.finish() == 0, a.output
     assert [argv[5] for argv in gate.merges()] == [h12]
-    assert not [key for key in gate.call_keys() if key.startswith(("GET actions/", "rerun "))]  # no macOS read
+    # no macOS wait, job read, or rerun; check_runs reads only each macOS check's run event (dispatched)
+    assert not [key for key in gate.call_keys()
+                if key.startswith(("GET actions/", "rerun ")) and not re.fullmatch(r"GET actions/runs/\d+", key)]
 
 
 NO_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
