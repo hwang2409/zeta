@@ -27,6 +27,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from ..project_errors import ProjectRegistryError
 from . import RoleBusy, RoleError, read_roles
 from .host import ROLE_DOC_SCAN_INTERVAL, RoleDocScan, live_lane_roles, root_owned
 
@@ -111,17 +112,21 @@ class RoleReopen:
                 pass
 
     def _candidates(self) -> list[tuple[str, str]]:
-        """(role_id, current_root) for every role with live lanes; rereads a project only when its document changed."""
+        """(role_id, current_root) for every role with live lanes; rereads a project only when its document changed.
+
+        Projects come from one directory listing, not a registry read: a tick reads no project records.
+        """
         found = []
-        for project in self._registry.list_projects_read_only():
-            project_id = project.project_id
+        for project_path in self._registry.state_project_paths():
+            project_id = project_path.name
             scan = self._scans.setdefault(project_id, RoleDocScan(self._registry, project_id))
             try:
                 if scan.changed() or project_id not in self._cache:
                     # No role document, no roles: never take its lock (a read-only serve writes nothing).
                     roles = read_roles(self._registry, project_id) if scan.present else {}
                     self._cache[project_id] = tuple((r.role_id, r.current_root) for r in live_lane_roles(roles))
-            except (RoleError, OSError):
+            except (RoleError, ProjectRegistryError, OSError):
+                # A directory without a published record, or a broken one: skip it, keep the tick.
                 self._cache.pop(project_id, None)
                 continue
             found.extend(self._cache[project_id])
