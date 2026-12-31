@@ -369,29 +369,37 @@ def _attempt(home: Path, install: Install, current: Plan, say, timing: Timing) -
     parked: tuple[lifecycle.Handoff, ...] = ()
     install_lock = None
     try:
-        if attempt is not None:
-            parked = _drain(home, attempt, hosts, timing, say)
-        _step(home, journal, say, "stopping the telemetry receiver")
-        _drain_telemetry(home, time.monotonic() + 60)
-        install_lock = _take_install(install, time.monotonic() + 30)
-    except _Abort as stop:
-        return _abort(home, install, journal, attempt, stop.parked or parked, str(stop), say, timing)
-    try:
-        before = _backups(home)
-        journal.state, journal.backups_before = "committing", sorted(before)
-        _step(home, journal, say, "backing up and advancing")
         try:
-            journal.backup = str(_commit(home, install, journal))
-        except (UpgradeError, InstallError, OSError, subprocess.SubprocessError) as exc:
-            return _failed_commit(home, install, journal, attempt, parked, str(exc), before, say, timing)
-        journal.state = "done"
-        _step(home, journal, say, "relaunching hosts")
-        _publish(home, attempt, "done", parked, journal)
+            if attempt is not None:
+                parked = _drain(home, attempt, hosts, timing, say)
+            _step(home, journal, say, "stopping the telemetry receiver")
+            _drain_telemetry(home, time.monotonic() + 60)
+            install_lock = _take_install(install, time.monotonic() + 30)
+        except (_Abort, *lifecycle._INVALID) as stop:
+            parked = getattr(stop, "parked", ()) or parked
+            _abort(home, install, journal, attempt, parked, str(stop), say)
+        else:
+            _commit_or_recover(home, install, journal, attempt, parked, say)
     finally:
+        # Release before the reopen wait: each relaunch takes the install lock shared.
         if install_lock is not None:
             os.close(install_lock)
     _finish(home, journal, parked, say, timing)
     return journal
+
+
+def _commit_or_recover(home, install, journal, attempt, parked, say) -> None:
+    before = _backups(home)
+    journal.state, journal.backups_before = "committing", sorted(before)
+    _step(home, journal, say, "backing up and advancing")
+    try:
+        journal.backup = str(_commit(home, install, journal))
+    except (UpgradeError, InstallError, OSError, subprocess.SubprocessError) as exc:
+        _failed_commit(home, install, journal, attempt, parked, str(exc), before, say)
+        return
+    journal.state = "done"
+    _step(home, journal, say, "relaunching hosts")
+    _publish(home, attempt, "done", parked, journal)
 
 
 def _step(home: Path, journal: Journal, say, step: str) -> None:
@@ -420,11 +428,12 @@ def _drain(home: Path, attempt: lifecycle.Attempt, hosts: tuple[Host, ...], timi
         time.sleep(0.2)
     # Abort: let every host that already finished reach its waiter, so the receipt names it.
     settle = time.monotonic() + timing.settle
-    while not set(finished) <= set(parked) and time.monotonic() < settle:
+    while any(key not in parked for key in finished) and time.monotonic() < settle:
         time.sleep(0.2)
         finished, parked, declined = _evidence(home, attempt.attempt_id)
-    busy = [expected[key].label() for key in expected if key not in parked]
-    raise _Abort(f"these hosts did not finish their work in time: {'; '.join(busy)}", tuple(parked.values()))
+    busy = [expected[key].label() + (" could not drain" if key in declined else " was still busy")
+            for key in expected if key not in parked]
+    raise _Abort("; ".join(busy), tuple(parked.values()))
 
 
 def _alive(pid: int, birth: str) -> bool:
@@ -507,7 +516,7 @@ def _commit(home: Path, install: Install, journal: Journal) -> Path:
     return Path(done.stdout.strip())
 
 
-def _failed_commit(home, install, journal, attempt, parked, reason, before, say, timing) -> Journal:
+def _failed_commit(home, install, journal, attempt, parked, reason, before, say) -> None:
     new = sorted(_backups(home) - before)
     if new:
         journal.backup = str(home.with_name(home.name + ".backups") / new[-1])
@@ -525,13 +534,13 @@ def _failed_commit(home, install, journal, attempt, parked, reason, before, say,
         except InstallError as exc:
             reason = f"{reason}; restoring the old install failed: {exc}"
         else:
-            return _abort(home, install, journal, attempt, parked, reason, say, timing)
+            _abort(home, install, journal, attempt, parked, reason, say)
+            return
     journal.state, journal.error = "recovery_required", reason
     _step(home, journal, say, "recovery required")
-    return journal
 
 
-def _abort(home, install, journal, attempt, parked, reason, say, timing) -> Journal:
+def _abort(home, install, journal, attempt, parked, reason, say) -> None:
     journal.error = reason
     try:
         intact = install.head() == journal.from_sha and _epoch(home) == journal.from_epoch
@@ -540,12 +549,10 @@ def _abort(home, install, journal, attempt, parked, reason, say, timing) -> Jour
     if not intact:
         journal.state = "recovery_required"
         _step(home, journal, say, "recovery required")
-        return journal
+        return
     journal.state = "aborted"
     _step(home, journal, say, f"aborted: {reason}")
     _publish(home, attempt, "aborted", parked, journal)
-    _finish(home, journal, parked, say, timing)
-    return journal
 
 
 def _publish(home, attempt, outcome, parked, journal) -> None:
@@ -562,7 +569,7 @@ def _finish(home: Path, journal: Journal, parked, say, timing: Timing) -> None:
     with suppress(*lifecycle._INVALID), _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
         _receipt.remove(records, watch.request_name(journal.attempt_id))
     sha = journal.to_sha if journal.state == "done" else journal.from_sha
-    waiting = {handoff.pid for handoff in parked}
+    waiting = {handoff.pid for handoff in parked} if journal.state in _TERMINAL else set()
     deadline = time.monotonic() + timing.reopen
     while waiting and time.monotonic() < deadline:
         for host in _hosts(home):
@@ -614,7 +621,10 @@ def status(home: Path) -> dict:
     state = journal.state
     if state not in _TERMINAL and state != "recovery_required" and not running:
         state = "interrupted"
-    return {"state": state, "running": running, "attempt": asdict(journal), "steps": _steps(home, journal, state)}
+    view = {key: getattr(journal, key) for key in (
+        "attempt_id", "step", "from_sha", "to_sha", "from_epoch", "to_epoch", "backup", "error", "hosts",
+        "reopened", "updated")}
+    return {"state": state, "running": running, "attempt": view, "steps": _steps(home, journal, state)}
 
 
 def _steps(home: Path, journal: Journal, state: str) -> list[str]:

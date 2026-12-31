@@ -22,6 +22,7 @@ from . import (
     session_read,
     session_tree_budget,
     telemetry_evidence,
+    upgrade,
 )
 
 FAMILIES = (
@@ -46,4 +47,5 @@ FAMILIES = (
     telemetry_evidence,
     resident_health,
     session_compact,
+    upgrade,
 )

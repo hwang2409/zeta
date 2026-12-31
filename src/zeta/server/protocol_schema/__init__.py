@@ -310,6 +310,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
+    FeatureDescriptor.UPGRADE_V1: (
+        'protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see '
+        '[local upgrade](#local-upgrade-upgrade_v1-feature)'
+    ),
 }
 
 

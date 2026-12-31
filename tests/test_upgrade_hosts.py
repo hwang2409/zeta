@@ -187,7 +187,7 @@ async def test_failed_close_request_reopens_the_finished_host(upgrade_home, fres
             host._finished[0]._pin.close()
 
 
-@pytest.mark.parametrize("replaced", [False, True])
+@pytest.mark.parametrize("replaced", [False, "before-open", "during-open"])
 def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp_path, monkeypatch, replaced):
     from tests.test_session import _args
     from zeta.session_incarnation import SIDECAR, current_owner
@@ -233,8 +233,21 @@ def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp
     # test-contract: seam one process-wide startup slot; restored after the test.
     monkeypatch.setattr(hooks, "_startup", None, raising=False)
     host.enter_handoff()
+    if replaced == "during-open":
+        from zeta.core.session import SessionManager
+
+        open_root = SessionManager.open
+
+        def replaced_while_opening(manager, *args, **kwargs):
+            # After the claim's precheck, before the leased check under the opened root.
+            (home / "sessions" / session_id / SIDECAR).write_text("3" * 32 + "\n", encoding="utf-8")
+            return open_root(manager, *args, **kwargs)
+
+        # test-contract: seam a replacement racing the open; only the leased check can see it.
+        monkeypatch.setattr(SessionManager, "open", replaced_while_opening)
     if replaced:
-        (home / "sessions" / session_id / SIDECAR).write_text("3" * 32 + "\n", encoding="utf-8")
+        if replaced == "before-open":
+            (home / "sessions" / session_id / SIDECAR).write_text("3" * 32 + "\n", encoding="utf-8")
         with pytest.raises(life.RecoveryRequired, match=session_id):
             create_app(_args("--resume", session_id))
         assert not hooks.tui_input_admission(None), "input must stay held while recovery is required"
@@ -246,6 +259,12 @@ def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp
         asyncio.run(hooks.tui_startup())
         assert hooks.tui_input_admission(app)
         assert life.pending_reopens(home=home, surface="tui") == ()
+        # Restored: a later open in this process (a discussion fork resumes its own id)
+        # and a later startup are ordinary, not claimed roots.
+        with hooks.tui_root_opening(home, "discussion-fork"):
+            pass
+        asyncio.run(hooks.tui_startup())
+        assert hooks.tui_input_admission(app)
     finally:
         asyncio.run(close_owned_app(app))
 
@@ -300,7 +319,8 @@ async def test_serve_drain_holds_new_work_then_closes_and_parks(tmp_path, monkey
                 await asyncio.sleep(0)
         assert not await drain_serve(server, attempt=attempt, drain_deadline=time.monotonic() + 0.05,
                                      park_deadline=time.monotonic() + hang_guard(10))
-        assert not server.stop_requested.is_set() and not (home / "run" / "upgrade").exists()
+        # The server's own presence record may exist; a refused drain publishes no proof.
+        assert not server.stop_requested.is_set() and not list((home / "run").glob("upgrade/*.finish.json"))
         second_id = (await await_or_fail(pending, what="held new_session after reopen"))[-1]["result"]
         second_id = second_id["session"]["session_id"]
 
