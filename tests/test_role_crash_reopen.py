@@ -28,7 +28,7 @@ from zeta.accounts import AccountId
 from zeta.cli.main import build_parser
 from zeta.core.child_spawn_operation import RepositoryIdentity, WorktreeReservation
 from zeta.core.session import SessionManager
-from zeta.durable_roles import claim_role, host, read_roles
+from zeta.durable_roles import claim_role, host, lane_control, read_roles
 from zeta.durable_roles.host import root_owned
 from zeta.durable_roles.lane_commands import CreateLane
 from zeta.durable_roles.lane_control import commit_lane
@@ -408,12 +408,27 @@ async def test_a_paused_tick_opens_nothing_and_resume_reuses_the_one_worker(role
         await reopen.close()
 
 
+async def _until_lane_held(server, env):
+    """Rescans until the re-hosted supervisor holds the lead: the fixture's lane worktree does not exist."""
+    supervisor = server.controllers.resident(env.root).runtime.loop._lane_supervisor
+    registry = env.manager.project_registry
+    for _ in range(200):
+        supervisor.settled.clear()
+        record = (await asyncio.to_thread(read_roles, registry, env.project))[ROLE]
+        if record.lanes[0].lead is not None and record.lanes[0].lead.hold_reason is not None:
+            return record
+        await await_or_fail(supervisor.settled.wait(), what="the supervisor settles the lane")
+    raise AssertionError(f"the supervisor never held the lead: {record.lanes[0]}")
+
+
 async def test_serve_state_lanes_and_lane_mutate_over_the_unix_socket(role_home):
     env = role_home
     lane_id = "e" * 32
     async with AsyncExitStack() as stack:
         server = await _serve(stack, env)
         await _until_hosted(server, env.root)
+        # The supervisor reserves and holds the lead on hosting; a queue edit is never retried past it.
+        await _until_lane_held(server, env)
         client = await _client(stack, server)
         rows = (await await_or_fail(client.request(2, "state_lanes", {}), what="state_lanes"))["result"]["lanes"]
         assert [(row["lane_id"], row["role_id"], row["queue"]) for row in rows] == [(lane_id, ROLE, ["ZETA-1"])]
@@ -425,3 +440,31 @@ async def test_serve_state_lanes_and_lane_mutate_over_the_unix_socket(role_home)
         assert bad["error"]["code"] == -32602, bad
         rows = (await await_or_fail(client.request(5, "state_lanes", {}), what="state_lanes"))["result"]["lanes"]
         assert rows[0]["queue"] == ["ZETA-1", "ZETA-2"]
+
+
+async def test_serve_lane_mutate_queue_from_a_stale_read_returns_role_conflict_with_the_fresh_queue(role_home, monkeypatch):
+    env = role_home
+    lane_id = "e" * 32
+    registry = env.manager.project_registry
+    stale = await asyncio.to_thread(read_roles, registry, env.project)
+    async with AsyncExitStack() as stack:
+        server = await _serve(stack, env)
+        await _until_hosted(server, env.root)
+        fresh = await _until_lane_held(server, env)
+        assert fresh.revision > stale[ROLE].revision
+        reads = []
+
+        def stale_once(*args):
+            reads.append(args)
+            return stale if len(reads) == 1 else read_roles(*args)
+
+        # test-contract: seam the handler reads the role before the supervisor's commits, as in a lost race.
+        monkeypatch.setattr(lane_control, "read_roles", stale_once)
+        client = await _client(stack, server)
+        reply = await await_or_fail(client.request(2, "lane_mutate", {
+            "action": "queue", "lane_id": lane_id, "tickets": ["ZETA-1", "ZETA-2"],
+        }), what="stale lane_mutate queue")
+        assert reply["error"]["code"] == -32005 and reply["error"]["data"]["queue"] == ["ZETA-1"], reply
+        assert reply["error"]["data"]["revision"] == fresh.revision, reply
+        after = (await asyncio.to_thread(read_roles, registry, env.project))[ROLE]
+        assert after.revision == fresh.revision and after.lanes[0].queue == ("ZETA-1",)
