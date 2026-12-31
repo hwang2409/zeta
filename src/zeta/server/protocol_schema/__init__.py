@@ -215,6 +215,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'activity, effect, and ACP child series of one operation, with capture state and loss) and the '
         '`telemetry_content` method (bounded, verified slices of their redacted canonical content)'
     ),
+    FeatureDescriptor.USAGE_READ_V1: (
+        'enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one '
+        'visible session or for the stored roots in the connection\'s read scope (never the whole home); '
+        'no account attribution'
+    ),
     FeatureDescriptor.STATE_READ_V1: (
         'enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, '
         '`state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, '

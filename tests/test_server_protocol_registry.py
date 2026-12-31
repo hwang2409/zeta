@@ -126,7 +126,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
-        resident_health_v1:resident_health resume_candidates_v1:resume_candidates
+        resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -310,6 +310,7 @@ _OWNER_FAILURE_CASES = {
         "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
     ),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
+    "usage_query": ("zeta.server.handlers.usage.query_usage", {"by": "model"}),
 }
 
 
@@ -344,7 +345,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
-            controllers=SimpleNamespace(require_current=lambda *_args: None),
+            controllers=SimpleNamespace(require_current=lambda *_args: None, resident=lambda _session_id: None),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
             manager=manager, read_scope=lambda: ReadScope("test-project"),
@@ -646,6 +647,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "resident-health",
         "retention",
         "status",
+        "usage",
         "vim",
     }
     assert all(

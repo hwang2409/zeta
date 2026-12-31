@@ -26,6 +26,7 @@ from ..attention_decisions import (
     open_decisions,
 )
 from ..attention_records import Broken
+from ..cli.usage import parse_usage_args
 from ..config.settings import load_settings
 from ..core.commands.plan_commands import run_implement_command, run_plan_command
 from ..core.commands.slash_registry import BusyPolicy, SlashLock, SlashSurface
@@ -58,6 +59,7 @@ from ..session_retention import (
 from ..session_retention.pin import set_retention_pin
 from .handlers import validation
 from .handlers.session import repair_stored_transcript
+from .handlers.usage import slash_usage_text
 from .model_selection import apply as apply_settings
 from .protocol import (
     ErrorDescriptor,
@@ -66,6 +68,7 @@ from .protocol import (
     SlashResultKindDescriptor,
 )
 from .runtime import ServerRuntime
+from .session_visibility import read_scope
 
 _UNAVAILABLE_NOTICE = "unavailable over the serve protocol"
 _UNAVAILABLE_REASON = "requires_tui"
@@ -576,6 +579,14 @@ class ServerSlashSession:
 
     async def slash_resident_health(self, args: str) -> str:
         return await asyncio.to_thread(run_resident_health_slash, self._runtime.home, args)
+
+    async def slash_usage(self, args: str) -> str:
+        """The same scoped read as ``usage_query``: the attached session, or ``fleet`` for the read scope."""
+        parsed = parse_usage_args(args)
+        if isinstance(parsed, str):
+            return parsed
+        runtime = self._runtime
+        return await slash_usage_text(runtime, read_scope(runtime), parsed, self.slash_lock.offload)
 
     async def slash_brief(self, args: str) -> str:
         if args.strip():

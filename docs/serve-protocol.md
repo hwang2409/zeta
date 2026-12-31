@@ -629,6 +629,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
 | `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
+| `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -2046,6 +2047,47 @@ owner's, or a different relation), a series with no stored unit or a
 returns `session_not_found`; a deletion between the visibility check and the
 end of the read returns `owner_state: "deleted"` and `state: "deleted"` with
 no text.
+
+### retained usage (`usage_read_v1` feature)
+
+`usage_query` sums retained native completions, as `zeta usage` and the TUI
+`/usage` panel do. It needs the controller role (`controller_read`). Serve has
+no home-owner authority, so no request covers the whole home:
+
+- without `session_id`: only the stored root sessions that this connection's
+  read scope can see (see "Session visibility"), with their children;
+- with `session_id` (a root id or a child handle `root:1:2`): that root must be
+  visible or resident here. A hidden and a missing session both return
+  `session_not_found` with `data.session_id`.
+
+Params: `since` (`30m`, `24h`, `7d`, `2w`, at most `365d`; default `7d`;
+`null` or `"all"` is lifetime and needs `session_id`), `by` (`session`,
+`model`, or `project`; default `session`; there is no account grouping
+because historical account attribution is not recorded), `limit` (1-200,
+default 50), and `cursor`.
+
+```json
+{"scope":"project","since":"7d","start":"2026-12-23T00:00:00+00:00","as_of":"2026-12-30T00:00:00+00:00","by":"model","rows":[{"key":{"provider":"codex","model":"example-model"},"requests":21,"observed_input_tokens":102400,"input_tokens":102400,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":7090,"reasoning_output_tokens":null,"total_tokens":109490,"missing_input":0,"missing_output":0}],"total":{"requests":21,"observed_input_tokens":102400,"input_tokens":102400,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":7090,"reasoning_output_tokens":null,"total_tokens":109490,"missing_input":0,"missing_output":0},"coverage":{"readable_logs":3,"unreadable_logs":0,"capped_logs":0,"directory_gaps":0,"metadata_gaps":0,"inherited_rows":0,"unverified_origin_rows":0,"undated":0,"unknown_model":0,"unknown_project":0,"partial":false},"account_attribution":"unavailable","next_cursor":null}
+```
+
+Rows sort by observed input plus output tokens, then by key, both descending.
+`total` and `coverage` describe the whole filter on every page. When
+`coverage.partial` is true the known counters are lower bounds and
+`total.total_tokens` is `null`. If the read itself was incomplete (unreadable
+or capped logs, gaps, undated rows in a window, or missing counters), every
+row's `total_tokens` is `null` too. If only a root's visibility could not be
+resolved (its project is unknown, or its `meta.json` is unreadable), that root
+is left out and each row keeps its exact `total_tokens` for the visible roots. A
+cursor binds the method, every param, and the scope, and pins the first page's
+`as_of`; when the retained usage changes under it, the next page returns
+`-32602`. Scope is checked again on every page. A request with no visible
+roots returns zero rows, not an error. Rows hold only typed counters and
+identifier labels: no account, path, prompt, or message text.
+
+`slash_run` `/usage [fleet] [--since 7d] [--by session|model|project]` is
+listed and runs only when `usage_read_v1` is negotiated. It reads the attached
+session, or with `fleet` the same scoped roots as `usage_query`, through the
+same read, and returns `output` text with at most 20 rows.
 
 ### state catalog (`state_read_v1` feature)
 
@@ -5971,6 +6013,7 @@ The shared slash registry has this order and surface availability:
 | `unpin` | yes | unpin the attached root session |
 | `retention` | yes | show or change session retention: /retention [arm|disarm] |
 | `decisions` | yes | read, reply, dismiss, or batch-reply to attention items; /decisions closed lists items a reply closed |
+| `usage` | yes | retained token usage: `/usage [fleet] [--since 7d] [--by session|model|project]` |
 | `send` | no | send a follow-up to a run: `/send <id> <message>` |
 | `help` | yes | list commands |
 | `approve` | no | `/approve [key]` |
@@ -6156,6 +6199,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
 | `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
+| `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
