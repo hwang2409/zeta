@@ -685,13 +685,25 @@ def test_two_writer_epoch_bumpers_never_share_a_train(gate: Harness) -> None:
     train_scenario(gate, heads)
     first, go, (a, b, c) = queue_behind_11(gate, heads)
     go.touch()
+    a.wait_for(f"gate train #{TRAIN}")
+    pause(gate, c)  # live member #14 never polls between the train's merge and #13's turn: its entry lingers
     assert first.finish() == 0, first.output
     assert a.finish() == 0, a.output
     assert "#13 stays queued: #12 in this train already bumps WRITER_EPOCH" in a.output
-    assert c.finish() == 0, c.output
     assert b.finish() == 0, b.output
+    assert "gate train" not in b.output, "#13 rode a train with a member that had already merged"
+    c.proc.send_signal(signal.SIGCONT)
+    assert c.finish() == 0, c.output
     assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN), "13"]
     assert [parents[1] for parents in train_parents(gate)] == [heads[14], heads[12]]
+
+
+def pause(gate: Harness, run: Run) -> None:
+    """Stop run while this test holds the state lock, so the stopped run never holds it and the others never wait."""
+    with open(gate.state / "state.lock", "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        run.proc.send_signal(signal.SIGSTOP)
+        os.waitpid(run.proc.pid, os.WUNTRACED)  # stopped before the lock is free again
 
 
 def test_killed_owner_frees_the_lock_without_an_age_wait(gate: Harness) -> None:
@@ -2540,6 +2552,7 @@ def test_a_rerun_after_a_queue_bound_exit_3_takes_back_its_original_place(gates:
         module.run(first)
     assert exit_.value.code == 3 and "queue bound reached" in str(exit_.value)
     assert gates.queue() == [13, 14, 15]
+    joined_at = gates.entries()[0]["joined_at"]
     gates.clock.now += 3600  # past --queue-grace-seconds, inside the kept-place window
     with later[0].state.locked():
         module.turn_once(later[0])
@@ -2547,8 +2560,198 @@ def test_a_rerun_after_a_queue_bound_exit_3_takes_back_its_original_place(gates:
     rerun = gates.gate("run", "13", "--head", "c" * 40)
     gates.join(rerun)
     assert gates.queue() == [13, 14, 15], "a re-run after a non-fault exit 3 lost its queue place"
-    assert gates.entries()[0]["joined_at"] == first.joined_at
+    assert gates.entries()[0]["joined_at"] == joined_at
     with rerun.state.locked():
         assert rerun.state.take_place(13) is None  # one use
     [gone] = [r for r in gates.admissions() if r["pr"] == 13 and r["state"] == "abandoned" and "queue_removed" in r]
     assert gone["queue_removed"]["pr"] == 14 and "not seen" in gone["queue_removed"]["reason"]
+
+
+def stub_train_checks(module) -> None:
+    module.required_checks = lambda gate: []
+    module.macos_red_tests = lambda gate: None
+    module.not_ready = lambda gate, entry, required, red: None
+
+
+def queued_member(gates: QueueGates, pr: int, head: str):
+    """A live run of pr waiting in the queue with its own admission."""
+    gates.hold(f"pr-{pr}.lock")
+    member = gates.gate("run", str(pr), "--head", head)
+    gates.join(member)
+    return member
+
+
+def captain_with_lock(gates: QueueGates, pr: int, head: str):
+    """pr's run with the merge lock: its entry is out of the queue, as turn_once leaves it."""
+    captain = gates.gate("run", str(pr), "--head", head)
+    gates.join(captain)
+    queue = captain.state.queue()
+    captain.entry = next(e for e in queue if e["pr"] == pr)
+    captain.state.write_queue([e for e in queue if e is not captain.entry])
+    return captain
+
+
+@pytest.mark.parametrize("window", ["merged", "merging"])
+def test_a_member_a_train_merged_or_is_merging_never_rides_the_next_train(gates: QueueGates, window: str) -> None:
+    module = gates.module
+    gates.gate("run", "12", "--head", "a" * 40)
+    member = queued_member(gates, 14, "d" * 40)
+    captain = captain_with_lock(gates, 13, "c" * 40)
+    stub_train_checks(module)
+    with captain.state.locked():
+        if window == "merged":  # the train merged; #14's run has not polled since
+            captain.state.landed(member.admission_key, "e" * 40, {"head": "d" * 40}, {"pr": 900})
+        else:  # the train's merge call started
+            captain.state.write_receipt("e" * 40, {"state": "merging", "pr": 900, "members": [
+                {"pr": 14, "head": "d" * 40, "admission_key": member.admission_key}]})
+    assert gates.queue() == [14]
+    assert module.train_candidates(captain) == [], "a member of a merged train rode the next train"
+
+
+def test_an_entry_a_gate_before_zeta_643_rejoined_with_an_ended_admission_never_rides(gates: QueueGates) -> None:
+    module = gates.module
+    gates.gate("run", "12", "--head", "a" * 40)
+    member = queued_member(gates, 14, "d" * 40)
+    with member.state.locked():  # an old-code re-run reused the entry and kept this ended admission's key
+        member.state.abandon(member.admission_key, 3, "queue bound reached")
+    captain = captain_with_lock(gates, 13, "c" * 40)
+    stub_train_checks(module)
+    assert module.train_candidates(captain) == [], "an entry with an ended admission rode a train"
+
+
+def test_a_merged_train_takes_its_members_out_of_the_queue_by_admission_key(gates: QueueGates) -> None:
+    module = gates.module
+    heads = {13: "c" * 40, 14: "d" * 40, 15: "f" * 40}
+    gates.gate("run", "12", "--head", "a" * 40)
+    member = queued_member(gates, 14, heads[14])
+    other = queued_member(gates, 15, heads[15])  # not in this train
+    gates.hold("pr-16.lock")
+    queue = member.state.queue()  # a live entry of a gate before admissions: no admission_key
+    queue.append({"pr": 16, "lane": "old", "joined_at": gates.clock.now, "seen_at": gates.clock.now, "head": "1" * 40})
+    member.state.write_queue(queue)
+    captain = captain_with_lock(gates, 13, heads[13])
+    captain.git = lambda *args: (0, "b" * 40)
+    captain.api = lambda path, method, fields: (201, {"number": 900})
+    captain.read_pr = lambda number=None: {"head": {"sha": heads[number]}, "state": "open"}
+    module.bring_up_to_date = lambda gate, head, number=None: head
+    module.wait_required = lambda *args, **kwargs: None
+    module.required_checks = lambda gate: []
+    module.macos_red_tests = lambda gate: None
+    module.macos_hold = lambda *args, **kwargs: None
+    module.verify_and_merge = lambda *args, **kwargs: None
+    members = [captain.entry, next(e for e in captain.state.queue() if e["pr"] == 14)]
+    train = module.merge_train(captain, "train/gate-1", "9" * 40, members)
+    os.close(train["pr_fd"])
+    assert gates.queue() == [15, 16], "a merged member's entry outlived its train's merge lock"
+    [record] = [r for r in gates.admissions() if r["admission_key"] == member.admission_key]
+    assert record["queue_removed"]["pr"] == 13 and "merged in gate train #900" in record["queue_removed"]["reason"]
+    assert "queue_removed" not in next(r for r in gates.admissions() if r["admission_key"] == other.admission_key)
+
+
+def test_a_turn_takes_out_a_gone_runs_entry_that_a_train_dropped(gates: QueueGates) -> None:
+    gates.gate("run", "12", "--head", "a" * 40)
+    gates.hold("merge.lock")
+    gone = gates.gate("run", "13", "--head", "c" * 40)
+    gates.join(gone)  # its run is gone: nobody holds pr-13.lock
+    with gone.state.locked():
+        gone.state.abandon(gone.admission_key, 4, "#13 conflicts with main", leaves_queue=True)
+    waiter = queued_member(gates, 12, "a" * 40)
+    assert gates.queue() == [13, 12]
+    with waiter.state.locked():
+        assert gates.module.turn_once(waiter) == "#12 is #1 in the queue; lock owner #?"
+    assert gates.queue() == [12]
+    [record] = [r for r in gates.admissions() if r["pr"] == 13]
+    assert {k: record["queue_removed"][k] for k in ("pr", "command")} == {"pr": 12, "command": "run"}
+    assert "dropped" in record["queue_removed"]["reason"]
+
+
+def keep_place_file(gates: QueueGates, places: dict) -> None:
+    (gates.state / "places.json").write_text(json.dumps(places))
+
+
+def test_leave_gives_up_the_queue_place_of_a_waiting_run_and_its_kept_place(gates: QueueGates) -> None:
+    module = gates.module
+    gates.gate("run", "12", "--head", "a" * 40)
+    gates.hold("merge.lock")
+    waiting = queued_member(gates, 13, "c" * 40)
+    keep_place_file(gates, {"13": {"joined_at": gates.clock.now - 500, "kept_at": gates.clock.now}})
+    assert module.leave(gates.gate("leave", "13")) == 0
+    assert gates.queue() == []
+    with waiting.state.locked():
+        assert waiting.state.take_place(13) is None, "leave kept the PR's place"
+    with pytest.raises(module.Left):
+        module.wait_turn(waiting, "c" * 40)
+    [record] = [r for r in gates.admissions() if r["pr"] == 13]
+    assert (record["state"], record["keeps_place"], record["queue_removed"]["command"]) == ("abandoned", False, "leave")
+
+
+def run_until_exit(gates: QueueGates, during_wait: Callable[[], None], *argv: str):
+    """module.run of #13, with during_wait called at its first queue sleep; return its exit and the state's places."""
+    module = gates.module
+    module.macos_hold = lambda *args, **kwargs: None
+
+    def once() -> None:
+        gates.clock.on_sleep = lambda: None
+        during_wait()
+
+    gates.clock.on_sleep = once
+    with pytest.raises(module.GateExit) as exit_:
+        module.run(gates.gate("run", "13", "--head", "c" * 40, *argv))
+    places = json.loads((gates.state / "places.json").read_text()) if (gates.state / "places.json").exists() else {}
+    return exit_.value, places
+
+
+def test_a_waiting_run_whose_entry_a_gate_before_zeta_643_left_keeps_no_place(gates: QueueGates) -> None:
+    gates.gate("run", "13", "--head", "c" * 40)
+    gates.hold("merge.lock")
+
+    def old_leave() -> None:  # an old-code `leave`: the entry goes, and no admission or record says so
+        gates.gate("status").state.write_queue([])
+
+    error, places = run_until_exit(gates, old_leave)
+    assert error.code == 3 and "left the queue" in str(error)
+    assert "13" not in places, "a run whose entry a leave took out kept its place"
+
+
+def test_a_run_a_rerun_superseded_keeps_no_place(gates: QueueGates) -> None:
+    gates.gate("run", "13", "--head", "c" * 40)
+    gates.hold("merge.lock")
+    error, places = run_until_exit(gates, lambda: gates.join(gates.gate("run", "13", "--head", "c" * 40)))
+    assert error.code == 3 and "superseded" in str(error)
+    assert "13" not in places, "a superseded run kept a place over its re-run's entry"
+
+
+def test_a_kept_place_keeps_the_solo_mark_of_a_red_train(gates: QueueGates) -> None:
+    gates.gate("run", "13", "--head", "c" * 40)
+    gates.hold("merge.lock")
+
+    def red_train() -> None:  # release_train marks the waiting member solo and keeps its entry
+        state = gates.gate("status").state
+        state.write_queue([{**e, "solo": "gate train refused: ruff"} for e in state.queue()])
+
+    error, _ = run_until_exit(gates, red_train, "--queue-max-min", "1")
+    assert error.code == 3 and "queue bound reached" in str(error)
+    gates.clock.now += 3600  # past --queue-grace-seconds: the entry goes, the kept place stays
+    other = queued_member(gates, 14, "d" * 40)
+    with other.state.locked():
+        gates.module.turn_once(other)
+    assert gates.queue() == [14]
+    gates.join(gates.gate("run", "13", "--head", "c" * 40))
+    assert gates.queue() == [13, 14]
+    assert gates.entries()[0].get("solo") == "gate train refused: ruff", "a kept place lost its red train's solo mark"
+
+
+def test_a_kept_place_never_passes_the_lock_handover_of_a_hold(gates: QueueGates) -> None:
+    module = gates.module
+    gates.gate("run", "20", "--head", "2" * 40)
+    gates.hold("merge.lock")
+    now = gates.clock.now
+    (gates.state / "owner.json").write_text(json.dumps({"pr": 20, "kind": "hold", "pid": 999_999, "lane": "h"}))
+    module.stop_hold = lambda gate, pid: True
+    run20 = gates.gate("run", "20", "--head", "2" * 40)
+    with run20.state.locked():
+        assert module.take_over_hold(run20) == 999_999
+    assert gates.queue() == [20]
+    keep_place_file(gates, {"13": {"joined_at": now - 500, "kept_at": now}})
+    gates.join(gates.gate("run", "13", "--head", "c" * 40))
+    assert gates.queue() == [20, 13], "a kept place passed the queue head a hold handed the merge lock to"
