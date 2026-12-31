@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from ..protocol.types import ErrorInfo
+from ..protocol.types import ErrorInfo, StreamEvent
 from ..providers.completion import retryable_provider_error
 
 RetryKind = Literal["wake", "history"]
@@ -20,6 +20,11 @@ class NotificationFailure:
 
     error: BaseException | ErrorInfo
     event_data: Mapping[str, object] | None = None
+
+    @classmethod
+    def from_event(cls, event: StreamEvent) -> NotificationFailure:
+        """The failure an ERROR event of a notification turn reports."""
+        return cls(event.error or ErrorInfo("unknown", "unknown error"), event.data)
 
     @property
     def message(self) -> str:

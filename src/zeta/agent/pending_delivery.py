@@ -61,6 +61,7 @@ from ..protocol.types import (
     StreamEvent,
     StreamEventType,
 )
+from ..submission.notification_retry import NotificationFailure, stops_automatic_retry
 from ._delivery_notifications import (
     _notification_digest,
     _select_notification_delivery,
@@ -975,8 +976,9 @@ class StepDeliveryFlow:
             else None
         )
 
-    def settle_stopped_wake(self, stopped: bool) -> None:
-        """Remember the pending inputs of a wake whose automatic retry stopped, or forget them."""
+    def settle_stopped_wake(self, failure: NotificationFailure | None, *, gated: bool) -> None:
+        """After a wake, remember its pending inputs when its failure stops automatic retry, or forget them."""
+        stopped = failure is not None and stops_automatic_retry(failure, gated=gated)
         self._stopped_wake = self.wake_inputs() if stopped else None
 
     @property

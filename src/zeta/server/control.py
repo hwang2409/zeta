@@ -31,7 +31,7 @@ from ..runtime.foreground_events import (
     ServeEvent,
     SessionEventSource,
 )
-from ..submission.notification_retry import NotificationFailure, stops_automatic_retry
+from ..submission.notification_retry import NotificationFailure
 from . import abort_scope, event_contract, model_selection
 from .approval_lifecycle import (
     ApprovalKey,
@@ -45,6 +45,7 @@ from .approval_lifecycle import (
     Reclaim,
     Start,
     Terminate,
+    approval_key,
 )
 from .delivery import DeliveryRequests, PendingModelInputs, TurnOutcome
 from .handlers.resources.session_grants import event_data
@@ -1058,9 +1059,7 @@ class ServeControl:
                     async for event in events:
                         if event.type is StreamEventType.ERROR:
                             success = False
-                            failure = NotificationFailure(
-                                event.error or ErrorInfo("unknown", "unknown error"), event.data
-                            )
+                            failure = NotificationFailure.from_event(event)
                         if event.type is StreamEventType.AGENT_END:
                             agent_end = event
                         else:
@@ -1097,9 +1096,7 @@ class ServeControl:
                         agent_end=agent_end,
                     )
         if started and loop.step_delivery is not None:
-            loop.step_delivery.settle_stopped_wake(
-                _stops_retry(outcome, failure, gated=loop.notification_gated)
-            )
+            loop.step_delivery.settle_stopped_wake(failure, gated=loop.notification_gated)
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)
         if agent_end is not None:
@@ -1306,7 +1303,7 @@ class ServeControl:
             if in_flight is not None:
                 in_flight.end_tool(fields)
             if not foreground and self._approvals.release_or_hold_terminal(
-                _approval_key(event), session_id, fields
+                approval_key(event), session_id, fields
             ):
                 return
             await self._notify(
@@ -1316,7 +1313,7 @@ class ServeControl:
             return
         if kind is StreamEventType.TOOL_APPROVAL_END:
             await self._end_approval(
-                _approval_key(event), session_id, data=dict(event.data)
+                approval_key(event), session_id, data=dict(event.data)
             )
             return
         if kind is StreamEventType.TOOL_APPROVAL_START:
@@ -1510,16 +1507,3 @@ class ServeControl:
         await self._approvals.transition(
             Terminate(foreground_only, suppress_write_errors, reason)
         )
-
-
-def _approval_key(event: StreamEvent) -> ApprovalKey:
-    raw_request_id = event.tool_call.id if event.tool_call is not None else ""
-    child_id = event.data.get("agent_instance_id")
-    if isinstance(child_id, str) and raw_request_id:
-        return child_id, raw_request_id
-    return raw_request_id
-
-
-def _stops_retry(outcome: TurnOutcome, failure: NotificationFailure | None, *, gated: bool) -> bool:
-    """A failed wake that the shared notification retry policy does not repeat."""
-    return outcome is TurnOutcome.FAILED and failure is not None and stops_automatic_retry(failure, gated=gated)
