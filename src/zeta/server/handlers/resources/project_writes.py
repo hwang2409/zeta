@@ -23,6 +23,7 @@ from ....project_inbox import (
     InboxConflictError,
     InboxDeliveryPendingError,
     InboxInvalidError,
+    InboxReplyCloseError,
     is_message_id,
 )
 from ....project_memory_history import PROJECT_MEMORY_FILES
@@ -286,6 +287,12 @@ async def project_inbox_send(client, request_id, params, controller):
         except InboxDeliveryPendingError:
             # Saved as a durable intent: the sender republishes it, so the client must not resend.
             return {"data": {"message_id": message_id, "pending": True}}
+        except InboxReplyCloseError as exc:
+            loop.notify_project_inbox_publication()
+            return {"data": {
+                "message_id": exc.message_id, "pending": False,
+                "close_status": "pending" if exc.pending else "failed",
+            }}
         loop.notify_project_inbox_publication()  # wake the sender poller; others poll as usual
         return {"data": {"message_id": sent, "pending": False}}
 

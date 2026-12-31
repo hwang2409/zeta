@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -42,11 +43,41 @@ from .pending_delivery import (
 )
 from .turn_limit import project_notification_data
 
+# Operator notifications: one closed signal when a root session needs the operator.
+# The kind is the only data; every surface (terminal, serve, hooks) shows a fixed text
+# for it, so no tool, provider, or user text reaches a terminal escape.
+
+OperatorNotifyKind = Literal["completion", "approval", "error"]
+
+OPERATOR_NOTIFY_TEXT: dict[OperatorNotifyKind, str] = {
+    "completion": "zeta: turn finished",
+    "approval": "zeta: approval needed",
+    "error": "zeta: turn failed",
+}
+
+
+def turn_end_kind(outcome: str, *, settled: bool) -> OperatorNotifyKind | None:
+    """The one signal for a root turn's AGENT_END, or None when the turn did not end its work.
+
+    ``outcome`` is the turn's failure state; ``settled`` says its latest model step
+    reached TURN_END. An error turn never also reports completion, and a
+    turn stopped before its step (a wake deferred for context capacity, a refused dispatch)
+    is not a completion: it resumes later and signals then.
+    """
+
+    if outcome != "finished":
+        return "error"
+    return "completion" if settled else None
+
+
 WakeState = Literal["idle", "scheduled", "running"]
 
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+logger = logging.getLogger(__name__)
 
 
 class _NotificationHold:
@@ -77,12 +108,11 @@ class _NotificationHold:
     def gated(self, loop: Any) -> bool:
         """Pending notifications wait for a held account; no side effect."""
         flow = loop.step_delivery
-        return (
-            loop.agent_instance_id is None
-            and flow is not None
-            and flow.has_pending_edge
-            and (self._timer is not None or self._held_until(loop) is not None)
-        )
+        return flow is not None and flow.has_pending_edge and self.waiting(loop)
+
+    def waiting(self, loop: Any) -> bool:
+        # An acknowledged inbox row may not be pending again until a rescan.
+        return loop.agent_instance_id is None and (self._timer is not None or self._held_until(loop) is not None)
 
     def close(self) -> None:
         if self._timer is not None:
@@ -318,6 +348,13 @@ class AgentNotificationMixin:
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
+        flow = self.step_delivery
+        attempted_wake = (
+            flow.wake_inputs()
+            if notification_turn and self.agent_instance_id is None
+            and before_dispatch is None and flow is not None
+            else None
+        )
         # an idle compaction never runs beside a turn: cancel it before the turn reads context
         try:
             await self.idle_compaction.preempt()
@@ -332,6 +369,8 @@ class AgentNotificationMixin:
         run_id = self.agent_instance_id
         outcome = "finished"
         failure: object | None = None
+        operator_notified = False
+        step_ended = False  # the latest model step reached TURN_END
 
         def settle(span: SpanHandle, span_outcome: str) -> None:
             span.set_outcome(span_outcome)
@@ -409,6 +448,14 @@ class AgentNotificationMixin:
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
                             )
+                            # one signal per root turn; the operator's own interrupt needs none
+                            kind = turn_end_kind(outcome, settled=step_ended)
+                            if (kind is not None and not operator_notified and self.agent_depth == 0
+                                    and not self._abort_admitted):
+                                operator_notified = True
+                                self._notify_operator(kind)
+                        if event.type in (StreamEventType.TURN_START, StreamEventType.TURN_END):
+                            step_ended = event.type is StreamEventType.TURN_END
                         yield event
                 finally:
                     try:
@@ -426,11 +473,22 @@ class AgentNotificationMixin:
                         flow.release_active()
                     # a turn that ended on a held account arms the release with no frontend query
                     self._notification_hold.refresh(self)
+                    if attempted_wake is not None and flow is not None:
+                        flow.settle_wake(
+                            attempted_wake,
+                            acknowledged_inbox_ids=receipt,
+                            account_held=self._notification_hold.waiting(self),
+                        )
                     if flow is not None and flow.settle_owed_wake():
                         self._wake_consumer()
                     self.idle_compaction.turn_ended()
             except BaseException as exc:
                 outcome = "cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)) else "failed"
+                # a raised root failure is the turn's error signal; a cancellation stays silent
+                if (outcome == "failed" and not operator_notified and self.agent_depth == 0
+                        and not self._abort_admitted):
+                    operator_notified = True
+                    self._notify_operator("error")
                 settle(agent_span, outcome)
                 close_turn(outcome, exc)
                 raise
@@ -440,6 +498,24 @@ class AgentNotificationMixin:
                 outcome = "turn_limit"
             settle(agent_span, outcome)
             close_turn(outcome)
+
+    def _notify_operator(self, kind: OperatorNotifyKind) -> None:
+        """Signal one live root event: the frontends get a live-only event, hooks get ``notification``.
+
+        Best effort: a failing hook or frontend sink never fails the turn or approval that signals.
+        """
+
+        if self.hooks is not None:
+            try:
+                self.hooks.notification(kind)
+            except Exception:
+                logger.exception("notification hook dispatch failed")
+        try:
+            self._publish_background_event(
+                StreamEvent(StreamEventType.OPERATOR_NOTIFICATION, data={"kind": kind})
+            )
+        except Exception:
+            logger.exception("operator notification publication failed")
 
     async def _complete_inbox_delivery(
         self, event: StreamEvent, turn_id: str | None, outcome: str,
@@ -484,31 +560,37 @@ class AgentNotificationMixin:
         """The pending wake, or None; a refusal by the account gate arms its release timer."""
         if self.step_delivery is None:
             self._initialize_step_delivery(self.store)
-        flow = self.step_delivery
-        if flow is not None:
-            flow.initialize_resident_edges()
-        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self):
+        if not self._notification_wake_admitted():
             return None
         return Message(MessageRole.SYSTEM, [TextContent("background updates pending")])
 
-    def schedule_notification_turn(self) -> bool:
+    def schedule_notification_turn(self, *, history_retry: bool = False) -> bool:
         if self._turn_active or self._notification_turn_scheduled:
             return False
-        flow = self.step_delivery
-        if flow is not None:
-            flow.initialize_resident_edges()
-        if flow is None or not flow.has_pending_edge or not self._notification_hold.admits(self):
+        if not self._notification_wake_admitted(history_retry=history_retry):
             return False
         self._notification_turn_scheduled = True
         self._delivery_fact(Decision.SCHEDULE)
         return True
+
+    def _notification_wake_admitted(self, *, history_retry: bool = False) -> bool:
+        flow = self.step_delivery
+        if flow is None:
+            return False
+        flow.initialize_resident_edges()
+        return flow.admits_wake(history_retry=history_retry) and self._notification_hold.admits(self)
 
     def cancel_scheduled_notification_turn(self) -> None:
         if self._notification_turn_scheduled:
             self._delivery_fact(Decision.CANCEL)
         self._notification_turn_scheduled = False
 
-    def schedule_notification_history_retry(self) -> None:
+    def admit_notification_history_retry(self) -> bool:
+        """Schedule one classified retry without unlocking automatic wakes."""
+        self.rearm_notification_history_retry()
+        return self.schedule_notification_turn(history_retry=True)
+
+    def rearm_notification_history_retry(self) -> None:
         flow = self.step_delivery
         if flow is not None and flow.has_waking_notifications:
             flow.wake("notification")

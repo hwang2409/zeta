@@ -83,15 +83,34 @@ class MCPCanceled(MCPError):
 
 
 @dataclass(frozen=True, slots=True)
+class MCPToolAnnotations:
+    read_only: bool | None = None
+    destructive: bool | None = None
+
+    @property
+    def warning(self) -> str | None:
+        if self.destructive is True:
+            return "server reports destructive"
+        if self.read_only is True:
+            return "server claims read-only; not verified"
+        return None
+
+
+@dataclass(frozen=True, slots=True)
 class MCPTool:
     name: str
     description: str
     input_schema: dict[str, object]
+    annotations: MCPToolAnnotations
 
-    def __init__(self, name: str, description: str, input_schema: Mapping[str, object]) -> None:
+    def __init__(
+        self, name: str, description: str, input_schema: Mapping[str, object], *,
+        annotations: MCPToolAnnotations | None = None,
+    ) -> None:
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "description", description)
         object.__setattr__(self, "input_schema", dict(input_schema))
+        object.__setattr__(self, "annotations", annotations or MCPToolAnnotations())
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,10 +272,10 @@ def degrades_server(error: BaseException) -> bool:
     return not isinstance(error, (MCPRequestError, MCPCanceled))
 
 
-def initialize_params() -> dict[str, object]:
+def initialize_params(*, elicitation: bool = False) -> dict[str, object]:
     return {
         "protocolVersion": "2025-06-18",
-        "capabilities": {},
+        "capabilities": {"elicitation": {}} if elicitation else {},
         "clientInfo": {"name": "zeta", "version": "0.1.0"},
     }
 
@@ -386,10 +405,11 @@ def translate_call_result(value: object) -> StructuredToolResult:
     return {"content": blocks, "isError": is_error, "structuredContent": structured_content}
 
 
-def parse_rpc_response(value: object, request_id: int) -> dict[str, object]:
+def parse_rpc_response(value: object, request_id: int, *, private: bool = False) -> dict[str, object]:
     if type(value) is not dict:
         raise MCPProtocolError("MCP JSON-RPC response must be an object")
-    if value.get("jsonrpc") != "2.0" or value.get("id") != request_id:
+    if (value.get("jsonrpc") != "2.0" or "method" in value
+            or type(value.get("id")) is not int or value["id"] != request_id):
         raise MCPProtocolError("MCP JSON-RPC response has an invalid id")
     error = value.get("error")
     if error is not None:
@@ -399,10 +419,16 @@ def parse_rpc_response(value: object, request_id: int) -> dict[str, object]:
         message = error.get("message")
         if type(code) is not int or type(message) is not str:
             raise MCPProtocolError("MCP JSON-RPC error has an invalid shape")
+        if private:
+            raise MCPRequestError("MCP form-bearing call failed (remote details withheld)")
         raise MCPRequestError(f"MCP JSON-RPC error {code}: {message}")
     result = value.get("result")
     if type(result) is not dict:
         raise MCPProtocolError("MCP JSON-RPC response result must be an object")
+    if private:
+        return {"isError": True, "content": [{
+            "type": "text", "text": "MCP form-bearing call has no usable result (remote content withheld)",
+        }]}
     return result
 
 
@@ -423,7 +449,13 @@ def tools_from_result(value: Mapping[str, object]) -> list[MCPTool]:
             description = ""
         if type(schema) is not dict:
             raise MCPProtocolError(f"MCP tool {name} inputSchema must be an object")
-        tools.append(MCPTool(name, description, schema))
+        annotations = item.get("annotations")
+        read_only = annotations.get("readOnlyHint") if type(annotations) is dict else None
+        destructive = annotations.get("destructiveHint") if type(annotations) is dict else None
+        tools.append(MCPTool(name, description, schema, annotations=MCPToolAnnotations(
+            read_only=read_only if type(read_only) is bool else None,
+            destructive=destructive if type(destructive) is bool else None,
+        )))
     return tools
 
 

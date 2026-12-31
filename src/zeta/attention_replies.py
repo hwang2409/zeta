@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from .attention_records import (
+    MAX_REPLY_BYTES,
     MAX_UNVERIFIED_REPLIES,
     AttentionRecord,
     AttentionStore,
@@ -23,6 +24,7 @@ from .attention_records import (
     UnverifiedReply,
     broken_record_refusal,
     observed_epoch_for_session,
+    require_closable,
 )
 from .project_inbox import AGENT_ORIGIN, USER_ORIGIN, ProjectInbox
 from .project_inbox_replies import ReplyCandidate
@@ -33,10 +35,10 @@ from .runtime.project_registry_state import (
 from .state_snapshot import timestamp_ns
 from .storage_format import StorageFeature, feature_enabled, storage_upgrade
 
-_MAX_REPLY_BYTES = 32_000
+_TOO_LARGE = "the reply does not fit the item's stored size limit"
 
 ReplyStatus = Literal[
-    "applied", "duplicate", "conflict", "already-resolved", "broken"
+    "applied", "duplicate", "conflict", "already-resolved", "broken", "too-large"
 ]
 
 
@@ -44,7 +46,7 @@ ReplyStatus = Literal[
 class ReplyItemOutcome:
     attention_id: str
     status: ReplyStatus
-    # The repair refusal for a "broken" item; batch surfaces show it.
+    # Why a "broken" or "too-large" item was not sent; batch surfaces show it.
     detail: str | None = None
     # The item's own inbox message, on a sent or already-resolved reply.
     message_id: str | None = None
@@ -168,6 +170,8 @@ class AttentionReplies:
                     recovered,
                     items=(ReplyItemOutcome(attention_id, "already-resolved"),),
                 )
+            if not _closable(record, reply, None):
+                raise ValueError(_too_large(attention_id))
             AttentionStore(self.session_dir, writer_epoch=observed_epoch_for_session(self.session_dir)).replace(
                 replace(record, status="resolved", resolved_at=_now(), decision=reply)
             )
@@ -210,12 +214,15 @@ class AttentionReplies:
             reply = self._message_body(record, candidate)
             if isinstance(reply, MessageReplyOutcome):
                 return reply
+            resolved_by = ResolvedBy(candidate.message_id, candidate.from_project, candidate.from_session)
+            if not _fits(record, reply, resolved_by):
+                return self._refusal(candidate, record.title, _TOO_LARGE)
             store.replace(replace(
                 record,
                 status="resolved",
                 resolved_at=_now(),
                 decision=reply,
-                resolved_by=ResolvedBy(candidate.message_id, candidate.from_project, candidate.from_session),
+                resolved_by=resolved_by,
             ))
             return MessageReplyOutcome("applied", record.title)
 
@@ -233,8 +240,8 @@ class AttentionReplies:
         body = found[1]["body"]
         if not body.strip():
             return self._refusal(candidate, record.title, "the reply is empty")
-        if len(body.encode()) > _MAX_REPLY_BYTES:
-            return self._refusal(candidate, record.title, f"the reply is over {_MAX_REPLY_BYTES:,} bytes")
+        if len(body.encode()) > MAX_REPLY_BYTES:
+            return self._refusal(candidate, record.title, f"the reply is over {MAX_REPLY_BYTES:,} bytes")
         return self._validate_reply(body)
 
     @staticmethod
@@ -274,13 +281,21 @@ class AttentionReplies:
                 continue
             recoverable.append(journal)
         for journal in recoverable:
-            if self._try_send_journal(journal) is not None:
+            sent = self._try_send_journal(journal)
+            if isinstance(sent, Broken):
                 continue
-            recovered.extend(
-                ReplyItemOutcome(item_id, "applied", message_id=_item_message_id(item_id, reply))
-                for item_id, reply in self._journal_pairs(journal)
-            )
-            self._finish_journal_locked(journal)
+            unfit = set(sent)
+            for item_id, reply in self._journal_pairs(journal):
+                if item_id in unfit:
+                    recovered.append(ReplyItemOutcome(
+                        item_id, "too-large", _too_large(item_id, kept=journal.name), _item_message_id(item_id, reply),
+                    ))
+                else:
+                    recovered.append(ReplyItemOutcome(item_id, "applied", message_id=_item_message_id(item_id, reply)))
+            if unfit:
+                self._park_journal_locked(journal)
+            else:
+                self._finish_journal_locked(journal)
         for path in self.attention_dir.glob("done-*"):
             if path.is_dir():
                 self._cleanup(path)
@@ -337,14 +352,18 @@ class AttentionReplies:
                     items=(ReplyItemOutcome(attention_id, "already-resolved"),),
                     staged=self._staged_locked(),
                 )
+            if not _closable(record, reply, from_session):
+                raise ValueError(_too_large(attention_id))
             self.staged_dir.mkdir(parents=True, exist_ok=True)
             path = self.staged_dir / attention_id
             status: ReplyStatus = "applied"
-            if path.exists():
-                if path.read_text(encoding="utf-8") != reply:
-                    self._raise_staged_conflict(attention_id)
+            existing = path.read_text(encoding="utf-8") if path.exists() else None
+            if existing == reply:
                 status = "duplicate"
+            elif existing is not None and _closable(record, existing, from_session):
+                self._raise_staged_conflict(attention_id)
             else:
+                # a new draft, or one replacing a draft that could never be sent
                 tmp = self.staged_dir / f".{attention_id}.{secrets.token_hex(8)}"
                 tmp.write_text(reply, encoding="utf-8")
                 os.chmod(tmp, 0o600)
@@ -360,7 +379,7 @@ class AttentionReplies:
                     sent,
                     items=(
                         ReplyItemOutcome(attention_id, status),
-                        *(item for item in sent.items if item.status == "broken"),
+                        *(item for item in sent.items if item.detail is not None),
                     ),
                 )
             return ReplyOutcome(
@@ -371,20 +390,22 @@ class AttentionReplies:
     def flush(self, from_session: str) -> ReplyOutcome:
         from_session = self._validate_from_session(from_session)
         with self._operation() as recovered:
-            return self._send_staged_locked(recovered.staged, from_session)
+            sent = self._send_staged_locked(recovered.staged, from_session)
+            return replace(sent, items=(*_parked(recovered), *sent.items))
 
     def _send_staged_locked(
         self, staged: tuple[tuple[str, str], ...], from_session: str
     ) -> ReplyOutcome:
         """Send staged replies, one message per item; keep broken ones staged."""
-        outcomes, open_pairs = self._triage(list(staged))
+        outcomes, open_pairs = self._triage(list(staged), from_session)
         for item in outcomes:
             if item.status == "already-resolved":
                 (self.staged_dir / item.attention_id).unlink()
                 self._sync_directory(self.staged_dir)
         if not open_pairs:
             return ReplyOutcome(items=outcomes, staged=self._staged_locked())
-        keep_broken = any(item.status == "broken" for item in outcomes)
+        # a broken or too-large draft stays staged, for repair or replacement
+        keep_broken = any(item.status in {"broken", "too-large"} for item in outcomes)
         # Moving the staged directory would carry broken replies into the
         # journal, so copy the sendable ones and remove them after the send.
         # A crash before that removal leaves resolved staged replies, which the
@@ -403,9 +424,9 @@ class AttentionReplies:
         return ReplyOutcome(items=outcomes, staged=self._staged_locked())
 
     def _triage(
-        self, pairs: list[tuple[str, str]]
+        self, pairs: list[tuple[str, str]], sender: str
     ) -> tuple[tuple[ReplyItemOutcome, ...], list[tuple[str, str]]]:
-        """Classify batch items; broken records are reported, never sent."""
+        """Classify batch items; broken records and replies that cannot close are reported, never sent."""
         outcomes: list[ReplyItemOutcome] = []
         open_pairs: list[tuple[str, str]] = []
         for item_id, reply in pairs:
@@ -422,6 +443,9 @@ class AttentionReplies:
                         "attention item is already resolved with a different reply"
                     )
                 status: ReplyStatus = "already-resolved"
+            elif not _closable(record, reply, sender):
+                outcomes.append(ReplyItemOutcome(item_id, "too-large", _too_large(item_id)))
+                continue
             else:
                 status = "applied"
                 open_pairs.append((item_id, reply))
@@ -487,13 +511,19 @@ class AttentionReplies:
             conflicting = tuple(item_id for item_id, _ in pairs if item_id in staged)
             if conflicting:
                 self._raise_staged_conflict(conflicting[0])
-            outcomes, open_pairs = self._triage(pairs)
+            outcomes, open_pairs = self._triage(pairs, from_session)
+            outcomes = (*_parked(recovered), *outcomes)
             if not open_pairs:
                 return self._outcome(recovered, items=outcomes)
             journal = self._prepare_locked(open_pairs, from_session=from_session)
             self._send_journal(journal)
             self._finish_journal_locked(journal)
             return ReplyOutcome(items=outcomes, staged=recovered.staged)
+
+    def _park_journal_locked(self, journal: Path) -> None:
+        """Keep a journal with a reply that can never close, out of every later recovery."""
+        os.replace(journal, journal.with_name(journal.name.replace("sending-", "unsendable-", 1)))
+        self._sync_directory()
 
     def _finish_journal_locked(self, journal: Path) -> None:
         done = journal.with_name(journal.name.replace("sending-", "done-", 1))
@@ -569,7 +599,7 @@ class AttentionReplies:
         if (
             not isinstance(reply, str)
             or not reply.strip()
-            or len(reply.encode()) > _MAX_REPLY_BYTES
+            or len(reply.encode()) > MAX_REPLY_BYTES
         ):
             raise ValueError("reply must be nonempty and within the size limit")
         return reply.strip()
@@ -613,14 +643,18 @@ class AttentionReplies:
         source: Path | None = None,
     ) -> Path:
         for item_id, reply in pairs:
-            self._check_open(self._record(item_id))
+            record = self._record(item_id)
+            self._check_open(record)
+            # refuse before the journal exists, so nothing is sent for an item that cannot close
+            if not _closable(record, reply, from_session):
+                raise ValueError(_too_large(item_id))
         sequence = 0
         for path in self.attention_dir.glob("sending-*"):
             try:
                 sequence = max(sequence, int(path.name.split("-", 2)[1]))
             except (ValueError, IndexError):
                 raise ValueError("invalid attention journal sequence")
-        for path in self.attention_dir.glob("done-*"):
+        for path in (*self.attention_dir.glob("done-*"), *self.attention_dir.glob("unsendable-*")):
             try:
                 sequence = max(sequence, int(path.name.split("-", 2)[1]))
             except (ValueError, IndexError):
@@ -695,11 +729,15 @@ class AttentionReplies:
         return None
 
     def _send_journal(self, journal: Path) -> None:
-        broken = self._try_send_journal(journal)
-        if broken is not None:
-            raise ReplyConflict(broken_record_refusal(broken))
+        sent = self._try_send_journal(journal)
+        if isinstance(sent, Broken):
+            raise ReplyConflict(broken_record_refusal(sent))
+        if sent:  # admission refuses these first; never finish a journal that left a reply unsent
+            self._park_journal_locked(journal)
+            raise ValueError(_too_large(sent[0]))
 
-    def _try_send_journal(self, journal: Path) -> Broken | None:
+    def _try_send_journal(self, journal: Path) -> Broken | tuple[str, ...]:
+        """Send each reply that can close its item; return the ids of those that cannot."""
         broken = self._validate_journal(journal)
         if broken is not None:
             return broken
@@ -715,6 +753,11 @@ class AttentionReplies:
         if any(record.project_id is None for record in records):
             raise ValueError("attention record has no project")
         sender = (journal / ".sender").read_text(encoding="utf-8")
+        # sealed by an older build: a reply that cannot close is not sent; the caller parks it
+        unfit = tuple(
+            record.id for record, (_, reply) in zip(records, pairs)
+            if record.status == "open" and not _closable(record, reply, sender)
+        )
         # The journal, not the recovering instance, owns the origin; a journal
         # from a build that did not record it resends with the least authority.
         try:
@@ -732,6 +775,8 @@ class AttentionReplies:
         )
         # One message per item, so each names the one item it answers.
         for record, (_, reply) in zip(records, pairs):
+            if record.id in unfit:
+                continue
             label = "Decision" if record.kind == "decision" else "Reply"
             inbox.send(
                 from_project=record.project_id,
@@ -763,13 +808,41 @@ class AttentionReplies:
                         resolved_by=resolved_by,
                     )
                 )
-        return None
+        return unfit
 
     @staticmethod
     def _cleanup(path: Path) -> None:
         for child in path.iterdir():
             child.unlink()
         path.rmdir()
+
+
+def _parked(recovered: ReplyOutcome) -> tuple[ReplyItemOutcome, ...]:
+    """Replies that recovery just parked; a batch reports them once, with where they are kept."""
+    return tuple(item for item in recovered.items if item.status == "too-large")
+
+
+def _fits(record: AttentionRecord, reply: str, resolved_by: ResolvedBy | None) -> bool:
+    try:
+        require_closable(record, reply, resolved_by)
+    except ValueError:
+        return False
+    return True
+
+
+def _closable(record: AttentionRecord, reply: str, sender: str | None) -> bool:
+    """The one admission check: can ``reply`` close ``record`` within the stored size limit?
+
+    It projects the closure an inbox reply would write; ``sender`` is the answering
+    session, or None when it is not known yet; a 64-character stand-in fills an unknown field.
+    """
+    by = ResolvedBy(_item_message_id(record.id, reply), record.project_id or "x" * 64, sender or "x" * 64)
+    return _fits(record, reply, by)
+
+
+def _too_large(attention_id: str, *, kept: str | None = None) -> str:
+    where = f"; the reply is kept in attention/{kept.replace('sending-', 'unsendable-', 1)} for repair" if kept else ""
+    return f"attention {attention_id}: {_TOO_LARGE}; send a shorter reply{where}"
 
 
 def _item_message_id(attention_id: str, reply: str) -> str:

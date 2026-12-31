@@ -197,6 +197,8 @@ NOT_PUBLISHED = frozenset(
         EventDescriptor.SERVED_TURN_END,
         EventDescriptor.REPLAY_STREAM_ENDED,
         EventDescriptor.SERVER_CLOSING,
+        # an unsequenced sideband beside the stream (ReplayOutput.publish_notice)
+        EventDescriptor.OPERATOR_NOTIFICATION,
     }
 )
 _LIVE_KINDS = (
@@ -207,6 +209,7 @@ _LIVE_KINDS = (
     EventDescriptor.ASSISTANT_DELTA,
     EventDescriptor.RETRY,
     EventDescriptor.ASSISTANT_RESET,
+    EventDescriptor.ATTENTION_FORMS_CHANGED,
     EventDescriptor.TOOL_START,
     EventDescriptor.TOOL_OUTPUT,
     EventDescriptor.CHILD_MESSAGE_DELIVERED,

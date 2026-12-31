@@ -29,6 +29,7 @@ from zeta.protocol.types import (
 )
 from zeta.providers.completion import owned_completion
 from zeta.server import ZetaServer
+from zeta.server.handlers import history, history_projection
 from zeta.server.protocol import EventDescriptor
 from zeta.server.session_replay import REPLAY_STREAM_MAX_RECORDS
 from zeta.server.session_replay.in_flight import IN_FLIGHT_MAX_PARTS, InFlightReply
@@ -422,12 +423,18 @@ def test_tool_output_parts_are_capped_per_tool_not_across_the_reply() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("warm", (False, True), ids=("cold", "warm-cache"))
 async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, warm: bool,
 ) -> None:
     """Forced order: more deltas than a replay scope can hold arrive while the
     join reads history. They are in the in-flight frames, so the join must not
     hold them and run out of room (-32009)."""
+    if warm:
+        # test-contract: seam make real stores eligible without a 32 mib test transcript
+        monkeypatch.setattr(history, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
+        # test-contract: seam make real stores eligible without a 32 mib test transcript
+        monkeypatch.setattr(history_projection, "_MAX_CACHED_TRANSCRIPT_BYTES", 1)
     deltas = [TextContent(f"{index:03d} ") for index in range(REPLAY_STREAM_MAX_RECORDS + 16)]
     backend = GatedBackend([
         ([TextContent("start "), HOLD, *deltas, HOLD, TextContent("end")],
@@ -441,15 +448,26 @@ async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
         await await_or_fail(backend.held[0].wait(), what="mid-reply")
         reader2, writer2 = await _reattach(server, session_id, writer)
 
+        if warm:
+            _, first_stream = await _join(reader2, writer2, session_id)
+
         connections = server.connections
         original_read = connections.read_replay_history
         reading = asyncio.Event()
         proceed = asyncio.Event()
 
         async def held_read(*args, **kwargs):
+            if warm:
+                def unexpected_projection(*args, **kwargs):
+                    pytest.fail("warm join rebuilt its history projection")
+
+                # test-contract: seam confirm the cached read before advancing the turn
+                with monkeypatch.context() as patch:
+                    patch.setattr(history, "history_projection", unexpected_projection)
+                    result = await original_read(*args, **kwargs)
             reading.set()
             await await_or_fail(proceed.wait(), what="held history read")
-            return await original_read(*args, **kwargs)
+            return result if warm else await original_read(*args, **kwargs)
 
         connections.read_replay_history = held_read
         last = _published(server, "assistant_delta", deltas[-1].text)
@@ -469,10 +487,13 @@ async def test_forced_order_fast_stream_during_history_read_keeps_the_join(
             if not join.done():
                 join.cancel()
         assert "result" in response, response
+        stream_id = response["result"]["replay"]["stream_id"]
+        if warm:
+            assert stream_id != first_stream
         view = ClientView(response["result"]["messages"])
         backend.gates[1].set()
         view.apply(
-            response["result"]["replay"]["stream_id"],
+            stream_id,
             await frames_until_event(reader2, "agent_end"),
         )
         assert view.committed == ["start " + "".join(d.text for d in deltas) + "end"]
