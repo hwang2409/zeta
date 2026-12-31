@@ -11,6 +11,7 @@ from ...mcp import MCPManagementError, MCPToolRefreshError
 from ...relay.address import canonical_relay_assignment_senders
 from ...storage_format import StorageFeature, StorageFormatError, storage_upgrade
 from .. import abort_scope, accounts, model_selection, slash_commands
+from ..attention_forms import bind_attention_forms, visible_attention_forms
 from ..protocol import (
     APPROVAL_SCOPES,
     RESOURCE_METHODS,
@@ -99,6 +100,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     _M.SEND: _O,
     _M.STEER: _O,
     _M.APPROVE: _F,
+    ("attention_form_v1", "attention_form"): _O,
     _M.DENY: _F,
     _M.ABORT: _F,
     _M.STATUS: _V,
@@ -213,6 +215,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("process_status_v1", "process_status"): _N,
     ("resident_health_v1", "resident_health"): _N,
     ("session_compact_v1", "session_compact"): _O,
+    ("resume_candidates_v1", "resume_candidates"): _N,
+    ("usage_read_v1", "usage_query"): _N,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
     # login_callback_submit_v1
@@ -542,7 +546,10 @@ async def set_settings(client, request_id, params, controller):
         if mode == "allow" and runtime.enforce_approvals:
             error = ErrorDescriptor.APPROVAL_MODE_ENFORCED
             raise ProtocolError(error, error.meaning)
-    changed = await model_selection.apply_rpc(runtime, model, mode, authorize_commit=authorize_commit)
+    changed = await model_selection.apply_rpc(
+        runtime, model, mode, typed_refusal="model_availability_v1" in client.features,
+        authorize_commit=authorize_commit,
+    )
     event_data = settings.settings(runtime, include_relay_assignment_senders=True)
     if changed:
         client.server.publish_session_event(
@@ -597,15 +604,21 @@ async def slash_list(client, request_id, params, controller):
 
 
 async def slash_run(client, request_id, params, controller):
+    from ...input_redaction import redact_oauth_callbacks
+
     runtime = controller.runtime
     validation.active(runtime, params)
-    text = validation.required_string(params, "text")
+    text = redact_oauth_callbacks(validation.required_string(params, "text"))
     registry = await slash_commands.registry_for_request(runtime, features=frozenset(client.features))
     control = controller.control
     busy = control.state_change_busy()
     if busy and not slash_commands.can_run_while_busy(registry, text):
         raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "a turn is already running")
     before = settings.settings(runtime, include_relay_assignment_senders=True)
+    def attention_form_rows():
+        forms = visible_attention_forms(client, runtime) if controller.is_current_binding(client) else None
+        return forms.list() if forms is not None else ()
+
     result = await slash_commands.run_command(
         runtime,
         text,
@@ -614,6 +627,7 @@ async def slash_run(client, request_id, params, controller):
         slash_lock=control.slash_lock,
         busy=busy,
         registry=registry,
+        attention_form_rows=attention_form_rows,
     )
     applied = settings.settings(runtime, include_relay_assignment_senders=True)
     if applied != before:  # /model and /relay-authority publish like set_settings
@@ -927,6 +941,7 @@ async def dispatch(
     use = controllers.interaction_use(client) if descriptor in INTERACTION_METHODS else None
 
     async def invoke(controller: SessionUse) -> object:
+        bind_attention_forms(client, controller)
         if policy is Resolve.OWNED_FIRST:
             # legacy order: a mutation's health error precedes its version/feature error
             controller.control._reject_if_unhealthy()

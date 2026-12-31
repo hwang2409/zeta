@@ -24,16 +24,34 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from ...protocol.types import Message, ToolResult, ToolUseContent
+from ...protocol.types import Message, MessageOrigin, ToolResult, ToolUseContent
 from ..checkpoints import ConversationEntry, ConversationIntegrityError
+from ..child_questions import answer_question_id
 from ..delivery_tool_policy import PolicyError, PolicyRevision
-from ._validation import AGENT_COMPLETION_NOTIFICATION_KIND
+from ._validation import (
+    AGENT_COMPLETION_NOTIFICATION_KIND,
+    CHILD_IDLE_NOTIFICATION_KIND,
+)
 
 if TYPE_CHECKING:
     from ._incremental_validation import _ApprovalValidationOverlay
 
 
 _REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
+
+
+def is_waking_notification(data: Mapping[str, object]) -> bool:
+    """The one rule for whether a notification is pending input that wakes its owner.
+
+    Producers mark every non-waking row ``display_only`` (routine child notes,
+    recovery notices, root display mirrors); everything else must be read.
+    """
+    return data.get("display_only") is not True
+
+
+def is_ordinary_child_update(data: Mapping[str, object]) -> bool:
+    """An idle notice that belongs in the ordinary-update digest, not the wake batch."""
+    return data.get("kind") == CHILD_IDLE_NOTIFICATION_KIND and not is_waking_notification(data)
 
 
 def staged_notification_ids(metadata: Mapping[str, object]) -> tuple[str, ...]:
@@ -299,6 +317,21 @@ class DeliveryFold:
             self.prompt_messages.pop(prompt_id, None)
         elif entry_type == "terminal_transition":
             self.last_terminal_transition = entry
+            if entry.data["action"] == "finish":
+                # Unhandled follow-ups leave the live queue, not the durable
+                # history. Unlike an ack, this confers no delivery evidence.
+                for prompt_id in self.unread_follow_ups():
+                    del self.active_prompts[prompt_id]
+
+    def unread_follow_ups(self) -> tuple[str, ...]:
+        """The accepted, unstaged sends eligible for return to the parent."""
+        return tuple(
+            prompt_id for prompt_id, entry in self.active_prompts.items()
+            if prompt_id not in self.prompt_messages
+            and entry.data.get("origin") in {MessageOrigin.AGENT_SEND.value, MessageOrigin.USER.value}
+            # The same reply syntax is used by legacy (non-durable) questions.
+            and answer_question_id(entry.data["text"]) is None
+        )
 
     def _apply_client_delivery_policy(self, data: Mapping[str, object]) -> None:
         previous = self._delivery_policy
@@ -414,7 +447,7 @@ class DeliveryFold:
             self.report_status_by_child[handle] = report_status
         if kind == "child_idle" and type(handle) is str:
             self.latest_update_by_child[handle] = entry.data["text"]
-            if entry.data.get("display_only") is True:
+            if is_ordinary_child_update(entry.data):
                 self.active_ordinary_updates[entry.id] = entry
 
     @staticmethod

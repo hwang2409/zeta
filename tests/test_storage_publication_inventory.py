@@ -58,6 +58,8 @@ _DURABILITY_CALLBACKS = {
 # evade the inventory. These are durability primitives, gated state moves, or
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
+    # Sanitized replacement only, under exclusive home maintenance and session leases.
+    ("core/store/session_scrub.py", "_rewrite", "os.replace"),
     ("session_incarnation/__init__.py", "_create", "os.replace"),
     ("storage_format.py", "_publish_manifest", "os.replace"),
     ("project_registry.py", "_rename_without_replacement", "os.rename"),
@@ -99,6 +101,8 @@ _RAW_PUBLICATION = {
     ("mcp/oauth_store.py", "_publish_locked", "os.replace"),
     ("mcp/stderr_log.py", "_rotate", "os.replace"),
     ("tools/_atomic_replace.py", "atomic_replace", "os.replace"),
+    # Batch user-file edit publish and rollback rename via dir_fd; not zeta home state.
+    ("tools/_atomic_replace.py", "replace", "os.replace"),
     ("remote_sync/memory.py", "_atomic_write_file", "os.replace"),
     ("remote_sync/memory.py", "_atomic_copy_file", "os.replace"),
     ("remote_sync/memory.py", "_machine_id", "os.replace"),
@@ -113,14 +117,21 @@ _RAW_PUBLICATION = {
     ("transcript_search/index.py", "_rebuild_slice_locked", "os.replace"),
     ("attention_replies.py", "stage", "os.replace"),
     ("attention_replies.py", "_finish_journal_locked", "os.replace"),
+    # a sealed reply journal that can never close moves out of recovery, kept for repair
+    ("attention_replies.py", "_park_journal_locked", "os.replace"),
     ("attention_replies.py", "_prepare_locked", "os.replace"),
     # Per-process runtime marker of a producer whose captures no receiver records; lives with the process.
     ("telemetry/receiver/process.py", "_write_marker", "os.replace"),
+    # The receiver lock owner publishes one per-home write budget arm or cooldown.
+    ("telemetry/receiver/write_guard.py", "_write", "os.replace"),
     # Stable macOS executable alias under ZETA_HOME/run/process-name; not stored session or project data.
     ("cli/process_name.py", "_materialize_alias", "os.replace"),
 }
 
 _RAW_DELETION = {
+    ("core/store/session_scrub.py", "_rewrite", "unlink"),  # own sanitized staging file
+    ("core/store/session_scrub.py", "_drop_caches", "unlink"),  # rebuildable indexes, offline
+
     ("session_incarnation/__init__.py", "_create", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
@@ -136,6 +147,8 @@ _RAW_DELETION = {
     ("accounts/publication.py", "discard_unparseable_credential", "unlink"),
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
+    # A finished child's dead tmux sockets in its private /private/tmp/zt-<uid>/<h10> dir; not stored data.
+    ("tools/_shared/sandbox.py", "release", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
@@ -168,6 +181,9 @@ _RAW_DELETION = {
     ("telemetry/receiver/process.py", "_home_id", "unlink"),
     # The transient receiver-startup progress mark, removed by the writer that made it.
     ("telemetry/receiver/paths.py", "close", "unlink"),
+    # The receiver lock owner removes its staging file and disarms on clean shutdown.
+    ("telemetry/receiver/write_guard.py", "_write", "unlink"),
+    ("telemetry/receiver/write_guard.py", "finish", "unlink"),
     # Producer markers: own temp and files at exit, and a dead producer's files (free lock) by readers.
     ("telemetry/receiver/process.py", "_unlink", "unlink"),
     # Ephemeral capture socket and receiver-owned 0600 spool files only.
@@ -212,6 +228,8 @@ _RAW_DELETION = {
     ("session_retention/transaction.py", "_unlink_tree_entry", "unlink"),
     ("tools/_atomic_replace.py", "atomic_create", "unlink"),
     ("tools/_atomic_replace.py", "atomic_replace", "unlink"),
+    # Removes only private .zeta-edit.* staged/backup temps in stage_replacement; retains backups on rollback failure.
+    ("tools/_atomic_replace.py", "unlink", "unlink"),
     ("tools/_shared/background_output_archive.py", "_remove_generated_log", "unlink"),
     ("tools/_shared/tool_process_record.py", "remove", "unlink"),
     ("tools/_shared/tool_process_record.py", "clear_external_record", "unlink"),

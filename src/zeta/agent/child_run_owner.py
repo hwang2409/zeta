@@ -31,6 +31,7 @@ from ..providers.recovery_schedule import RecoverySchedule
 from ..runtime.offload import await_joined_offload
 
 if TYPE_CHECKING:
+    from ..models.catalog import ModelUnavailable
     from ..runtime.loop import AgentLoop
     from .background_owner import BackgroundAgentOwner, CancellationRequest
     from .turn_limit import ChildTurnControl
@@ -574,25 +575,33 @@ class ChildRunTransitionOwner:
             shown += f", … (+{len(work) - 16} more)"
         return "wait, cancel, or hand off owned work first: " + shown
 
-    async def accept_finish(self, report: dict[str, object]) -> str | None:
+    async def accept_finish(
+        self, report: dict[str, object], *, return_unread_follow_ups: bool = False,
+    ) -> str | None:
         async with self._lock:
             if self._winner == "cancel":
                 return "child is canceled"
             if self._winner is not None or self.quiescing:
                 return "child is finishing"
             await self.reconcile_questions()
-            if self.pending_questions():
+            legacy_question = (
+                return_unread_follow_ups and self._tree is not None and self.run_id
+                and not self.durable_questions
+                and self._tree.conversation_channel.has_pending_question(self.run_id)
+            )
+            if self.pending_questions() or legacy_question:
                 self.finish_waits_for_answer = True
                 return "wait for your parent to answer the pending question before finish"
             if refusal := self.owned_work_refusal():
                 return refusal
-            if self._notification_pending():
+            if not return_unread_follow_ups and self._notification_pending():
                 return "pending notification must be read before finish"
             reason = await self._store.accept_explicit_finish(
                 report,
                 self._persisted_notification_ids(),
                 self._delivering_prompt_id(),
                 question_settlement=self.question_settlement,
+                return_unread_follow_ups=return_unread_follow_ups,
             )
             if reason is None:
                 self._winner = "finish"
@@ -717,10 +726,14 @@ class ChildRunTransitionOwner:
 
 
 class ChildControlError(Exception):
-    def __init__(self, code: str, *, detail: str | None = None) -> None:
+    def __init__(
+        self, code: str, *, detail: str | None = None, refusal: ModelUnavailable | None = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.detail = detail
+        # code "model_unavailable": the local listing refusal, for typed serve data
+        self.refusal = refusal
 
 
 async def cancel_child_run(loop: AgentLoop, run_id: str) -> str:

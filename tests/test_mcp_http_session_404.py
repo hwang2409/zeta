@@ -258,15 +258,16 @@ async def test_request_started_during_recovery_waits_for_shared_initialize(
     # test-contract: seam observe entry before the transport waits on recovery
     monkeypatch.setattr(client, "_send_with_auth", observe_send)
     second = asyncio.create_task(client.list_tools())
-    await await_or_fail(second_entered.wait(), what="second list request start")
-
-    assert not second.done()
-    assert restarting_mcp.requests[-1] == ("initialize", None)
-
-    restarting_mcp.release_initialize.set()
-    first_tools, second_tools = await await_or_fail(
-        asyncio.gather(first, second), what="requests sharing recovery"
-    )
+    reconnect = asyncio.create_task(client.connect())
+    try:
+        await await_or_fail(second_entered.wait(), what="second list request start")
+        assert not second.done() and not reconnect.done()
+        assert restarting_mcp.requests[-1] == ("initialize", None)
+    finally:
+        restarting_mcp.release_initialize.set()
+        first_tools, second_tools, _ = await await_or_fail(
+            asyncio.gather(first, second, reconnect), what="requests and connect sharing recovery"
+        )
     assert [tool.name for tool in first_tools] == ["echo"]
     assert [tool.name for tool in second_tools] == ["echo"]
     assert sum(method == "initialize" for method, _ in restarting_mcp.requests) == 2
@@ -303,8 +304,8 @@ async def test_notification_404_recovers_and_replaces_listener(
         await asyncio.wait_for(
             asyncio.gather(replacement_owner, return_exceptions=True), 10
         )
-        assert client._notification_task is not replacement_owner
         await await_or_fail(new_listener_started.wait(), what="new session listener")
+        assert client._notification_task is not replacement_owner
         assert listener_calls == ["session-1", "session-2"]
         assert sum(method == "initialize" for method, _ in restarting_mcp.requests) == 2
     finally:

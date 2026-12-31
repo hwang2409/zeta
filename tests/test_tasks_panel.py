@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.text import Text
 
 from tests.support.fake_backend import FakeBackend
+from tests.support.owned import await_or_fail
 from tests.support.submissions import await_submission_pipeline
 from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
@@ -361,11 +362,11 @@ async def test_panel_refresh_owns_output_cursor(
     read_count = 0
 
     async def controlled_output(
-        selected_task_id: str, since: int | None = None, *, max_chars: int | None = None
+        selected_task_id: str, since: int | None = None
     ) -> dict[str, object]:
         nonlocal read_count
-        result = await asyncio.wait_for(
-            original_output(selected_task_id, since, max_chars=max_chars), 10
+        result = await await_or_fail(
+            original_output(selected_task_id, since=since), what="read tasks panel output"
         )
         read_count += 1
         if read_count == 1:

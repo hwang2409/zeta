@@ -1,7 +1,11 @@
 """Named subscription accounts and crash-safe legacy migration."""
 
 from .pins import account_provider
-from .registry import AccountRegistryBrokenError, AccountRegistryMissingError
+from .registry import (
+    AccountRegistryBrokenError,
+    AccountRegistryMissingError,
+    AccountUnavailableError,
+)
 from .session import (
     AccountListSnapshot,
     SessionAccountContext,
@@ -29,6 +33,7 @@ __all__ = [
     "AccountRegistryBrokenError",
     "AccountRegistryMissingError",
     "AccountStore",
+    "AccountUnavailableError",
     "AccountUsage",
     "SessionAccountContext",
     "account_provider",

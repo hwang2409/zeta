@@ -34,6 +34,7 @@ from ...accounts.login import (
     oauth_named_account,
     same_identity_warning,
 )
+from ...accounts.model_admission import wake_listing_refresh
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
@@ -53,8 +54,10 @@ from ...core.transcript_recovery.runtime import (
     TranscriptRepairRequiresUpgrade,
     repair_transcript_for_runtime,
 )
+from ...fleet_brief import child_run_id_for_path, read_fleet_brief, render_brief
 from ...memory.user_authorization import MemoryMutationAuthorization
 from ...model_input import ModelInputEnvelope
+from ...models.catalog import live_model_names
 from ...project_inbox import InboxError, ProjectInbox
 from ...project_memory_commands import run_memory_command
 from ...project_registry import ProjectRegistryError
@@ -77,14 +80,15 @@ from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
 from .permissions import publish_permissions
-from .telemetry_panel import TelemetryPanelMixin, version_notes
+from .telemetry_panel import version_notes
+from .usage_panel import UsagePanelMixin
 
 
 def _validate_model_name(provider: str, model: str) -> None:
     validate_model_name(provider, model)
 
 
-class SlashHandlerMixin(TelemetryPanelMixin):
+class SlashHandlerMixin(UsagePanelMixin):
     """Serve the session-state slash commands the registry dispatches."""
 
     @functools.cached_property
@@ -235,7 +239,7 @@ class SlashHandlerMixin(TelemetryPanelMixin):
     def model_choices(self) -> tuple[str, ...]:
         """Models the picker and the composer completer offer for this provider."""
 
-        return known_models(self.provider, self._model_catalog)
+        return known_models(self.provider)
 
     @property
     def _picker_active(self) -> bool:
@@ -296,6 +300,7 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             label = self._picker_loading_name
             message = " · pending · finish in browser or esc cancel" if label == "OpenRouter login" else " · loading…"
             return Text(label + message, style=_theme.CHROME)
+        self._fold_model_picker()  # the listing refresher may have published since the last paint
         picker = self._accounts_picker or self._model_picker or self._remote_picker
         return None if picker is None else picker.render()
 
@@ -798,23 +803,15 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         return "usage: /retention [arm|disarm]"
 
     def _open_model_command(self) -> None:
-        self._start_model_catalog_load()
-        choices = self.model_choices()
-        if choices:
-            self._open_model_picker(choices, query="")
-            return
-
-        async def wait_for_catalog() -> str:
-            await self._model_catalog_load_finished.wait()
-            return self._open_model_picker(self.model_choices(), query="")
-
-        self._open_loading_picker("models", wait_for_catalog)
+        wake_listing_refresh(self.loop.backend)
+        if output := self._open_model_picker(self.model_choices(), query=""):
+            self._handle_slash_output(output)
 
     async def slash_model(self, args: str) -> str:
         """Pick a model from a card, or switch straight to a named one."""
 
         requested = args.strip()
-        self._start_model_catalog_load()
+        wake_listing_refresh(self.loop.backend)
         busy = bool(self.active or self.pending_approvals)
         if not requested:
             if busy:
@@ -822,8 +819,6 @@ class SlashHandlerMixin(TelemetryPanelMixin):
                     f"model: {self.model} (cannot change model while a turn or "
                     "approval is active)"
                 )
-            if not self.model_choices():
-                await self._model_catalog_load_finished.wait()
             return self._open_model_picker(self.model_choices(), query="")
         if busy:
             return "model unchanged: cannot change model while a turn or approval is active"
@@ -876,8 +871,8 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         self._dismiss_model_picker()
         self._invalidate_prompt()
 
-    def refresh_model_picker(self) -> None:
-        """Fold a freshly loaded catalog into an open picker."""
+    def _fold_model_picker(self) -> None:
+        """Fold newly published listings into an open picker; pure, so it runs on every paint."""
 
         picker = self._model_picker
         if picker is None:
@@ -885,21 +880,20 @@ class SlashHandlerMixin(TelemetryPanelMixin):
         choices = self.model_choices()
         if picker.query:
             choices = match_models(picker.query, choices)
-        if not choices or choices == picker.choices:
-            return
-        self._model_picker = picker.with_choices(choices)
-        self._invalidate_prompt()
+        if choices and choices != picker.choices:
+            self._model_picker = picker.with_choices(choices)
 
     async def _switch_model(self, model: str) -> str:
         try:
             _validate_model_name(self.provider, model)
         except ValueError as exc:
             return f"model unchanged: {exc}"
-        if self._model_catalog is None:
+        listed = live_model_names(self.provider)
+        if not listed:
             catalog_warning = (
                 f"model catalog unavailable for {self.provider} — using anyway"
             )
-        elif model not in self._model_catalog:
+        elif model not in listed:
             catalog_warning = (
                 f"model not found in {self.provider} catalog — using anyway"
             )
@@ -1157,6 +1151,31 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             f"{result.retained_last_sequence}"
         )
 
+    async def slash_brief(self, args: str) -> str:
+        if args.strip():
+            return "usage: /brief"
+        path = self._viewed_session_path()
+        owner = self.loop._background_owner
+        root = self.loop.store.session_dir
+        root_id = self._decisions_session_id
+        if path == root:
+            loop, view, scope = self.loop, f"session {self.loop.store.session_id[:8]}", "project queue"
+        else:
+            # Child store ids are parent-local numbers; only the full run id names one child.
+            run_id = child_run_id_for_path(root, path)
+            loop = owner.loop_for_run(run_id) if run_id is not None else None
+            if loop is None or loop.store.session_dir.absolute() != path.absolute():
+                return (
+                    f"brief · child {run_id or path.name}: not live in this process, "
+                    "so its children cannot be read here; its parent's /brief shows this child's own state"
+                )
+            view, scope = f"child {run_id}", f"project queue of root session {root_id[:8]}"
+        brief = await asyncio.to_thread(
+            read_fleet_brief, loop.store, running_handles=owner.active_instance_ids,
+            home=self._home, root_session_id=root_id,
+        )
+        return render_brief(view, brief, attention_scope=scope)
+
     async def slash_inbox(self, args: str) -> str:
         registry = self.loop.project_registry
         project_id = self.loop.session_metadata.project_id
@@ -1174,6 +1193,9 @@ class SlashHandlerMixin(TelemetryPanelMixin):
             )
         except (InboxError, OSError) as exc:
             return f"project inbox unavailable: {exc}"
+        notify = getattr(self.loop, "notify_project_inbox_publication", None)
+        if notify is not None and state.startswith("inbox message sent: "):
+            notify()
         return state
 
     async def slash_relay_authority(self, args: str) -> str:

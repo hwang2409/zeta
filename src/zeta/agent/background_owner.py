@@ -56,6 +56,13 @@ class _ChildLeases:
     store_closed: bool = False
 
 
+def _close_stacks(stacks: list[ExitStack]) -> None:
+    """Close every stack, newest first; a failure is raised after all ran."""
+    with ExitStack() as all_stacks:
+        for stack in stacks:
+            all_stacks.push(stack)
+
+
 class BackgroundAgentOwner:
     """Own cancellation and watcher state for one complete agent tree."""
 
@@ -91,8 +98,10 @@ class BackgroundAgentOwner:
         # that never exit; it is not a user setting.
         self.finish_gate_task_timeout = float(finish_gate_task_timeout)
         # Receipts and adopted descendants can outlive their immediate loop.
-        # Keep each child's shutdown fallback only until its leases are released.
+        # Each child's leases are released once its store closes; root
+        # shutdown releases any left after all watchers joined.
         self._stores: dict[ConversationStore, _ChildLeases] = {}
+        self._leases: dict[ConversationStore, ExitStack] = {}
         self._pending_stores: set[ConversationStore] = set()
         self._store_close_tasks: set[asyncio.Task[Any]] = set()
         self._store_close_stores: dict[asyncio.Task[Any], ConversationStore] = {}
@@ -324,26 +333,30 @@ class BackgroundAgentOwner:
     def track_store(self, store: ConversationStore, *, visible: bool = True) -> None:
         """Own a store's cleanup; recovery can defer broadcast admission to attach_loop."""
         self._stores[store] = _ChildLeases(visible)
+        self.leases(store).enter_context(store)
 
     def track_task_directory(self, store: ConversationStore, registry: BackgroundTaskRegistry) -> None:
         """Install construction's task-directory fallback before the loop can start."""
         self._stores[store].task_registry = registry
+        self.leases(store).callback(registry.release_directory)
 
-    async def close_remaining_store_leases(self) -> None:
-        """After the tree joins, release leases left behind by incomplete cleanup."""
-        stores = tuple(self._stores.items())
-        if not stores:
-            return
-        remaining = ExitStack()
-        for store, leases in stores:
-            if not leases.store_closed:
-                remaining.callback(store.close)
-            if leases.task_registry is not None:
-                remaining.callback(leases.task_registry.release_directory)
-        await self.notification_store._to_thread_store(remaining.close)
-        for store, _ in stores:
-            self._stores.pop(store, None)
-            self._pending_stores.discard(store)
+    def leases(self, store: ConversationStore) -> ExitStack:
+        """Return the stack of objects released after ``store`` closes.
+
+        Its entries pin the child's runtime (store, tool registry, loop), so
+        it is dropped as soon as the store's close succeeds, not at root exit.
+        """
+
+        return self._leases.setdefault(store, ExitStack())
+
+    def close_leases(self) -> None:
+        """Release every lease whose store never closed; the shutdown safety net."""
+
+        stacks = list(self._leases.values())
+        self._leases.clear()
+        self._stores.clear()
+        self._pending_stores.clear()
+        _close_stacks(stacks)
 
     def finish_store(self, store: ConversationStore) -> None:
         """Schedule a finished child store; close it once nothing references it."""
@@ -399,15 +412,22 @@ class BackgroundAgentOwner:
         await store._to_thread_store(store.close)
         leases = self._stores[store]
         leases.store_closed = True
+        stack = None
         # The registry joins its process and task-exit producers before releasing
         # this directory. If runtime close failed, keep the shutdown fallback.
         if leases.task_registry is None or leases.task_registry.directory_released:
             del self._stores[store]
+            stack = self._leases.pop(store, None)
         self._pending_stores.discard(store)
         task = asyncio.current_task()
         assert task is not None
-        self._store_close_stores.pop(task, None)
-        self._store_close_tasks.discard(task)
+        try:
+            if stack is not None:
+                # The store is closed; this drops what pins the child's runtime.
+                await self.notification_store._to_thread_store(stack.close)
+        finally:
+            self._store_close_stores.pop(task, None)
+            self._store_close_tasks.discard(task)
 
     def notification_lifecycle_changed(self) -> None:
         self.notification_store._assert_owner_thread()
@@ -507,7 +527,8 @@ class BackgroundAgentOwner:
 
     def attach_loop(self, loop: Any) -> None:
         """Record a built child loop for project-context reads; ``unregister`` drops it."""
-        self._stores[loop.store].visible = True
+        if (leases := self._stores.get(loop.store)) is not None:
+            leases.visible = True
         self.project_context_loops[loop.store.session_id] = loop
         if loop.agent_instance_id is not None:
             self._loops_by_run[loop.agent_instance_id] = loop

@@ -177,7 +177,7 @@ class CompactionSummary:
 # server-tool 5-minute writes may make the estimate slightly high.
 UNPRICED_MODEL_IDS: dict[str, frozenset[str]] = {
     "claude": frozenset(),
-    "codex": frozenset({"gpt-5.3-codex-spark", "gpt-reserve"}),
+    "codex": frozenset({"gpt-reserve"}),
     "ollama": frozenset({"qwen3:4b", "qwen3:4b-instruct"}),
 }
 
@@ -198,7 +198,6 @@ MODEL_PRICES: dict[str, dict[str, ModelPricing | None]] = {
     },
     "codex": {
         "codex-auto-review": ModelPricing(2.5, 15.0, 0.25, 0.0),
-        "gpt-5.3-codex-spark": None,
         "gpt-5.4-mini": ModelPricing(0.75, 4.5, 0.075, 0.0),
         "gpt-5.5": ModelPricing(5.0, 30.0, 0.5, 0.0),
         "gpt-5.6-sol": ModelPricing(4.0, 20.0, 0.4, 0.0),
@@ -227,7 +226,6 @@ MODEL_CONTEXT_WINDOWS: dict[str, dict[str, int | None]] = {
     },
     "codex": {
         "codex-auto-review": 1_050_000,
-        "gpt-5.3-codex-spark": None,
         "gpt-5.4-mini": 400_000,
         "gpt-5.5": 1_050_000,
         "gpt-5.6-sol": 1_050_000,
@@ -707,6 +705,8 @@ class SlashSession(Protocol):
     async def slash_retention(self, args: str) -> str: ...
 
     def slash_inbox(self, args: str) -> str: ...
+
+    async def slash_brief(self, args: str) -> str: ...
 
     async def slash_relay_authority(self, args: str) -> str: ...
 
@@ -1371,6 +1371,8 @@ def _register_builtins(
             reason=native,
         )
     )
+    registry.register(safe("brief", delegate("slash_brief"), "show this session's children, their progress, and open attention; no model call",
+                           serve=ServeSlash(mutates=never, runs_while_busy=always), reason=native))
     for name, method, description, reason in (
         ("theme", "slash_theme", "list themes or switch the active theme", pending),
         ("runs", "slash_runs", "list live agent runs", pending),
@@ -1408,14 +1410,11 @@ def _register_builtins(
             reason=native,
         )
     )
-    registry.register(
-        safe(
-            "send",
-            delegate("slash_send"),
-            "send a follow-up to a run: /send <id> <message>",
-            reason=native,
-        )
-    )
+    registry.register(safe(
+        "usage", delegate("slash_usage"), "retained token usage: /usage [fleet] [--since 7d] [--by session|model|project]",
+        serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="usage_read_v1"),
+        reason="awaits its bounded read on the slash lock's off-loop reader"))
+    registry.register(safe("send", delegate("slash_send"), "send a follow-up to a run: /send <id> <message>", reason=native))
     if include_tui_only:
         registry.register(
             safe("remote", delegate("slash_remote"), "attach to a remote session", reason=native)
