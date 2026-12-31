@@ -298,13 +298,14 @@ def _observe_status_child(
 class _OutputObservation:
     identity: tuple[int, int, int]
     output: str
+    full_bytes: int
     cacheable: bool
     error: str | None = None
 
 
 def _observe_output_child(
     path: Path,
-    cached: tuple[tuple[int, int, int], str] | None = None,
+    cached: tuple[tuple[int, int, int], str, int] | None = None,
 ) -> tuple[_Snapshot | Exception | None, _OutputObservation]:
     from . import _observed_transcript_messages, _serialize_agent_transcript
 
@@ -324,7 +325,7 @@ def _observe_output_child(
                             parent_marker=_read_parent_marker_fd(directory_fd, path),
                             follow_ups=(),
                         ),
-                        _OutputObservation(before_key, cached[1], True),
+                        _OutputObservation(before_key, cached[1], cached[2], True),
                     )
                 observation = TranscriptObservation(fd, directory_fd)
                 try:
@@ -337,10 +338,13 @@ def _observe_output_child(
                         after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
                     except (OSError, ValueError):
                         return None, _OutputObservation(
-                            (0, 0, 0), "", False, "could not read child transcript"
+                            (0, 0, 0), "", 0, False, "could not read child transcript"
                         )
                     return None, _OutputObservation(
-                        after_key, output, after_key == before_key
+                        after_key,
+                        output,
+                        len(output.encode("utf-8")),
+                        after_key == before_key,
                     )
                 try:
                     try:
@@ -349,7 +353,7 @@ def _observe_output_child(
                         snapshot = exc.with_traceback(None)
                     if isinstance(snapshot, Exception):
                         return snapshot, _OutputObservation(
-                            (0, 0, 0), "", False, "could not read child transcript"
+                            (0, 0, 0), "", 0, False, "could not read child transcript"
                         )
                     messages = [
                         observation.messages[ref.seq + 1]
@@ -360,7 +364,10 @@ def _observe_output_child(
                     after = os.fstat(fd)
                     after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
                     return snapshot, _OutputObservation(
-                        after_key, output, after_key == before_key
+                        after_key,
+                        output,
+                        len(output.encode("utf-8")),
+                        after_key == before_key,
                     )
                 finally:
                     store._transcript_observation = None
@@ -369,7 +376,7 @@ def _observe_output_child(
                 os.close(fd)
     except (OSError, ValueError):
         return None, _OutputObservation(
-            (0, 0, 0), "", False, "could not read child transcript"
+            (0, 0, 0), "", 0, False, "could not read child transcript"
         )
 
 
@@ -472,7 +479,7 @@ class _SubtreeDiscovery:
         observations: dict[Path, _StatusObservation] | None,
         tree: _FinishedTree | None = None,
         output_observations: dict[Path, _OutputObservation] | None = None,
-        cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str]] | None = None,
+        cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str, int]] | None = None,
     ) -> None:
         self.store = store
         self.requested_handle = requested_handle
@@ -648,7 +655,7 @@ def _discover(
     observations: dict[Path, _StatusObservation] | None = None,
     tree: _FinishedTree | None = None,
     output_observations: dict[Path, _OutputObservation] | None = None,
-    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str]] | None = None,
+    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str, int]] | None = None,
 ) -> dict[str, Path]:
     return _SubtreeDiscovery(
         store,
@@ -667,8 +674,8 @@ def read_output_result(
     offset: int,
     limit: int | None,
     max_bytes: int,
-    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str]] | None = None,
-) -> tuple[Path, tuple[int, int, int], str, bool, dict[str, object]]:
+    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str, int]] | None = None,
+) -> tuple[Path, tuple[int, int, int], str, int, bool, dict[str, object]]:
     from . import _agent_output_page
 
     output_observations: dict[Path, _OutputObservation] = {}
@@ -690,10 +697,18 @@ def read_output_result(
         offset=offset,
         limit=limit,
         max_bytes=max_bytes,
+        full_size=observed.full_bytes,
     )
     if result is None:
         raise ValueError("transcript page exceeds response limit")
-    return child_path, observed.identity, observed.output, observed.cacheable, result
+    return (
+        child_path,
+        observed.identity,
+        observed.output,
+        observed.full_bytes,
+        observed.cacheable,
+        result,
+    )
 
 
 def read_status_result(
