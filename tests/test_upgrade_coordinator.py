@@ -752,7 +752,7 @@ def test_an_install_checkout_off_main_is_refused(world):
 
 
 def test_a_plan_with_unknown_sides_is_not_up_to_date_and_names_only_the_install_problem(tmp_path, monkeypatch):
-    from zeta.upgrade.report import render_plan, target_moved
+    from zeta.upgrade.report import render_plan
 
     blocked = FixtureInstall(tmp_path / "not-a-checkout")  # no editable checkout: every SHA is unknown
     fresh = tmp_path.resolve() / "fresh"
@@ -761,6 +761,8 @@ def test_a_plan_with_unknown_sides_is_not_up_to_date_and_names_only_the_install_
     assert plan.to_json()["up_to_date"] is False, "unknown == unknown is not up to date"
     text = render_plan(plan.to_json())
     assert "None" not in text and "epoch   unknown -> unknown" in text, text
+    from zeta.upgrade.report import target_moved
+
     assert target_moved(plan.to_sha, plan.blockers).startswith("the target is unknown (zeta does not run")
 
     home = tmp_path.resolve() / "home"
@@ -781,7 +783,6 @@ async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope
     from tests.support.serve_contract import ServeClient
     from tests.test_server_session_read import Harness
     from zeta.upgrade._provenance import birth_of
-    from zeta.upgrade.report import OUT_OF_SCOPE
 
     harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)  # this serve reads project alpha
     mine = await asyncio.to_thread(harness.session, harness.project)
@@ -815,6 +816,8 @@ async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope
 
         shown = {host["pid"]: host["roots"] for host in plan["hosts"]}
         assert shown[partial] == [mine] and foreign not in shown, shown
+        from zeta.upgrade.report import OUT_OF_SCOPE
+
         attempt = status["attempt"]
         assert [(host["pid"], host["roots"]) for host in attempt["hosts"]] == [(partial, [mine])]
         assert attempt["parked"] == [partial] and attempt["error"] == OUT_OF_SCOPE, attempt

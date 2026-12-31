@@ -580,17 +580,6 @@ class ServerSlashSession:
     async def slash_resident_health(self, args: str) -> str:
         return await asyncio.to_thread(run_resident_health_slash, self._runtime.home, args)
 
-    def upgrade_scope(self) -> Callable[[dict, bool], dict]:
-        """On the loop: `/upgrade` over serve shows the same scoped cut as `upgrade_plan` and `upgrade_status`."""
-        from .handlers.upgrade import scoped
-
-        try:
-            scope = read_scope(self._runtime)
-        except ProtocolError:
-            scope = None  # unresolved: no root is visible
-        manager = self._runtime.manager
-        return lambda view, status: scoped(scope, manager, view, status=status)
-
     async def slash_usage(self, args: str) -> str:
         """The same scoped read as ``usage_query``: the attached session, or ``fleet`` for the read scope."""
         parsed = parse_usage_args(args)

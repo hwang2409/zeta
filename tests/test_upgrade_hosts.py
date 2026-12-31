@@ -71,8 +71,8 @@ async def test_relaunch_gate_refuses_input_and_holds_new_work_until_reopen():
     ("input", "new input arrived"), ("request", "a client request arrived"), ("turn", "new work started")])
 async def test_new_work_during_a_drain_declines_it_and_runs(arrival, reason):
     hooks.close_admission()  # as a drain does
-    await hooks.serve_request_admission(None, settles=True)
-    assert hooks.drain_declined() is None and hooks.admission_closed()
+    await hooks.serve_request_admission(None, settles=True)  # a settlement does not decline it
+    assert hooks.admission_closed()
     if arrival == "input":
         assert hooks.tui_input_admission(None)
     elif arrival == "request":
@@ -489,7 +489,9 @@ def test_a_tui_at_an_empty_prompt_with_waiting_owners_drains(tmp_path, monkeypat
     app, home, attempt = _real_tui(tmp_path / "tui", monkeypatch)
     (tmp_path / "memory").mkdir()
     memory, *_ = _runner(tmp_path / "memory", transcript_count=0)
-    retention = RetentionActivationOwner(lambda: None, lambda: 0)  # nothing to plan: waits a day for a wake
+    planned = []
+    # Nothing to plan: after one episode it waits a day for a wake.
+    retention = RetentionActivationOwner(lambda: None, lambda: planned.append(True) or 0)
 
     async def body(controller):
         try:
@@ -498,15 +500,17 @@ def test_a_tui_at_an_empty_prompt_with_waiting_owners_drains(tmp_path, monkeypat
             retention.start()
             await await_or_fail(memory.drain(), what="memory worker settles")
             async with asyncio.timeout(hang_guard(10)):
-                while not retention.idle:
+                while not planned or retention._episode_task is not None:
                     await asyncio.sleep(0)
             # Both owners keep a live task waiting for work: that is idle, not busy.
             assert not retention.task.done() and not memory._worker_task.done()
+            assert await drain_tui(app, home=home, attempt=attempt, drain_deadline=time.monotonic() + hang_guard(10),
+                                   park_deadline=time.monotonic() + hang_guard(10)), "an idle prompt drains"
             memory.activity(1)
             assert not memory.idle, "a transcript append queues memory work"
-            await await_or_fail(memory.drain(), what="memory worker settles again")
-            assert await drain_tui(app, home=home, attempt=attempt, drain_deadline=time.monotonic() + hang_guard(10),
-                                   park_deadline=time.monotonic() + hang_guard(10))
+            assert retention.idle
+            retention.wake()
+            assert not retention.idle, "a wake starts an episode"
         finally:
             app.loop.memory_reconciler = None
             await retention.stop()

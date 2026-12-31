@@ -90,7 +90,8 @@ def _verify_tree(checkout: Path) -> str:
     A clean `git status` is the same proof as hashing every file: Git compares
     the content of each file whose stat changed, so this reads no source itself.
     The index entries must be plain files that Git checks (no assume-unchanged or
-    skip-worktree bit), and nothing untracked or ignored may sit in the package.
+    skip-worktree bit), and nothing untracked or ignored may sit in the package
+    but bytecode caches.
     """
     # Both run at once: each Git start costs about as much as its work.
     index = _git(checkout, "ls-files", "-z", "--stage", "-v", "--", "src/zeta")
@@ -117,7 +118,7 @@ def _verify_tree(checkout: Path) -> str:
             continue
         # Bytecode caches are derived: the interpreter checks each against its
         # verified source's size and mtime, so they are not part of the build.
-        elif not (row.startswith(b"! ") and row.endswith(b"/__pycache__/")):
+        elif not (row.startswith((b"? ", b"! ")) and b"/__pycache__/" in row):
             raise ValueError("dirty package source")
     if sha is None:
         raise ValueError("no HEAD commit")

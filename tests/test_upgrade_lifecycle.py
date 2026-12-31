@@ -332,14 +332,15 @@ assert life._actual_build().sha == old != os.environ['ZETA_BUILD_SHA']
                    cwd=tmp_path, env=env, check=True, timeout=hang_guard(20))
 
 
-@pytest.mark.parametrize("case", ["clean", "bytecode-cache", "same-size-edit", "assume-unchanged", "staged",
+@pytest.mark.parametrize("case", ["clean", "bytecode-cache", "unignored-bytecode-cache", "same-size-edit", "assume-unchanged", "staged",
                                   "ignored-bytecode", "deleted"])
 def test_launch_proof_trusts_only_a_source_tree_git_finds_exact(tmp_path, case):
     # The proof reads Git's own status instead of hashing every file: each dirty form must still fail.
     package, env, run_git, old, _ = make_builds(tmp_path)
     source = package / "upgrade" / "hooks.py"
-    (tmp_path / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
-    if case == "bytecode-cache":
+    if case != "unignored-bytecode-cache":
+        (tmp_path / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    if case in {"bytecode-cache", "unignored-bytecode-cache"}:
         (package / "__pycache__").mkdir()
         (package / "__pycache__" / "__init__.cpython-314.pyc").write_bytes(b"derived")
     elif case in {"same-size-edit", "assume-unchanged", "staged"}:
@@ -359,7 +360,7 @@ def test_launch_proof_trusts_only_a_source_tree_git_finds_exact(tmp_path, case):
               "try:\n    print(p.verify_build().sha)\nexcept ValueError as exc:\n    print('refused:', exc)\n")
     result = subprocess.run([sys.executable, "-B", "-c", script], env=env, cwd=tmp_path, check=True,
                             capture_output=True, text=True, timeout=hang_guard(20))
-    expected = old if case in {"clean", "bytecode-cache"} else "refused:"
+    expected = old if case in {"clean", "bytecode-cache", "unignored-bytecode-cache"} else "refused:"
     assert result.stdout.startswith(expected), (case, result.stdout, result.stderr)
 
 
