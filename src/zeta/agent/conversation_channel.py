@@ -1005,7 +1005,7 @@ class ConversationChannel:
             )
             holders = [
                 target for _target_id, target in deepest_first
-                if marker_key in target.flow.store._child_markers
+                if target.flow.store._child_markers.get(marker_key) is not None
             ]
             if not holders:
                 return

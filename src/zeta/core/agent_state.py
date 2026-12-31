@@ -1303,7 +1303,7 @@ class AgentStateMixin:
                     tool_call=tool_call, **registration_values
                 )
             )
-            if marker_key not in self._child_markers:
+            if self._child_markers.get(marker_key) is None:
                 # the child closed its marker here after the snapshot, so it may
                 # have read this ancestor before the copy landed: close the copy
                 await parent_store._commit_storage_command(
