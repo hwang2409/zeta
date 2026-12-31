@@ -15,7 +15,8 @@ from ..telemetry.attempt_output import AttemptOutput, observe_record
 from .config import _unique_object
 
 STARTUP_SECONDS = 30
-PROMPT_SECONDS = 30 * 60
+PROMPT_SECONDS = 2 * 60 * 60
+PROMPT_IDLE_SECONDS = 30 * 60
 REPLAY_SECONDS = 10
 FRAME_BYTES = 1 << 20
 WIRE_BYTES = 16 << 20
@@ -60,6 +61,7 @@ class ACPError(RuntimeError):
     def __init__(self, kind: str, reason: str = "") -> None:
         self.kind = kind
         self.reason = reason
+        self.partial_report = ""
         super().__init__(f'{kind}: {reason}' if reason else kind)
 
 
@@ -265,7 +267,7 @@ class BoundedACPTransport:
         update = params.get("update")
         tag = update.get("sessionUpdate") if isinstance(update, dict) else None
         if tag == "agent_message_chunk":
-            # Session observes this channel after enforcing its normalized output limit.
+            # Session observes this channel after validating the text block.
             return
         if tag in ("tool_call", "tool_call_update", "agent_thought_chunk"):
             if size > PROGRESS_BYTES:

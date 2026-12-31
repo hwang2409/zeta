@@ -315,10 +315,10 @@ def test_create_succeeds_without_upstream_when_config_lock_is_held(repo: Path) -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("epoch", "how", "reason"), [
-    (30, "agent_cancel", None),
-    (31, "agent_cancel", "superseded"),
+    (32, "agent_cancel", None),
+    (33, "agent_cancel", "superseded"),
     # the child's task is canceled before any owner cancel is recorded
-    (31, "task_cancel", "caller_aborted"),
+    (33, "task_cancel", "caller_aborted"),
 ])
 async def test_canceled_child_keeps_its_clean_worktree_and_records_why(
     tmp_path: Path, repo: Path, epoch: int, how: str, reason: str | None,
@@ -326,7 +326,7 @@ async def test_canceled_child_keeps_its_clean_worktree_and_records_why(
     from zeta.core.abort import AbortSignal
     from zeta.tools.agent_control import agent_cancel
 
-    # Pin the home manifest before first open: epoch 31 records the reason and HEAD; 30 keeps the tree only.
+    # Pin the home manifest before first open: epoch 33 records the reason and HEAD; 32 keeps the tree only.
     (tmp_path / "storage-format.json").write_text(json.dumps({"writer_epoch": epoch}) + "\n")
     ready = repo / ".worktrees/w1-ready"
     arguments = {"worktree": {"name": "w1", "base": "main"}, "background": True}
@@ -367,7 +367,7 @@ async def test_canceled_child_keeps_its_clean_worktree_and_records_why(
     head = git(path, "rev-parse", "HEAD").strip()
     assert lifecycle["state"] == "canceled"
     assert lifecycle["worktree"]["state"] == "kept: canceled"
-    if epoch >= 31:
+    if epoch >= 33:
         from zeta.tui.layout import _child_state_label, _child_worktree_label
 
         assert lifecycle["cancel_reason"] == reason

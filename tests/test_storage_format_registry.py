@@ -2201,7 +2201,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 31  # 30 CATALOG_LOGIN_ID and MODEL_LISTING, 31 CHILD_CANCEL_REASON
+    assert current["writer_epoch"] == 33  # 32 INBOX_RETIREMENT, 33 CHILD_CANCEL_REASON
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2213,7 +2213,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         {"name", "path", "branch", "base", "base_sha"}
     )
     assert ACCEPTED_KEY_SETS["agent_lifecycle.worktree"] == frozenset(
-        {"name", "path", "branch", "base", "base_sha", "state", "head", "dirty"}  # head, dirty: epoch 31
+        {"name", "path", "branch", "base", "base_sha", "state", "head", "dirty"}  # head, dirty: epoch 33
     )
     assert {
         storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS: 21,
@@ -2249,7 +2249,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 31  # 30 CATALOG_LOGIN_ID and MODEL_LISTING, 31 CHILD_CANCEL_REASON
+    assert current["writer_epoch"] == 33  # 32 INBOX_RETIREMENT, 33 CHILD_CANCEL_REASON
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

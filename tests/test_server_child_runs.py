@@ -744,8 +744,8 @@ async def test_accepts_send_is_false_for_running_profile_without_follow_ups_and_
     repo = tmp_path / "repo"
     base_sha = _init_repo(repo, remote=tmp_path / "remote.git")
     home = tmp_path / "home"
-    # epoch 31 records the cancel reason and the kept worktree's HEAD
-    storage_format.advance(home, expected_epoch=0, target_epoch=31)
+    # epoch 33 records the cancel reason and the kept worktree's HEAD
+    storage_format.advance(home, expected_epoch=0, target_epoch=33)
     backend = _GatedChild()
     server = ZetaServer(
         provider="codex", home=home, cwd=repo, socket_path=short_socket_path(tmp_path),

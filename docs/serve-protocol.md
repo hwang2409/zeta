@@ -817,6 +817,12 @@ sender project as `trusted_assignment`. Every other relay record remains
 as new imports, consistently for every client regardless of whether that client
 negotiated `relay_assignment_senders_v1`. It does not apply to child sessions
 or other sessions, even in the same project.
+A message the operator retired with `zeta inbox maintain apply` is in `done`
+and carries `disposition` (`undeliverable` for a message that can never reach
+its addressed session, or `discarded` for a dropped information message) and
+`retire_reason`, the operator's free-text reason. Display `retire_reason` as
+data (at most 500 characters). A retired message was not delivered and has no
+`claimer_session`. Messages without a retirement omit both fields.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in
@@ -3800,7 +3806,7 @@ the same handle as in `child_run_list`; the existing `child_started`,
 for `reason`. It returns `{data: {accepted: true, run_id, state}}`, with
 `state: "cancelling"` when cancellation is admitted. A terminal run is unchanged
 and returns `"completed"`, `"failed"`, or `"canceled"`. No revision is required
-for either command. On a home at storage epoch 31 or later, a canceled run
+for either command. On a home at storage epoch 33 or later, a canceled run
 records why: its `ChildRun` row carries optional `cancel_reason` (one of
 `user_cancelled`, `superseded`, `no_longer_needed`, `blocked`, `wrong_scope`,
 `other`, `unspecified`, `parent_cancelled`, `session_abort`, `session_shutdown`,
@@ -4833,6 +4839,12 @@ resend it (a resend with the same `delivery_id` is still one message).
 If a reply was delivered but its inbox auto-close did not finish, the result
 has `pending: false` and `close_status: "pending"` (automatic retry) or
 `close_status: "failed"` (no automatic retry). Do not resend the reply.
+If the local operator retired the message (`zeta inbox maintain apply`), a
+retry with the same `delivery_id` and payload returns `-32602` with
+`data.reason` `delivery_retired` and `data.detail` `not delivered: inbox
+delivery was retired` (or `discarded`). The message is not delivered, nobody
+is woken, and a retired message is never pruned, so the same `delivery_id`
+never delivers it later.
 
 With the `inbox_reply_to_v1` feature (it requires `project_writes_v1`),
 `mutation` also accepts `in_reply_to`: the 32-hex id of the attention item or

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
+from ._delivery_fold import is_waking_notification
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -243,7 +244,7 @@ class PendingPromptQueue:
                 entry
                 for notification_id, entry in self._store._delivery_fold.active_notifications.items()
                 if notification_id not in persisted_notification_ids
-                and entry.data.get("display_only") is not True
+                and is_waking_notification(entry.data)
             ]
             if pending_notifications:
                 return "pending notification must be read before finish"
@@ -331,7 +332,7 @@ class PendingPromptQueue:
             return False
         return not any(
             notification_id not in persisted_notification_ids
-            and entry.data.get("display_only") is not True
+            and is_waking_notification(entry.data)
             for notification_id, entry in self._store._delivery_fold.active_notifications.items()
         )
 
