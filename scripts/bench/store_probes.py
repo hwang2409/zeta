@@ -590,6 +590,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-n", type=int, default=10)
     parser.add_argument("--events", type=int, default=8)
     parser.add_argument(
+        "--mirror-rows", type=int, default=0,
+        help="evict: root completion mirrors to append before each event",
+    )
+    parser.add_argument(
         "--keep-index",
         action="store_true",
         help="open: keep the history index instead of deleting it before each open",
