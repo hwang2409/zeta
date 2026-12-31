@@ -34,6 +34,7 @@ from .abort import AbortSignal
 from .agent_progress import read_agent_lifecycle
 
 if TYPE_CHECKING:
+    from ..runtime.execution import NestedToolExecutor
     from ..telemetry.recorder import ObservationRecorder
 
 TaskResult = TypeVar("TaskResult")
@@ -307,6 +308,8 @@ async def dispatch_tool_calls(
     *,
     abort_signal: AbortSignal | None = None,
     host_environment: Mapping[str, str] | None = None,
+    nested_factory: Callable[[ToolCall, AbortSignal | None, Callable[[StreamEvent], None],
+                              Mapping[str, str] | None, ToolDispatchCoordinator], NestedToolExecutor] | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Execute one tool batch and yield its lifecycle and result events.
 
@@ -473,7 +476,6 @@ async def dispatch_tool_calls(
             async def run_single(tool_call: ToolCall) -> ToolResult:
                 async with coordinator.slot(parallel_safe=False):
                     registry = loop.tool_registry
-                    nested_factory = getattr(loop, "_nested_executor_for", None)
                     nested = (
                         # The outer slot stays held until its own inner scope has drained.
                         nested_factory(tool_call, abort_signal, enqueue_tool_update, host_environment,
