@@ -12,7 +12,7 @@ from ..context_eviction.notification_lanes import PendingQuestionSnapshot
 from ..core.delivery_tool_policy import DeliveryPolicyBinding
 from ..core.delivery_tool_policy._deferred import DeferredPolicies
 from ..core.session_files import SessionFileIntegrityError
-from ..core.store import ConversationStore
+from ..core.store import ConversationEntry, ConversationStore
 from ..protocol.types import ErrorInfo, StreamEvent, StreamEventType
 from ..providers.recovery_schedule import ProviderRecoveryCoordinator
 from .child_run_owner import ChildRunTransitionOwner
@@ -150,6 +150,9 @@ class BackgroundAgentOwner:
         """Publish through the root's background sink; every child sink forwards there."""
         if self.event_sink is not None:
             self.event_sink(event)
+
+    def show_recovered_receipt(self, entry: ConversationEntry) -> None:
+        self.conversation_channel.publish_client_frame(entry)
 
     def _notify_frontend(self) -> None:
         if self._wake_callback is not None:

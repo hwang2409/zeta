@@ -14,6 +14,7 @@ from ..core.session_execution import SessionOwnedError
 from ..core.store import ConversationIntegrityError, ConversationStore
 
 if TYPE_CHECKING:
+    from ..core.checkpoints import ConversationEntry
     from ..core.delivery_tool_policy import PolicyRevision
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,14 +28,18 @@ class AgentLoopForRecovery(Protocol):
 
 
 class _RecoveryOwner:
-    def __init__(self, notification_store: ConversationStore) -> None:
+    def __init__(self, notification_store: ConversationStore, shown: list[ConversationEntry]) -> None:
         self.notification_store = notification_store
+        # Off the loop there is no client sink: the loop shows these after the refresh.
+        self.show_recovered_receipt = shown.append
 
 
 class _DetachedRecoveryLoop:
-    def __init__(self, store: ConversationStore, notification_store: ConversationStore) -> None:
+    def __init__(
+        self, store: ConversationStore, notification_store: ConversationStore, shown: list[ConversationEntry],
+    ) -> None:
         self.store = store
-        self._background_owner = _RecoveryOwner(notification_store)
+        self._background_owner = _RecoveryOwner(notification_store, shown)
 
 
 def open_child_store(store: ConversationStore, path: Path) -> ConversationStore | None:
@@ -170,6 +175,7 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> set[Pol
     home_epoch = manager.observed_storage_epoch if manager is not None else 0
 
     stop_recovery = threading.Event()
+    shown: list[ConversationEntry] = []
     # A structural copy taken on the owner thread; the worker reads only the log tail since it.
     root_state = root._snapshot_log_state()
 
@@ -184,7 +190,7 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> set[Pol
         ) as worker_root:
             if notification is root:
                 return _recover_agent_children(
-                    _DetachedRecoveryLoop(worker_root, worker_root),
+                    _DetachedRecoveryLoop(worker_root, worker_root, shown),
                     home_epoch,
                     should_stop=stop_recovery.is_set,
                 )
@@ -196,7 +202,7 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> set[Pol
                 _execution_lease=notification.execution_lease,
             ) as worker_notification:
                 return _recover_agent_children(
-                    _DetachedRecoveryLoop(worker_root, worker_notification),
+                    _DetachedRecoveryLoop(worker_root, worker_notification, shown),
                     home_epoch,
                     should_stop=stop_recovery.is_set,
                 )
@@ -206,6 +212,8 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> set[Pol
         await root._refresh_off_loop()
         if notification is not root:
             await notification._refresh_off_loop()
+        for entry in shown:
+            loop._background_owner.conversation_channel.publish_client_frame(entry)
         return bounds
 
     recovery = asyncio.create_task(complete_recovery())

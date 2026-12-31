@@ -19,6 +19,7 @@ from zeta.skills import SkillCatalog
 async def _publish_completion(
     owner: BackgroundAgentOwner,
     child_instance_id: str,
+    status: str = "completed",
 ) -> None:
     bind_notice_owner(owner, owner.notification_store, child_instance_id)
     await owner.conversation_channel.publish_completion(
@@ -26,7 +27,7 @@ async def _publish_completion(
         marker_key="child-call",
         child_session_path=f"/sessions/{child_instance_id}",
         description="nested work",
-        status="completed",
+        status=status,
         text="nested work complete",
         stats=None,
         killed_task_ids=None,
@@ -39,133 +40,144 @@ async def _publish_completion(
 async def test_grandchild_completion_is_display_only_for_root_while_parent_lives(
     tmp_path: Path,
 ) -> None:
-    root_store = ConversationStore(tmp_path, session_id="root")
-    parent_store = ConversationStore(root_store.session_dir / "agents", session_id="1")
-    owner = BackgroundAgentOwner(root_store)
-    parent_id = "root:1"
-    grandchild_id = "root:1:1"
-    watcher = asyncio.current_task()
-    assert watcher is not None
-    owner.register(parent_id, lambda: None, watcher, parent_store=root_store)
-    owner.register(
-        grandchild_id,
-        lambda: None,
-        watcher,
-        parent_store=parent_store,
-        parent_instance_id=parent_id,
-    )
-    owner.conversation_channel.register_loop(parent_id)
-    parent_flow = StepDeliveryFlow(
-        parent_store,
-        wake_sink=lambda _source: owner.conversation_channel.wake(parent_id),
-    )
-    root_flow = StepDeliveryFlow(
-        root_store,
-        wake_sink=lambda _source: owner.conversation_channel.wake(None),
-    )
-    owner.conversation_channel.register_delivery_flow(parent_id, parent_flow)
-    owner.conversation_channel.register_delivery_flow(None, root_flow)
-    root_wakes: list[None] = []
-    owner.set_wake_callback(lambda: root_wakes.append(None))
-
-    await _publish_completion(owner, grandchild_id)
-    await asyncio.wait_for(owner.conversation_channel.wait(parent_id), timeout=1)
-
-    parent_message = (await parent_flow.prepare_request("idle_start", [])).messages[-1]
-    assert parent_message is not None
-    assert parent_message.metadata["notifications"][0]["child_instance_id"] == (
-        grandchild_id
-    )
-    root_entries = root_store.agent_notifications(pending_only=False)
-    assert len(root_entries) == 1
-    assert root_entries[0].data["display_only"] is True
-    assert root_store.agent_notifications() == []
-    assert (await root_flow.prepare_request("idle_start", [])).messages == ()
-    assert root_wakes == []
-
-    await owner.conversation_channel.unregister_delivery_flow(None)
-    backend = FakeBackend([ScriptedTurn([TextContent("root reply")])])
-    root_loop = AgentLoop(
-        backend,
-        root_store,
-        background_owner=owner,
-        skill_catalog=SkillCatalog.empty(),
-    )
-    _ = [
-        event
-        async for event in root_loop.run_turn(
-            "next root turn", origin=MessageOrigin.USER
+    with (
+        ConversationStore(tmp_path, session_id="root") as root_store,
+        ConversationStore(root_store.session_dir / "agents", session_id="1") as parent_store,
+    ):
+        owner = BackgroundAgentOwner(root_store)
+        parent_id = "root:1"
+        grandchild_id = "root:1:1"
+        watcher = asyncio.current_task()
+        assert watcher is not None
+        owner.register(parent_id, lambda: None, watcher, parent_store=root_store)
+        owner.register(
+            grandchild_id,
+            lambda: None,
+            watcher,
+            parent_store=parent_store,
+            parent_instance_id=parent_id,
         )
-    ]
-    await root_loop.close()
-    assert not any(
-        message.metadata.get("zeta_event") == "agent_notifications"
-        for message in backend.calls[0][0]
-    )
-
-
-@pytest.mark.asyncio
-async def test_grandchild_completion_reaches_root_when_parent_is_not_live(
-    tmp_path: Path,
-) -> None:
-    root_store = ConversationStore(tmp_path, session_id="root")
-    parent_store = ConversationStore(root_store.session_dir / "agents", session_id="1")
-    owner = BackgroundAgentOwner(root_store)
-    parent_id = "root:1"
-    grandchild_id = "root:1:1"
-    watcher = asyncio.current_task()
-    assert watcher is not None
-    owner.register(parent_id, lambda: None, watcher, parent_store=root_store)
-    owner.register(
-        grandchild_id,
-        lambda: None,
-        watcher,
-        parent_store=parent_store,
-        parent_instance_id=parent_id,
-    )
-    root_flow = StepDeliveryFlow(
-        root_store,
-        wake_sink=lambda _source: owner.conversation_channel.wake(None),
-    )
-    owner.conversation_channel.register_delivery_flow(None, root_flow)
-    root_wakes: list[None] = []
-    owner.set_wake_callback(lambda: root_wakes.append(None))
-
-    await _publish_completion(owner, grandchild_id)
-
-    root_message = (await root_flow.prepare_request("idle_start", [])).messages[-1]
-    assert root_message is not None
-    assert root_message.metadata["notifications"][0]["child_instance_id"] == (
-        grandchild_id
-    )
-    assert "display_only" not in root_store.agent_notifications()[0].data
-    assert root_wakes == [None]
-
-
-@pytest.mark.asyncio
-async def test_direct_child_completion_remains_pending_for_root(tmp_path: Path) -> None:
-    root_store = ConversationStore(tmp_path, session_id="root")
-    owner = BackgroundAgentOwner(root_store)
-    child_id = "root:1"
-    watcher = asyncio.current_task()
-    assert watcher is not None
-    owner.register(child_id, lambda: None, watcher, parent_store=root_store)
-    owner.conversation_channel.register_delivery_flow(
-        None,
-        StepDeliveryFlow(
+        owner.conversation_channel.register_loop(parent_id)
+        parent_flow = StepDeliveryFlow(
+            parent_store,
+            wake_sink=lambda _source: owner.conversation_channel.wake(parent_id),
+        )
+        root_flow = StepDeliveryFlow(
             root_store,
             wake_sink=lambda _source: owner.conversation_channel.wake(None),
-        ),
-    )
-    root_wakes: list[None] = []
-    owner.set_wake_callback(lambda: root_wakes.append(None))
+        )
+        owner.conversation_channel.register_delivery_flow(parent_id, parent_flow)
+        owner.conversation_channel.register_delivery_flow(None, root_flow)
+        root_wakes: list[None] = []
+        owner.set_wake_callback(lambda: root_wakes.append(None))
 
-    await _publish_completion(owner, child_id)
+        await _publish_completion(owner, grandchild_id)
+        await asyncio.wait_for(owner.conversation_channel.wait(parent_id), timeout=1)
 
-    notifications = root_store.agent_notifications()
-    assert len(notifications) == 1
-    assert "display_only" not in notifications[0].data
-    assert root_wakes == [None]
+        parent_message = (await parent_flow.prepare_request("idle_start", [])).messages[-1]
+        assert parent_message is not None
+        assert parent_message.metadata["notifications"][0]["child_instance_id"] == (
+            grandchild_id
+        )
+        root_entries = root_store.agent_notifications(pending_only=False)
+        assert len(root_entries) == 1
+        assert root_entries[0].data["display_only"] is True
+        assert root_entries[0].data["child_disposition"] == "board_only"
+        assert "child_disposition" not in parent_store.agent_notifications()[0].data
+        assert root_store.agent_notifications() == []
+        assert (await root_flow.prepare_request("idle_start", [])).messages == ()
+        assert root_wakes == []
+
+        await owner.conversation_channel.unregister_delivery_flow(None)
+        backend = FakeBackend([ScriptedTurn([TextContent("root reply")])])
+        root_loop = AgentLoop(
+            backend,
+            root_store,
+            background_owner=owner,
+            skill_catalog=SkillCatalog.empty(),
+        )
+        _ = [
+            event
+            async for event in root_loop.run_turn(
+                "next root turn", origin=MessageOrigin.USER
+            )
+        ]
+        await root_loop.close()
+        assert not any(
+            message.metadata.get("zeta_event") == "agent_notifications"
+            for message in backend.calls[0][0]
+        )
+
+
+@pytest.mark.asyncio
+async def test_grandchild_failure_wakes_root_when_parent_is_not_live(
+    tmp_path: Path,
+) -> None:
+    with (
+        ConversationStore(tmp_path, session_id="root") as root_store,
+        ConversationStore(root_store.session_dir / "agents", session_id="1") as parent_store,
+    ):
+        owner = BackgroundAgentOwner(root_store)
+        parent_id = "root:1"
+        grandchild_id = "root:1:1"
+        watcher = asyncio.current_task()
+        assert watcher is not None
+        owner.register(parent_id, lambda: None, watcher, parent_store=root_store)
+        owner.register(
+            grandchild_id,
+            lambda: None,
+            watcher,
+            parent_store=parent_store,
+            parent_instance_id=parent_id,
+        )
+        root_flow = StepDeliveryFlow(
+            root_store,
+            wake_sink=lambda _source: owner.conversation_channel.wake(None),
+        )
+        owner.conversation_channel.register_delivery_flow(None, root_flow)
+        root_wakes: list[None] = []
+        owner.set_wake_callback(lambda: root_wakes.append(None))
+
+        await _publish_completion(owner, grandchild_id, "error")
+
+        root_message = (await root_flow.prepare_request("idle_start", [])).messages[-1]
+        assert root_message is not None
+        assert root_message.metadata["notifications"][0]["child_instance_id"] == (
+            grandchild_id
+        )
+        assert "display_only" not in root_store.agent_notifications()[0].data
+        assert root_wakes == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "urgent"), [("completed", False), ("canceled", False), ("error", True)])
+async def test_direct_child_completion_wakes_root_only_for_failure(
+    tmp_path: Path, status: str, urgent: bool,
+) -> None:
+    with ConversationStore(tmp_path, session_id="root") as root_store:
+        owner = BackgroundAgentOwner(root_store)
+        child_id = "root:1"
+        watcher = asyncio.current_task()
+        assert watcher is not None
+        owner.register(child_id, lambda: None, watcher, parent_store=root_store)
+        owner.conversation_channel.register_delivery_flow(
+            None,
+            StepDeliveryFlow(
+                root_store,
+                wake_sink=lambda _source: owner.conversation_channel.wake(None),
+            ),
+        )
+        root_wakes: list[None] = []
+        owner.set_wake_callback(lambda: root_wakes.append(None))
+
+        await _publish_completion(owner, child_id, status)
+
+        receipt, = root_store.agent_notifications(pending_only=False)
+        assert "display_only" not in receipt.data
+        assert receipt.data.get("child_disposition") == (None if urgent else "board_only")
+        assert root_store.agent_notifications() == ([receipt] if urgent else [])
+        assert root_wakes == ([None] if urgent else [])
+
 
 
 class _Tree:
@@ -301,8 +313,9 @@ async def test_question_close_writes_only_where_a_card_is_open(
         assert changed == sorted(holders, key=str)
         held_before, held_after = before[holders[0]], after[holders[0]]
         assert [(data, False) for data, _open in held_before] == held_after[:len(held_before)]
+        # a withdrawal at root is board-only: it lands closed, with no wake
         assert [(data["kind"], data["status"], is_open) for data, is_open in held_after[len(held_before):]] == [
-            ("child_question_withdrawn", "withdrawn", True)
+            ("child_question_withdrawn", "withdrawn", holders != [None])
         ] * cards
         assert closes == [tree.stores[holders[0]]]
     finally:
@@ -345,7 +358,8 @@ async def test_grandchild_completion_reaches_parent_before_root_mirror(
         assert order == [("1", False), ("root", True)]
         (parent_row,) = tree.stores["root:1"].agent_notifications(pending_only=False)
         (mirror_row,) = tree.root.agent_notifications(pending_only=False)
-        assert mirror_row.data == {**parent_row.data, "display_only": True}
+        assert parent_row.data["child_category"] == "completed"
+        assert mirror_row.data == {**parent_row.data, "display_only": True, "child_disposition": "board_only"}
         assert tree.stores["root:1"].agent_children() == {}
     finally:
         tree.close()
@@ -356,7 +370,7 @@ class _ProcessDied(Exception):
 
 
 @pytest.mark.asyncio
-async def test_crash_before_root_mirror_leaves_the_marker_for_recovery(
+async def test_parent_receipt_first_keeps_marker_open_until_root_mirror_is_durable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tree = _Tree(tmp_path)
@@ -397,7 +411,9 @@ async def test_crash_before_root_mirror_leaves_the_marker_for_recovery(
             recover_completion_mirrors(tree.root, mid, "root:1:2")
         (receipt,) = mid.agent_notifications(pending_only=False)
         (mirror,) = tree.root.agent_notifications(pending_only=False)
-        assert mirror.data == {**receipt.data, "display_only": True}
+        # the recovered mirror carries the completion category, admitted as at a live root
+        assert receipt.data["child_category"] == "completed"
+        assert mirror.data == {**receipt.data, "display_only": True, "child_disposition": "board_only"}
     finally:
         tree.close()
 
@@ -429,9 +445,13 @@ async def test_sealed_parent_completion_upgrades_the_root_mirror(
             killed_task_count=None,
             killed_task_ids_truncated=False,
         )
-        rows = [(data.get("display_only"), is_open) for data, is_open in tree.rows()[None]]
-        # the mirror lands first and the rerouted completion replaces it
-        assert rows == [(True, False), (None, True)]
+        rows = [
+            (data.get("display_only"), data.get("child_disposition"), is_open)
+            for data, is_open in tree.rows()[None]
+        ]
+        # the mirror lands first and the rerouted completion replaces it; a
+        # completed child is board-only at root, so neither row wakes it
+        assert rows == [(True, "board_only", False), (None, "board_only", False)]
         assert tree.stores["root:1"].agent_notifications(pending_only=False) == []
     finally:
         tree.close()
