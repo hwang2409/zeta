@@ -178,7 +178,7 @@ class HoldWake:
     async def start(self) -> None:
         await self._update_status(held=False)
 
-    async def _update_status(self, *, held: bool) -> None:
+    async def _update_status(self, *, held: bool, current_step: str | None = None) -> None:
         if self._store is None or not isinstance(self._accounts, SessionAccountContext):
             return
         statuses = await asyncio.to_thread(self._accounts.status_snapshot, held=held)
@@ -189,8 +189,8 @@ class HoldWake:
                 **self._status, "held": held, "usable_alternatives": 0,
                 "cached_used_percent": None,
             }
-        if self._status is not None:
-            self._store.update_agent_lifecycle(account_status=self._status)
+        if self._status is not None or current_step is not None:
+            self._store.update_agent_lifecycle(account_status=self._status, current_step=current_step)
 
     def held_account_text(self) -> str | None:
         if self._status is not None and self._status["held"]:
@@ -258,7 +258,14 @@ class HoldWake:
         assert self._failover is not None
         self._accounts, self._status = self._failover.accounts, None
         self._model = switch.record.get("to_model") or self._model
-        await self._update_status(held=False)
+        resumed = switch.record.get("state") == "resumed"
+        await self._update_status(
+            held=False, current_step=f"resumed on {switch.record.get('to_account')}" if resumed else None,
+        )
+
+    async def waiting(self, step: str) -> None:
+        """A refused child with no target waits for the pool: held, so its quiet time is no stall."""
+        await self._update_status(held=True, current_step=step)
 
     async def publish_waiting(
         self, switch: SwitchOutcome, *, provider: str, limit: str, until: float, reset_known: bool,

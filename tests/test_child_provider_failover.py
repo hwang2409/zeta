@@ -33,7 +33,7 @@ from zeta.accounts.pool import Choice, PoolFact, pool_wake_stamp
 from zeta.accounts.store import AccountId, AccountStore
 from zeta.accounts.usage import UsageSnapshot, UsageWindow, record_usage_snapshot
 from zeta.agent import provider_failover, runner
-from zeta.agent.conversation_channel import HoldWake
+from zeta.agent.conversation_channel import HoldWake, StallWake
 from zeta.agent.presets import AgentPreset
 from zeta.agent.provider_failover import SwitchOutcome, engine, runtime_hook
 from zeta.agent.recovery_lease import activate_agent_children
@@ -1296,6 +1296,17 @@ async def test_one_login_clear_wakes_a_logged_out_child_once_and_it_moves_throug
         assert hold["reason"] == "login_required" and hold["provider_switch"]["reason"] == "exhausted"
         assert tree.wakes == 1 and decisions == ["login_required"], "one wake, one decision, no retry loop"
         assert builds == [], "never a bare retry of the refused account"
+        # an hour of quiet while waiting for a login is a hold, never a stall
+        stalls = _StallChannel()
+        stall = StallWake(
+            stalls, tree.run_id(), tree.opened.store.session_dir / "agents" / "1", "worker", 60.0,  # type: ignore[arg-type]
+            clock=lambda: time.time() + 3600,
+        )
+        await stall.check()
+        assert stalls.notices == [], "a waiting child sends no child_stall"
+        status = await tree.status()
+        assert status["account_status"]["held"] is True, "agent_status shows the waiting child as held"
+        assert status["current_step"] == "waiting for an account (login required)", status
         stamp = await asyncio.to_thread(pool_wake_stamp, tree.home)
         assert await asyncio.to_thread(tree.loop.account_context.store.pool.marks.wait_idle, 10)
         # the operator logs codex:first in again: one usable-again fact wakes the pool once
@@ -1308,4 +1319,12 @@ async def test_one_login_clear_wakes_a_logged_out_child_once_and_it_moves_throug
         assert tree.wakes == 2 and len(tree.holds()) == 1, "the completion is the only other wake"
     finally:
         await tree.close()
+
+
+class _StallChannel:
+    def __init__(self) -> None:
+        self.notices: list[dict[str, object]] = []
+
+    async def publish_stall(self, **data: object) -> None:
+        self.notices.append(data)
 

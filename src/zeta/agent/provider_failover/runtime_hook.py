@@ -100,9 +100,12 @@ async def _wait_for_account(
     reset: bool,
 ) -> AsyncIterator[StreamEvent]:
     """Waiting: wake the parent once, then decide again on each pool wake or reset until a target runs."""
+    from . import CAUSE_TEXT
+
     async for event in _reset_only(reset=reset):
         yield event
     deadline, known = await failover.wait_bound()
+    await hold_wake.waiting(f"waiting for an account ({CAUSE_TEXT[cause]})")
     await hold_wake.publish_waiting(
         outcome, provider=failover.provider or "account", limit=_WAIT_LIMITS[cause], until=deadline, reset_known=known,
     )
@@ -112,7 +115,7 @@ async def _wait_for_account(
         # the refused account may serve again once the pool says so (a login, a mark clear, a reset)
         retried = await failover.attempt(cause, None, exclude_held=False)
         if retried is not None and retried.continues:
-            if retried.record["state"] != "resumed":
-                await hold_wake.switched(retried)
+            # a move or a resume on the child's own account ends the wait: no longer held
+            await hold_wake.switched(retried)
             return
         deadline, _known = await failover.wait_bound()
