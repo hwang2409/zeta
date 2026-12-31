@@ -38,6 +38,7 @@ from ._pending_prompts import (
     PendingPromptsClosedError,
 )
 from ._store import ConversationStore
+from ._async_writes._write_gate import ConversationStoreClosedError
 from ._validation import MAX_AGENT_NOTIFICATION_TEXT
 
 __all__ = [
@@ -60,6 +61,7 @@ __all__ = [
     "ConversationMutation",
     "ConversationRow",
     "ConversationStore",
+    "ConversationStoreClosedError",
     "ConversationTargetOwned",
     "DeliveredMessage",
     "ObserverSnapshotChanged",

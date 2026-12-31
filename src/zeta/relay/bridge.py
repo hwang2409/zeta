@@ -13,6 +13,8 @@ from uuid import uuid4
 import httpx
 
 from ..project_inbox import InboxError, ProjectInbox
+from ..protocol.terminal_error import ProviderCause
+from ..storage_format import StorageFeature, feature_enabled
 from .client import (
     ID,
     AddressPage,
@@ -24,6 +26,7 @@ from .client import (
     RelayTransportError,
 )
 from .credential import CredentialError, load_credential
+from .message import REPLY_CAUSE_CAPABILITY, REPLY_CAUSE_FIELD
 
 _RELAY_ERRORS = (RelayError, RelayProtocolError, RelayTransportError)
 _RECONNECT_ERRORS = (*_RELAY_ERRORS, InboxError)
@@ -91,12 +94,15 @@ def _lease_outcome(
 
 
 def _inbox_message(message: Message) -> dict[str, Any]:
-    return {
+    record: dict[str, Any] = {
         "id": message.id, "from": message.from_address, "from_session_id": message.from_session_id,
         "to": message.to, "to_session_id": message.to_session_id, "kind": message.kind,
         "title": message.title, "body": message.body, "in_reply_to": message.in_reply_to,
         "created_at": _timestamp(message.created_at), "expires_at": _timestamp(message.expires_at),
     }
+    if message.reply_cause is not None:
+        record[REPLY_CAUSE_FIELD] = message.reply_cause.to_wire()
+    return record
 
 
 def _timestamp(value: datetime) -> str:
@@ -282,7 +288,7 @@ class RelayBridge:
             raise CredentialError(_ENROLLMENT)
         self._client = RelayClient(credential, transport=self._transport)
         try:
-            return await self._client.join(self._project_id, self._session_id, name)
+            return await self._client.join(self._project_id, self._session_id, name, offer=self._offer())
         except BaseException:
             with suppress(*_RELAY_ERRORS):
                 await self._client.aclose()
@@ -334,6 +340,12 @@ class RelayBridge:
             finally:
                 self._owner = None
 
+    def _offer(self) -> frozenset[str]:
+        # A home that cannot store the cause never asks for it, so the relay keeps it for a later join.
+        if feature_enabled(self._inbox.observed_epoch, StorageFeature.REPLY_CAUSE):
+            return frozenset({REPLY_CAUSE_CAPABILITY})
+        return frozenset()
+
     def _active_join(self) -> Join:
         if self._join is None or self._stop.is_set():
             raise RuntimeError(self._last_error or "join a relay address first")
@@ -344,7 +356,7 @@ class RelayBridge:
 
     async def send(
         self, to: str, kind: str, title: str, body: str, in_reply_to: str | None = None,
-        *, message_id: str | None = None,
+        *, message_id: str | None = None, reply_cause: ProviderCause | None = None,
     ) -> dict[str, str | bool]:
         if message_id is None:
             resolved_id = uuid4().hex
@@ -354,7 +366,22 @@ class RelayBridge:
             resolved_id = message_id
 
         async def deliver(join: Join):
-            return await self._client.send(join, resolved_id, to, kind, title, body, in_reply_to)
+            if reply_cause is None:
+                return await self._client.send(join, resolved_id, to, kind, title, body, in_reply_to)
+            # The join that authorizes this request picks the form, including a reauthenticated
+            # replacement. On id_conflict the relay holds the other exact form of this same intent
+            # (sent before or after the capability changed); retry it once. A real conflict fails both.
+            forms = [reply_cause, None] if REPLY_CAUSE_CAPABILITY in join.capabilities else [None, reply_cause]
+            try:
+                return await self._client.send(
+                    join, resolved_id, to, kind, title, body, in_reply_to, reply_cause=forms[0],
+                )
+            except RelayError as exc:
+                if (exc.status, exc.code) != (409, "id_conflict"):
+                    raise
+            return await self._client.send(
+                join, resolved_id, to, kind, title, body, in_reply_to, reply_cause=forms[1],
+            )
 
         try:
             result = await self._request(deliver)
@@ -396,7 +423,9 @@ class RelayBridge:
                 return current
             self._state = "reconnecting"
             try:
-                self._join = await self._client.join(self._project_id, self._session_id, self._name)
+                self._join = await self._client.join(
+                    self._project_id, self._session_id, self._name, offer=self._offer(),
+                )
             except RelayError as exc:
                 if exc.status == 401:
                     self._revoke()
