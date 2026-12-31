@@ -5709,14 +5709,10 @@ async def test_parent_mode_resolves_live_delegated_approvals_independently(
         assert first_result[-1]["result"]["accepted"] is True
         assert second_result[-1]["result"]["accepted"] is True
         terminal_children: set[str] = set()
-        agent_ended = False
 
         def record_progress(frames: list[dict[str, Any]]) -> None:
-            nonlocal agent_ended
             for event in frames:
                 params = event.get("params", {})
-                if params.get("event") == "agent_end":
-                    agent_ended = True
                 if params.get("event") != "tool_end":
                     continue
                 tool_call = params.get("tool_call") or {}
@@ -5734,11 +5730,8 @@ async def test_parent_mode_resolves_live_delegated_approvals_independently(
         while len(terminal_children) < 2:
             record_progress([await _read(reader)])
         # Terminal child notifications can precede parent-turn finalization.
-        # agent_end is published only after the server marks the turn idle.
-        if not agent_ended:
-            await _event(reader, "agent_end")
-        assert server.controllers.attached().runtime.policy is not None
-        assert (await server.controllers.attached().runtime.policy.pending_requests()) == []
+        # A root child success is board-only, so no wake turn follows it: wait
+        # for the parent's own turn to go idle instead of a later agent_end.
         request_id = 6
         async with asyncio.timeout(TIMEOUT):
             while True:
@@ -5747,6 +5740,8 @@ async def test_parent_mode_resolves_live_delegated_approvals_independently(
                     break
                 request_id += 1
                 await asyncio.sleep(0)
+        assert server.controllers.attached().runtime.policy is not None
+        assert (await server.controllers.attached().runtime.policy.pending_requests()) == []
         assert terminal_children == {"agent-one", "agent-two"}
     finally:
         await close_serve(server, writer)
