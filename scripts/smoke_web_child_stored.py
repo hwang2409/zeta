@@ -71,15 +71,15 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
             tree = page.locator("#child-tree")
             # every depth comes from the stored listing, with the failed child's status
             for name in ("Stored first child", "Stored nested child", "Stored broken child"):
-                expect(tree.get_by_role("button", name=name)).to_be_visible(timeout=15000)
-            nested = tree.get_by_role("button", name="Stored nested child")
+                expect(tree.get_by_role("button", name=name, exact=True)).to_be_visible(timeout=15000)
+            nested = tree.get_by_role("button", name="Stored nested child", exact=True)
             assert nested.evaluate("el => Boolean(el.closest('li').parentElement.closest('li'))"), tree.inner_text()
-            expect(tree.locator(".child-row", has=tree.get_by_role("button", name="Stored broken child"))
+            expect(tree.locator(".child-row", has=tree.get_by_role("button", name="Stored broken child", exact=True))
                    .locator(".tag").first).to_have_text("failed")
             expect(page.locator("#child-list-status")).to_have_text("")
             if width > 600:
                 expect(page.locator("#child-detail-empty-help")).to_have_text("Select a child run to read its transcript.")
-            tree.get_by_role("button", name="Stored first child").click()
+            tree.get_by_role("button", name="Stored first child", exact=True).click()
             expect(page.locator("#child-entries")).to_contain_text("first child answer", timeout=15000)
             expect(page.locator("#child-replay-status")).to_have_text(STORED_NOTICE)
             expect(page.locator("#child-compose")).to_be_hidden()
@@ -89,6 +89,6 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
             page.get_by_role("button", name="Parent transcript").click()
             page.get_by_role("button", name="Child agents").click()
             assert page.locator("#child-tree .child-row button bdi").count() >= 3, "reopen cleared the tree"
-            expect(tree.get_by_role("button", name="Stored nested child")).to_be_visible(timeout=15000)
+            expect(tree.get_by_role("button", name="Stored nested child", exact=True)).to_be_visible(timeout=15000)
             assert not errors, errors
     print("child-stored smoke: stored child tree and transcript passed")
