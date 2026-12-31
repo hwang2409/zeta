@@ -3603,27 +3603,29 @@ ignore it. Accepted feedback is a persisted `harness_notice` instead.
 
 `child_hold` is sent once per hold when a
 background child waits more than 15 minutes on a provider rate limit or a
-subscription limit; its data has `reason` (`rate_limit` or
-`subscription_limit`), `until` (ISO 8601), `provider`, `account` (string or
+subscription limit; its data has `reason` (`rate_limit`, `subscription_limit`,
+`login_required`, or `model_unavailable`), `until` (ISO 8601), `provider`, `account` (string or
 null), and `retry_after` (seconds). The child stays running. When the provider
 gave no reset time for a subscription limit (an Anthropic extra-usage
 rejection with no overage-reset header), `until` is only the next check time,
 not a reset, and the notice `text` says "no reset time from the provider"
 instead of "resets <time>".
-A subscription hold of a native child also carries `provider_switch`, an object
-with `state` (`moved`, `switched`, or `not_switched`), `reason`, `from_model`,
-`from_account`, `to_model`, `to_account`, and `detail` (string or null, at most
-160 characters). `moved` (reason `subscription_limit`) means the child moved to
-`to_account`, another account of the same provider with cached headroom, on the
-same model and continues there; the lifecycle records no `provider_switch` for a
-move. `switched` (reason `subscription_limit`) means the child moved
-once to the next model in its model class on another provider and continues there; `status`
-stays `held` and `to_model` is its model from then on. `not_switched` reasons are
-`target_account_held`, `no_target_account`, `no_target_model`,
-`already_switched`, `pinned`, and `switch_failed` (stored notices may also name
-`same_provider_headroom` or `no_fallback_model`). A child on an OpenAI-compatible endpoint account never
-moves account or switches provider: its hold reports `not_switched` with reason
-`pinned`, and no child switches to an OpenAI-compatible model;
+A native child held at a subscription limit first asks the account pool for the
+next account, then the next model of its class, as often as it is held. A move
+or switch that continues the child sends no `child_hold`; it sends an
+`account_failover` event instead. A native child that refuses for a login
+(`reason` `login_required`) or an unavailable model (`model_unavailable`) and
+has no target left also sends one `child_hold` at once and waits for the pool;
+its row shows `held` until an account is usable again. Such a `child_hold`
+carries `provider_switch`, an object with `state` (`not_switched`), `reason`,
+`class`, `from_model`, `from_account`, `to_model` and `to_account` (both null),
+and `detail` (string or null, at most 160 characters). Reasons are `exhausted`
+(no account has room for any model of the class) and `switch_failed` (each
+target refused its commit); stored notices may also name `target_account_held`,
+`no_target_account`, `no_target_model`, `already_switched`, `pinned`,
+`same_provider_headroom`, or `no_fallback_model`. A child on an
+OpenAI-compatible endpoint account never fails over: its hold has no
+`provider_switch`, and no child switches to an OpenAI-compatible model;
 clients must accept a `state` or `reason` they do not know.
 
 `child_stall` is sent once per stall when a background child is `running`, is
@@ -4991,7 +4993,7 @@ at the storage epoch that has the pool. One row per subscription account
 (`anthropic`, `codex`):
 
 ```json
-{"accounts":[{"account":"anthropic:work","label":"work","headroom":62.0,"picks":1,"extra_usage":false,"login_since":null,"mark":{"cause":"rate_limit","until":1767200000.0}}],"alert":null}
+{"accounts":[{"account":"anthropic:work","label":"work","headroom":62.0,"picks":1,"extra_usage":false,"login_since":null,"mark":{"cause":"rate_limit","until":1767200000.0}}],"alert":null,"classes":[{"name":"frontier","models":["gpt-6.2-sol","claude-opus-5-5"]}]}
 ```
 
 - `headroom` is 100 less the highest live cached usage window, or `null` without
@@ -5004,6 +5006,9 @@ at the storage epoch that has the pool. One row per subscription account
   choices until the mark ends or a request on it succeeds.
 - `alert` is the one class-exhausted episode, or `null`; `refs` maps an account to a
   non-secret login ref.
+- `classes` lists each configured model class and the packaged default with its
+  resolved models in failover order (the `/accounts` class rows). A child held on
+  one model tries the next model of its class.
 - No row carries a login identity, token, session id, or attention id. The read runs
   off the event loop. A busy pool lock never blocks it.
 

@@ -342,6 +342,8 @@ async def test_accounts_panel_renders_pool_and_account_rows(tmp_path: Path) -> N
         loop.manager = manager
         loop.session_metadata = opened.metadata
         loop.account_context = context
+        # one class with a model no provider knows, one with no usable model at all
+        loop.tool_registry.model_classes = {"pair": ("gpt-6.2-sol", "mystery-model"), "ghost": ("mystery-model",)}
         app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
         async with owned_app(app):
             # test-contract: seam dispatch /accounts through the real slash command table.
@@ -354,6 +356,11 @@ async def test_accounts_panel_renders_pool_and_account_rows(tmp_path: Path) -> N
             assert "pool · 2 accounts · 1 live pick · 1 skipped" in plain, plain
             assert f"pool: usage limit until {stamp}" in plain, plain
             assert "pool: 1 live pick" in plain, plain
+            # codex:second is marked, so one codex account is ready; the unknown model is dropped
+            assert "class pair · gpt-6.2-sol (1 ready)" in plain, plain
+            assert "mystery-model" not in plain, plain
+            assert "class ghost · no usable model" in plain, plain
+            assert "class default · " in plain, plain
     finally:
         await asyncio.to_thread(opened.store.close)
 
@@ -369,6 +376,9 @@ async def test_serve_account_pool_status_rows_carry_no_identity_or_token(
     await asyncio.to_thread(store.pool.commit, [PoolFact(str(SECOND), "mark", Mark("rate_limit", until))])
     await asyncio.to_thread(store.pool.choose, (MODEL,), FIRST)
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
+    await asyncio.to_thread(
+        (home / "settings.toml").write_text, '[model_classes]\npair = ["gpt-6.2-sol", "mystery-model"]\n',
+    )
     server = ZetaServer(home=home, cwd=tmp_path, socket_path=short_socket_path(home), ws_port=0,
                         ws_discovery=home.parent / "ws.json", provider="codex")
     await await_or_fail(server.start(), what="serve start")
@@ -391,5 +401,9 @@ async def test_serve_account_pool_status_rows_carry_no_identity_or_token(
     assert rows["codex:first"]["headroom"] == pytest.approx(90.0)
     assert rows["codex:second"]["mark"] == {"cause": "rate_limit", "until": pytest.approx(until)}
     assert raw["result"]["alert"] is None
+    # the same class rows as /accounts: the configured class (unknown model dropped), then the default
+    classes = raw["result"]["classes"]
+    assert classes[0] == {"name": "pair", "models": ["gpt-6.2-sol"]}
+    assert [row["name"] for row in classes] == ["pair", "default"] and classes[1]["models"]
     text = json.dumps(raw)
     assert _codex_token("first") not in text and "refresh" not in text and "identity" not in text

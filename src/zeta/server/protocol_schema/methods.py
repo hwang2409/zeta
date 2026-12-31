@@ -1054,6 +1054,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
                 "episode": STRING, "accounts": _array(STRING), "classes": _array(STRING),
                 "refs": OBJECT, "opened_at": {"type": "number"},
             }, closed=True)),
+            "classes": _array(_object({"name": STRING, "models": _array(STRING)}, closed=True)),
         }, closed=True),
     },
     "resume_candidates": {

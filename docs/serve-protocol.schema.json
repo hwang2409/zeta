@@ -13029,11 +13029,34 @@
                 "type": "null"
               }
             ]
+          },
+          "classes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "models": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "models",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
           }
         },
         "required": [
           "accounts",
-          "alert"
+          "alert",
+          "classes"
         ],
         "type": "object"
       },
