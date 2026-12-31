@@ -495,10 +495,10 @@ class State:
                 self.path(f"repair/{red}.json").unlink(missing_ok=True)
                 self.path(f"repair/{red}.run.log").unlink(missing_ok=True)
         for key, receipt in self.receipts().items():
+            self.project(key, receipt)  # a settled result a stopped verifier never published reaches its admissions
             if receipt["state"] in TERMINAL and time.time() - receipt.get("updated_at", 0) > RECEIPT_KEEP_SECONDS:
                 fd = try_flock(self.verifier_lock(key))
                 if fd is not None:
-                    self.project(key, receipt)
                     self.drop_receipt(key)
                     self.verifier_lock(key).unlink(missing_ok=True)
                     self.path(f"receipts/{key}.log").unlink(missing_ok=True)
