@@ -32,6 +32,7 @@ from zeta.core.session_files import (
 from zeta.core.store import TranscriptLoadError
 from zeta.core.store._log import PersistedAppend
 from zeta.core.transcript_recovery.runtime import format_repair_transcript_command
+from zeta.locking import open_created
 from zeta.transcript_search.source import (
     _Cursor,
     _prefix_digest,
@@ -40,7 +41,6 @@ from zeta.transcript_search.source import (
 
 logger = logging.getLogger(__name__)
 
-from zeta.locking import open_created
 from zeta.transcript_search.render import (
     MAX_UNIT_BYTES,  # noqa: F401 - compatibility re-export
     TranscriptUnit,

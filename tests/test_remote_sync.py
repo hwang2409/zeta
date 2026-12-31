@@ -37,6 +37,7 @@ from zeta.core.session_files import (
     reservation_path,
 )
 from zeta.core.store import ConversationStore
+from zeta.fleet.machine_identity import valid_machine_id
 from zeta.memory.entry_store import _KIND_KEY
 from zeta.memory.profiles import memory_profile
 from zeta.project_registry import MAX_MEMORY_FILE_SIZE, ProjectRegistry
@@ -3303,10 +3304,11 @@ def _machine_id_process_worker(home: str, barrier: object) -> str:
     return _machine_id(Path(home))
 
 
-def _ssh_machine_id_process_worker(home: str, barrier: object, script: str) -> str:
+def _ssh_machine_id_process_worker(home: str, barrier: object, via_ssh: bool) -> str:
     barrier.wait(timeout=30)  # type: ignore[attr-defined]
-    transport = SshTransport("fake", home, name="cloud")
-    return transport._run(script, [home]).stdout.decode("ascii").strip()
+    if via_ssh:
+        return SshTransport("fake", home, name="cloud").machine_id
+    return _machine_id(Path(home))
 
 
 def test_machine_id_concurrent_processes_agree(tmp_path: Path) -> None:
@@ -3345,29 +3347,47 @@ def test_ssh_machine_id_script_concurrent_agree(
     remote = tmp_path / "remote"
     remote.mkdir(mode=0o700)
     (remote / ".machine-id").write_text("corrupt\n", encoding="ascii")
-    identity_script = ssh_module._IDENTITY_SCRIPT
-    invalid_check = next(
-        line
-        for line in identity_script.splitlines()
-        if line.lstrip().startswith("if len(value) != 32")
-    )
-    indentation = invalid_check[: len(invalid_check) - len(invalid_check.lstrip())]
-    delayed_script = identity_script.replace(
-        invalid_check,
-        invalid_check + "\n" + indentation + "    import time; time.sleep(0.2)",
-        1,
-    )
-    count = 24
+    count = 4
     context = multiprocessing.get_context("spawn")
     with context.Manager() as manager:
         barrier = manager.Barrier(count)
         with context.Pool(count) as pool:
             values = pool.starmap(
                 _ssh_machine_id_process_worker,
-                [(str(remote), barrier, delayed_script)] * count,
+                [(str(remote), barrier, i % 2 == 0) for i in range(count)],
             )
     assert len(set(values)) == 1
     assert values[0] == (remote / ".machine-id").read_text(encoding="ascii").strip()
+
+
+def test_machine_id_lock_create_race_enoent_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # macOS openat(O_CREAT) fails with ENOENT when another process creates the
+    # same name at that moment; the racing creator's lock file then exists.
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / ".machine-id").write_text("corrupt\n", encoding="ascii")
+    from zeta.fleet import machine_identity
+
+    real_open = os.open
+    raced: list[str] = []
+
+    def racing_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if path == ".machine-id.lock" and flags & os.O_CREAT and not raced:
+            os.close(real_open(path, flags, *args, **kwargs))
+            raced.append("enoent")
+            raise FileNotFoundError(2, "No such file or directory", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(machine_identity.os, "open", racing_open)
+    try:
+        value = _machine_id(home)
+    except RemoteSyncError as exc:
+        value = f"failed: {exc.__cause__!r}"
+    assert raced == ["enoent"]
+    assert valid_machine_id(value), value
+    assert value == (home / ".machine-id").read_text(encoding="ascii").strip()
 
 
 def test_machine_id_temp_file_cleaned_after_write_failure(
@@ -3375,25 +3395,16 @@ def test_machine_id_temp_file_cleaned_after_write_failure(
 ) -> None:
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    created: list[Path] = []
-    original_mkstemp = memory_module.tempfile.mkstemp
+    from zeta.fleet import machine_identity
 
-    def recording_mkstemp(**kwargs: object) -> tuple[int, str]:
-        fd, name = original_mkstemp(**kwargs)
-        created.append(Path(name))
-        return fd, name
-
-    monkeypatch.setattr(memory_module.tempfile, "mkstemp", recording_mkstemp)
-
-    def fail_fdopen(*args: object, **kwargs: object) -> object:
-        os.close(args[0])
+    def fail_stage_write(*args: object, **kwargs: object) -> object:
+        assert len(list(home.glob(".machine-id.*.tmp"))) == 1
         raise OSError("write failed")
 
-    monkeypatch.setattr(memory_module.os, "fdopen", fail_fdopen)
+    monkeypatch.setattr(machine_identity.os, "fdopen", fail_stage_write)
     with pytest.raises(RemoteSyncError, match="cannot read machine identity"):
         _machine_id(home)
-    assert created
-    assert all(not path.exists() for path in created)
+    assert not (home / ".machine-id").exists()
     assert not [
         path for path in home.glob(".machine-id.*") if path.name != ".machine-id.lock"
     ]

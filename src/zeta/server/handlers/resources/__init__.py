@@ -8,6 +8,7 @@ from . import (
     account_list,
     agent_catalog,
     child_control,
+    fleet,
     home_instruction,
     home_settings,
     interaction,
@@ -28,6 +29,7 @@ from . import (
     session_tree_budget,
     telemetry_evidence,
 )
+from .fleet import send as fleet_send
 
 
 async def _usage_query(client, request_id, params, controller):
@@ -67,5 +69,7 @@ FAMILIES = (
     resident_health,
     session_compact,
     resume_candidates,
+    fleet,
+    fleet_send,
     usage,
 )

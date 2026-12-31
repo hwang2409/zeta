@@ -128,6 +128,9 @@ class HistoryIndex:
         # finishes after a newer append cannot leave stale facts available.
         self._generation = 0
         self._status_projection: tuple[int, int, tuple[object, ...]] | None = None
+        # The stored prefix digest the projection describes. Another writer
+        # (a board read's catch-up) can advance the sidecar past it.
+        self._status_boundary: object = None
         self._warm_active_ids: tuple[str, ...] | None = None
 
     @property
@@ -392,7 +395,13 @@ class HistoryIndex:
         return self._status_projection
 
     def invalidate_status_projection(self) -> None:
-        self._status_projection = None
+        self._hold_status(None, None)
+
+    def _hold_status(
+        self, projection: tuple[int, int, tuple[object, ...]] | None, facts: object
+    ) -> None:
+        self._status_projection = projection
+        self._status_boundary = None if facts is None else history_status.facts(facts).get("prefix_digest")
 
     def _set_meta(
         self,
@@ -560,8 +569,8 @@ class HistoryIndex:
                 self._set_meta(
                     connection, source_facts, total=group, tui_total=tui_group
                 )
-                self._status_projection = history_status.write(
-                    connection, active_entries
+                self._hold_status(
+                    history_status.write(connection, active_entries), source_facts
                 )
                 connection.execute(
                     "INSERT INTO meta(key,value) VALUES('startup_projection',?) "
@@ -790,8 +799,14 @@ class HistoryIndex:
         self._set_meta(
             connection, facts, total=total, tui_total=tui_total
         )
-        self._status_projection = history_status.update(
-            connection, self._status_projection, entries
+        # Fold the held projection only over the boundary it describes;
+        # rows another writer indexed are reloaded from the sidecar.
+        held = stored.get("prefix_digest") == self._status_boundary
+        self._hold_status(
+            history_status.update(
+                connection, self._status_projection if held else None, entries
+            ),
+            facts,
         )
 
     def catch_up_validated(
@@ -818,7 +833,7 @@ class HistoryIndex:
                 if all(
                     stored.get(key) == value for key, value in expected.items()
                 ) and stored.get("schema_version") == self.SCHEMA_VERSION:
-                    self._status_projection = history_status.load(connection)
+                    self._hold_status(history_status.load(connection), stored)
                 else:
                     suffix_start = self._suffix_start(stored, expected, validated_rows)
                     if suffix_start is None:
@@ -874,7 +889,7 @@ class HistoryIndex:
                     and stored.get("schema_version") == self.SCHEMA_VERSION
                     and warm_count == len(refs)
                 ):
-                    self._status_projection = history_status.load(connection)
+                    self._hold_status(history_status.load(connection), stored)
                     self._available = True
                     return
             finally:
