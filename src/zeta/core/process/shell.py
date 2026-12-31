@@ -369,7 +369,8 @@ def _linux_live_member(pid: str, pgid: int) -> bool:
     try:
         with open(f"/proc/{pid}/stat", "rb") as file:
             fields = file.read().rsplit(b") ", 1)[1].split()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # The process exited between listing /proc and reading its stat.
         return False
     return int(fields[2]) == pgid and fields[0] not in {b"Z", b"X"}
 
@@ -384,7 +385,10 @@ async def _wait_group_gone(pgid: int) -> bool:
         except ProcessLookupError:
             return True
         except PermissionError:
-            return await asyncio.to_thread(_group_has_no_live_members, pgid)
+            # Darwin can answer EPERM while a signaled member is still exiting, so a live
+            # member found here is not final until the deadline.
+            if await asyncio.to_thread(_group_has_no_live_members, pgid):
+                return True
         if loop.time() >= deadline:
             if await asyncio.to_thread(_group_has_no_live_members, pgid):
                 return True
