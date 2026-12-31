@@ -360,6 +360,44 @@ async def test_a_fence_that_is_never_reported_returns_incomplete_within_the_boun
     assert denials.complete is False and denials.source == "kernel"
 
 
+@pytest.mark.asyncio
+async def test_a_watch_cancelled_while_the_stream_starts_still_lets_it_stop_when_idle(
+    tmp_path: Path, monitor,
+) -> None:
+    """A spawn cancelled before the stream header arrives must not pin the stream for good."""
+    timers: list[tuple[float, object]] = []
+
+    class FakeTimer:
+        def __init__(self, seconds: float, callback) -> None:
+            self.callback = callback
+            timers.append((seconds, self))
+
+        def cancel(self) -> None:
+            pass
+
+    fake = monitor(DenialMonitor(("/bin/sh", "-c", "exec sleep 30"), timer=FakeTimer))
+    payload = OsSandbox((SandboxLayer(allow=True, subpaths=(str(tmp_path),)),), str(tmp_path))
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    real_start = fake._start
+
+    def start() -> None:
+        real_start()
+        loop.call_soon_threadsafe(started.set)
+
+    # test-contract: seam to learn when the stream process exists (it never sends a header)
+    fake._start = start
+    pending = asyncio.create_task(fake.watch(payload))
+    await await_or_fail(started.wait(), what="the log stream to start")
+    assert fake.running
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await await_or_fail(pending, what="the cancelled watch to end")
+    assert [seconds for seconds, _ in timers] == [30], "a cancelled watch left its token; the idle stop never fires"
+    await asyncio.to_thread(timers[-1][1].callback)
+    assert not fake.running
+
+
 @darwin
 @pytest.mark.platform
 def test_the_monitor_stops_when_idle_and_restarts_for_the_next_spawn(layout: Layout, monitor) -> None:

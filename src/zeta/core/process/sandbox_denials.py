@@ -222,13 +222,19 @@ class DenialMonitor:
                 self._header_waiters.append((loop, ready))
             start = self._process is None and not self._starting
             self._starting = self._starting or start
-        if start:
-            await asyncio.to_thread(self._start)
         try:
-            await asyncio.wait_for(ready.wait(), self.header_timeout)
-        except TimeoutError:
-            logger.warning("sandbox denial monitor: no log stream header in %.1fs; using stderr", self.header_timeout)
-            await asyncio.to_thread(self._fail)
+            if start:
+                await asyncio.to_thread(self._start)
+            try:
+                await asyncio.wait_for(ready.wait(), self.header_timeout)
+            except TimeoutError:
+                logger.warning(
+                    "sandbox denial monitor: no log stream header in %.1fs; using stderr", self.header_timeout,
+                )
+                await asyncio.to_thread(self._fail)
+        except BaseException:  # cancelled while starting: a kept token would block the idle stop forever
+            self._unwatch(payload.token)
+            raise
         if self.dead:
             self._unwatch(payload.token)
             return None
@@ -285,16 +291,19 @@ class DenialMonitor:
             )
         except OSError as exc:
             logger.warning("sandbox denial monitor: log stream did not start: %s", exc)
-            self._fail()
-            return
-        finally:
             with self._lock:
                 self._starting = False
+            self._fail()
+            return
         reader = threading.Thread(target=self._read, args=(process,), name="zeta-sandbox-denials", daemon=True)
+        # One block: a watch() between clearing `_starting` and setting `_process` would start a second stream.
         with self._lock:
             self._process = process
             self._reader = reader
             self.starts += 1
+            self._starting = False
+            if not self._watches and self._idle_timer is None:  # its watch was cancelled during the start
+                self._idle_timer = self._timer(IDLE_STOP, self._stop_if_idle)
         reader.start()
 
     def _read(self, process: subprocess.Popen[bytes]) -> None:

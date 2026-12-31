@@ -330,6 +330,8 @@ def test_each_child_gets_a_short_private_tmux_dir(layout: Layout) -> None:
 
 def test_a_tmux_base_another_user_could_reach_is_not_used(layout: Layout) -> None:
     """S1-f: a pre-created base with group bits gives a mkdtemp dir and says so."""
+    if process_is_sandboxed():
+        pytest.skip("nested Seatbelt: the scope is inherited and has no tmux dir (CI covers this)")
     work = layout.t / "fake" / "work"
     work.mkdir()
     base = layout.tmux_root / f"zt-{os.getuid()}"
