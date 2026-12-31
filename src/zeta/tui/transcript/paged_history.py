@@ -728,6 +728,19 @@ class PagedTranscriptHistory:
             self.adopt(read, direction="newer")
         return page
 
+    async def reveal_first(self) -> str | None:
+        """Replace resident pages at the oldest entry of the source."""
+
+        source = self.source
+        first_entry_id = getattr(source, "first_entry_id", None)
+        if source is None or first_entry_id is None:
+            return None
+        generation = self.generation
+        target = await self._read(("first", None), first_entry_id())
+        if generation != self.generation or source is not self.source or target is None:
+            return None
+        return target if (await self.reveal(target)).segments else None
+
     async def _read(
         self, what: tuple[str, str | None], read: Coroutine[Any, Any, _ReadResult]
     ) -> _ReadResult:

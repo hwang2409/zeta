@@ -41,6 +41,7 @@ from ..core.abort import AbortSignal
 from ..core.approval import ApprovalDecision
 from ..core.process.shell import ToolProcess, create_tool_subprocess_exec
 from ..core.process_env import external_subprocess_env
+from ..input_redaction import redact_oauth_callbacks
 from ..memory.safety import redact_secrets
 from ..runtime.cleanup import DeferredCancellation
 from ..runtime.offload import await_joined_offload
@@ -519,7 +520,7 @@ def _error_text(error: acp.RequestError) -> str:
     """An agent error's code and message (plus string data) as one bounded printable line."""
     message = error.args[0] if error.args else ""
     data = error.data if isinstance(error.data, str) else ""
-    text = " ".join(redact_secrets(_safe_text(f"code {error.code}: {message} {data}")).split()).removesuffix(":")
+    text = " ".join(redact_secrets(redact_oauth_callbacks(_safe_text(f"code {error.code}: {message} {data}"))).split()).removesuffix(":")
     return text if len(text) <= _ERROR_CHARS else text[:_ERROR_CHARS - 3] + "..."
 
 

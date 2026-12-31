@@ -268,6 +268,20 @@ class RootTUIHistorySource:
             lambda: self._entry_page_sync(owner)
         )
 
+    async def first_entry_id(self) -> str | None:
+        """The oldest entry on the active branch that the TUI can reveal."""
+
+        def read() -> str | None:
+            for ref in self._store.branch_refs():
+                if ref.type != "notification" or (
+                    self._store.is_agent_notification_active(ref.id)
+                    and not self._store.is_agent_notification_presented_to_tui(ref.id)
+                ):
+                    return ref.id
+            return None
+
+        return await self._store._to_thread_store(read)
+
     def _prompt_refs_sync(self) -> list[Any]:
         return [
             ref for ref in self._store.branch_refs()

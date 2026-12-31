@@ -381,17 +381,21 @@ class BackgroundTaskRegistry:
             log_handle = await open_log_off_loop(opener)
             log_handle = cleanup.enter_context(log_handle)
             self._require_open()
+            sandbox_run = None
             try:
                 environment = await asyncio.to_thread(tool_subprocess_env, environment)
                 if self.write_scope is not None:
                     self.write_scope.apply_env(environment)
+                    sandbox_run = await self.write_scope.start_run()
+                    if sandbox_run is not None:
+                        cleanup.callback(sandbox_run.discard)
                 spawn_kwargs = {
                     "stdin": asyncio.subprocess.PIPE,
                     "stdout": asyncio.subprocess.PIPE,
                     "stderr": asyncio.subprocess.STDOUT,
                     "env": environment,
                     "niceness": self.command_niceness,
-                    "sandbox": self.write_scope.os_payload() if self.write_scope is not None else None,
+                    "sandbox": sandbox_run.payload if sandbox_run is not None else None,
                 }
                 if cwd_fd is None:
                     spawn = create_tool_subprocess_shell(
@@ -452,7 +456,9 @@ class BackgroundTaskRegistry:
         )
         # Runtime ownership starts before any wait for durable publication.
         # Close sees this owner immediately; readers and persistence see only _records.
-        task_owner = _BackgroundTaskOwner(self, record, process=process, log_handle=log_handle)
+        task_owner = _BackgroundTaskOwner(
+            self, record, process=process, log_handle=log_handle, sandbox_run=sandbox_run, sandbox_cwd=str(cwd),
+        )
         self._owners[task_id] = task_owner
         task_owner.start()
         try:
