@@ -6,8 +6,8 @@ streak after the newest first-parent commit whose own push macOS ran green (the 
 red is its oldest red commit, so the range (boundary, red] and the intent under repair/<red>.json never move. With
 no green boundary in the walk (or main unreadable) the pass changes nothing: it neither starts nor settles an intent.
 Evidence comes only from GitHub Actions' `pytest (macos-latest)` check of a ci-macos-main.yml run of the expected
-event, branch, and exact SHA (every gate reader skips the confirmation's check on the red commit, so it never masks
-the push result), with an exact "red" verdict and `FAILED tests/x.py::node` lines; a shard no runner took, a
+event, branch, and exact SHA (Gate.check_runs drops every workflow_dispatch macOS check, so the confirmation on the
+red commit never masks the push result; the pass reads its own confirmation from check_run_list by run id), with an exact "red" verdict and `FAILED tests/x.py::node` lines; a shard no runner took, a
 cancel, or an unreadable log is no failure. The pass then pushes CONFIRM_BRANCH at red (never forced) and
 dispatches ci-macos-main.yml there once: its concurrency group is per ref, so it never replaces a pending main run,
 and no main run is rerun. A dispatch recorded but not listed is retried at most once, 20 min later. Green:
