@@ -226,9 +226,10 @@ async def request_device_code(
     user_code = _first_string(value, "user_code", "usercode")
     device_auth_id = _first_string(value, "device_auth_id")
     try:
-        interval = min(max(float(str(value.get("interval", 5)).strip()), 1.0), 30.0)
+        interval = float(str(value.get("interval", 5)).strip())
     except ValueError:
         interval = 5.0
+    interval = min(max(interval, 1.0), 30.0) if math.isfinite(interval) else 5.0
     if not user_code or not device_auth_id or not user_code.isascii() or len(user_code) > 64:
         raise CodexAuthError("Codex device code response is invalid")
     return DeviceCode(f"{issuer}/codex/device", user_code, device_auth_id, interval)
