@@ -15,13 +15,19 @@ import os
 import sys
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-# One nonce per zeta process and a counter per spawn; S4's denial monitor filters on it.
-_TOKEN_PREFIX = f"zeta-sbx-{uuid.uuid4().hex[:12]}"
+# One nonce per zeta process and a counter per spawn; the denial monitor filters on the nonce.
+TOKEN_PREFIX = f"zeta-sbx-{uuid.uuid4().hex[:12]}"
 _TOKENS = itertools.count(1)
+
+
+def new_token() -> str:
+    """A token unique to one sandboxed spawn; every kernel report of that spawn carries it."""
+
+    return f"{TOKEN_PREFIX}-{next(_TOKENS)}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,16 +41,28 @@ class SandboxLayer:
 
 @dataclass(frozen=True, slots=True)
 class OsSandbox:
-    """Layered write rules for one child; a later layer wins over an earlier one."""
+    """Layered write rules for one spawn; a later layer wins over an earlier one."""
 
     layers: tuple[SandboxLayer, ...]
     fence_dir: str
+    token: str = field(default_factory=new_token)
+
+    @property
+    def fence(self) -> str:
+        """A path that never exists; the profile's last rule denies it with the token (M2)."""
+
+        return f"{self.fence_dir}/zeta-sbx-fence-{self.token}"
+
+    def fence_argv(self) -> tuple[str, ...]:
+        """``sandbox-exec`` argv that writes the fence under this profile, run directly (no launcher)."""
+
+        executable, _argv0, *args = self.wrap(("/bin/sh", "sh", "-c", ': > "$1"', "sh", self.fence))
+        return (executable, *args)
 
     def wrap(self, argv: Sequence[str]) -> tuple[str, ...]:
         """Return ``(executable, argv0, *args)`` run under this profile."""
 
-        token = f"{_TOKEN_PREFIX}-{next(_TOKENS)}"
-        params = ["-D", f"TOKEN={token}", "-D", f"FENCE={self.fence_dir}/zeta-sbx-fence-{token}"]
+        params = ["-D", f"TOKEN={self.token}", "-D", f"FENCE={self.fence}"]
         rules = [
             "(version 1)",
             "(allow default)",
@@ -66,10 +84,13 @@ class OsSandbox:
         return (SANDBOX_EXEC, "sandbox-exec", *params, "-p", "\n".join(rules), argv[0], *argv[2:])
 
 
-def describe_sandbox(state: str, reason: str | None) -> str:
-    """One label for a child's sandbox state on every surface: ``on``, ``unavailable (why)``."""
+def describe_sandbox(state: str, reason: str | None, denials: object = 0) -> str:
+    """One label for a child's sandbox on every surface: ``on``, ``unavailable (why)``, ``on, 2 denials``."""
 
-    return f"{state} ({reason})" if reason else state
+    label = f"{state} ({reason})" if reason else state
+    if type(denials) is int and denials > 0:
+        label += f", {denials} denial{'s' if denials != 1 else ''}"
+    return label
 
 
 def process_is_sandboxed() -> bool:

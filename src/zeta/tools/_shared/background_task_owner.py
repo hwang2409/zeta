@@ -23,6 +23,7 @@ from .background_task_types import (
 
 if TYPE_CHECKING:
     from .process import BackgroundTaskRegistry
+    from .sandbox import SandboxRun
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +64,13 @@ class _BackgroundTaskOwner:
         *,
         process: ToolProcess | None = None,
         log_handle: IO[bytes] | None = None,
+        sandbox_run: SandboxRun | None = None,
+        sandbox_cwd: str = "",
     ) -> None:
         self.registry = registry
+        # A child's task: its denials go into the log at exit, so output_tail shows them.
+        self.sandbox_run = sandbox_run
+        self.sandbox_cwd = sandbox_cwd
         self.record = record
         self.process = process
         self.log_handle = log_handle
@@ -130,6 +136,10 @@ class _BackgroundTaskOwner:
             # test-contract: durability every exit joins the output reader and process
             await asyncio.gather(reader, return_exceptions=True)
             await self.registry._close_stdin(self.record)
+            try:
+                await self._append_denials(writer, process.returncode)
+            except Exception:  # denial lines are diagnostics; the exit must still commit
+                logger.exception("failed to append sandbox denials for %s", self.record.task_id)
             if writer is not None:
                 await writer.close()
             if self.log_fd is not None:
@@ -193,6 +203,19 @@ class _BackgroundTaskOwner:
             raise archive_error
         if cancelled:
             raise asyncio.CancelledError
+
+    async def _append_denials(self, writer: _OrderedLogWriter | None, exit_code: int | None) -> None:
+        run, self.sandbox_run = self.sandbox_run, None
+        if run is None:
+            return
+        output = bytes(self.record.output or b"").decode(errors="replace")
+        denials, _nested = await run.finish(output, self.sandbox_cwd, exit_code)
+        if lines := denials.log_lines():
+            chunk = ("" if output.endswith("\n") or not output else "\n") + "\n".join(lines) + "\n"
+            data = chunk.encode()
+            if writer is not None:
+                await writer.write(data)
+            self.registry._append(self.record, data)
 
     async def _archive(self) -> None:
         async with self.storage_lock:

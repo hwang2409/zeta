@@ -17,7 +17,7 @@ from typing import IO, TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from ...core.store import ConversationStore
-    from .sandbox import ChildWriteScope
+    from .sandbox import ChildWriteScope, SandboxRun
 
 from ...core.delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
@@ -366,17 +366,21 @@ class BackgroundTaskRegistry:
             log_handle = await open_log_off_loop(opener)
             log_handle = cleanup.enter_context(log_handle)
             self._require_open()
+            sandbox_run = None
             try:
                 environment = await asyncio.to_thread(tool_subprocess_env, environment)
                 if self.write_scope is not None:
                     self.write_scope.apply_env(environment)
+                    sandbox_run = await self.write_scope.start_run()
+                    if sandbox_run is not None:
+                        cleanup.callback(sandbox_run.discard)
                 spawn_kwargs = {
                     "stdin": asyncio.subprocess.PIPE,
                     "stdout": asyncio.subprocess.PIPE,
                     "stderr": asyncio.subprocess.STDOUT,
                     "env": environment,
                     "niceness": self.command_niceness,
-                    "sandbox": self.write_scope.os_payload() if self.write_scope is not None else None,
+                    "sandbox": sandbox_run.payload if sandbox_run is not None else None,
                 }
                 if cwd_fd is None:
                     spawn = create_tool_subprocess_shell(
@@ -432,8 +436,10 @@ class BackgroundTaskRegistry:
             policy_bounds=policy_bounds,
         )
         try:
-            await self._register_start(record, log_handle)
+            await self._register_start(record, log_handle, sandbox_run, str(cwd))
         except BaseException:
+            if sandbox_run is not None:
+                sandbox_run.discard()
             await _terminate_process(
                 process,
                 self.term_grace,
@@ -454,10 +460,12 @@ class BackgroundTaskRegistry:
         return task_id, process.pid
 
     async def _register_start(
-        self, record: _BackgroundRecord, log_handle: IO[bytes]
+        self, record: _BackgroundRecord, log_handle: IO[bytes],
+        sandbox_run: SandboxRun | None = None, cwd: str = "",
     ) -> None:
         owner = _BackgroundTaskOwner(
-            self, record, process=record.process, log_handle=log_handle
+            self, record, process=record.process, log_handle=log_handle,
+            sandbox_run=sandbox_run, sandbox_cwd=cwd,
         )
         async with self._transition_lock:
             rows = self._persistence_rows(

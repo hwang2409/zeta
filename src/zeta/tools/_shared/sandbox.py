@@ -10,6 +10,7 @@ recover through heredoc-bash after a refusal.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import fcntl
@@ -21,7 +22,7 @@ import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -32,6 +33,15 @@ from ...core.process.os_sandbox import (
     darwin_user_dir,
     describe_sandbox,
     process_is_sandboxed,
+)
+from ...core.process.sandbox_denials import (
+    NESTED_SANDBOX_HINT,
+    DenialMonitor,
+    DenialWatch,
+    SandboxDenials,
+    classify_stderr,
+    denial_monitor,
+    nested_sandbox,
 )
 from ...runtime.execution import ToolExecutionContext
 from .cwd_state import require_bash_cwd
@@ -707,6 +717,8 @@ class ChildWriteScope:
     tmux_dir: str | None = None
     fence_dir: str = "/private/tmp"
     worktree_hint: str | None = None
+    # The live per-child denial counter shown by the agent tool (one list cell: the scope is frozen).
+    _denials: list[int] = field(default_factory=lambda: [0], compare=False, repr=False)
 
     def os_payload(self) -> OsSandbox | None:
         """The launcher's layered rules, or ``None`` when the child runs unsandboxed."""
@@ -747,20 +759,62 @@ class ChildWriteScope:
         entry = _governing(real, self.entries)
         return entry is not None and entry.allow
 
-    def wire(self) -> dict[str, str | None]:
-        return {"state": self.state, "reason": self.reason}
+    async def start_run(self) -> SandboxRun | None:
+        """One sandboxed spawn: its profile, watched for denials; ``None`` when unsandboxed."""
 
-    def model_line(self) -> str | None:
-        """The one model-facing line, when the state is worth telling the model."""
-
-        if self.state == "on" and self.reason is None:
+        if (payload := self.os_payload()) is None:
             return None
-        line = f"zeta sandbox: {describe_sandbox(self.state, self.reason)}"
-        if self.state in {"unavailable", "off"}:
-            return f"{line}; writes are not restricted."
-        if self.worktree_hint is not None:
-            return f"{line}. use a worktree under {self.worktree_hint} for writes."
-        return f"{line}."
+        monitor = denial_monitor()
+        watch = await monitor.watch(payload) if monitor is not None else None
+        return SandboxRun(self, payload, monitor if watch is not None else None, watch)
+
+    @property
+    def denial_count(self) -> int:
+        return self._denials[0]
+
+    def wire(self, denials: SandboxDenials | None = None) -> dict[str, object]:
+        """A bash result's record: the state, plus this command's denials when it ran sandboxed."""
+
+        record: dict[str, object] = {"state": self.state, "reason": self.reason}
+        if denials is not None:
+            record.update(denials.wire())
+        return record
+
+    def status_wire(self) -> dict[str, object]:
+        """The agent tool's record of this child: the state and its live denial count."""
+
+        return {"state": self.state, "reason": self.reason, "denials": self.denial_count}
+
+    def model_line(self, denials: SandboxDenials | None = None, *, nested: bool = False) -> str | None:
+        """The model-facing lines, when the state or this command's denials are worth telling."""
+
+        lines = []
+        if self.state != "on" or self.reason is not None:
+            line = f"zeta sandbox: {describe_sandbox(self.state, self.reason)}"
+            if self.state in {"unavailable", "off"}:
+                line = f"{line}; writes are not restricted."
+            elif self.worktree_hint is not None:
+                line = f"{line}. use a worktree under {self.worktree_hint} for writes."
+            else:
+                line = f"{line}."
+            lines.append(line)
+        if denials is not None and denials.denials:
+            lines.append(self._denial_line(denials))
+        if nested:
+            lines.append(NESTED_SANDBOX_HINT)
+        return " ".join(lines) or None
+
+    def _denial_line(self, denials: SandboxDenials) -> str:
+        total = denials.total
+        shown = ", ".join(
+            str(item["path"]) + (f" ({item['process']})" if item["process"] else "") for item in denials.denials[:3]
+        )
+        more = f" (+{total - 3} more)" if total > 3 else ""
+        verb = "denied" if denials.source == "kernel" else "probably denied"
+        cwd = next((entry.path for entry in self.entries if entry.label == "cwd"), None)
+        writable = ", ".join((*((cwd,) if cwd else ()), "temp dirs", "caches", "$ZETA_HOME/scratch"))
+        noun = "write" if total == 1 else "writes"
+        return f"zeta sandbox {verb} {total} {noun} outside this child's write roots: {shown}{more}. writable: {writable}."
 
     def release(self) -> None:
         """Remove the child's tmux dir unless a server still listens in it (blocking)."""
@@ -784,6 +838,38 @@ class ChildWriteScope:
                     os.rmdir(socket_dir.path)
             if not live:
                 os.rmdir(self.tmux_dir)
+
+
+@dataclass(slots=True)
+class SandboxRun:
+    """One sandboxed command: spawn it with ``payload``, then ``finish`` once it exits."""
+
+    scope: ChildWriteScope
+    payload: OsSandbox
+    monitor: DenialMonitor | None
+    watch: DenialWatch | None
+
+    async def finish(self, output: str, cwd: str, exit_code: int | None) -> tuple[SandboxDenials, bool]:
+        """This command's denials (kernel reports, else probable ones from ``output``) and the nested hint."""
+
+        denials = None
+        if self.monitor is not None and self.watch is not None:
+            denials = await self.monitor.finish(self.payload, self.watch)
+            self.watch = None
+            if not denials.complete and self.monitor.dead:
+                denials = None  # the stream died during the command
+        if denials is None:
+            allows = self.scope.allows_write
+            denials = await asyncio.to_thread(classify_stderr, output, cwd, lambda path: not allows(path))
+        self.scope._denials[0] += denials.total
+        return denials, nested_sandbox(exit_code if exit_code is not None else 0, output)
+
+    def discard(self) -> None:
+        """Forget a command that ended without ``finish`` (cancelled, or failed to start)."""
+
+        if self.monitor is not None and self.watch is not None:
+            self.monitor.discard(self.payload.token)
+            self.watch = None
 
 
 def _socket_is_live(path: str) -> bool:

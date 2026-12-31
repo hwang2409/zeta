@@ -49,6 +49,17 @@ def reset_process_update_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def stop_sandbox_denial_monitor():
+    """Stop the process-wide sandbox denial stream after each test, so no test inherits its pipes."""
+    yield
+    from zeta.core.process import sandbox_denials
+
+    if (monitor := sandbox_denials._monitor) is not None:
+        monitor.close()
+        sandbox_denials._monitor = None
+
+
+@pytest.fixture(autouse=True)
 def quiet_resource_notice(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the clock-dependent resources line out of exact transcripts.
 

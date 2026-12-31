@@ -396,6 +396,7 @@ async def _bash(
     effect_finished = False
     # A child agent's commands run in its OS write sandbox; roots have no scope.
     scope = registry.write_scope
+    sandbox_run = None
     try:
         try:
             environment = await asyncio.to_thread(
@@ -415,8 +416,10 @@ async def _bash(
                 "niceness": registry.command_niceness,
                 # Record the group before the command runs, so a crash at any later point leaves it findable.
                 "on_spawn": None if record is None else record.set_pgid,
-                "sandbox": scope.os_payload() if scope is not None else None,
             }
+            if scope is not None:  # waits for the denial monitor's stream (max 2 s) before the spawn
+                sandbox_run = await scope.start_run()
+                spawn_kwargs["sandbox"] = sandbox_run.payload if sandbox_run is not None else None
             if approved_cwd is not None:
                 spawn = create_subprocess_shell_in_fd(
                     command, cwd_fd, **spawn_kwargs
@@ -517,7 +520,10 @@ async def _bash(
             time.monotonic() - started,
             timed_out,
         ) or (_TIMEOUT_HINT if timed_out else None)
-        if scope is not None and (sandbox_line := scope.model_line()) is not None:
+        denials, nested = (
+            await sandbox_run.finish(stderr, cwd_after, exit_code) if sandbox_run is not None else (None, False)
+        )
+        if scope is not None and (sandbox_line := scope.model_line(denials, nested=nested)) is not None:
             hint = sandbox_line if hint is None else f"{hint}; {sandbox_line}"
         hint_suffix = f"\nhint: {hint}" if hint is not None else ""
         if combined_full_size > output_limit:
@@ -582,7 +588,7 @@ async def _bash(
         if timed_out:
             structured_content.update({"timed_out": True, "timeout_seconds": float(timeout)})
         if scope is not None:
-            structured_content["sandbox"] = scope.wire()
+            structured_content["sandbox"] = scope.wire(denials)
         return {
             "content": [content],
             "isError": timed_out or exit_code != 0,
@@ -620,6 +626,8 @@ async def _bash(
             raise ValueError(f"could not execute command: {exc}") from exc  # noqa: TRY004 - retain product error
         raise
     finally:
+        if sandbox_run is not None:
+            sandbox_run.discard()
         for waiter in (abort_wait, timeout_wait):
             if waiter is not None and not waiter.done():
                 waiter.cancel()

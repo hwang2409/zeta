@@ -872,8 +872,9 @@ has finished (`completed`, `failed`, `canceled`, or `turn_limit`), its
 the newest ten by `finished_at`, newest first, with `description` cut to 120
 bytes. Lost and unreadable children are not in it; they stay in `children`.
 The agent tool's start and terminal results, and each running child row of
-`agent_status`, add the same `sandbox: {"state", "reason"}` record for that
-child; it is live state and is not stored on the child row.
+`agent_status`, add the same `sandbox: {"state", "reason", "denials"}` record
+for that child, `denials` being the count of writes its sandbox denied so far;
+it is live state and is not stored on the child row.
 A finished child below a finished child with no unfinished descendant is
 counted in `finished_omitted` but not listed, because the list call does not
 read that finished parent's transcript, which links it. Query a handle from it for the child's result.
@@ -5464,7 +5465,12 @@ error code and message. Provider status and origin remain internal.
   `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated`, and `cwd_after`.
   A child agent's bash result adds `sandbox: {"state", "reason"}`: its OS write
   sandbox, `state` one of `on`, `inherited`, `unavailable`, or `off`, and
-  `reason` a short string or `null`. Root sessions never send it.
+  `reason` a short string or `null`. Root sessions never send it. A command
+  that ran sandboxed (`on`) also has `source` (`kernel`: the OS reports;
+  `stderr`: probable denials read from its error output), `denials` (at most 20
+  `{"op", "path", "process", "count"}` items, paths at most 512 bytes,
+  `process` may be `null`), `dropped` (denials past the 20), and `complete`
+  (`false` when the kernel report could not be confirmed in time).
   Edit structured content includes `path`, `bytes_before`, `bytes_after`, and
   `sha256_after`; a single `old_string` edit also includes `start_line`, the
   1-based file line where `new_string` starts. These fields describe retained output; spill paths and spill bytes are never

@@ -621,7 +621,8 @@ def _sandbox_text(record: object) -> str:
     if type(record) is not dict:
         return ""
     reason = record.get("reason")
-    return f"; sandbox: {describe_sandbox(str(record.get('state')), reason if isinstance(reason, str) else None)}"
+    state = describe_sandbox(str(record.get("state")), reason if isinstance(reason, str) else None, record.get("denials"))
+    return f"; sandbox: {state}"
 
 
 def _follow_ups_text(record: object) -> str:
@@ -929,7 +930,7 @@ async def _agent_status(
     owner = registry._agent_owner
     running_handles = owner.active_instance_ids if owner is not None else None
     sandbox_states = {
-        handle: scope.wire()
+        handle: scope.status_wire()
         for handle in running_handles or ()
         if (child := owner.loop_for_run(handle)) is not None
         and (scope := child.tool_registry.write_scope) is not None
@@ -1022,7 +1023,7 @@ def agent_result(
     notice_items: Sequence[str] | None = None,
     terminal_error: TerminalError | None = None,
     max_bytes: int = MAX_AGENT_RESULT_BYTES,
-    sandbox: dict[str, str | None] | None = None,
+    sandbox: dict[str, object] | None = None,
 ) -> dict[str, object]:
     structured_content: dict[str, object] = {
         "turns_used": turns_used,

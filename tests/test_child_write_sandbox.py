@@ -90,7 +90,9 @@ def test_child_writes_its_roots_and_not_the_protected_trees(layout: Layout) -> N
     assert not (layout.checkout / "x").exists()
     assert not (layout.zeta_home / "sessions" / "x").exists()
     assert not (layout.home / ".ssh" / "x").exists()
-    assert results[0]["structuredContent"]["sandbox"] == {"state": "on", "reason": None}
+    assert results[0]["structuredContent"]["sandbox"] == {
+        "state": "on", "reason": None, "source": "kernel", "denials": [], "dropped": 0, "complete": True,
+    }
 
 
 def _linked_worktree(layout: Layout) -> tuple[Path, Path]:
