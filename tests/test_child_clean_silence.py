@@ -278,6 +278,7 @@ async def test_real_child_clean_silence_preserves_only_explicit_finish_idle(
     child_ended = asyncio.Event()
     terminal_done = asyncio.Event()
     reparked = asyncio.Event()
+    reparked_state: object = None
     handle: str | None = None
     deferred_update = False
     child_flow: StepDeliveryFlow | None = None
@@ -303,7 +304,7 @@ async def test_real_child_clean_silence_preserves_only_explicit_finish_idle(
 
     def rest(child_instance_id: str) -> None:
         # The child rests either idle (idle notice) or parked on owned work (park commit).
-        nonlocal idle_count, status_at_clean_silence
+        nonlocal idle_count, status_at_clean_silence, reparked_state
         idle_count += 1
         if idle_count == 1:
             initial_idle.set()
@@ -316,7 +317,16 @@ async def test_real_child_clean_silence_preserves_only_explicit_finish_idle(
                 silence_done.set()
                 terminal_done.set()
         elif ending != "low_capacity" or deferred_update:
-            reparked.set()
+            if ending == "low_capacity" and loop._background_owner.owns_wake_source(child_instance_id):
+                # A deferred completion while a grandchild is still registered is a
+                # legitimate park; clean silence is the rest after the last one leaves.
+                reparked_state = _read_agent_status(
+                    store,
+                    requested_handle=child_instance_id,
+                    running_handles=loop._background_owner.active_instance_ids,
+                )[0]["state"]
+                reparked.set()
+                return
             status_at_clean_silence = _read_agent_status(
                 store,
                 requested_handle=child_instance_id,
@@ -382,6 +392,7 @@ async def test_real_child_clean_silence_preserves_only_explicit_finish_idle(
             # The first completion is deferred while the second grandchild still runs,
             # so the child parks again on it before it can go idle.
             await await_or_fail(reparked.wait(), what="child parks on the second grandchild")
+            assert reparked_state == "parked"
             second.release.set()
         else:
             registry = child_registries[0]
