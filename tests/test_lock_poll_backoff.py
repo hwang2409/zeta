@@ -38,11 +38,12 @@ def test_backoff_gives_no_sleep_when_the_timeout_is_already_spent() -> None:
 
 
 _HOLDER = """
-import fcntl, os, sys, time
+import fcntl, os, select, sys, time
 fd = os.open(sys.argv[1], os.O_RDWR)
 fcntl.flock(fd, fcntl.LOCK_EX)
 print("held", flush=True)
-sys.stdin.readline()
+# release on the waiter's "go", or after 10 s so a blocking waiter cannot deadlock the test
+select.select([sys.stdin], [], [], 10)
 time.sleep(0.005)
 fcntl.flock(fd, fcntl.LOCK_UN)
 print("released", flush=True)
