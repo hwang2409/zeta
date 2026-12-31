@@ -25,7 +25,10 @@ const kindLabels = {
 const kindLabel = (kind) => kindLabels[kind] ?? String(kind ?? "");
 // The FYI list also carries auto-acknowledged notes (attention_fyi_noted_v1): already noted, nothing to dismiss.
 const statusLabel = (row, mode) => mode === "fyi" && row.status !== "open" ? "noted" : row.status;
-const shortReason = (value) => value.length > 120 ? `${value.slice(0, 119)}…` : value;
+const shortReason = (value) => {
+  const points = Array.from(value);
+  return points.length > 120 ? `${points.slice(0, 119).join("")}…` : value;
+};
 const isQuestionKind = (row) => row?.requires_action === true || row?.kind === "decision" || row?.kind === "deferred";
 const nsToDate = (ns) => {
   if (typeof ns !== "number" || !Number.isFinite(ns) || ns <= 0) return null;
@@ -393,10 +396,12 @@ export function inboxView(onPanelChange = null) {
     appendStamp(meta, parts.length > 0, timeNode(row.created_ns));
     entry.append(text("strong", title), meta);
     if (row.resolved_by?.message_id) entry.append(text("p", "Closed by message"));
-    if (isInbox && row.disposition && typeof row.retire_reason === "string") {
-      const tag = text("p", `retired: ${shortReason(row.retire_reason)}`);
+    if (isInbox && row.disposition) {
+      // retire_reason is on controller rows only; an observer sees the closed disposition alone
+      const reason = typeof row.retire_reason === "string" ? row.retire_reason : null;
+      const tag = text("p", reason ? `retired: ${shortReason(reason)}` : "retired");
       tag.className = "meta";
-      tag.title = row.retire_reason;
+      if (reason) tag.title = reason;
       entry.append(tag);
     }
     if ((isInbox && hexId(row.message_id)) || (!isInbox && hexId(row.attention_id))) {

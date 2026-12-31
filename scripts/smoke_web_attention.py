@@ -321,6 +321,10 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     assert not page_errors, f"B1 pageerror: {page_errors!r}"
 
     inbox(observer, project, "inbox")
+    # an observer sees that a message was retired, never the operator's free-text reason
+    observer_retired = observer.locator("#inbox-rows > li", has_text="Stranded question")
+    expect(observer_retired.get_by_text("retired", exact=True)).to_be_visible()
+    expect(observer_retired).not_to_contain_text("Synthetic gone root")
     observer.get_by_role("button", name="Read message: Re: Waiting for reply", exact=True).click()
     expect(observer.locator("#inbox-detail")).to_have_text("Message bodies require controller access.")
     observer.get_by_role("button", name="New project message").click()

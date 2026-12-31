@@ -70,7 +70,7 @@ def request(
     scope = (collection, project_id, value)
     if attention_list is not None:
         # attention_fyi_noted_v1: the FYI list is the TUI FYI panel's list, auto-acknowledged notes included
-        scope += (attention_list, fyi_noted and attention_list == "fyi")
+        scope += (attention_list,) + (("noted",) if fyi_noted and attention_list == "fyi" else ())
     return scope, resume(params.get("cursor"), scope, (), _order(collection)), limit
 
 
@@ -93,9 +93,10 @@ def page(collection, snapshot, start, limit, fits):
 
 def snapshot(
     home: Path, scope: tuple, stable: Callable, profile_kinds: bool, attention_card: bool, reply_cause: bool,
+    retire_reason: bool,
 ) -> Any:
-    collection, project_id, selector, *attention_list = scope
-    attention_list, noted = attention_list or (None, False)
+    collection, project_id, selector, *attention = scope
+    attention_list, noted = (attention or [None])[0], attention[1:] == ["noted"]
     resource = collection.removesuffix("_detail")
     manifest = home / "storage-format.json"
 
@@ -134,9 +135,13 @@ def snapshot(
             if collection == "memory_detail":
                 return memory.state_rows(project_id, memory_id=selector, profile_kinds=profile_kinds)
             if collection == "inbox":
-                return inbox.state_rows(project_id, status=selector, reply_cause=reply_cause)
+                return inbox.state_rows(
+                    project_id, status=selector, reply_cause=reply_cause, retire_reason=retire_reason,
+                )
             if collection == "inbox_detail":
-                return inbox.state_rows(project_id, message_id=selector, reply_cause=reply_cause)
+                return inbox.state_rows(
+                    project_id, message_id=selector, reply_cause=reply_cause, retire_reason=retire_reason,
+                )
             if open_queue:
                 return [
                     item.record.state_row(card=attention_card)

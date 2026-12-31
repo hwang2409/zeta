@@ -37,6 +37,7 @@ def _project_state_handler(collection):
                 attention_card=_attention_card(client),
                 fyi_noted="attention_fyi_noted_v1" in client.features,
                 reply_cause="inbox_reply_cause_v1" in client.features,
+                retire_reason=client.role != "observer",  # free-text operator reason: controllers only
             )
         except InvalidParams:
             raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None

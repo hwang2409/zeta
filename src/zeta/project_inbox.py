@@ -751,9 +751,9 @@ class ProjectInbox:
 
     def state_rows(
         self, project_id: str, *, status: str | None = None, message_id: str | None = None,
-        reply_cause: bool = False,
+        reply_cause: bool = False, retire_reason: bool = False,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
-        """Read metadata or one explicit body without claim recovery or locks."""
+        """Read metadata or one explicit body without claim recovery or locks; retire_reason is controller-only."""
         from .state_snapshot import BODY_BYTES, clip
 
         if message_id is not None:
@@ -793,7 +793,7 @@ class ProjectInbox:
                         if record["origin"] == RELAY_ORIGIN:
                             row.update(origin=RELAY_ORIGIN, relay_message_id=record["relay_message_id"])
                         if retired is not None:
-                            row.update(disposition=retired, retire_reason=clip(record["retire_reason"], 512)[0])
+                            row.update(disposition=retired, **({"retire_reason": clip(record["retire_reason"], 512)[0]} if retire_reason else {}))
                         if reply_cause and REPLY_CAUSE_FIELD in record:
                             row[REPLY_CAUSE_FIELD] = record[REPLY_CAUSE_FIELD]
                         if message_id is not None:

@@ -843,8 +843,8 @@ and carries `disposition` (`undeliverable` for a message that can never reach
 its addressed session, or `discarded` for a dropped information message) and
 `retire_reason`, the operator's free-text reason. Display `retire_reason` as
 data (at most 500 characters). `state_inbox` and `state_inbox_detail` rows of a
-retired message carry the same two fields, with `retire_reason` capped at 512
-UTF-8 bytes. A retired message was not delivered and has no
+retired message carry `disposition`; a controller's rows also carry
+`retire_reason`, capped at 512 UTF-8 bytes. A retired message was not delivered and has no
 `claimer_session`. Messages without a retirement omit both fields.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
@@ -2235,8 +2235,10 @@ owner's origin and authority rules, not from the message text. Relay rows in
 list and detail include `origin: "relay"` and `relay_message_id` (equal to
 `message_id`). Their `sender` is the relay address, and `trusted_assignment`
 reflects the current relay authority of the addressed session.
-A retired message's row (in `done`) adds `disposition` and `retire_reason`, as
-in [`project_inbox`](#project_inbox-projects-feature); other rows omit both.
+A retired message's row (in `done`) adds `disposition`, as in
+[`project_inbox`](#project_inbox-projects-feature); other rows omit it. The
+free-text `retire_reason` is on controller rows only: an observer's row has
+`disposition` and no `retire_reason`.
 With `inbox_reply_cause_v1`, a relay row also has `reply_cause` when the
 stored message has one, and never `null`. It is the sending machine's reported
 provider cause of a resident terminal reply: `{"code": "logged_out"}`,

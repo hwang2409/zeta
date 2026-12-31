@@ -152,13 +152,13 @@ class ReadCatalog:
 
     async def project_state(
         self, home: Path, collection: str, params: dict[str, Any], fits: Callable[[dict[str, Any]], bool],
-        *, profile_kinds: bool, attention_card: bool, reply_cause: bool, fyi_noted: bool,
+        *, profile_kinds: bool, attention_card: bool, reply_cause: bool, fyi_noted: bool, retire_reason: bool,
     ) -> dict[str, Any]:
         scope, start, limit = project_state.request(collection, params, profile_kinds, fyi_noted=fyi_noted)
         rows = await self._share(
-            (home, "project_state", profile_kinds, attention_card, reply_cause, *scope),
+            (home, "project_state", profile_kinds, attention_card, reply_cause, retire_reason, *scope),
             lambda: project_state.snapshot(
-                home, scope, _stable_snapshot, profile_kinds, attention_card, reply_cause,
+                home, scope, _stable_snapshot, profile_kinds, attention_card, reply_cause, retire_reason,
             ),
         )
         async with self._slot:
