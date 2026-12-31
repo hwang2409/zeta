@@ -1,0 +1,124 @@
+"""Smoke: New session on a home with no provider shows the server's setup recoveries, and a recovery starts a session."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+EMPTY_LIST = "No sessions on this server yet. Use New session to start one."
+CLI_RECOVERIES = ("zeta login anthropic --account default", "zeta login codex --account default")
+
+
+def _discovery(path: Path, server: subprocess.Popen) -> dict:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            raise RuntimeError(f"setup smoke serve exited before discovery (status {server.returncode})")
+        if path.is_file():
+            return json.loads(path.read_text())
+        time.sleep(0.05)
+    raise TimeoutError("setup smoke serve did not publish discovery")
+
+
+def open_setup(page, base: str, tokens: dict, shot: Path) -> None:
+    """Connect as controller on an empty home, click New session, wait for the reply, take a screenshot."""
+    from playwright.sync_api import expect
+
+    page.goto(base)
+    token = page.get_by_label("Serve token")
+    token.fill(tokens["controller_token"])
+    token.press("Enter")
+    expect(page.locator("#role")).to_have_text("Controller")
+    expect(page.get_by_role("button", name="New session")).to_be_visible()
+    page.get_by_role("button", name="New session").click()
+    page.wait_for_function("() => document.getElementById('new-session').getAttribute('aria-disabled') !== 'true'")
+    page.screenshot(path=shot, full_page=True)
+
+
+def check_setup_page(page, base: str, tokens: dict, shot: Path, *, empty: bool) -> None:
+    from playwright.sync_api import expect
+
+    open_setup(page, base, tokens, shot)
+    card = page.get_by_role("region", name="Set up a provider to start a session")
+    expect(card).to_be_visible()
+    expect(card).to_contain_text("No provider is set up on this server.")
+    commands = card.locator(".setup-command")
+    expect(commands).to_have_text(list(CLI_RECOVERIES))
+    for command in CLI_RECOVERIES:
+        expect(card.get_by_role("button", name=f"Copy {command}")).to_be_visible()
+    expect(card.get_by_role("button", name="Retry")).to_be_visible()
+    expect(card.get_by_role("button", name="Start with ollama")).to_be_visible()
+    # No phantom session view: the list stays, with no session header or access label.
+    expect(page.locator("#session-head")).to_be_hidden()
+    expect(page.locator("#access")).to_be_hidden()
+    if empty:
+        expect(page.locator("#list-status")).to_have_text(EMPTY_LIST)
+
+    card.get_by_role("button", name=f"Copy {CLI_RECOVERIES[0]}").click()
+    expect(card.get_by_role("status")).to_have_text("Command copied.")
+    assert page.evaluate("() => navigator.clipboard.readText()") == CLI_RECOVERIES[0]
+
+    # Retry without setup gets the same card back.
+    card.get_by_role("button", name="Retry").click()
+    page.wait_for_function("() => document.getElementById('new-session').getAttribute('aria-disabled') !== 'true'")
+    expect(card).to_be_visible()
+    expect(page.locator("#access")).to_be_hidden()
+
+    card.get_by_role("button", name="Start with ollama").click()
+    expect(page.locator("#access")).to_have_text("Live · owner")
+    expect(card).to_be_hidden()
+    expect(page.locator("#session-meta")).to_contain_text("ollama")
+    page.screenshot(path=shot.with_name(shot.stem + "-started.png"), full_page=True)
+
+
+def check_setup(browser, artifacts: Path) -> None:
+    """Serve with no provider (own temp home, so the main smoke's resident sessions are untouched)."""
+    shots = artifacts / "setup"
+    shots.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="zeta-web-setup-") as raw_home:
+        home = Path(raw_home)
+        zeta_home = home / "zeta"
+        zeta_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        server_path = Path(sys.executable).with_name("zeta")
+        env = {
+            "HOME": str(home),
+            "ZETA_HOME": str(zeta_home),
+            "PATH": f"{server_path.parent}:/usr/bin:/bin",
+            "XDG_CONFIG_HOME": str(home / "config"),
+            "XDG_CACHE_HOME": str(home / "cache"),
+            "OLLAMA_HOST": os.environ["OLLAMA_HOST"],
+        }
+        with (home / "serve.log").open("w") as log, subprocess.Popen(
+            [str(server_path), "serve", "--web", "--cwd", str(home)],
+            cwd=home, env=env, stdout=log, stderr=log,
+        ) as server:
+            try:
+                tokens = _discovery(zeta_home / "run/serve.ws.json", server)
+                base = f"http://127.0.0.1:{tokens['port']}/"
+                for index, (name, viewport, scheme) in enumerate((
+                    ("light-1440", {"width": 1440, "height": 900}, "light"),
+                    ("dark-390", {"width": 390, "height": 844}, "dark"),
+                )):
+                    with browser.new_context(
+                        viewport=viewport, color_scheme=scheme, permissions=["clipboard-read", "clipboard-write"],
+                    ) as context:
+                        page = context.new_page()
+                        errors = []
+                        page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
+                        check_setup_page(page, base, tokens, shots / f"{name}-setup.png", empty=index == 0)
+                        assert not errors, errors
+                log_text = (home / "serve.log").read_text()
+                if any(tokens[key] in log_text for key in ("controller_token", "observer_token")):
+                    raise AssertionError("setup smoke serve printed a credential")
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
