@@ -177,6 +177,7 @@ def test_agent_card_update_counts_turns_incrementally_without_rescanning_prior_o
         scanned_bytes += len(content)
         return original_turns_from_content(cls, content)
 
+    # test-contract: complexity the turn scan must be linear in output; no public counter of scanned bytes exists
     monkeypatch.setattr(AgentCard, "_turns_from_content", classmethod(counting_turns))
 
     card = AgentCard(call)
