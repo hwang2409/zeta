@@ -4830,12 +4830,14 @@ harness notice to the role root's transcript.
 |---|---|---|
 | `create` | `role_id`, `name`, `worktree`, `tickets`, `profile?`, `model?` | a new lane; `worktree` is an existing `<repository>/.worktrees/<name>` with its receipt; `profile` defaults to `lead` |
 | `queue` | `lane_id`, `tickets` | replaces the queue; the occupied head stays first |
-| `hold` / `release` | `lane_id` | holds or releases the lead |
+| `hold` / `release` | `lane_id` | holds or releases the lead (never an `ambiguous` hold) |
 | `retry` | `lane_id` | a new attempt of the held head ticket |
 | `skip` | `lane_id`, `ticket?` | drops the head ticket (default: the current head) and reserves the next |
 
-`retry` and `skip` of a bound lead need the lead stopped (held first, then canceled or
-finished). A `queue` that loses a concurrent change returns `-32005` `role_conflict`
+`retry` and `skip` of a lead need the lead stopped (held first, then canceled or
+finished). For an unbound lead the reservation's spawn record decides: a spawn that is
+still running, or whose record proves neither a run nor none, refuses them. `release`
+of an `ambiguous` hold is refused; retry or skip it once its run has stopped. A `queue` that loses a concurrent change returns `-32005` `role_conflict`
 with `data.revision` and `data.queue` (the fresh queue) and is never retried; any
 other lane action that loses one retries once while the lane still has the ticket and
 lead it named. Lane digest files under `scratch/lanes/generated/` are written by the

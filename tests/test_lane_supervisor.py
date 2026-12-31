@@ -462,6 +462,13 @@ async def test_an_unbound_reservation_of_an_earlier_root_is_settled_by_its_spawn
             supervisor = await _supervise(stack, env, loop)
             if held is None:
                 await _settle(supervisor, "the proven-unstarted reservation retries here")
+            else:
+                for action, refusal in (("release", "cannot be released"), ("retry", "has not settled")):
+                    with pytest.raises(LaneCommandError, match=refusal):
+                        await asyncio.to_thread(
+                            run_lane_command, env.registry, env.sessions, env.project, action=action,
+                            lane_id=lane.lane_id,
+                        )
             _, lane = await asyncio.to_thread(_lane, env)
     finally:
         if held is not None:
