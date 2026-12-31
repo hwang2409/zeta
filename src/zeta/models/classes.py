@@ -100,9 +100,18 @@ def resolve_model_class(
     return tuple(resolved_models)
 
 
+def model_class_rows(
+    configured: Mapping[str, Sequence[str]] | None,
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Every configured class and the packaged default, each with its resolved models; off the event loop."""
+    names = dict.fromkeys((*(configured or {}), DEFAULT_MODEL_CLASS))
+    return tuple((name, resolve_model_class(name, configured)) for name in names)
+
+
 __all__ = [
     "DEFAULT_MODEL_CLASS",
     "PACKAGED_MODEL_CLASSES",
     "is_valid_model_class_name",
+    "model_class_rows",
     "resolve_model_class",
 ]

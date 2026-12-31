@@ -7,7 +7,7 @@ import copy
 import logging
 import os
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -67,7 +67,7 @@ class AccountListSnapshot:
     defaults: dict[str, AccountId]
     # the machine-wide pool rows; None below its storage epoch
     pool: PoolStatus | None = None
-    # (class name, resolved models) for every model class; empty without the pool
+    # (class name, resolved models) for every model class; the TUI fills it when the pool is on
     classes: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
@@ -369,8 +369,7 @@ class SessionAccountContext:
         except (AccountError, OSError, ValueError):
             return None
 
-    async def list_snapshot(self, model_classes: Mapping[str, Sequence[str]] | None = None) -> AccountListSnapshot:
-        """Account rows, pool rows, and (with the pool) every model class resolved; off the event loop."""
+    async def list_snapshot(self) -> AccountListSnapshot:
         selected = self.selected_accounts()
 
         def load() -> AccountListSnapshot:
@@ -385,13 +384,7 @@ class SessionAccountContext:
                 pool = self.store.pool.status(displays)
             except (AccountError, OSError, ValueError):
                 pool = None
-            classes: tuple[tuple[str, tuple[str, ...]], ...] = ()
-            if pool is not None:
-                from ..models.classes import DEFAULT_MODEL_CLASS, resolve_model_class
-
-                names = dict.fromkeys((*(model_classes or {}), DEFAULT_MODEL_CLASS))
-                classes = tuple((name, resolve_model_class(name, model_classes)) for name in names)
-            return AccountListSnapshot(displays, selected, defaults, pool, classes)
+            return AccountListSnapshot(displays, selected, defaults, pool)
 
         return await asyncio.to_thread(load)
 

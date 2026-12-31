@@ -7,6 +7,7 @@ cap. ``TUIApp`` mixes these in, so they run against its attributes.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import inspect
 import time
@@ -58,6 +59,7 @@ from ...fleet_brief import child_run_id_for_path, read_fleet_brief, render_brief
 from ...memory.user_authorization import MemoryMutationAuthorization
 from ...model_input import ModelInputEnvelope
 from ...models.catalog import live_model_names
+from ...models.classes import model_class_rows
 from ...project_inbox import InboxError, ProjectInbox
 from ...project_memory_commands import run_memory_command
 from ...project_registry import ProjectRegistryError
@@ -354,7 +356,12 @@ class SlashHandlerMixin(DevicesPanelMixin):
         return self._model_picker is not None
 
     async def _accounts_snapshot(self, context) -> AccountListSnapshot:
-        return await context.list_snapshot(getattr(self.loop.tool_registry, "model_classes", None))
+        """The account list; with the pool on, also every model class and its walk."""
+        snapshot = await context.list_snapshot()
+        if snapshot.pool is None:
+            return snapshot
+        configured = getattr(self.loop.tool_registry, "model_classes", None)
+        return dataclasses.replace(snapshot, classes=await asyncio.to_thread(model_class_rows, configured))
 
     def _show_accounts_picker(self, snapshot: AccountListSnapshot) -> str:
         displays = snapshot.displays
