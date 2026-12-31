@@ -27,7 +27,7 @@ from prompt_toolkit.filters import (
 )
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.vi import load_vi_bindings
-from prompt_toolkit.key_binding.key_processor import KeyPressEvent
+from prompt_toolkit.key_binding.key_processor import KeyPressEvent, KeyProcessor
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.keys import ALL_KEYS, Keys
 from prompt_toolkit.layout import Dimension
@@ -236,6 +236,25 @@ def _report_modified_keys_with_paste(output: Output) -> None:
     output.disable_bracketed_paste = disable_both
 
 
+class _InputFirstKeyProcessor(KeyProcessor):
+    """Draw what the user typed without waiting behind background work.
+
+    prompt-toolkit postpones a redraw for up to `max_render_postpone_time`
+    while other loop callbacks are ready (child streams, a history scan), so
+    a key's glyph can wait 10 ms. Invalidations made while keys are processed
+    render at once; background invalidations keep the postpone.
+    """
+
+    def process_keys(self) -> None:
+        app = get_app()
+        postpone = app.max_render_postpone_time
+        app.max_render_postpone_time = None
+        try:
+            super().process_keys()
+        finally:
+            app.max_render_postpone_time = postpone
+
+
 def _guard_redraw(application: Application[str]) -> None:
     """Stop painting after a failure, including prompt-toolkit's final redraw."""
 
@@ -305,6 +324,7 @@ class FullScreenPromptSession(PromptSession[str]):
         )
         _report_modified_keys_with_paste(application.output)
         _guard_redraw(application)
+        application.key_processor.__class__ = _InputFirstKeyProcessor
         return application
 
     def restore_terminal(self) -> None:
