@@ -190,6 +190,8 @@ def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback
     (directory / "draft").write_text(text)
     cache = directory / "history-index.sqlite3"
     cache.touch(exist_ok=True)
+    refill_staging = directory / "history-index.sqlite3.observer-0123abcd"
+    refill_staging.touch()
     project = tmp_path / "projects" / ("p_" + "1" * 32)
     project.mkdir(parents=True, exist_ok=True)
     project_cache = project / "transcript-index-v6.sqlite3"
@@ -220,6 +222,7 @@ def test_session_scrub_redacts_existing_callback_without_echo(tmp_path, callback
         pytest.fail("offline draft did not replace exactly the callback token", pytrace=False)
     assert _row_identity(transcript) == original_identity
     assert not cache.exists()
+    assert not refill_staging.exists()
     assert not project_cache.exists()
     scrubbed_inode = transcript.stat().st_ino
     assert _scrub(tmp_path).returncode == 0

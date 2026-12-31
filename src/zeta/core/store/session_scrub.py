@@ -33,7 +33,9 @@ _JSON_FILES = {"meta.json", "session_state.json", "agent_lifecycle.json"}
 _ROOT_ID = re.compile(r"[0-9a-f]{32}\Z")
 _CHILD_ID = re.compile(r"[0-9]+\Z")
 _PROJECT_ID = re.compile(r"p_[0-9a-f]{32}\Z")
-_HISTORY_CACHE = re.compile(r"history-index\.sqlite3(?:\.rebuild)?(?:-(?:wal|shm|journal))?\Z")
+_HISTORY_CACHE = re.compile(
+    r"history-index\.sqlite3(?:\.rebuild|\.observer-[0-9a-f]+)?(?:-(?:wal|shm|journal))?\Z"
+)
 _PROJECT_CACHE = re.compile(
     r"(?:\.?transcript-index-v\d+\.sqlite3(?:\.(?:rebuild|dirty))?"
     r"|\.transcript-index\.[\w-]+\.sqlite3)(?:-(?:wal|shm|journal))?\Z"

@@ -4,16 +4,23 @@ catch-up, and the one background owner that rebuilds a lost sidecar."""
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
+import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Mapping
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING
 
 from ...agent.receipt import encode_json
+from ...locking import shape_lock
 from ...protocol.types import ToolCall
 from ...storage_format import StorageFeature, feature_enabled
 from ..checkpoints import ConversationEntry
+from ..session_execution import execution_owner_state
+from ..session_files import open_session_file
 from ..transcript_recovery import recovery_status
 from . import _row_history
 from ._history_index import (
@@ -28,6 +35,8 @@ from ._history_index import (
 )
 
 _HISTORY_PAGE_ATTEMPTS = 16
+# An appender holds .lock for milliseconds; a refill install never waits long.
+_INSTALL_LOCK_SECONDS = 5.0
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -35,21 +44,6 @@ if TYPE_CHECKING:
 
 def rebuild_history_index(store: ConversationStore) -> None:
     """Rebuild the sidecar from resident rows; runs only on the rebuild thread."""
-    if store._read_only:
-        observer = type(store)(
-            store.root_dir,
-            session_id=store.session_id,
-            _must_exist=True,
-            _read_only=True,
-            _history_index=store._history_index,
-        )
-        try:
-            with observer._append_lock(observer=True):
-                rows = observer._resident_rows
-                observer._sync_history_index(rows.stream_rows(rows.rows))
-        finally:
-            observer.close()
-        return
     writer = store._new_persistent_durable_writer()
     try:
         with writer._append_lock():
@@ -114,7 +108,9 @@ def history_index_ready(
         settled = store._history_index_owner and not store._history_rebuild_open
         if store._history_rebuild is not None or settled or store._closing or store._closed:
             return False
-        if not store._read_only and _catch_up_after_unlock(store, index, cancel):
+        if store._read_only:
+            return False  # an observer never schedules a rebuild
+        if _catch_up_after_unlock(store, index, cancel):
             return True
         if store._history_rebuild_open and not index._rebuilds_cancelled:
             store._history_rebuild = threading.Thread(
@@ -139,6 +135,69 @@ def join_history_index(
             return False
         rebuild.join(0.05)
     return history_index_ready(store, cancel)
+
+
+@contextmanager
+def _install_lock(store: ConversationStore) -> Iterator[bool]:
+    """Hold ``.lock`` like an appender, giving up after a short deadline."""
+    deadline = time.monotonic() + _INSTALL_LOCK_SECONDS
+    with shape_lock():
+        fd = open_session_file(store.directory_fd, ".lock", os.O_RDWR | os.O_CREAT)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        yield False
+                        return
+                    time.sleep(0.01)
+            try:
+                yield True
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def refill_observer_index(store: ConversationStore) -> bool:
+    """Install a sidecar for an index-only observer read that found none.
+
+    Only when no execution owner exists: an owner rebuilds its own index. The
+    build runs outside ``.lock`` into a private staging file, so it never
+    blocks an owner open; the install runs under ``.lock`` only while there is
+    still no owner, the log still has the facts the build used, and the
+    installed index (if any) is still missing or stale. A lost race discards
+    the build. Plain observer opens never call this.
+    """
+    directory_fd = store.directory_fd
+    if execution_owner_state(directory_fd) is not None:
+        return False
+    builder = HistoryIndex(store.session_dir, directory_fd)
+    try:
+        facts = store._history_index_facts()
+        refs = store._resident_rows.resident_refs()
+        staging = builder.build_detached(
+            facts, refs, store._resident_rows.stream_validated_rows(refs)
+        )
+    except (HistoryIndexError, OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+        return False
+    try:
+        with _install_lock(store) as locked:
+            if (
+                not locked
+                or execution_owner_state(directory_fd) is not None
+                or store._history_index_facts() != facts
+                or builder.serves(facts)
+            ):
+                return False
+            builder.install_detached(staging)
+            return True
+    except OSError:
+        return False
+    finally:
+        builder._remove_file(staging)
 
 
 def settle_history_rebuild(store: ConversationStore) -> None:
@@ -568,7 +627,8 @@ class HistoryPageStoreMixin:
         """Read one stable derived page, or defer to the resident projection.
 
         Serve groups are numbered over the whole branch, so no resident page is
-        bounded: this read joins the store's background rebuild.
+        bounded: this read joins the store's background rebuild. An observer
+        of a session with no owner refills a missing or stale sidecar.
         """
         index = self._history_index
         if self._closed:
@@ -578,6 +638,10 @@ class HistoryPageStoreMixin:
         page = _read_stable_page(
             self, index, request, index.page, join_history_index
         )
+        if page is None and self._read_only and refill_observer_index(self):
+            page = _read_stable_page(
+                self, index, request, index.page, join_history_index
+            )
         return (
             _row_history.overlay_resident_entries(self, page)
             if page is not None

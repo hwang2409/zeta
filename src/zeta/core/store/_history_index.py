@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -108,6 +109,8 @@ class HistoryIndex:
     SCHEMA_VERSION = 16
     _NAME = "history-index.sqlite3"
     _STAGING_NAME = "history-index.sqlite3.rebuild"
+    # Observer refills stage under _NAME + DETACHED_PREFIX + hex; scrub matches it.
+    DETACHED_PREFIX = ".observer-"
 
     def __init__(
         self,
@@ -424,11 +427,69 @@ class HistoryIndex:
         validated_rows: Iterable[object],
     ) -> None:
         """Build the sidecar under a staging name, then install it atomically."""
+        try:
+            self._remove_file(self._STAGING_NAME)
+            self._build(self._STAGING_NAME, source_facts, row_refs, validated_rows)
+            os.replace(
+                self._STAGING_NAME, self._NAME,
+                src_dir_fd=self._directory_fd, dst_dir_fd=self._directory_fd,
+            )
+            self._available = True
+        finally:
+            self._remove_file(self._STAGING_NAME)
+
+    def build_detached(
+        self,
+        source_facts: object,
+        row_refs: Sequence[object],
+        validated_rows: Iterable[object],
+    ) -> str:
+        """Build a complete sidecar under a private, unique staging name.
+
+        An observer refill builds here without ``.lock``; the caller installs
+        it with :meth:`install_detached` or removes it with ``_remove_file``.
+        """
+        name = f"{self._NAME}{self.DETACHED_PREFIX}{secrets.token_hex(8)}"
+        os.close(session_files.open_session_file(
+            self._directory_fd, name, os.O_RDWR | os.O_CREAT | os.O_EXCL,
+        ))
+        try:
+            self._build(name, source_facts, row_refs, validated_rows)
+        except BaseException:
+            self._remove_file(name)
+            raise
+        return name
+
+    def install_detached(self, name: str) -> None:
+        os.replace(name, self._NAME, src_dir_fd=self._directory_fd, dst_dir_fd=self._directory_fd)
+
+    def serves(self, source_facts: object) -> bool:
+        """Whether the installed sidecar is current for ``source_facts``."""
+        if not session_files.regular_file_exists(self._directory_fd, self._NAME):
+            return False
+        expected = history_status.facts(source_facts)
+        try:
+            with closing(self._connection(write=False)) as connection:
+                stored = history_status.stored_facts(connection)
+        except (HistoryIndexError, OSError, sqlite3.Error, TypeError, ValueError):
+            return False
+        return (
+            stored is not None
+            and stored.get("schema_version") == self.SCHEMA_VERSION
+            and all(stored.get(key) == value for key, value in expected.items())
+        )
+
+    def _build(
+        self,
+        name: str,
+        source_facts: object,
+        row_refs: Sequence[object],
+        validated_rows: Iterable[object],
+    ) -> None:
         active_ids = history_status.active_ids(row_refs)
         connection: sqlite3.Connection | None = None
         try:
-            self._remove_file(self._STAGING_NAME)
-            connection = self._connection(write=True, name=self._STAGING_NAME)
+            connection = self._connection(write=True, name=name)
             self._create_schema(connection)
             for index in (
                 "entries_parent",
@@ -569,17 +630,9 @@ class HistoryIndex:
                         ),
                     ),
                 )
-            connection.close()
-            connection = None
-            os.replace(
-                self._STAGING_NAME, self._NAME,
-                src_dir_fd=self._directory_fd, dst_dir_fd=self._directory_fd,
-            )
-            self._available = True
         finally:
             if connection is not None:
                 connection.close()
-            self._remove_file(self._STAGING_NAME)
 
     @staticmethod
     def _entry_digest(previous: bytes, entry: object) -> bytes:
