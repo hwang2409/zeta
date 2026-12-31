@@ -33,12 +33,15 @@ import httpx
 from .completion import (
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
-    AuthIteratorProviderAttempt,
     CompletionControl,
     CompletionRun,
-    ProviderAttempt,
     complete as own_completion,
     is_completion_sentinel,
+)
+from .stream_attempt import (
+    AuthIteratorProviderAttempt,
+    ProviderAttempt,
+    report_attempt_usage,
     report_provider_record,
 )
 from .codex_arguments import _parse_complete_object
@@ -57,6 +60,7 @@ from .transport import (
     StreamProgressDiagnostics,
     build_response_error,
     cleanup_transport,
+    HTTP_ERROR_BODY_LIMIT,
     http_error_detail,
     is_control_exception,
     request_error,
@@ -64,6 +68,7 @@ from .transport import (
     sse_lines,
 )
 from ..protocol.usage import normalize_usage
+from ..protocol.terminal_error import MODEL_NOT_FOUND, catalog_terminal_error
 from ..protocol.types import (
     CODEX_OUTPUT_ITEMS_METADATA,
     CompletionBackend,
@@ -421,6 +426,15 @@ def _http_error(
     *,
     account: Any = None,
 ) -> CodexBackendError:
+    detail_fields = http_error_detail(body) if status_code in {400, 404} else None
+    if detail_fields is not None and detail_fields.get("code") == MODEL_NOT_FOUND:
+        diagnostic = catalog_terminal_error(detail_fields.get("subreason"))
+        error = CodexHTTPError(diagnostic["message"], status_code=status_code)
+        error.code = MODEL_NOT_FOUND
+        return error
+    if status_code in {400, 404} and detail_fields is None and len(body) >= HTTP_ERROR_BODY_LIMIT:
+        # An unread suffix could change the code; keep classification generic and drop the prefix.
+        return CodexHTTPError(f"Codex HTTP request failed ({status_code})", status_code=status_code)
     error_type = CodexAuthError if status_code in {401, 403} else CodexHTTPError
     excerpt = error_body_excerpt(body)
     detail = f": {excerpt}" if excerpt else ""
@@ -440,14 +454,12 @@ def _http_error(
         limit = classify_subscription_limit("codex", account, error)
         if limit is not None:
             error.subscription_limit = limit
-    if status_code == 400:
-        error_detail = http_error_detail(body)
-        if (
-            error_detail is not None
-            and error_detail.get("code") == "context_length_exceeded"
-        ):
-            error.code = "context_length_exceeded"
-            error.provider_prompt_tokens = _provider_prompt_tokens(error_detail)
+    if (
+        status_code == 400 and detail_fields is not None
+        and detail_fields.get("code") == "context_length_exceeded"
+    ):
+        error.code = "context_length_exceeded"
+        error.provider_prompt_tokens = _provider_prompt_tokens(detail_fields)
     return error
 
 
@@ -985,7 +997,12 @@ def _decode_terminal_response(
 ) -> StreamEvent:
     response = payload.get("response")
     if event_type == "response.failed":
-        detail = response.get("error") if isinstance(response, Mapping) else None
+        detail = None
+        if isinstance(response, Mapping):
+            detail = response.get("error")
+            response_usage = response.get("usage")
+            if isinstance(response_usage, Mapping):
+                report_attempt_usage(normalize_usage(response_usage))
         if not isinstance(detail, Mapping):
             detail = {}
         raise _codex_stream_failure(
@@ -1086,6 +1103,8 @@ def _decode_terminal_response(
             continue
         content.extend(_complete_item(item))
         output_items.append(dict(item.completed_item))
+    normalized_usage = normalize_usage(usage)
+    report_attempt_usage(normalized_usage, terminal=True)
     return StreamEvent(
         StreamEventType.MESSAGE_END,
         message=Message(
@@ -1094,7 +1113,7 @@ def _decode_terminal_response(
             metadata={CODEX_OUTPUT_ITEMS_METADATA: output_items},
         ),
         data={
-            "usage": normalize_usage(usage),
+            "usage": normalized_usage,
             **response_data,
             "stop_reason": stop_reason,
             **(

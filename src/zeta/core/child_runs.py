@@ -157,6 +157,15 @@ def marker_supports_recovery(marker: dict[str, Any]) -> bool:
     return bool(marker.get("background") and "resume" in marker)
 
 
+def marker_resumes(marker: dict[str, Any], lifecycle: dict[str, Any] | None, *, canceled: bool) -> bool:
+    """The part of the restart recovery rule that a child's compact state decides: a
+    recoverable marker whose child was not canceled and has not finished or accepted its
+    finish report. Recovery also checks the transcripts (completion notices, the report)."""
+    if not marker_supports_recovery(marker) or canceled:
+        return False
+    return lifecycle is None or (lifecycle.get("finished_at") is None and lifecycle.get("state") != "finishing")
+
+
 def child_can_suspend(child: ConversationStore) -> bool:
     return (
         child.child_recovery_enabled and child.agent_canceled() is None

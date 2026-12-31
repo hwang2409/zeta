@@ -1005,6 +1005,13 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "owner_start_nonce": True,
         }))}),
     },
+    "resume_candidates": {
+        "params": _params(),
+        "result": _object({"sessions": _array(_object({
+            "session_id": STRING, "name": STRING, "updated_at": STRING,
+            "unfinished_children": INTEGER, "latest_child": STRING,
+        }, closed=True)), "complete": BOOLEAN}, closed=True),
+    },
     "session_compact": {
         "params": _params({"session_id": STRING}),
         "result": {"oneOf": [

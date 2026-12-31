@@ -52,6 +52,7 @@ from ..providers.rate_limit_hold import (
     rate_limit_hold_text,
 )
 from ..runtime.offload import await_joined_offload
+from ..storage_format import StorageFeature, feature_enabled
 from ..telemetry.final_body import current_effect_link, tool_observation_scope
 from ..tools import ToolStreamPublisher
 from ..tools.agent import ChildApprovalPolicy, agent_stats
@@ -369,6 +370,9 @@ async def consume_child(
         return child_failure_result(
             terminal_result, clean_no_output, failure_message, failure_error,
             pending_edge=background and bool(child_loop.step_delivery and child_loop.step_delivery.has_pending_edge),
+            catalog_terminal_error_enabled=feature_enabled(
+                child_loop.store._storage_lease.observed_epoch, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+            ),
         )
     if final_message is None:
         return clean_no_output("agent error: child ended without a final response")
