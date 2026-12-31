@@ -1083,6 +1083,10 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "root": _object({
                 "machine_id": _HEX_ID, "session_id": _TEXT, "activation_id": _HEX_ID, "execution_epoch": _HEX_ID,
             }, closed=True),
+            "current_address": _nullable(_object({
+                "machine_id": _HEX_ID, "session_id": _TEXT, "activation_id": _HEX_ID, "execution_epoch": _HEX_ID,
+            }, closed=True)),
+            "stale_address": BOOLEAN,
             "board_status": _enum("current", "partial", "unavailable"),
             "incomplete": BOOLEAN,
             "watermark": _nullable(_object({"sequence": INTEGER, "row_id": _nullable(STRING)}, closed=True)),

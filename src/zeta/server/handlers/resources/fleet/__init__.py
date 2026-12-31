@@ -81,7 +81,7 @@ async def fleet_brief(client, request_id, params, controller):
                 ErrorDescriptor.RESULT_TOO_LARGE,
                 "result exceeds frame limit",
             ) from None
-        except (OSError, ValueError, MachineIdError):
+        except (OSError, ValueError, FleetPresenceError, MachineIdError):
             raise closed_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
 
     return await client.connections.run_blocking(_read)

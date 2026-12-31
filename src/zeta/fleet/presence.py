@@ -426,11 +426,8 @@ def read_verified_presence_locked(
 ) -> FleetRootPresence | None:
     """Lock-ready seam: verify exact active presence and live lease while holding ``fleet_root_lock``."""
     try:
-        with _open_index(lock.home) as db:
-            row = None if db is None else db.execute(
-                "SELECT payload FROM active WHERE session_id = ?", (lock.session_id,)
-            ).fetchone()
-        if row is None or (record := _decode_record(lock.session_id, row[0])) is None:
+        record = _active_record(lock.home, lock.session_id)
+        if record is None:
             return None
         if expected_activation_id is not None and record.activation_id != expected_activation_id:
             return None
@@ -440,6 +437,31 @@ def read_verified_presence_locked(
             return record if _verify_live_root(lock.home, home_fd, record) else None
     except (OSError, FleetPresenceError):
         return None
+
+
+def _active_record(home: Path, session_id: str) -> FleetRootPresence | None:
+    with _open_index(home) as db:
+        row = None if db is None else db.execute(
+            "SELECT payload FROM active WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    return None if row is None else _decode_record(session_id, row[0])
+
+
+def read_root_presence(home: Path, session_id: str) -> FleetRootPresence | None:
+    """The root's current live activation as ``fleet.list`` verifies it, or None; read only, no lock.
+
+    Raises ``FleetPresenceError`` when presence storage is unsafe or unreadable.
+    """
+    home = Path(home).expanduser().absolute()
+    machine_id = ensure_machine_id(home)
+    record = _active_record(home, session_id)
+    if record is None or record.machine_id != machine_id:
+        return None
+    try:
+        with _open_dir(None, home) as home_fd:
+            return record if _verify_live_root(home, home_fd, record) else None
+    except OSError as exc:
+        raise FleetPresenceError("cannot open fleet home") from exc
 
 
 def _scan_page(

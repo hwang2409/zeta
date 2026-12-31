@@ -14525,6 +14525,41 @@
             },
             "type": "array"
           },
+          "current_address": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "activation_id": {
+                    "pattern": "^[0-9a-f]{32}$",
+                    "type": "string"
+                  },
+                  "execution_epoch": {
+                    "pattern": "^[0-9a-f]{32}$",
+                    "type": "string"
+                  },
+                  "machine_id": {
+                    "pattern": "^[0-9a-f]{32}$",
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "activation_id",
+                  "execution_epoch",
+                  "machine_id",
+                  "session_id"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "incomplete": {
             "type": "boolean"
           },
@@ -14570,6 +14605,9 @@
             ],
             "type": "object"
           },
+          "stale_address": {
+            "type": "boolean"
+          },
           "watermark": {
             "anyOf": [
               {
@@ -14605,10 +14643,12 @@
           "attention",
           "board_status",
           "children",
+          "current_address",
           "incomplete",
           "machine_id",
           "next_cursor",
           "root",
+          "stale_address",
           "watermark"
         ],
         "type": "object"

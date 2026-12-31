@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing, asynccontextmanager
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -820,3 +820,94 @@ async def test_fleet_brief_over_the_socket_pages_board_data_without_a_model_call
         if lead_store is not None:
             await asyncio.to_thread(lead_store.close)
         await close_serve(harness.server, *harness.writers)
+
+
+def test_brief_board_reads_share_one_deadline_and_read_partial_when_it_runs_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta import fleet_brief
+    from zeta.fleet_board import BoardPage, BoardStatus
+
+    now = [100.0]
+    budgets: list[dict[str, float]] = []
+
+    def contended_read(root_path: Path, *, cursor=None, limit=32, **budget: float) -> BoardPage:
+        budgets.append(budget)
+        now[0] += 1.25  # one contended read: a lock wait and an advance step
+        return BoardPage(root_path.name, BoardStatus.PARTIAL, None, None)
+
+    # test-contract: seam an injected clock that each contended board read advances.
+    monkeypatch.setattr(fleet_brief, "monotonic", lambda: now[0], raising=False)
+    # test-contract: seam every board read is contended and reads partial.
+    monkeypatch.setattr(fleet_brief, "read_board", contended_read)
+    status, entries, truncated = fleet_brief._board_entries(tmp_path / "root", "root")
+    assert (status, entries, truncated) == (BoardStatus.PARTIAL, [], False)
+    assert len(budgets) == 3, f"{len(budgets)} board reads; the 3 s brief budget allows 3 reads of 1.25 s"
+    assert budgets[-1] == {"lock_wait": 0.5, "advance_seconds": 0.5}, "the last read gets only the budget left"
+
+
+@asynccontextmanager
+async def _fleet_socket(tmp_path: Path):
+    """A serve with one live root, one stopped root, and a sessionless fleet_controller connection."""
+    from tests.support.serve_contract import ServeClient
+    from tests.test_server_session_read import Harness
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    try:
+        sid = await asyncio.to_thread(harness.session, harness.project)
+        other = await asyncio.to_thread(harness.session, harness.other_project)
+        await harness.server.controllers.attached().runtime.resume_session(sid)
+        await harness.server.start()
+        reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
+        harness.writers.append(writer)
+        fleet = ServeClient(reader, writer)
+        hello = {"protocol_version": "1.2", "features": ["fleet_read_v1"], "role": "fleet_controller"}
+        assert "result" in await fleet.request("hello", "hello", hello)
+        listed = (await fleet.request("list", "fleet.list", {}))["result"]
+        address = next(item["address"] for item in listed["items"] if item["session_id"] == sid)
+        yield SimpleNamespace(harness=harness, fleet=fleet, address=address, other=other)
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_fleet_brief_reads_partial_at_once_when_another_reader_holds_the_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.fleet_board import _projection, _read
+
+    real_lock = _projection.board_lock
+    waits: list[float] = []
+
+    def recorded_lock(root_path: Path, *, create: bool = True, wait: float = _projection.LOCK_SECONDS):
+        waits.append(wait)
+        return real_lock(root_path, create=create, wait=wait)
+
+    # test-contract: seam record how long the serve read waits for the board lock.
+    monkeypatch.setattr(_read, "board_lock", recorded_lock)
+    async with _fleet_socket(tmp_path) as serve:
+        root = serve.harness.server.home / "sessions" / serve.address["session_id"]
+        with ExitStack() as other_reader:
+            assert await asyncio.to_thread(other_reader.enter_context, real_lock(root))
+            try:
+                page = (await serve.fleet.request("held", "fleet.brief", {"root": serve.address}))["result"]
+            finally:
+                await asyncio.to_thread(other_reader.close)
+        assert (page["board_status"], page["incomplete"], page["children"]) == ("partial", True, [])
+        assert waits and max(waits) <= 0.2, f"fleet.brief held a shared read worker waiting {waits} s for the board"
+
+
+@pytest.mark.asyncio
+async def test_fleet_brief_reports_the_live_activation_and_a_stale_address(tmp_path: Path) -> None:
+    async with _fleet_socket(tmp_path) as serve:
+        address, fleet = serve.address, serve.fleet
+        live = (await fleet.request("live", "fleet.brief", {"root": address}))["result"]
+        assert (live.get("current_address"), live.get("stale_address")) == (address, False)
+        for name, field in (("activation", "activation_id"), ("epoch", "execution_epoch")):
+            old = {**address, field: "0" * 32}
+            page = (await fleet.request(name, "fleet.brief", {"root": old}))["result"]
+            assert page["root"] == old, "root echoes the requested address"
+            assert (page.get("current_address"), page.get("stale_address")) == (address, True), field
+        stopped = {**address, "session_id": serve.other}
+        page = (await fleet.request("stopped", "fleet.brief", {"root": stopped}))["result"]
+        assert (page.get("current_address"), page.get("stale_address")) == (None, True), "a stopped root is stale"

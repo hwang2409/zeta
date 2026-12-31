@@ -15,6 +15,8 @@ from ..core.session_execution import execution_owner_state
 from ..core.store._history_index import HistoryIndexError
 from ._ci import CiSnapshot, child_components, snapshots
 from ._projection import (
+    ADVANCE_SECONDS,
+    LOCK_SECONDS,
     PROJECTION_VERSION,
     SOURCE_LIMIT,
     SourceNotCurrent,
@@ -236,8 +238,14 @@ def _descendants_current(db: sqlite3.Connection, root: str, root_fd: int) -> boo
     return not any(leads(root_fd, root, child) for child in unindexed)
 
 
-def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int = BOARD_PAGE_LIMIT) -> BoardPage:
+def read_board(
+    root_path: Path, *, cursor: BoardCursor | None = None, limit: int = BOARD_PAGE_LIMIT,
+    lock_wait: float = LOCK_SECONDS, advance_seconds: float = ADVANCE_SECONDS,
+) -> BoardPage:
     """Off-loop only. Advance the root's projection within a bounded budget, then read one page.
+
+    ``lock_wait`` bounds the wait for another read of this root and
+    ``advance_seconds`` the advance step; either running out reads PARTIAL.
 
     The only board writer: no store or session lifecycle starts board work, so
     a root nobody reads never writes a board. CURRENT means the projection
@@ -252,14 +260,14 @@ def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int
     session_files.require_off_loop_lock('fleet board')
     root = root_path.name
     try:
-        with board_lock(root_path) as held:
+        with board_lock(root_path, wait=lock_wait) as held:
             if not held:  # Another read of this root is still running.
                 return BoardPage(root, BoardStatus.PARTIAL, None, None)
             with (
                 session_files.session_root(root_path.parent) as sessions_fd,
                 session_files.child_directory(sessions_fd, root) as fd,
             ):
-                advance_board(root_path, fd)
+                advance_board(root_path, fd, seconds=advance_seconds)
                 return _page(root_path, fd, cursor, limit)
     except sqlite3.OperationalError as exc:
         if _busy(exc):  # Only a foreign SQLite client can hold the board busy.

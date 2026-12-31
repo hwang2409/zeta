@@ -28,6 +28,7 @@ from contextlib import ExitStack
 from dataclasses import astuple, dataclass
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any, Literal
 
 from .attention_decisions import compact_age, open_attention_counts
@@ -48,9 +49,11 @@ from .core.session_files import (
     session_root,
 )
 from .core.store import ConversationStore
-from .fleet.presence import FleetAddress
+from .fleet.presence import FleetAddress, read_root_presence
 from .fleet_board import (
+    ADVANCE_SECONDS,
     BOARD_PAGE_LIMIT,
+    LOCK_SECONDS,
     BoardCursor,
     BoardStatus,
     ChildBoardEntry,
@@ -68,8 +71,14 @@ LINE_MAX = 160
 LIVE_SHOWN = 50
 FINISHED_SHOWN = 10
 # One `/brief` reads at most this many board pages (each advances the board a
-# bounded step); a page that is not current restarts from the first page.
+# bounded step) within ``BRIEF_SECONDS`` in total; a page that is not current
+# restarts from the first page, and a spent budget reads PARTIAL.
 BOARD_READS = 8
+BRIEF_SECONDS = 3.0
+# A `fleet.brief` page holds one of serve's shared read workers: it waits only
+# briefly for another reader and advances a short step, else reads PARTIAL.
+SERVE_LOCK_WAIT = 0.1
+SERVE_ADVANCE_SECONDS = 0.25
 _HEX_ID = re.compile(r"[0-9a-f]{32}\Z")
 _CURSOR_VERSION = 1
 _MAX_CURSOR_CHARS = 4096
@@ -320,7 +329,8 @@ def _board_view(session_dir: Path) -> tuple[Path, str]:
 
 
 def _board_entries(root_dir: Path, view_id: str) -> tuple[BoardStatus, list[ChildBoardEntry], bool]:
-    """Every board run under ``view_id`` from one board snapshot, within ``BOARD_READS`` page reads.
+    """Every board run under ``view_id`` from one board snapshot, within ``BOARD_READS`` page reads
+    and ``BRIEF_SECONDS`` in total.
 
     A page that is not current breaks the snapshot: drop what was read and start
     again, so the result never mixes two snapshots. Returns status, runs, and
@@ -329,8 +339,13 @@ def _board_entries(root_dir: Path, view_id: str) -> tuple[BoardStatus, list[Chil
     entries: list[ChildBoardEntry] = []
     cursor: BoardCursor | None = None
     status = BoardStatus.PARTIAL
+    deadline = monotonic() + BRIEF_SECONDS
     for _ in range(BOARD_READS):
-        page = read_board(root_dir, cursor=cursor)
+        if (left := deadline - monotonic()) <= 0:
+            return BoardStatus.PARTIAL, [], False
+        page = read_board(
+            root_dir, cursor=cursor, lock_wait=min(LOCK_SECONDS, left), advance_seconds=min(ADVANCE_SECONDS, left),
+        )
         status = page.status
         if status is BoardStatus.UNAVAILABLE:
             return status, [], False
@@ -580,8 +595,12 @@ def read_fleet_brief_page(
 ) -> dict[str, Any]:
     """One ``fleet.brief`` page: one board page of the root's runs, merged with their records.
 
+    ``current_address`` is the root's live activation from fleet presence (None when
+    no process runs it); ``stale_address`` is true when it is not ``root``.
+
     Off the event loop. Raises ``InvalidParams``, ``FleetRemoteRoot``,
-    ``SessionNotFoundError``, or ``TooLarge``; no model call and no transcript read.
+    ``SessionNotFoundError``, ``FleetPresenceError``, or ``TooLarge``; no model call
+    and no transcript read.
     """
     root = parse_root_address(params.get("root"))
     limit = params.get("limit", BOARD_PAGE_LIMIT)
@@ -593,15 +612,21 @@ def read_fleet_brief_page(
         raise FleetRemoteRoot(root.machine_id)
     sessions = home / "sessions"
     read_session_metadata(sessions, root.session_id)
-    page = read_board(sessions / root.session_id, cursor=cursor, limit=limit)
+    page = read_board(
+        sessions / root.session_id, cursor=cursor, limit=limit,
+        lock_wait=SERVE_LOCK_WAIT, advance_seconds=SERVE_ADVANCE_SECONDS,
+    )
     with session_root(sessions) as sessions_fd, child_directory(sessions_fd, root.session_id) as root_fd:
         children = _merge(root_fd, root.session_id, [], page.children)
     attention = open_attention_counts(home, root.session_id)
+    live = read_root_presence(home, root.session_id)
     current = page.status is BoardStatus.CURRENT
     mark = page.watermark
     result = {
         "machine_id": machine_id,
         "root": root.to_wire(),
+        "current_address": None if live is None else live.address.to_wire(),
+        "stale_address": live is None or live.address != root,
         "board_status": page.status.value,
         "incomplete": not current or any(child.incomplete for child in children),
         "watermark": None if mark is None else {"sequence": mark.sequence, "row_id": mark.row_id},
