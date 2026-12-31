@@ -171,3 +171,20 @@ def test_resume_of_a_large_store_does_not_decode_every_row(tmp_path: Path, monke
         assert decodes - opened == 0, f"resume decoded {decodes - opened} rows to find unresolved tool calls"
     finally:
         resumed.close()
+
+
+def test_a_warm_open_that_skips_rows_never_answers_from_the_fold(tmp_path: Path) -> None:
+    # A warm open folds only the last 1024 rows, so its fold chain does not
+    # reach the root: the fold must not claim the branch, even after appends
+    # make its last applied row the tip again.
+    with ConversationStore(tmp_path, session_id="warm-skip") as store:
+        store.append_many([
+            ("message", {"message": Message(MessageRole.ASSISTANT, [TextContent(f"m{i}")]).to_dict()})
+            for i in range(1100)
+        ])
+    with ConversationStore(tmp_path, session_id="warm-skip") as warm:
+        assert not warm.delivery_fold.covers_branch(warm.branch_refs()[-1].id), "the warm route must skip rows"
+        warm.append_message(_calls("x", "y"))
+        warm.append_message(_result("y"))
+        assert not warm.delivery_fold.covers_branch(warm.branch_refs()[-1].id)
+        assert warm.unresolved_tool_call_ids() == ["x"] == _decoded(warm)
