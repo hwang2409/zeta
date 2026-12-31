@@ -108,7 +108,7 @@ BUSY = {
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [*BUSY, "lead-declined", "idle", "parked-lead"])
 async def test_tui_drain_closes_and_parks_only_a_quiet_root(upgrade_home, fresh_host, case):  # noqa: F811
-    from zeta.tui.upgrade_host import drain_tui
+    from zeta.tui.runtime.upgrade_host import drain_tui
 
     fixture = upgrade_home()
     app = App(fixture.root.session_id)

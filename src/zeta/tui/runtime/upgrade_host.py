@@ -13,8 +13,8 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from ..session_incarnation import current_owner
-from ..upgrade import hooks, host, lifecycle
+from ...session_incarnation import current_owner
+from ...upgrade import hooks, host, lifecycle
 
 
 class _TUIFence:

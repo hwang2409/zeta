@@ -68,11 +68,7 @@ from .composer import (
 )
 from .fork_session import ForkRuntimeMixin, OwnedApproval, own_approvals
 from .hyperlinks import link_wrapped
-from .layout import (
-    CONTENT_MARGIN,
-    content_width,
-    status_toolbar,
-)
+from .layout import CONTENT_MARGIN, content_width, status_toolbar
 from .models import MODEL_CATALOGS
 from .models import load_model_catalog as _load_model_catalog
 from .overlay import OverlayControl

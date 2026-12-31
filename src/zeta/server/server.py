@@ -285,18 +285,6 @@ class ZetaServer:
         yield self.controllers.attached().control
         yield from self.parking.pairs()
 
-    def request_stop(self) -> None:
-        self.stop_requested.set()
-
-    async def reopen_upgrade_root(self, session_id: str) -> None:
-        """Before listeners start: resume one proven root as a pair no client holds yet.
-
-        The ordinary parking policy then keeps it while it holds work and closes it once idle.
-        """
-        with self.new_pair() as use:
-            await use.runtime.resume_session(session_id)
-            self.parking.leave(use.record, None)
-
     def new_pair(
         self, owner: SessionUse | SessionController | None = None, *, connection: object | None = None
     ) -> SessionUse:

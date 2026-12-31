@@ -40,19 +40,12 @@ class _ServeFence:
         clients = () if registry is None else registry.clients()
         if any(client._request is not None or client._control for client in clients):
             return None
+        records = server.controllers.settled_sessions()
+        if records is None:
+            return None
         roots: dict[str, lifecycle.RootDrain] = {}
-        for record in server.controllers.records():
-            if (
-                record.closing or record.close_task is not None or record.uses or record.publishers
-                or record.setup_by is not None or record.final_release is not None
-                or any(claim.kind != "owner" for claim in record.presence.values())
-                or record.control.holds_work()
-            ):
-                return None
-            opened = record.runtime.opened
-            if opened is None or not record.owns_runtime:
-                continue  # the sessionless pair, or a runtime another host owns
-            session_id = opened.metadata.session_id
+        for record in records:
+            session_id = record.runtime.opened.metadata.session_id
             owner = current_owner(self._home, session_id)
             if owner is None or session_id in roots:
                 return None
@@ -70,6 +63,16 @@ async def drain_serve(
     home = server.home
     return await host.drain_host(
         home=home, surface="serve", attempt=attempt, fence=_ServeFence(server, home, frozenset(parked_leads)),
-        close=server.request_stop, drain_deadline=drain_deadline, park_deadline=park_deadline,
+        close=server.stop_requested.set, drain_deadline=drain_deadline, park_deadline=park_deadline,
         recoverable=recoverable,
     )
+
+
+async def reopen_root(server: ZetaServer, session_id: str) -> None:
+    """Before listeners start: resume one proven root as a pair no client holds yet.
+
+    The ordinary parking policy then keeps it while it holds work and closes it once idle.
+    """
+    with server.new_pair() as use:
+        await use.runtime.resume_session(session_id)
+        server.parking.leave(use.record, None)

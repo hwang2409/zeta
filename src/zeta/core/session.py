@@ -87,7 +87,6 @@ from ..runtime.project_registry_state import (
 from .store.session_preferences import SessionPreferenceMixin
 from .thread_call import run_must_complete_thread_call
 from ..transcript_search.index import delete_indexed_session
-from ..upgrade.reopen import verify_opened_root
 from ..session_display import (
     SESSION_NAME_MAX_LENGTH,
     format_relative_age,
@@ -591,7 +590,6 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
 
         def initialize(store: ConversationStore) -> None:
             nonlocal opened_metadata
-            verify_opened_root(home=self.home, session_id=session_id)
             prove(self, session_id, store.directory_fd, generation)
             metadata = existing_metadata
             if store.cwd != metadata.cwd:

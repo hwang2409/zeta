@@ -11,16 +11,8 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
 
 from . import _waiter, drain, hooks, lifecycle, reopen
-
-
-class ServeReopen(Protocol):
-    home: Path
-
-    async def reopen_upgrade_root(self, session_id: str) -> None: ...
-
 
 _finished: tuple[drain.FinishedHost, float] | None = None
 
@@ -97,8 +89,11 @@ async def _reopen_tui(app) -> None:
     await reopen.reopen_roots(home=home, surface="tui", activate=activate)
 
 
-async def _reopen_serve(server: ServeReopen) -> None:
+async def _reopen_serve(server) -> None:
+    # Reached only on a verified handoff; the serve host owns how one root resumes.
+    from ..server.upgrade_host import reopen_root
+
     async def activate(claim: lifecycle.ReopenClaim) -> None:
-        await server.reopen_upgrade_root(claim.root.session_id)
+        await reopen_root(server, claim.root.session_id)
 
     await reopen.reopen_roots(home=server.home, surface="serve", activate=activate)

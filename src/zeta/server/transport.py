@@ -480,7 +480,7 @@ async def run_server(server: ZetaServer) -> None:
     installed: list[signal.Signals] = []
     for signum in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(signum, server.request_stop)
+            loop.add_signal_handler(signum, server.stop_requested.set)
         except (NotImplementedError, RuntimeError):
             continue
         installed.append(signum)
