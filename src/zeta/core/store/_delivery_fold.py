@@ -38,6 +38,11 @@ if TYPE_CHECKING:
 
 
 _REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
+# The chain fields only prove which rows a fold covers (``covers_branch``); every
+# fold is self-consistent with them and readers check them against the resident
+# rows. They stay out of equality so a fold-neutral row (a checkpoint) still
+# compares equal in the worker patch install check.
+_PROOF_SLOTS = frozenset({"chain_intact", "chain_tip"})
 
 
 def is_waking_notification(data: Mapping[str, object]) -> bool:
@@ -203,7 +208,10 @@ class DeliveryFold:
             return True
         if not isinstance(other, DeliveryFold):
             return NotImplemented
-        return all(getattr(self, name) == getattr(other, name) for name in self.__slots__)
+        return all(
+            getattr(self, name) == getattr(other, name) for name in self.__slots__
+            if name not in _PROOF_SLOTS
+        )
 
     __hash__ = None
 
