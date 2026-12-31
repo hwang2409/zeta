@@ -402,6 +402,8 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             # test-contract: seam prove denied requests never reached the owner
             owner.assert_not_called()
             client._attention_forms = controller.runtime.loop.tool_registry.mcp_forms
+        if method == "fleet.send":
+            client.role = "fleet_controller"  # fleet.send is served only on fleet_controller connections
 
         with pytest.raises(ProtocolError) as caught:
             await handler(client, 7, params, controller)
