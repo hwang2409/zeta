@@ -3,6 +3,7 @@ import {formatArguments} from "./replay.js";
 
 const methods = ["approve", "deny"];
 const make = (tag, text) => Object.assign(document.createElement(tag), {textContent: text});
+const timeFormat = new Intl.DateTimeFormat(undefined, {timeStyle: "medium"});
 
 function setButtonDisabled(button, disabled) {
   if (!disabled) {
@@ -38,11 +39,35 @@ function outcomeText(method, decision, lostRace) {
 
 export function approvalView(reconcile) {
   const cards = new Map();
+  const seenTimes = new Map();
   const list = $("approval-cards");
   const status = $("approval-status");
+  const jump = $("approval-jump");
   let scope;
   let notice = null;
   let pendingDecision = null;
+
+  if (jump) {
+    jump.onclick = (event) => {
+      event.preventDefault();
+      const target = [...cards.values()]
+        .map((card) => card.controls[0])
+        .find((button) => !button.disabled && button.getAttribute("aria-disabled") !== "true")
+        ?? $("approval-panel");
+      target.focus();
+    };
+  }
+
+  function requestedTime(row) {
+    const id = row.request_id;
+    if (seenTimes.has(id)) return seenTimes.get(id);
+    const raw = row.created_at ?? row.timestamp ?? row.ts;
+    let at = raw != null ? new Date(typeof raw === "number" && raw > 1e14 ? raw / 1e6 : raw) : new Date();
+    if (!Number.isFinite(at.valueOf())) at = new Date();
+    seenTimes.set(id, at);
+    while (seenTimes.size > 128) seenTimes.delete(seenTimes.keys().next().value);
+    return at;
+  }
 
   const hasOtherPending = (pending, id) => {
     if (!pending) return false;
@@ -111,8 +136,13 @@ export function approvalView(reconcile) {
   function create(row) {
     const item = make("li", "");
     const title = make("strong", String(row.tool_call?.name ?? "Tool request"));
-    const meta = make("p", `${row.delegated || row.agent_instance_id ? "Delegated · " : ""}${row.request_id}`);
+    const meta = make("p", "");
     meta.className = "meta";
+    const at = requestedTime(row);
+    if (row.delegated || row.agent_instance_id) meta.append("Delegated · ");
+    const stamp = make("time", timeFormat.format(at));
+    stamp.dateTime = at.toISOString();
+    meta.append(stamp);
     const actions = document.createElement("div");
     actions.className = "actions";
     const controls = [make("button", "Approve once"), make("button", "Deny")];
@@ -124,6 +154,10 @@ export function approvalView(reconcile) {
     if (row.label) detail.append(make("pre", row.label));
     const args = row.tool_call?.arguments;
     if (args !== undefined) detail.append(make("pre", formatArguments(args)));
+    const idRow = make("p", "Request ID: ");
+    idRow.className = "approval-id";
+    idRow.append(make("code", String(row.request_id)));
+    detail.append(idRow);
     const card = {row, item, controls, state, waiting: false};
     controls.forEach((button, i) => {
       button.type = "button";
@@ -187,6 +221,7 @@ export function approvalView(reconcile) {
       }
       buttons(cards.get(id));
     }
+    if (jump && !cards.size && document.activeElement === jump) hadFocus = true;
     if (hadFocus) {
       const nextButton = [...cards.values()]
         .map((card) => card.controls[0])
@@ -194,6 +229,12 @@ export function approvalView(reconcile) {
       if (nextButton) nextButton.focus();
       else if (!$("composer").hidden && !$("draft").disabled) $("draft").focus();
       else $("session-title").focus();
+    }
+    if (jump) {
+      jump.hidden = !cards.size;
+      if (cards.size) {
+        jump.textContent = cards.size === 1 ? "Jump to pending approval" : `Jump to pending approvals (${cards.size})`;
+      }
     }
     status.textContent = notice?.text ?? "";
     $("approval-panel").hidden = !cards.size && !next.truncated;
