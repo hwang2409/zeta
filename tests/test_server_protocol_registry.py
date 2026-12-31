@@ -32,7 +32,6 @@ from zeta.server.protocol import (
     SlashResultKindDescriptor,
     served_methods,
 )
-from zeta.server.read_catalog import ReadCatalog
 from zeta.server.resource_protocol import collect_families
 from zeta.server.session_visibility import ReadScope
 from zeta.skills import SkillCatalog
@@ -129,7 +128,6 @@ _EXPECTED_OWNERSHIP = {
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
-        state_attention_detail_v1:state_attention_detail
     """,
 }
 
@@ -282,9 +280,6 @@ _OWNER_FAILURE_CASES = {
         "provider": "openai", "account": "test", "key": "fixture-key",
     }),
     "process_status": ("zeta.server.handlers.resources.process_status.read_process_status", {}),
-    "state_attention_detail": (
-        "zeta.server.handlers.project_state.snapshot", {"project_id": "p_" + "0" * 32, "attention_id": "0" * 32},
-    ),
     "resident_health": (
         "zeta.server.handlers.resources.resident_health.read_resident_health",
         {"session_id": "0" * 32},
@@ -344,8 +339,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         peer_closed=lambda: False,
         features=frozenset(),
         connections=SimpleNamespace(
-            run_blocking=run_blocking, run_read=run_read, state_reader=ReadCatalog(run_blocking),
-            peer_gone=lambda _client: asyncio.sleep(hang_guard()),
+            run_blocking=run_blocking, run_read=run_read, peer_gone=lambda _client: asyncio.sleep(hang_guard()),
         ),
         logins=isolated_logins(tmp_path),
         mcp_auth_owner=None,

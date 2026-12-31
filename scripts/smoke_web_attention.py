@@ -45,7 +45,7 @@ def seed(home):
             records = [
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
                               entry_seq=None, title="Pick a route", why=_WHY,
-                              options=_OPTIONS, recommendation=_RECOMMENDATION, kind="decision"),
+                              options=_OPTIONS, default=_OPTIONS[1], recommendation=_RECOMMENDATION, kind="decision"),
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
                               entry_seq=None, title="Read this FYI", why="Synthetic queue detail", kind="answer"),
                 store.request(session_id=owner, project_id=project.project_id, entry_id=None,
@@ -102,11 +102,11 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
         f"m-1: sidebar widened on inbox reply form open: {before_sidebar['width']:.1f} -> {after_sidebar['width']:.1f}"
     )
     long_question = long_li.locator("#inbox-question")
-    expect(long_question.locator(".question-why + .question-truncated")).to_have_text(
-        "Question cut at 64 KiB. Open it in the zeta TUI to read the rest."
-    )
+    expect(long_question.locator(".question-why")).to_have_text(_LONG_WHY)
+    expect(long_question.locator(".question-truncated")).to_have_count(0)
+    expect(long_question.locator(".question-default")).to_have_count(0)
     assert "Serve" not in long_question.inner_text(), long_question.inner_text()
-    for selector in (".question-options", ".question-recommendation"):
+    for selector in (".question-options", ".question-recommendation", ".question-why"):
         style = long_question.locator(selector).evaluate(
             "el => ({overflowY: getComputedStyle(el).overflowY, maxHeight: getComputedStyle(el).maxHeight})"
         )
@@ -119,12 +119,23 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     pick_li = rows.locator("> li", has=pick_btn)
     pick_btn.click()
     expect(pick_li.locator("#inbox-compose")).to_be_visible()
-    # M3: Review shows stored why, options, and recommendation literally, including markup characters.
+    # M3 + W-card: decision card shows title ask, options (default marked), recommendation, why literally.
+    expect(page.locator("#inbox-compose-title")).to_have_text("Pick a route")
     question = page.locator("#inbox-question")
     expect(question).to_be_visible()
-    expect(question.locator(".question-why")).to_have_text(_WHY)
-    expect(question.locator(".question-options li")).to_have_text(_OPTIONS)
+    order = question.evaluate(
+        """el => [...el.querySelectorAll('.question-options, .question-recommendation, .question-why')].map(n => n.className)"""
+    )
+    assert order == ["question-options", "question-recommendation", "question-why"], f"card order wrong: {order!r}"
+    option_items = question.locator(".question-options li")
+    expect(option_items).to_have_count(2)
+    expect(option_items.nth(0)).to_have_text(_OPTIONS[0])
+    expect(option_items.nth(0).locator(".question-default")).to_have_count(0)
+    expect(option_items.nth(1)).to_have_attribute("data-default", "true")
+    expect(option_items.nth(1)).to_have_text(f"{_OPTIONS[1]} Default")
+    expect(option_items.nth(1).locator(".question-default")).to_have_text("Default")
     expect(question.locator(".question-recommendation")).to_have_text(_RECOMMENDATION)
+    expect(question.locator(".question-why")).to_have_text(_WHY)
     expect(question.locator("b, i, script")).to_have_count(0)
     assert page.evaluate("window.__pwn === undefined")
     expect(page.locator("#inbox-write-status")).to_have_text("")
@@ -276,34 +287,25 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     expect(observer.locator("#inbox-question")).to_have_text("Question details require controller access.")
 
 
-def check_missing_detail_feature(context, base, tokens, project):
+def check_missing_card_feature(context, base, tokens, project):
     legacy = context.new_page()
 
-    def strip_detail(client):
+    def strip_card(client):
         upstream = client.connect_to_server()
-        hello_id = None
 
         def request(raw):
-            nonlocal hello_id
             frame = json.loads(raw)
             if frame.get("method") == "hello":
-                hello_id = frame["id"]
+                params = frame.get("params", {})
+                params["features"] = [f for f in params.get("features", []) if f != "attention_card_v1"]
+                upstream.send(json.dumps(frame))
+                return
             upstream.send(raw)
 
-        def response(raw):
-            frame = json.loads(raw)
-            if hello_id is not None and frame.get("id") == hello_id and "result" in frame:
-                caps = frame["result"].get("capabilities", {})
-                caps["features"] = [f for f in caps.get("features", []) if f != "state_attention_detail_v1"]
-                caps["requests"] = [m for m in caps.get("requests", []) if m != "state_attention_detail"]
-                client.send(json.dumps(frame))
-                return
-            client.send(raw)
-
         client.on_message(request)
-        upstream.on_message(response)
+        upstream.on_message(client.send)
 
-    legacy.route_web_socket("**/web/socket", strip_detail)
+    legacy.route_web_socket("**/web/socket", strip_card)
     login(legacy, base, tokens)
     inbox(legacy, project, "fyi")
     legacy.locator("#inbox-rows > li button").first.click()
@@ -313,48 +315,35 @@ def check_missing_detail_feature(context, base, tokens, project):
     legacy.close()
 
 
-def check_question_switch_race(context, base, tokens, project, item_a_id):
-    race = context.new_page()
-    held = None
+def check_card_switch_no_detail_rpc(context, base, tokens, project):
+    card_page = context.new_page()
+    methods = []
 
-    def delay_first(client):
-        nonlocal held
+    def track(client):
         upstream = client.connect_to_server()
-        delayed_id = None
 
         def request(raw):
-            nonlocal delayed_id
             frame = json.loads(raw)
-            if frame.get("method") == "state_attention_detail" and frame.get("params", {}).get("attention_id") == item_a_id:
-                delayed_id = frame["id"]
+            if "method" in frame:
+                methods.append(frame["method"])
             upstream.send(raw)
 
-        def response(raw):
-            nonlocal held, delayed_id
-            frame = json.loads(raw)
-            if delayed_id is not None and frame.get("id") == delayed_id:
-                delayed_id = None
-                held = (client, raw)
-                return
-            client.send(raw)
-
         client.on_message(request)
-        upstream.on_message(response)
+        upstream.on_message(client.send)
 
-    race.route_web_socket("**/web/socket", delay_first)
-    login(race, base, tokens)
-    inbox(race, project, "action")
-    race.get_by_role("button", name="Review actions: Pick a route").click()
-    expect(race.locator("#inbox-question")).to_have_text("Loading question…")
-    race.get_by_role("button", name="Review actions: Waiting for reply").click()
-    expect(race.locator("#inbox-question .question-why")).to_have_text("Synthetic queue detail")
-    assert held is not None, "delayed state_attention_detail reply for item A did not arrive"
-    held_client, held_raw = held
-    held_client.send(held_raw)
-    # Trigger a quick round-trip on the socket so the released frame is processed before asserting.
-    race.evaluate("() => new Promise(resolve => setTimeout(resolve, 150))")
-    expect(race.locator("#inbox-question .question-why")).to_have_text("Synthetic queue detail")
-    race.close()
+    card_page.route_web_socket("**/web/socket", track)
+    login(card_page, base, tokens)
+    inbox(card_page, project, "action")
+    expect(card_page.get_by_role("button", name="Review actions: Pick a route")).to_be_visible()
+    before_clicks = len(methods)
+    card_page.get_by_role("button", name="Review actions: Pick a route").click()
+    expect(card_page.locator("#inbox-question .question-why")).to_have_text(_WHY)
+    expect(card_page.locator("#inbox-question .question-options li[data-default='true'] .question-default")).to_have_text("Default")
+    card_page.get_by_role("button", name="Review actions: Waiting for reply").click()
+    expect(card_page.locator("#inbox-question .question-why")).to_have_text("Synthetic queue detail")
+    assert "state_attention_detail" not in methods, f"unexpected detail RPC: {methods!r}"
+    assert methods[before_clicks:] == [], f"opening card rows must not send extra RPCs: {methods[before_clicks:]!r}"
+    card_page.close()
 
 
 def check_unknown_session_fallback(context, base, tokens, project):
@@ -916,11 +905,39 @@ def check_attention(browser, base, tokens, home, artifacts):
         assert writes[before_m6:] == [("approve", {"request_id": m6_id})]
 
         observer = context.new_page()
+        observer_attention_rows = []
+
+        def track_observer(client):
+            upstream = client.connect_to_server()
+            att_ids = set()
+
+            def req(raw):
+                frame = json.loads(raw)
+                if frame.get("method") == "state_attention":
+                    att_ids.add(frame["id"])
+                upstream.send(raw)
+
+            def resp(raw):
+                frame = json.loads(raw)
+                if frame.get("id") in att_ids and "result" in frame:
+                    att_ids.discard(frame["id"])
+                    observer_attention_rows.extend(frame["result"].get("items") or [])
+                client.send(raw)
+
+            client.on_message(req)
+            upstream.on_message(resp)
+
+        observer.route_web_socket("**/web/socket", track_observer)
         login(observer, base, tokens, observer=True)
-        check_question_switch_race(context, base, tokens, project, ids[0])
+        check_card_switch_no_detail_rpc(context, base, tokens, project)
         check_unknown_session_fallback(context, base, tokens, project)
         check_queue(owner, observer, project, root, owner_id, ids, writes, home, artifacts, page_errors)
-        check_missing_detail_feature(context, base, tokens, project)
+        assert observer_attention_rows, "expected observer to load at least one state_attention row"
+        for obs_row in observer_attention_rows:
+            assert not ({"options", "default", "recommendation", "why"} & set(obs_row)), (
+                f"observer received card fields: {obs_row!r}"
+            )
+        check_missing_card_feature(context, base, tokens, project)
         # A detached control retained across selection must not send to the old
         # root or to a newly opened one, regardless of its disabled DOM state.
         draft.fill("Fixture approval")

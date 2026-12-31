@@ -338,8 +338,8 @@ function hello(role, sessionId, extra = []) {
 }
 
 function capabilities(target, result) {
-  target.features = result?.capabilities?.features ?? [];
-  target.requests = result?.capabilities?.requests ?? [];
+  target.features = Array.isArray(result?.capabilities?.features) ? result.capabilities.features : [];
+  target.requests = Array.isArray(result?.capabilities?.requests) ? result.capabilities.requests : [];
   target.instance = result?.instance_id;
 }
 
@@ -420,7 +420,7 @@ async function negotiate(state, role, restoring = false) {
     }
     state.connected = true;
     work.attach(state);
-    inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features});
+    inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role});
     setConnection("Connected", "online");
     $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
     $("refresh").disabled = false;

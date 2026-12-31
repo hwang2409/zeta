@@ -3,6 +3,7 @@ import {childFeatures, childPage, childReplay, childTranscript, isTerminal} from
 import {childTree, childName} from "./child-tree.js";
 
 const has = (link, method, feature) => link?.requests.includes(method) && link.features.includes(feature);
+const hasFeature = (link, feature) => Boolean(link?.features?.includes(feature));
 const note = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
 const countLabel = (n, singular) => `${n} ${n === 1 ? singular : `${singular}s`}`;
 const preDeliveryRefusal = new Set([-32601, -32602, -32003, -32004, -32005, -32008, -32012, -32014]);
@@ -485,6 +486,7 @@ export function childrenView(onNavChange = null) {
     s.notice = "Opening child transcript…";
     const query = params(s);
     let invalid = false;
+    const fidelity = hasFeature(reader.link, "session_history_fidelity");
     const stream = childReplay(root.id, s.id, () => { if (current() && s.live) paint(); }, () => {
       invalid = true;
       if (!current()) return;
@@ -518,7 +520,7 @@ export function childrenView(onNavChange = null) {
         void syncSelectedHistory(s, reader);
         scheduleFastRefresh();
       }
-    });
+    }, {fidelity});
     s.stream = stream;
     s.receiver = stream.receive;
     paint(true);
@@ -527,7 +529,7 @@ export function childrenView(onNavChange = null) {
         if (!has(reader.link, "child_run_history", "child_run_history")) throw {code: -32601};
         const page = await reader.link.rpc.call("child_run_history", query);
         if (!current()) return;
-        s.newest = childPage(page, s.id, {terminal: isTerminal((scope?.rows?.get(s.id) ?? nested.get(s.id))?.status)});
+        s.newest = childPage(page, s.id, {terminal: isTerminal((scope?.rows?.get(s.id) ?? nested.get(s.id))?.status), fidelity});
         discover(s, page.messages);
         s.older = null;
         s.historyOnly = true;
@@ -537,7 +539,7 @@ export function childrenView(onNavChange = null) {
       const page = await reader.link.rpc.call("child_run_events", query);
       if (!current()) return;
       if (page.child?.run_id !== s.id || page.child.session_id !== query.session_id) throw new Error("Invalid child target");
-      const newest = childPage(page, s.id, {terminal: isTerminal(page.child?.status)});
+      const newest = childPage(page, s.id, {terminal: isTerminal(page.child?.status), fidelity});
       discover(s, page.messages);
       stream.install(page, newest.model);
       if (invalid) throw {code: -32009};
@@ -576,7 +578,7 @@ export function childrenView(onNavChange = null) {
     try {
       const response = await reader.link.rpc.call("child_run_history", {...params(s), before: page.before, history_validator: page.validator});
       if (scope === reader && selection === s && (s.live || s.historyOnly)) {
-        s.older = childPage(response, s.id, {hasNewer: true});
+        s.older = childPage(response, s.id, {hasNewer: true, fidelity: hasFeature(reader.link, "session_history_fidelity")});
         discover(s, response.messages, true);
       }
     } catch (error) {

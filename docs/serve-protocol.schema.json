@@ -11925,12 +11925,6 @@
         "session_replay_seq"
       ]
     },
-    "state_attention_detail_v1": {
-      "implies": [],
-      "requires": [
-        "state_read_v1"
-      ]
-    },
     "state_read_v1": {
       "implies": [],
       "requires": []
@@ -18525,67 +18519,6 @@
           "as_of_ns",
           "items",
           "next_cursor"
-        ],
-        "type": "object"
-      },
-      "since": "1.0"
-    },
-    "state_attention_detail": {
-      "access": "controller_read",
-      "control_lane": false,
-      "feature": "state_attention_detail_v1",
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "attention_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "type": "string"
-          },
-          "project_id": {
-            "pattern": "^p_[0-9a-f]{32}$",
-            "type": "string"
-          }
-        },
-        "required": [
-          "attention_id",
-          "project_id"
-        ],
-        "type": "object"
-      },
-      "result": {
-        "properties": {
-          "attention": {
-            "type": "object"
-          },
-          "options": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "recommendation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "truncated": {
-            "type": "boolean"
-          },
-          "why": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "attention",
-          "options",
-          "recommendation",
-          "truncated",
-          "why"
         ],
         "type": "object"
       },

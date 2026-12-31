@@ -1,3 +1,5 @@
+import {renderToolCard} from "./diff.js";
+
 export const $ = (id) => document.getElementById(id);
 export const phoneMedia = "(max-width: 44rem), (max-height: 30rem)";
 
@@ -12,14 +14,7 @@ function entry(row) {
   const li = element("li", "entry");
   li.dataset.kind = row.kind;
   if (row.kind === "tool") {
-    const details = element("details", "tool");
-    const summary = element("summary");
-    summary.append(element("strong"), element("span"));
-    const body = element("div", "tool-body");
-    body.append(element("p", "entry-label", "Arguments"), element("pre", "tool-output"),
-      element("p", "entry-label", "Output"), element("pre", "tool-output"));
-    details.append(summary, body);
-    li.append(details);
+    li.append(element("details", "tool"));
   } else {
     li.append(element("p", "entry-label", {user: "You", assistant: "Assistant", notice: "Session"}[row.kind]),
       element("p", "entry-text"));
@@ -29,11 +24,7 @@ function entry(row) {
 
 function render(li, row, {canCopy = false, onCopyToDraft = null} = {}) {
   if (row.kind === "tool") {
-    const [summary, body] = li.firstChild.children;
-    summary.firstChild.textContent = row.name;
-    summary.lastChild.textContent = row.state;
-    body.children[1].textContent = row.args || "Not available";
-    body.children[3].textContent = row.text || "No output";
+    renderToolCard(li.firstChild, row);
   } else {
     if (row.kind === "user") {
       li.firstChild.textContent = row.dropped ? "You · dropped" : "You";

@@ -1,17 +1,10 @@
 import {$, phoneMedia} from "./transcript.js";
 
-export const inboxFeatures = ["state_read_v1", "state_attention_detail_v1", "project_writes_v1", "inbox_reply_to_v1"];
+export const inboxFeatures = ["state_read_v1", "attention_card_v1", "project_writes_v1", "inbox_reply_to_v1"];
 const text = (tag, value) => Object.assign(document.createElement(tag), {textContent: value});
 const hexId = (value) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
 const has = (link, method, feature) => link?.requests.includes(method) && (!feature || link.features.includes(feature));
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
-const utf8Encoder = new TextEncoder();
-const isCut = (value) => typeof value === "string" && utf8Encoder.encode(value).length >= 65533;
-const cutNote = (label) => {
-  const note = text("p", `${label} cut at 64 KiB. Open it in the zeta TUI to read the rest.`);
-  note.className = "help question-truncated";
-  return note;
-};
 const appendStamp = (meta, hasParts, stamp) => {
   if (!stamp) return;
   if (hasParts) {
@@ -29,7 +22,6 @@ const kindLabels = {
 };
 const kindLabel = (kind) => kindLabels[kind] ?? String(kind ?? "");
 const isQuestionKind = (row) => row?.requires_action === true || row?.kind === "decision" || row?.kind === "deferred";
-const detailLabel = (row) => isQuestionKind(row) ? "Question" : "Details";
 const nsToDate = (ns) => {
   if (typeof ns !== "number" || !Number.isFinite(ns) || ns <= 0) return null;
   const date = new Date(ns / 1e6);
@@ -176,81 +168,58 @@ export function inboxView(onPanelChange = null) {
     $("inbox-write-help").textContent = "";
   }
 
-  function renderAttentionNodes(response, row) {
-    const label = detailLabel(row);
-    const nodes = [];
-    let noted = false;
-    if (typeof response.why === "string" && response.why.length) {
-      const whyLabel = text("p", label);
-      whyLabel.className = "entry-label";
-      const whyBody = text("pre", response.why);
-      whyBody.className = "question-why";
-      nodes.push(whyLabel, whyBody);
-      if (response.truncated === true && isCut(response.why)) {
-        nodes.push(cutNote(label));
-        noted = true;
-      }
+  function whyNodes(row) {
+    if (typeof row.why !== "string" || !row.why.length) return [];
+    const whyLabel = text("p", isQuestionKind(row) ? "Why" : "Details");
+    whyLabel.className = "entry-label";
+    const whyBody = text("pre", row.why);
+    whyBody.className = "question-why";
+    return [whyLabel, whyBody];
+  }
+
+  function renderQuestion(entry) {
+    const link = connection;
+    const row = entry.row;
+    question.hidden = false;
+    if (!link?.features.includes("attention_card_v1")) {
+      question.replaceChildren(text("p", "This server cannot show the question; open it in the zeta TUI."));
+      return;
     }
-    if (Array.isArray(response.options) && response.options.length) {
+    if (link.role === "observer" || isReadOnly()) {
+      question.replaceChildren(text("p", "Question details require controller access."));
+      return;
+    }
+    const nodes = [];
+    if (Array.isArray(row.options) && row.options.length) {
       const optLabel = text("p", "Options");
       optLabel.className = "entry-label";
       const list = document.createElement("ol");
       list.className = "question-options";
-      for (const option of response.options) {
-        const textValue = String(option);
-        const li = text("li", textValue);
-        if (response.truncated === true && isCut(textValue)) {
-          li.append(cutNote("Option"));
-          noted = true;
+      const defaultIndex = Number.isInteger(row.default) && row.default >= 0 && row.default < row.options.length ?
+        row.default : null;
+      for (let i = 0; i < row.options.length; i++) {
+        const li = document.createElement("li");
+        li.append(document.createTextNode(String(row.options[i])));
+        if (i === defaultIndex) {
+          li.dataset.default = "true";
+          const badge = text("span", "Default");
+          badge.className = "tag question-default";
+          li.append(" ", badge);
         }
         list.append(li);
       }
       nodes.push(optLabel, list);
     }
-    if (typeof response.recommendation === "string" && response.recommendation.length) {
+    if (typeof row.recommendation === "string" && row.recommendation.length) {
       const recLabel = text("p", "Recommendation");
       recLabel.className = "entry-label";
-      const recBody = text("p", response.recommendation);
+      const recBody = text("p", row.recommendation);
       recBody.className = "question-recommendation";
       nodes.push(recLabel, recBody);
-      if (response.truncated === true && isCut(response.recommendation)) {
-        nodes.push(cutNote("Recommendation"));
-        noted = true;
-      }
     }
-    if (response.truncated === true && !noted) {
-      nodes.push(cutNote(label));
-    }
-    if (!nodes.length) {
-      nodes.push(text("p", isQuestionKind(row) ? "No question details stored." : "No details stored."));
-    }
-    return nodes;
-  }
-
-  async function loadQuestion(entry) {
-    const link = connection;
-    const row = entry.row;
-    const project = entry.project;
-    question.hidden = false;
-    if (!link?.features.includes("state_attention_detail_v1")) {
-      question.replaceChildren(text("p", "This server cannot show the question; open it in the zeta TUI."));
-      return;
-    }
-    if (!link.requests.includes("state_attention_detail")) {
-      question.replaceChildren(text("p", "Question details require controller access."));
-      return;
-    }
-    question.replaceChildren(text("p", isQuestionKind(row) ? "Loading question…" : "Loading details…"));
-    try {
-      const response = await link.rpc.call("state_attention_detail", {project_id: project, attention_id: row.attention_id});
-      if (connection !== link || draft !== entry || project !== projects.value) return;
-      if (response?.attention?.attention_id !== row.attention_id || response.attention.project_id !== project) throw new Error();
-      question.replaceChildren(...renderAttentionNodes(response, row));
-    } catch {
-      if (connection === link && draft === entry) {
-        question.replaceChildren(text("p", "Question details unavailable. Refresh the inbox and try again."));
-      }
-    }
+    nodes.push(...whyNodes(row));
+    if (!nodes.length) nodes.push(text("p", isQuestionKind(row) ? "No question details stored." : "No details stored."));
+    question.replaceChildren(...nodes);
   }
 
   function compose(row, trigger, entry) {
@@ -292,7 +261,7 @@ export function inboxView(onPanelChange = null) {
       correlation.textContent = row.requires_action === true ?
         "Reply and close records your decision and closes this item (needs an idle session with no running background work). Send correlated message sends a project message and closes this item when delivered, even while busy." :
         "Reply and close records your reply and closes this FYI (needs an idle session with no running background work). Send correlated message closes this FYI when delivered and works while busy. Dismiss closes it without a reply.";
-      void loadQuestion(nextDraft);
+      renderQuestion(nextDraft);
     } else {
       question.hidden = true;
       question.replaceChildren();
@@ -353,52 +322,39 @@ export function inboxView(onPanelChange = null) {
     }
   }
 
-  async function readAttention(row, button, entry) {
+  function readAttention(row, button, entry) {
     const link = connection;
-    const project = projects.value;
-    if (row.project_id !== project) return;
+    if (row.project_id !== projects.value) return;
     detailRow = row;
     detailTrigger = button;
     entry.append(detail);
     detail.hidden = false;
     detail.tabIndex = -1;
-    if (!link?.features.includes("state_attention_detail_v1")) {
+    if (!link?.features.includes("attention_card_v1")) {
       detail.replaceChildren(text("p", "This server cannot show item details; open it in the zeta TUI."));
       detail.focus();
       return;
     }
-    if (!link.requests.includes("state_attention_detail")) {
+    if (link.role === "observer") {
       detail.replaceChildren(text("p", "Item details require controller access."));
       detail.focus();
       return;
     }
-    detail.replaceChildren(text("p", "Loading details…"));
-    detail.focus();
-    try {
-      const response = await link.rpc.call("state_attention_detail", {project_id: project, attention_id: row.attention_id});
-      if (connection !== link || project !== projects.value || detailRow !== row) return;
-      if (response?.attention?.attention_id !== row.attention_id || response.attention.project_id !== project) throw new Error();
-      const att = response.attention;
-      const heading = text("h4", att.title || row.title);
-      heading.tabIndex = -1;
-      const meta = document.createElement("p");
-      meta.className = "meta";
-      const metaParts = [kindLabel(att.kind ?? row.kind), att.status ?? row.status, sessionLabel(att.session_id ?? row.session_id)].filter(Boolean);
-      if (metaParts.length) meta.append(metaParts.join(" · "));
-      appendStamp(meta, metaParts.length > 0, timeNode(att.created_ns ?? row.created_ns, {full: true}));
-      const close = text("button", "Close");
-      close.type = "button";
-      close.onclick = () => { hideDetail(); button.focus(); };
-      // A done item's read view shows its body only: options, recommendation, and reply stay in the TUI.
-      const body = {why: response.why, truncated: response.truncated === true && isCut(response.why)};
-      detail.replaceChildren(heading, meta, ...renderAttentionNodes(body, att), close);
-      heading.focus();
-    } catch {
-      if (connection === link && detailRow === row) {
-        detail.replaceChildren(text("p", "Item details unavailable. Refresh the inbox and try again."));
-        detail.focus();
-      }
-    }
+    const heading = text("h4", row.title);
+    heading.tabIndex = -1;
+    const meta = document.createElement("p");
+    meta.className = "meta";
+    const metaParts = [kindLabel(row.kind), row.status, sessionLabel(row.session_id)].filter(Boolean);
+    if (metaParts.length) meta.append(metaParts.join(" · "));
+    appendStamp(meta, metaParts.length > 0, timeNode(row.created_ns, {full: true}));
+    const close = text("button", "Close");
+    close.type = "button";
+    close.onclick = () => { hideDetail(); button.focus(); };
+    // A done item's read view shows its body only: options, recommendation, and reply stay in the TUI.
+    const body = whyNodes(row);
+    if (!body.length) body.push(text("p", "No details stored."));
+    detail.replaceChildren(heading, meta, ...body, close);
+    heading.focus();
   }
 
   function item(row, mode) {
@@ -425,7 +381,7 @@ export function inboxView(onPanelChange = null) {
       button.type = "button";
       button.setAttribute("aria-label", `${label}: ${title}`);
       button.onclick = () => isInbox ? void readBody(row, button, entry) :
-        row.status !== "open" ? void readAttention(row, button, entry) :
+        row.status !== "open" ? readAttention(row, button, entry) :
         compose(row, button, entry);
       entry.append(button);
     }
