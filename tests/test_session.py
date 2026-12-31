@@ -1954,7 +1954,11 @@ async def _accept_model_change(model: str) -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
-async def test_unknown_model_swap_warns_and_changes_the_model(tmp_path: Path) -> None:
+async def test_unknown_model_swap_warns_and_changes_the_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from zeta.models import catalog
+
+    # test-contract: seam no published listing: the catalog is unavailable
+    monkeypatch.setattr(catalog, "_LISTINGS", {})
     backend = FakeBackend([])
     app = TUIApp(
         AgentLoop(
@@ -1965,13 +1969,11 @@ async def test_unknown_model_swap_warns_and_changes_the_model(tmp_path: Path) ->
         provider="claude",
         model="claude-sonnet-4-6",
         on_model_change=_accept_model_change,
-        model_catalog_loader=lambda provider: frozenset({"claude-sonnet-4-6"}),
     )
 
     output = await create_slash_registry(
         skill_catalog=SkillCatalog.empty()
     ).dispatch_async(app, "/model offline")
-    await await_or_fail(app._model_catalog_load_finished.wait(), what="model catalog load")
 
     assert (
         output == "model: offline (model catalog unavailable for claude — using anyway)"
@@ -1981,8 +1983,12 @@ async def test_unknown_model_swap_warns_and_changes_the_model(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_unknown_model_with_provider_prefix_warns_before_state_change(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from zeta.models import catalog
+
+    # test-contract: seam no published listing: the catalog is unavailable
+    monkeypatch.setattr(catalog, "_LISTINGS", {})
     home = tmp_path / "zeta-home"
     manager = SessionManager(home)
     opened = await asyncio.to_thread(
@@ -1993,13 +1999,11 @@ async def test_unknown_model_with_provider_prefix_warns_before_state_change(
         provider="claude",
         model="claude-sonnet-4-6",
         on_model_change=_accept_model_change,
-        model_catalog_loader=lambda provider: frozenset({"claude-sonnet-4-6"}),
     )
 
     output = await create_slash_registry(
         skill_catalog=SkillCatalog.empty()
     ).dispatch_async(app, "/model claude-definitely-not-real")
-    await await_or_fail(app._model_catalog_load_finished.wait(), what="model catalog load")
 
     assert output == (
         "model: claude-definitely-not-real "
@@ -2010,7 +2014,7 @@ async def test_unknown_model_with_provider_prefix_warns_before_state_change(
 
 
 @pytest.mark.asyncio
-async def test_model_catalog_hit_has_no_warning(tmp_path: Path) -> None:
+async def test_model_catalog_hit_has_no_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = TUIApp(
         AgentLoop(
             FakeBackend([]),
@@ -2020,132 +2024,27 @@ async def test_model_catalog_hit_has_no_warning(tmp_path: Path) -> None:
         provider="claude",
         model="claude-sonnet-4-6",
         on_model_change=_accept_model_change,
-        model_catalog_loader=lambda provider: frozenset({"claude-opus-4-7"}),
     )
 
-    first = await create_slash_registry(
-        skill_catalog=SkillCatalog.empty()
-    ).dispatch_async(app, "/model claude-opus-4-7")
-    await await_or_fail(app._model_catalog_load_finished.wait(), what="model catalog load")
-    output = await create_slash_registry(
-        skill_catalog=SkillCatalog.empty()
-    ).dispatch_async(app, "/model claude-opus-4-7")
+    from zeta.models import catalog
 
-    assert first == (
-        "model: claude-opus-4-7 (model catalog unavailable for claude — using anyway)"
-    )
-    assert output == "model: claude-opus-4-7"
+    # test-contract: seam publish a listing as the account home's refresher does
+    monkeypatch.setattr(catalog, "_LISTINGS", {})
+    catalog.publish_listing(catalog.ModelListing("claude", frozenset({"claude-opus-4-7"})))
+    registry = create_slash_registry(skill_catalog=SkillCatalog.empty())
 
-
-@pytest.mark.asyncio
-async def test_model_catalog_refreshes_after_a_previous_load(tmp_path: Path) -> None:
-    calls: list[str] = []
-    started = [asyncio.Event() for _ in range(3)]
-    completed = [threading.Event() for _ in range(3)]
-    release_second = threading.Event()
-    loop = asyncio.get_running_loop()
-
-    def load_catalog(provider: str) -> frozenset[str] | None:
-        calls.append(provider)
-        loop.call_soon_threadsafe(started[len(calls) - 1].set)
-        if len(calls) == 2:
-            assert release_second.wait(10)
-        completed[len(calls) - 1].set()
-        return (
-            frozenset({"claude-opus-4-7"})
-            if len(calls) == 1
-            else None
-            if len(calls) == 2
-            else frozenset({"claude-new"})
-        )
-
-    app = TUIApp(
-        AgentLoop(
-            FakeBackend([]),
-            ConversationStore(tmp_path / "sessions"),
-            skill_catalog=SkillCatalog.empty(),
-        ),
-        provider="claude",
-        model="claude-sonnet-4-6",
-        on_model_change=_accept_model_change,
-        model_catalog_loader=load_catalog,
-    )
-
-    first = await create_slash_registry(
-        skill_catalog=SkillCatalog.empty()
-    ).dispatch_async(app, "/model claude-new")
-    await await_or_fail(
-        asyncio.to_thread(completed[0].wait), what="first model catalog load"
-    )
-    second = await create_slash_registry(
-        skill_catalog=SkillCatalog.empty()
-    ).dispatch_async(app, "/model claude-other")
-    await await_or_fail(started[1].wait(), what="second model catalog load start")
-    third = await create_slash_registry(
-        skill_catalog=SkillCatalog.empty()
-    ).dispatch_async(app, "/model claude-new")
-    release_second.set()
-    await await_or_fail(started[2].wait(), what="third model catalog load start")
-    await await_or_fail(
-        asyncio.to_thread(completed[2].wait), what="third model catalog load"
-    )
-    fourth = await create_slash_registry(
-        skill_catalog=SkillCatalog.empty()
-    ).dispatch_async(app, "/model claude-new")
-
-    assert first == (
-        "model: claude-new (model catalog unavailable for claude — using anyway)"
-    )
-    assert second == (
+    assert await registry.dispatch_async(app, "/model claude-opus-4-7") == "model: claude-opus-4-7"
+    assert await registry.dispatch_async(app, "/model claude-other") == (
         "model: claude-other (model not found in claude catalog — using anyway)"
     )
-    assert third == (
-        "model: claude-new (model not found in claude catalog — using anyway)"
-    )
-    assert fourth == "model: claude-new"
-    assert calls == ["claude", "claude", "claude"]
-    await app.close()
 
 
 @pytest.mark.asyncio
-async def test_model_catalog_load_does_not_block_input(tmp_path: Path) -> None:
-    input_thread = threading.get_ident()
-    loader_threads: list[int] = []
+async def test_unavailable_model_catalog_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from zeta.models import catalog
 
-    def load_catalog(provider: str) -> frozenset[str]:
-        del provider
-        loader_threads.append(threading.get_ident())
-        return frozenset({"claude-opus-4-7"})
-
-    app = TUIApp(
-        AgentLoop(
-            FakeBackend([]),
-            ConversationStore(tmp_path / "sessions"),
-            skill_catalog=SkillCatalog.empty(),
-        ),
-        provider="claude",
-        model="claude-sonnet-4-6",
-        on_model_change=_accept_model_change,
-        model_catalog_loader=load_catalog,
-    )
-
-    first = await create_slash_registry(
-        skill_catalog=SkillCatalog.empty()
-    ).dispatch_async(app, "/model claude-opus-4-7")
-
-    assert first == (
-        "model: claude-opus-4-7 (model catalog unavailable for claude — using anyway)"
-    )
-    await await_or_fail(app._model_catalog_load_finished.wait(), what="model catalog load")
-    assert loader_threads
-    assert input_thread not in loader_threads
-    assert await create_slash_registry(
-        skill_catalog=SkillCatalog.empty()
-    ).dispatch_async(app, "/model claude-opus-4-7") == ("model: claude-opus-4-7")
-
-
-@pytest.mark.asyncio
-async def test_unavailable_model_catalog_warns(tmp_path: Path) -> None:
+    # test-contract: seam no published listing: the catalog is unavailable
+    monkeypatch.setattr(catalog, "_LISTINGS", {})
     app = TUIApp(
         AgentLoop(
             FakeBackend([]),
@@ -2155,13 +2054,11 @@ async def test_unavailable_model_catalog_warns(tmp_path: Path) -> None:
         provider="codex",
         model="gpt-5.4",
         on_model_change=_accept_model_change,
-        model_catalog_loader=lambda provider, **kwargs: None,
     )
 
     output = await create_slash_registry(
         skill_catalog=SkillCatalog.empty()
     ).dispatch_async(app, "/model gpt-5.6-sol")
-    await await_or_fail(app._model_catalog_load_finished.wait(), what="model catalog load")
 
     assert (
         output
@@ -2179,7 +2076,6 @@ async def test_wrong_provider_model_prefix_is_rejected(tmp_path: Path) -> None:
         ),
         provider="claude",
         model="claude-sonnet-4-6",
-        model_catalog_loader=lambda provider: frozenset(),
     )
 
     output = await create_slash_registry(
@@ -2668,10 +2564,6 @@ async def test_forced_override_commits_after_first_successful_request(
 ) -> None:
     home = tmp_path / "zeta-home"
     monkeypatch.setenv("ZETA_HOME", str(home))
-    # test-contract: seam avoid external model discovery while testing the real CLI flow
-    monkeypatch.setattr(
-        "zeta.tui.app._load_model_catalog", lambda provider, **kwargs: None
-    )
     first = await asyncio.to_thread(create_app, _args())
     session_id = first.loop.store.session_id
     backend = FakeBackend([ScriptedTurn(content=[TextContent("ok")])])
@@ -3618,10 +3510,6 @@ def test_new_session_stores_the_model_derived_budget(
 ) -> None:
     home = tmp_path / "zeta-home"
     monkeypatch.setenv("ZETA_HOME", str(home))
-    # test-contract: seam avoid external model discovery while testing the real CLI flow
-    monkeypatch.setattr(
-        "zeta.tui.app._load_model_catalog", lambda provider, **kwargs: None
-    )
     app = create_app(
         build_parser().parse_args(
             ["--provider", "claude", "--model", "claude-sonnet-4-6"]
@@ -3648,10 +3536,6 @@ def test_token_budget_override_pins_and_survives_resume(
 ) -> None:
     home = tmp_path / "zeta-home"
     monkeypatch.setenv("ZETA_HOME", str(home))
-    # test-contract: seam avoid external model discovery while testing the real CLI flow
-    monkeypatch.setattr(
-        "zeta.tui.app._load_model_catalog", lambda provider, **kwargs: None
-    )
     first = create_app(
         build_parser().parse_args(
             [
@@ -3681,10 +3565,6 @@ def test_resume_retunes_an_unpinned_budget_to_the_model(
 ) -> None:
     home = tmp_path / "zeta-home"
     monkeypatch.setenv("ZETA_HOME", str(home))
-    # test-contract: seam avoid external model discovery while testing the real CLI flow
-    monkeypatch.setattr(
-        "zeta.tui.app._load_model_catalog", lambda provider, **kwargs: None
-    )
     first = create_app(
         build_parser().parse_args(
             ["--provider", "claude", "--model", "claude-opus-4-5"]
@@ -3725,10 +3605,6 @@ async def test_model_command_leaves_a_pinned_budget_alone(
 ) -> None:
     home = tmp_path / "zeta-home"
     monkeypatch.setenv("ZETA_HOME", str(home))
-    # test-contract: seam avoid external model discovery while testing the real CLI flow
-    monkeypatch.setattr(
-        "zeta.tui.app._load_model_catalog", lambda provider, **kwargs: None
-    )
     app = await asyncio.to_thread(
         create_app,
         build_parser().parse_args(

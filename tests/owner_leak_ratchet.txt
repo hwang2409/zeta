@@ -3090,11 +3090,6 @@ tests/test_session.py::test_model_catalog_hit_has_no_warning::BackgroundTaskRegi
 tests/test_session.py::test_model_catalog_hit_has_no_warning::ConversationStore=1
 tests/test_session.py::test_model_catalog_hit_has_no_warning::TUIApp=1
 tests/test_session.py::test_model_catalog_hit_has_no_warning::ToolRegistry=1
-tests/test_session.py::test_model_catalog_load_does_not_block_input::AgentLoop=1
-tests/test_session.py::test_model_catalog_load_does_not_block_input::BackgroundTaskRegistry=1
-tests/test_session.py::test_model_catalog_load_does_not_block_input::ConversationStore=1
-tests/test_session.py::test_model_catalog_load_does_not_block_input::TUIApp=1
-tests/test_session.py::test_model_catalog_load_does_not_block_input::ToolRegistry=1
 tests/test_session.py::test_model_catalog_miss_warns_and_is_cached::AgentLoop=1
 tests/test_session.py::test_model_catalog_miss_warns_and_is_cached::BackgroundTaskRegistry=1
 tests/test_session.py::test_model_catalog_miss_warns_and_is_cached::ConversationStore=1
