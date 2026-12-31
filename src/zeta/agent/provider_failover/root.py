@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ...accounts.pins import account_pin_key
 from ...accounts.pool import pool_wake_stamp
+from ...accounts.pool_alert import class_exhausted
 from ...accounts.registry import AccountId
 from ...models.catalog import provider_for_model
 from ...models.classes import resolve_model_class
@@ -161,12 +162,12 @@ class RootFailover:
         return RootOutcome("switch_failed")
 
     async def _class_exhausted(self, class_name: str, models: tuple[str, ...]) -> None:
-        """The one root hook for S6: no account has room for any model of the walk (``class_name``: the
-        class, or the session's model when it has none).
-
-        S6 (#2826) wires: ``await await_joined_offload(class_exhausted, context.store, loop.store.session_dir,
-        class_name, models)``.
-        """
+        """No account has room for any model of the walk (``class_name``: the class, or the session's model
+        when it has none): file or extend the one host-wide attention item for the spent accounts."""
+        context = self._context
+        if context is None:
+            return
+        await await_joined_offload(class_exhausted, context.store, self._loop.store.session_dir, class_name, models)
 
     def _walk(self, from_model: str) -> tuple[str | None, tuple[str, ...]]:
         """The class name and the models to try; with no ``model_class`` only the session's model."""

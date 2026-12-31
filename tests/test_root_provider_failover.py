@@ -369,6 +369,8 @@ async def test_logged_out_root_with_no_account_left_waits_held_and_resumes_after
         assert not turn.done(), "no target: the user turn waits instead of ending"
         assert await asyncio.to_thread(store.pool.marks.wait_idle, 10)
         assert await asyncio.to_thread(context.store.pool.marks.wait_idle, 10)
+        (item,) = await asyncio.to_thread(_attention_items, home)
+        assert (item["kind"], item["status"], item["session_id"]) == ("deferred", "open", opened.store.session_id)
         # the operator logs codex:first in again: one usable-again fact wakes the waiting root
         assert await asyncio.to_thread(store.pool.commit, [PoolFact(str(FIRST), "login", None)])
         await await_or_fail(turn, what="root turn after the login")
@@ -383,3 +385,8 @@ async def test_logged_out_root_with_no_account_left_waits_held_and_resumes_after
     assert built == [], "the root resumes on its own account and backend: no move, no event"
     assert not [event for event in events if event.type is StreamEventType.ACCOUNT_FAILOVER]
     assert any(event.type is StreamEventType.MESSAGE_END for event in events)
+    assert [row["status"] for row in _attention_items(home)] == ["resolved"], "the login resolves the one item"
+
+
+def _attention_items(home: Path) -> list[dict]:
+    return [json.loads(path.read_bytes()) for path in sorted((home / "sessions").glob("*/attention/*.json"))]
