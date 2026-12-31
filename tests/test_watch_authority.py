@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import os
 import threading
+import time
 from datetime import UTC, datetime
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from tests.support.owned import hang_guard
+from tests.test_watch_host_authority import root_owner, write_watch_home
+from zeta.config.settings import load_settings
 from zeta.watch.authority import (
     GitHubAppIssuer,
     GitHubGrant,
@@ -26,6 +33,7 @@ from zeta.watch.github import (
     collect_run_attempt,
 )
 from zeta.watch.github_rest import GitHubREST
+from zeta.watch.host_authority import ISSUER, DeploymentGate, host_watch_effects
 from zeta.watch.polling import RateLimited, Repository
 
 REPO = Repository("github.com", "acme/widget")
@@ -409,3 +417,43 @@ def test_non_auth_error_only_invalidates_its_own_proof_not_shared_mint():
     with provider.open(expected=saved) as (_, proof_c):
         proof_c.require_current()
     assert provider.issued == 1
+
+
+def test_r5_grant_through_the_real_host_factory_signs_reuses_and_fences(tmp_path):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    home, _ = write_watch_home(tmp_path, key=key)
+    owner, _ = root_owner(home, tmp_path)
+    provider = Provider()
+    provider.now = time.time()
+    signed = []
+
+    def respond(request):
+        if request.url.path in (f"{PREFIX}/installation", "/app/installations/73/access_tokens"):
+            header, claims, signature = request.headers["authorization"].removeprefix("Bearer ").split(".")
+            pad = lambda part: base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+            key.public_key().verify(pad(signature), f"{header}.{claims}".encode(), padding.PKCS1v15(), hashes.SHA256())
+            signed.append(json.loads(pad(claims))["iss"])
+            request.headers["authorization"] = "Bearer app-fixture"
+        return provider.respond(request)
+
+    effects = host_watch_effects(
+        load_settings(home=home).settings, DeploymentGate.tui(home, interactive=True),
+        transport=httpx.MockTransport(respond),
+    )
+    assert effects is not None
+    with effects.open(owner, PR) as (grant, first):
+        saved = grant.binding()
+        assert saved == {**PR_GRANT.binding(), "issuer": ISSUER}
+        assert collect_pr_checks(PR, first) is None
+    provider.ready = True
+    with effects.open(owner, PR, expected=saved) as (_, second):
+        result = collect_pr_checks(PR, second)
+        os.chmod(home, 0o755)
+        with pytest.raises(WatchAccessRefused):
+            second.require_current()
+    assert result["state"] == "checks_passed" and result["evaluated_sha"] == HEAD
+    # Each gate re-proves the installation with a fresh app JWT; the live mint is reused.
+    assert provider.issued == 1 and len(signed) == 3 and set(signed) == {"41"}
+    assert effects.resolve(owner, PR) is None
+    with pytest.raises(WatchAccessRefused), effects.open(owner, PR, expected=saved):
+        pytest.fail("a lost gate term must hold the grant")

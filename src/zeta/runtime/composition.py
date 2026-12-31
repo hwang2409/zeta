@@ -445,6 +445,7 @@ def compose_runtime(
                 ProjectRegistryState(project_registry)
             )
         loop.manager = manager
+        loop._background_owner.watch_effects = manager.watch_effects
         loop.session_metadata = metadata
         loop.account_context = account_context
         loop._role_opened = opened if isinstance(opened, RoleOpenedSession) else None
