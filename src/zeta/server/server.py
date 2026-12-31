@@ -504,7 +504,7 @@ class ZetaServer:
                 raise
         self._idle_drain = asyncio.create_task(_drain_released_leases())
         if not self._borrowed:
-            self._upgrade_watch = asyncio.create_task(watch_upgrades(self))
+            self._upgrade_watch = await watch_upgrades(self)
         if self._foreground_event_publisher is not None:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
             self._foreground_task = asyncio.create_task(self._publish_foreground_events())

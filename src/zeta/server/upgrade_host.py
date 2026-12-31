@@ -79,15 +79,21 @@ async def drain_serve(
     )
 
 
-async def watch_upgrades(server: ZetaServer) -> None:
-    """From listener start until close: take part in upgrades of this server's home."""
+async def watch_upgrades(server: ZetaServer) -> asyncio.Task[None]:
+    """At start, before clients: announce this host, then take part in upgrades of its home until close."""
     home = server.home.resolve()
+    fence = _ServeFence(server, home, frozenset())
 
     async def drain(request: watch.Request) -> bool:
         return await drain_serve(server, attempt=request.attempt, drain_deadline=request.drain_deadline,
                                  park_deadline=request.park_deadline)
 
-    await watch.watch(home=home, surface="serve", fence=_ServeFence(server, home, frozenset()), drain_host=drain)
+    try:
+        published = await watch.announce(home, "serve", fence)
+    except lifecycle._INVALID:
+        published = None  # not an upgradable home (for example a shared one): the watch retries
+    return asyncio.create_task(
+        watch.watch(home=home, surface="serve", fence=fence, drain_host=drain, published=published))
 
 
 async def reopen_root(server: ZetaServer, session_id: str) -> None:

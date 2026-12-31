@@ -21,19 +21,18 @@ def _inode(info):
 
 
 @contextmanager
-def directory(parent, name, *, create=False):
+def directory(parent, name, *, create=False, private=True):
+    """`private=False` is for a shared parent (`run/`) other zeta parts create under their own
+    umask: it must still be owner-only for writes, but its mode stays the user's."""
     if create:
         with suppress(FileExistsError):
             os.mkdir(name, 0o700, dir_fd=parent)
     fd = os.open(name, _DIR, dir_fd=parent)
     try:
         info = os.fstat(fd)
-        if create and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) != 0o700:
-            # `run/` may come from a `mkdir(parents=True)` under the umask (the observer's
-            # `run/remote`); the writer that may create it may also make it owner-only.
-            os.fchmod(fd, 0o700)
-            info = os.fstat(fd)
-        if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFDIR | 0o700 or not _acl_has_no_grants(fd):
+        safe_mode = (info.st_mode == stat.S_IFDIR | 0o700 if private
+                     else stat.S_ISDIR(info.st_mode) and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+        if info.st_uid != os.geteuid() or not safe_mode or not _acl_has_no_grants(fd):
             raise ValueError("unsafe upgrade directory")
         if create:
             os.fsync(parent)
@@ -57,7 +56,7 @@ def home_dir(home: Path):
 
 @contextmanager
 def records(home_fd, *, create=False):
-    with directory(home_fd, "run", create=create) as run, directory(run, "upgrade", create=create) as fd:
+    with directory(home_fd, "run", create=create, private=False) as run, directory(run, "upgrade", create=create) as fd:
         yield fd
 
 

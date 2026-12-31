@@ -15,6 +15,11 @@ def _mutates(args: str) -> bool:
     return _CONFIRM.fullmatch(args.strip()) is not None
 
 
+def _reads(args: str) -> bool:
+    # Only the read forms run beside a busy turn; anything else waits like any other command.
+    return args.strip() in ("", "plan", "status", "apply")
+
+
 def register_upgrade(registry: SlashCommandRegistry, home: str | Path | None) -> None:
     def prepare(_session: object, args: str) -> tuple[str, str]:
         from ..session import env_home
@@ -24,7 +29,7 @@ def register_upgrade(registry: SlashCommandRegistry, home: str | Path | None) ->
     registry.register(SlashCommand.worker(
         "upgrade", prepare, run_upgrade, None,
         "upgrade this home and install to origin/main, reopening every session; /upgrade status",
-        serve=ServeSlash(mutates=_mutates, runs_while_busy=lambda args: not _mutates(args)),
+        serve=ServeSlash(mutates=_mutates, runs_while_busy=_reads),
     ))
 
 
