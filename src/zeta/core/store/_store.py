@@ -15,6 +15,7 @@ from typing import Any
 
 from ...agent.receipt import encode_json
 from ...locking import shape_lock
+from ...locking._lease_release import release_later
 from ...protocol.types import (
     Message,
     MessageRole,
@@ -29,7 +30,6 @@ from ...storage_format import (
     WriterLease,
     feature_enabled,
     open_writer,
-    release_later,
 )
 from .. import session_execution
 from ..agent_state import AgentStateMixin

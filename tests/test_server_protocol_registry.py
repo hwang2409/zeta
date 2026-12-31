@@ -94,7 +94,7 @@ _EXPECTED_OWNERSHIP = {
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
         project_init_v1:project_init openai_account_import_v1:account_import_key login_callback_submit_v1:login_complete
         session_tree_budget_set_v1:session_tree_budget_set
-        session_compact_v1:session_compact
+        session_compact_v1:session_compact upgrade_v1:upgrade_apply
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -127,6 +127,7 @@ _EXPECTED_OWNERSHIP = {
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
+        upgrade_v1:upgrade_plan upgrade_v1:upgrade_status
         fleet_read_v1:fleet.list fleet_read_v1:fleet.brief
         fleet_send_v1:fleet.send
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
@@ -337,6 +338,9 @@ _OWNER_FAILURE_CASES = {
     ),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
     "usage_query": ("zeta.server.handlers.usage.query_usage", {"by": "model"}),
+    "upgrade_plan": ("zeta.upgrade.coordinator.plan", {}),
+    "upgrade_status": ("zeta.upgrade.coordinator.status", {}),
+    "upgrade_apply": ("zeta.upgrade.coordinator.plan", {"target": "a" * 40}),
 }
 
 
@@ -678,6 +682,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "resident-health",
         "retention",
         "status",
+        "upgrade",
         "usage",
         "vim",
     }
