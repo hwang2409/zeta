@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import astuple, dataclass
@@ -24,16 +26,19 @@ from ._ci import child_components
 # retention, fork copy, remote sync and deletion leases never see board work.
 _CACHE = 'fleet-board-v1'
 _SUFFIX = '.sqlite3'
+_LOCK_SUFFIX = '.lock'
 PROJECTION_VERSION = 5
 ROOT_TRANSCRIPT = ''
-RETRY: Literal['retry'] = 'retry'
 SOURCE_LIMIT = 256  # Unsealed lead transcripts and unindexed live children per root.
 _BATCH = 2048
-# Rollback journal: a reader and a committing writer briefly exclude each other.
-# Off-loop callers wait out one bounded batch commit instead of reporting a live
-# root unavailable; the writer's shorter wait becomes one coalesced retry.
-_READ_BUSY_TIMEOUT = 2.0
-_WRITE_BUSY_TIMEOUT = 0.25
+# One read's advance budget: at most this many passes (one batch per
+# transcript each) and this much time; whatever is left reads PARTIAL.
+ADVANCE_PASSES = 8
+ADVANCE_SECONDS = 1.0
+# A second reader of the same root waits for the first read to finish.
+LOCK_SECONDS = 2.0
+# Every zeta access is serialized by the board lock; this only bounds a foreign SQLite client.
+_BUSY_TIMEOUT = 0.25
 _RELEVANT = ('child_run_started', 'notification', 'notification_ack')
 _IDLE_ISSUES = frozenset({'decision', 'blocker', 'scheduler_stall', 'repository_stall'})
 _HOLD_AUTO_RECOVERY = {'recovering_hold': True, 'unrecovering_hold': False}
@@ -93,18 +98,52 @@ def board_path(root_path: Path) -> Path:
     return root_path.parent.parent / _CACHE / (root_path.name + _SUFFIX)
 
 
+@contextmanager
+def board_lock(root_path: Path, *, create: bool = True, wait: float = LOCK_SECONDS) -> Iterator[bool]:
+    """The root board's one owner: hold the per-root lock, or yield False after ``wait`` seconds.
+
+    Take it before pinning the session directory, so a deletion's discard
+    either runs first (the pin fails) or waits for this read to finish.
+    """
+    cache = board_path(root_path)
+    supply = private_dir(cache.parent, create=create)
+    if isinstance(supply, Absent):
+        yield False
+        return
+    name = root_path.name + _LOCK_SUFFIX
+    with supply as directory:
+        session_files.ensure_private_file(directory.fd, name, read_only=False)
+        fd = session_files.open_session_file(directory.fd, name, os.O_RDWR)
+    try:
+        yield session_files.flock_with_deadline(fd, wait)
+    finally:
+        os.close(fd)  # Releases the lock.
+
+
 def discard_board(sessions_dir: Path, session_id: str) -> None:
     """Drop a deleted root's disposable board; a missing cache is already gone."""
     path = board_path(sessions_dir / session_id)
     try:
-        supply = private_dir(path.parent, create=False)
-        if isinstance(supply, Absent):
-            return
-        with supply as directory:
-            for name in (path.name, path.name + '-journal'):
-                session_files.unlink_session_file(directory.fd, name)
+        # A read that already pinned the root finishes first. The event loop
+        # never waits; a busy lock still discards, and that read's late write
+        # is an unread orphan.
+        with board_lock(sessions_dir / session_id, create=False, wait=0 if _on_loop() else LOCK_SECONDS):
+            supply = private_dir(path.parent, create=False)
+            if isinstance(supply, Absent):
+                return
+            with supply as directory:
+                for name in (path.name, path.name + '-journal', session_id + _LOCK_SUFFIX):
+                    session_files.unlink_session_file(directory.fd, name)
     except (OSError, ValueError):
         pass  # Disposable: an orphan is never read and resets on a reused id.
+
+
+def _on_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 @contextmanager
@@ -120,7 +159,7 @@ def database(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]
         elif not session_files.regular_file_exists(directory.fd, cache.name):
             raise FileNotFoundError(cache.name)
     uri = cache.as_uri() + ('?mode=rw' if write else '?mode=ro')
-    with closing(sqlite3.connect(uri, uri=True, timeout=_WRITE_BUSY_TIMEOUT if write else _READ_BUSY_TIMEOUT)) as db:
+    with closing(sqlite3.connect(uri, uri=True, timeout=_BUSY_TIMEOUT)) as db:
         db.execute('PRAGMA trusted_schema=OFF')
         db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
         yield db
@@ -419,51 +458,43 @@ def _apply(path: Path, fd: int) -> bool | None | list[str]:
         return None
 
 
-def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> bool | None | Literal['retry']:
-    """One batch per transcript: True at every tip, False after progress, RETRY on lock contention, None otherwise."""
+def _pass(root_path: Path, fd: int) -> bool | None:
+    """One batch per transcript: True at every tip, False after progress, None when stalled.
+
+    A stall (lock contention, a busy or missing source) ends this read's
+    advance; the next read tries again.
+    """
     try:
-        # Pin without a session lease: disposable maintenance that outlives its
-        # store must never make the session look in use to fork, retention or resume.
-        with session_files.session_root(root_path.parent) as sessions_fd, \
-                session_files.child_directory(sessions_fd, root_path.name) as fd:
-            stat_ = os.fstat(fd)
-            if identity is not None and identity != (stat_.st_dev, stat_.st_ino):
-                return None
-            outcome = _apply(root_path, fd)
-            if not isinstance(outcome, list):
-                return outcome
-            # No board write transaction during validation. Rebuild at most one
-            # closed transcript per pass; busy or unavailable sources do not block siblings.
-            contended = False
-            for transcript in outcome:
-                try:
-                    with transcript_directory(fd, root_path.name, transcript) as child_fd:
-                        path = root_path.joinpath(*child_components(root_path.name, transcript))
-                        recovered = recover_closed_history(path, child_fd)
-                        if recovered is True:
-                            # Only continue the worker if we can actually consume
-                            # the index. Failed or raced recovery must not spin.
-                            with committed_history(path, child_fd):
-                                return False
-                        if recovered is None:
-                            contended = True
-                except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
-                    continue
-            return RETRY if contended else None
-    except sqlite3.OperationalError as exc:
-        return RETRY if _busy(exc) else None
+        outcome = _apply(root_path, fd)
+        if not isinstance(outcome, list):
+            return outcome
+        # No board write transaction during validation. Rebuild at most one
+        # closed transcript per pass; busy or unavailable sources do not block siblings.
+        for transcript in outcome:
+            try:
+                with transcript_directory(fd, root_path.name, transcript) as child_fd:
+                    path = root_path.joinpath(*child_components(root_path.name, transcript))
+                    recovered = recover_closed_history(path, child_fd)
+                    if recovered is True:
+                        # Continue only if the index can actually be consumed.
+                        # Failed or raced recovery must not spin.
+                        with committed_history(path, child_fd):
+                            return False
+            except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
+                continue
+        return None
     except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
         return None
 
 
-def _busy(exc: sqlite3.Error) -> bool:
-    return getattr(exc, 'sqlite_errorcode', 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+def advance_board(root_path: Path, fd: int) -> None:
+    """Advance the projection within one read's budget; the caller holds ``board_lock``.
 
-
-def refresh_board(root_path: Path) -> bool:
-    """Off-loop only. Advance at most one batch per indexed transcript.
-
-    May recover one closed lead's derived index, never the transcript itself.
-    Published writable roots maintain this projection automatically.
+    ``fd`` pins the root directory without a session lease, so a read never
+    makes the session look in use to fork, retention or resume. Stops at every
+    tip, on contention or failure, or when the pass or time budget runs out.
     """
-    return advance_board(root_path) is True
+    deadline = time.monotonic() + ADVANCE_SECONDS
+    for _ in range(ADVANCE_PASSES):
+        if _pass(root_path, fd) is not False or time.monotonic() >= deadline:
+            return

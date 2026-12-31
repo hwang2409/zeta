@@ -132,9 +132,7 @@ class ChildRunStoreMixin:
         }
         if name is not None:
             data["name"] = _bounded_utf8(name, _MAX_STORED_TEXT_BYTES)
-        entry = self._append_row("child_run_started", data)
-        self._history_index.mark_board_source()
-        return entry
+        return self._append_row("child_run_started", data)
 
     async def append_child_run_started_async(
         self: ConversationStore,

@@ -309,7 +309,6 @@ class ConversationStore(
                         self._history_index = HistoryIndex(
                             self.session_dir, self.directory_fd, observer=False
                         )
-                        self._history_index.start_board_source(self._board_history_ready())
                     if _validated_log_state is not None:
                         self._install_log_state(_validated_log_state)
                         self._strict_snapshot_sync = True

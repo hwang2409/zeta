@@ -1,4 +1,4 @@
-"""Bounded reads of the board index and exact children's current snapshots."""
+"""The board's one owner: each read advances the projection a bounded step, then pages it."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ from ._projection import (
     SOURCE_LIMIT,
     SourceNotCurrent,
     SourceWatermark,
+    advance_board,
+    board_lock,
     checkpoint,
     committed_history,
     database,
@@ -235,39 +237,62 @@ def _descendants_current(db: sqlite3.Connection, root: str, root_fd: int) -> boo
 
 
 def read_board(root_path: Path, *, cursor: BoardCursor | None = None, limit: int = BOARD_PAGE_LIMIT) -> BoardPage:
-    """Off-loop, read-only. Never loads a conversation or tries to rebuild a cache.
+    """Off-loop only. Advance the root's projection within a bounded budget, then read one page.
 
-    Cursor scope is the exact root and transcript snapshot; discard it if the
-    page is not current. Child lifecycle and CI are independent live snapshots.
-    An empty CI tuple means no evidence yet, not a passing PR.
+    The only board writer: no store or session lifecycle starts board work, so
+    a root nobody reads never writes a board. CURRENT means the projection
+    reached every source's committed tip in this read; PARTIAL carries the
+    watermark it reached. Cursor scope is the exact root and transcript
+    snapshot; discard it if the page is not current. Child lifecycle and CI
+    are independent live snapshots. An empty CI tuple means no evidence yet,
+    not a passing PR.
     """
     if type(limit) is not int or not 1 <= limit <= BOARD_PAGE_LIMIT:
         raise ValueError('invalid board page limit')
+    session_files.require_off_loop_lock('fleet board')
     root = root_path.name
     try:
-        with (
-            session_files.session_directory(root_path.parent, root) as (_, fd),
-            database(root_path) as db,
-        ):
-            mark = checkpoint(db)
-            if mark is not None:
-                watermark, through = mark
-                version_ok = projection_version(db) == PROJECTION_VERSION
-                if (not version_ok or through != watermark.sequence or not watermark.current(fd)
-                        or cursor is not None and cursor.watermark != watermark):
-                    return BoardPage(root, BoardStatus.PARTIAL, watermark, through if version_ok else 0)
-                revision, = db.execute("SELECT revision FROM source WHERE transcript=''").fetchone()
-                if cursor is not None and cursor.revision != revision:
-                    return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
-                rows = db.execute("SELECT child_id,json_extract(lifecycle,'$[1]'),json_extract(hold,'$[1]'),"
-                                  "json_extract(issue,'$[1]') FROM child WHERE child_id>? "
-                                  'ORDER BY child_id LIMIT ?', (cursor.after_child if cursor else '', limit + 1)).fetchall()
-                children = tuple(_child(db, root_path, fd, *row) for row in rows[:limit])
-                if (not _matches_committed_history(root_path, fd, watermark)
-                        or not _descendants_current(db, root, fd)):
-                    return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
-                next_cursor = BoardCursor(watermark, rows[limit - 1][0], revision) if len(rows) > limit else None
-                return BoardPage(root, BoardStatus.CURRENT, watermark, through, children, next_cursor)
+        with board_lock(root_path) as held:
+            if not held:  # Another read of this root is still running.
+                return BoardPage(root, BoardStatus.PARTIAL, None, None)
+            with (
+                session_files.session_root(root_path.parent) as sessions_fd,
+                session_files.child_directory(sessions_fd, root) as fd,
+            ):
+                advance_board(root_path, fd)
+                return _page(root_path, fd, cursor, limit)
+    except sqlite3.OperationalError as exc:
+        if _busy(exc):  # Only a foreign SQLite client can hold the board busy.
+            return BoardPage(root, BoardStatus.PARTIAL, None, None)
     except (OSError, ValueError, TypeError, sqlite3.Error):
         pass
     return BoardPage(root, BoardStatus.UNAVAILABLE, None, None)
+
+
+def _busy(exc: sqlite3.Error) -> bool:
+    return getattr(exc, 'sqlite_errorcode', 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _page(root_path: Path, fd: int, cursor: BoardCursor | None, limit: int) -> BoardPage:
+    root = root_path.name
+    with database(root_path) as db:
+        mark = checkpoint(db)
+        if mark is None:  # The root's history is not indexed to its file yet.
+            return BoardPage(root, BoardStatus.PARTIAL, None, None)
+        watermark, through = mark
+        version_ok = projection_version(db) == PROJECTION_VERSION
+        if (not version_ok or through != watermark.sequence or not watermark.current(fd)
+                or cursor is not None and cursor.watermark != watermark):
+            return BoardPage(root, BoardStatus.PARTIAL, watermark, through if version_ok else 0)
+        revision, = db.execute("SELECT revision FROM source WHERE transcript=''").fetchone()
+        if cursor is not None and cursor.revision != revision:
+            return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
+        rows = db.execute("SELECT child_id,json_extract(lifecycle,'$[1]'),json_extract(hold,'$[1]'),"
+                          "json_extract(issue,'$[1]') FROM child WHERE child_id>? "
+                          'ORDER BY child_id LIMIT ?', (cursor.after_child if cursor else '', limit + 1)).fetchall()
+        children = tuple(_child(db, root_path, fd, *row) for row in rows[:limit])
+        if (not _matches_committed_history(root_path, fd, watermark)
+                or not _descendants_current(db, root, fd)):
+            return BoardPage(root, BoardStatus.PARTIAL, watermark, through)
+        next_cursor = BoardCursor(watermark, rows[limit - 1][0], revision) if len(rows) > limit else None
+        return BoardPage(root, BoardStatus.CURRENT, watermark, through, children, next_cursor)

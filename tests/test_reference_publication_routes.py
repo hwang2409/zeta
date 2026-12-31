@@ -306,9 +306,6 @@ def _published_files(home: Path) -> dict[str, bytes]:
         if path.is_file()
         and path.name not in ignored
         and ".domain-locks" not in path.parts
-        # An open root's off-loop board maintenance rewrites this derived cache on
-        # its own schedule; it is never a session reference publication.
-        and "fleet-board-v1" not in path.parts
     }
 
 

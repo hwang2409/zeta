@@ -399,7 +399,6 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                         operation=_pending_operation is not None,
                     )
                 if opened is not None:
-                    opened.store.start_board_maintenance()
                     return opened
                 if _session_id is not None:
                     raise SessionError("session id already exists")
@@ -640,7 +639,6 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 self._copy_metadata(opened.metadata, migrated)
             self._complete_root_recovery(opened.metadata, store)
             prove(self, session_id, store.directory_fd, generation)
-            store.start_board_maintenance()
             return opened, generation
         except BaseException:
             store.close()

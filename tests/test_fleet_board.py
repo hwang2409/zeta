@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
-import time
 from pathlib import Path
 
 import pytest
 
-from tests.support.owned import hang_guard
 from zeta.core.session_metadata import SessionMetadata
 from zeta.core.store import ConversationStore
 from zeta.fleet_board import (
+    BoardPage,
     BoardStatus,
     CiCheck,
     CiCheckState,
@@ -21,13 +19,13 @@ from zeta.fleet_board import (
     CiScope,
     Issue,
     RowSource,
+    _projection,
     publish_ci,
     read_board,
     read_ci,
-    refresh_board,
     reserve_ci,
 )
-from zeta.fleet_board._projection import RETRY, advance_board, board_path
+from zeta.fleet_board._projection import board_path
 from zeta.storage_format import open_writer
 
 pytestmark = pytest.mark.platform  # Pinned session folders, atomic files and flock.
@@ -58,13 +56,31 @@ def _child(root: Path, child_id: str, **fields: object) -> Path:
     return path
 
 
-def test_board_refresh_is_separate_and_cursor_is_snapshot_scoped(tmp_path: Path) -> None:
+def _current(root: Path, *, reads: int = 4) -> BoardPage:
+    """Read until CURRENT: the root, then each newly found lead transcript."""
+    for _ in range(reads):
+        page = read_board(root)
+        if page.status is BoardStatus.CURRENT:
+            return page
+    raise AssertionError(f'board stayed {page.status.value} after {reads} reads')
+
+
+def _unadvanced(root: Path, monkeypatch: pytest.MonkeyPatch, **kwargs: object) -> BoardPage:
+    """A read whose advance budget is already spent: what the projection holds now."""
+    with monkeypatch.context() as patch:
+        # test-contract: seam observe a commit the projection has not reached yet.
+        patch.setattr(_projection, 'ADVANCE_PASSES', 0)
+        return read_board(root, **kwargs)
+
+
+def test_read_advances_and_cursor_is_snapshot_scoped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = _root(tmp_path)
+    unindexed = read_board(root)
+    assert unindexed.status is BoardStatus.PARTIAL and unindexed.watermark is None, \
+        'a root whose history is not indexed yet is not a failure'
     with ConversationStore(root.parent, session_id=root.name, cwd=tmp_path) as store:
-        assert read_board(root).status is BoardStatus.UNAVAILABLE
-        store.append_child_run_started('root:2', None, None, 'private task', NOW)
+        first = store.append_child_run_started('root:2', None, None, 'private task', NOW)
         store.append_child_run_started('root:1', None, None, 'private task', NOW)
-        assert refresh_board(root)
         page = read_board(root, limit=1)
         assert page.status is BoardStatus.CURRENT
         assert [child.child_instance_id for child in page.children] == ['root:1']
@@ -72,8 +88,8 @@ def test_board_refresh_is_separate_and_cursor_is_snapshot_scoped(tmp_path: Path)
         second = read_board(root, cursor=page.next_cursor, limit=1)
         assert [child.child_instance_id for child in second.children] == ['root:2']
         row = store.append_child_run_started('root:3', None, None, 'private task', NOW)
-        assert read_board(root).status is BoardStatus.PARTIAL
-        assert refresh_board(root)
+        behind = _unadvanced(root, monkeypatch)
+        assert behind.status is BoardStatus.PARTIAL and behind.projected_through == first.seq + 1
         current = read_board(root)
         assert current.watermark is not None
         assert (current.projected_through, current.watermark.row_id) == (row.seq, row.id)
@@ -97,8 +113,7 @@ def test_board_keeps_questions_holds_and_ci_independent(tmp_path: Path) -> None:
         ))
         publish_ci(tmp_path, reserve_ci(tmp_path, scope), observed_head=A,
                    checks=(CiCheck('actions/build', 1, CiCheckState.PENDING),))
-        assert refresh_board(root)
-        (entry,) = read_board(root).children
+        (entry,) = _current(root, reads=1).children
         assert entry.child_instance_id == child
         assert entry.hold is not None and entry.hold.active is True
         assert entry.hold.source is not None and entry.hold.source.row_id == hold.id
@@ -109,8 +124,7 @@ def test_board_keeps_questions_holds_and_ci_independent(tmp_path: Path) -> None:
         store.append_many((('notification_ack', {'notification_id': question.id}),))
         store._sync_history_index(())
         _child(root, child, account_status={'held': False})
-        assert refresh_board(root)
-        (entry,) = read_board(root).children
+        (entry,) = _current(root, reads=1).children
         assert entry.hold is None
         assert len(entry.questions) == 1 and entry.questions[0].pending is None
         assert 'questions' in entry.incomplete
@@ -221,8 +235,7 @@ def test_board_folds_typed_idle_categories_and_ignores_legacy_text(
             ('notification_ack', {'notification_id': blocker_row.id}),
         ))
         store._sync_history_index(())
-        assert refresh_board(root)
-        board = {entry.child_instance_id: entry for entry in read_board(root).children}
+        board = {entry.child_instance_id: entry for entry in _current(root, reads=1).children}
         assert board['root:1'].lifecycle is not None
         assert board['root:1'].lifecycle.state == 'idle'
         assert board['root:1'].lifecycle.source == RowSource(idle_row.seq, idle_row.id)
@@ -265,8 +278,7 @@ def test_board_folds_typed_hold_categories_and_preserves_legacy(tmp_path: Path) 
                               'text': 'private', 'child_category': 'unrecovering_hold',
                               'provider_switch': {'state': 'moved'}}),
         ))
-        assert refresh_board(root)
-        board = {entry.child_instance_id: entry for entry in read_board(root).children}
+        board = {entry.child_instance_id: entry for entry in _current(root, reads=1).children}
         assert board['root:1'].hold is not None
         assert board['root:1'].hold.active is True
         assert board['root:1'].hold.automatic_recovery is True
@@ -322,8 +334,7 @@ def test_board_folds_typed_completion_categories_and_lost_terminal(tmp_path: Pat
                               'child_instance_id': 'root:6', 'child_session_path': str(p6), 'description': 'd6',
                               'text': 'private', 'report_status': 'blocked', 'summary': 'blocked on upstream'}),
         ))
-        assert refresh_board(root)
-        board = {entry.child_instance_id: entry for entry in read_board(root).children}
+        board = {entry.child_instance_id: entry for entry in _current(root, reads=1).children}
         assert board['root:1'].lifecycle is not None and board['root:1'].lifecycle.state == 'completed'
         assert board['root:1'].lifecycle.source == RowSource(c1.seq, c1.id)
         assert board['root:1'].issue is None
@@ -353,14 +364,13 @@ def test_board_rebuilds_stale_projection_version(
                               'child_instance_id': 'root:1', 'child_session_path': str(root / 'agents' / '1'),
                               'description': 'd', 'text': 'private', 'child_category': 'blocker'}),
         ))
-        assert refresh_board(root)
+        _current(root, reads=1)
         with sqlite3.connect(board_path(root)) as db:
             db.execute('PRAGMA user_version = 0')
             db.execute("UPDATE child SET issue = NULL WHERE child_id = 'root:1'")
             db.commit()
-        stale = read_board(root)
+        stale = _unadvanced(root, monkeypatch)
         assert stale.status is BoardStatus.PARTIAL and stale.projected_through == 0
-        assert refresh_board(root)
         rebuilt = read_board(root)
         assert rebuilt.status is BoardStatus.CURRENT
         assert rebuilt.children[0].issue == Issue('blocker', RowSource(row.seq, row.id))
@@ -372,14 +382,9 @@ def _ask(child: str, question: str) -> tuple[str, dict]:
                              'description': 'question', 'text': 'private message'})
 
 
-def _refreshed(root: Path, *, batches: int = 4) -> None:
-    for _ in range(batches):  # Root, then each newly found lead transcript.
-        if refresh_board(root):
-            return
-    raise AssertionError('board did not reach every transcript tip')
-
-
-def test_grandchild_facts_in_a_lead_transcript_reach_the_root_board(tmp_path: Path) -> None:
+def test_grandchild_facts_in_a_lead_transcript_reach_the_root_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root = _root(tmp_path)
     lead_id, grandchild = 'root:1', 'root:1:2'
     _child(root, lead_id)
@@ -401,7 +406,7 @@ def test_grandchild_facts_in_a_lead_transcript_reach_the_root_board(tmp_path: Pa
         lead._sync_history_index(())
         publish_ci(tmp_path, reserve_ci(tmp_path, scope), observed_head=A,
                    checks=(CiCheck('actions/build', 1, CiCheckState.FAILED),))
-        _refreshed(root)
+        _current(root)
         page = read_board(root)
         assert page.status is BoardStatus.CURRENT
         board = {entry.child_instance_id: entry for entry in page.children}
@@ -419,14 +424,14 @@ def test_grandchild_facts_in_a_lead_transcript_reach_the_root_board(tmp_path: Pa
                                             'status': 'withdrawn', 'description': 'question',
                                             'text': 'private withdrawal'}),))
         lead._sync_history_index(())
-        assert read_board(root).status is BoardStatus.PARTIAL
-        _refreshed(root)
+        assert _unadvanced(root, monkeypatch).status is BoardStatus.PARTIAL
+        _current(root)
         (entry,) = [e for e in read_board(root).children if e.child_instance_id == grandchild]
         assert entry.questions == ()
 
         # Replay from committed history alone rebuilds the same nested facts.
         board_path(root).unlink()
-        _refreshed(root)
+        _current(root)
         page = read_board(root)
         assert page.status is BoardStatus.CURRENT
         board = {entry.child_instance_id: entry for entry in page.children}
@@ -435,7 +440,7 @@ def test_grandchild_facts_in_a_lead_transcript_reach_the_root_board(tmp_path: Pa
 
         # A live child that opened its own child store but isn't indexed yet is partial.
         store.append_child_run_started('root:3', None, None, 'private task', NOW)
-        _refreshed(root)
+        _current(root)
         _child(root, 'root:3:1')
         assert read_board(root).status is BoardStatus.PARTIAL
 
@@ -459,7 +464,7 @@ def test_handoff_replay_matches_incremental_across_batches(
                 'child_instance_id': child, 'child_session_path': str(child_path),
                 'description': 'offline', 'last_progress_at': NOW, 'stalled_seconds': 300, 'text': 'stall',
             }),))
-            _refreshed(root)
+            _current(root)
             before = next(c for c in read_board(root).children if c.child_instance_id == child)
             assert before.issue is not None and before.issue.kind == 'stall'
 
@@ -474,14 +479,14 @@ def test_handoff_replay_matches_incremental_across_batches(
                               'child_instance_id': lead_id, 'child_session_path': str(lead_path),
                               'description': 'offline', 'text': 'finished'}),
         ))
-        _refreshed(root)
+        _current(root)
         incremental = read_board(root)
         entry = next(c for c in incremental.children if c.child_instance_id == child)
         assert entry.lifecycle is not None and entry.lifecycle.source == RowSource(recovered.seq, recovered.id)
         assert entry.issue is None
 
         board_path(root).unlink()
-        _refreshed(root)
+        _current(root)
         rebuilt = read_board(root)
         assert rebuilt.children == incremental.children, 'cold replay restored a pre-adoption fact'
 
@@ -496,13 +501,13 @@ def test_cursor_rejects_descendant_only_advancement(tmp_path: Path) -> None:
     ):
         store.append_child_run_started(lead_id, None, None, 'offline', NOW)
         lead.append_child_run_started(child, lead_id, None, 'offline', NOW)
-        _refreshed(root)
+        _current(root)
         first = read_board(root, limit=1)
         assert first.next_cursor is not None
         assert read_board(root, cursor=first.next_cursor).status is BoardStatus.CURRENT
 
         lead.append_many((_ask(child, 'new-question'),))
-        _refreshed(root)
+        _current(root)
         current = read_board(root, limit=1)
         assert current.status is BoardStatus.CURRENT and current.watermark == first.watermark
         stale = read_board(root, cursor=first.next_cursor)
@@ -537,7 +542,7 @@ def test_terminal_receipt_provenance_survives_replay(
     ):
         store.append_child_run_started(lead_id, None, None, 'offline', NOW)
         lead.append_child_run_started(child, lead_id, None, 'offline', NOW)
-        _refreshed(root)
+        _current(root)
         blocked = {'child_category': 'blocked', 'report_status': 'blocked', 'summary': 'blocked on upstream'}
         rows = {}
         winner = None
@@ -553,7 +558,7 @@ def test_terminal_receipt_provenance_survives_replay(
             }),))
             if winner is None or recipient != 'mirror':
                 winner = recipient
-            _refreshed(root)
+            _current(root)
             entry = next(c for c in read_board(root).children if c.child_instance_id == child)
             assert entry.lifecycle is not None and entry.lifecycle.state == 'completed'
             assert entry.lifecycle.source == RowSource(rows[winner].seq, rows[winner].id), (
@@ -569,7 +574,7 @@ def test_terminal_receipt_provenance_survives_replay(
         for phase in ('incremental', 'cold replay'):
             if phase == 'cold replay':
                 board_path(root).unlink()
-            _refreshed(root, batches=8)  # One row per batch, including the late facts.
+            _current(root, reads=8)  # One row per batch, including the late facts.
             page = read_board(root)
             assert page.status is BoardStatus.CURRENT
             entry = next(c for c in page.children if c.child_instance_id == child)
@@ -579,41 +584,24 @@ def test_terminal_receipt_provenance_survives_replay(
             assert entry.questions == ()
 
 
-def test_live_board_waits_out_a_concurrent_board_commit(tmp_path: Path) -> None:
+@pytest.mark.parametrize('lock', ['SHARED', 'EXCLUSIVE'])
+def test_foreign_sqlite_lock_reads_partial_never_unavailable(tmp_path: Path, lock: str) -> None:
+    # Every zeta access holds the board lock; only a foreign SQLite client can
+    # still hold the cache busy. That bounds the wait and reads PARTIAL.
     root = _root(tmp_path)
     with ConversationStore(root.parent, session_id=root.name, cwd=tmp_path) as store:
-        store.append_child_run_started('root:1', None, None, 'private task', NOW)
-        assert refresh_board(root)
-        locked = threading.Event()
-
-        def commit() -> None:
-            # A board writer's commit holds the exclusive lock for one batch.
-            with sqlite3.connect(board_path(root), timeout=0) as writer:
-                writer.execute('BEGIN EXCLUSIVE')
-                locked.set()
-                # test-contract: latency hold the commit lock while the reader starts.
-                time.sleep(0.2)
-                writer.rollback()
-
-        thread = threading.Thread(target=commit)
-        thread.start()
-        try:
-            assert locked.wait(hang_guard())
-            assert read_board(root).status is BoardStatus.CURRENT, 'live root read as unavailable during a commit'
-        finally:
-            thread.join(hang_guard())
-
-
-def test_board_commit_blocked_by_a_reader_retries(tmp_path: Path) -> None:
-    root = _root(tmp_path)
-    with ConversationStore(root.parent, session_id=root.name, cwd=tmp_path) as store:
-        store.append_child_run_started('root:1', None, None, 'private task', NOW)
-        assert refresh_board(root)
-        store.append_child_run_started('root:2', None, None, 'private task', NOW)
-        with sqlite3.connect(board_path(root), timeout=0) as reader:
-            reader.execute('BEGIN')
-            reader.execute('SELECT count(*) FROM source').fetchone()
-            assert advance_board(root) == RETRY, 'reader contention stopped board maintenance'
-            reader.rollback()
-        assert refresh_board(root)
-        assert read_board(root).status is BoardStatus.CURRENT
+        first = store.append_child_run_started('root:1', None, None, 'private task', NOW)
+        assert _current(root, reads=1).projected_through == first.seq
+        row = store.append_child_run_started('root:2', None, None, 'private task', NOW)
+        with sqlite3.connect(board_path(root), timeout=0) as foreign:
+            if lock == 'SHARED':
+                foreign.execute('BEGIN')
+                foreign.execute('SELECT count(*) FROM source').fetchone()
+            else:
+                foreign.execute('BEGIN EXCLUSIVE')
+            page = read_board(root)
+            assert page.status is BoardStatus.PARTIAL, 'a foreign SQLite lock made a live root unavailable'
+            if lock == 'SHARED':
+                assert page.projected_through == first.seq
+            foreign.rollback()
+        assert _current(root, reads=1).projected_through == row.seq
