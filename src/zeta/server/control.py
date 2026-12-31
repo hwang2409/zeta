@@ -527,7 +527,7 @@ class ServeControl:
         with self.hold_binding_transition():
             await loop.rebind_mcp(headers, configs)
             self._end_grace_deadline()
-            await loop._ensure_mcp_servers()
+            await loop.ensure_mcp_servers()
             self._active_mcp_bindings = headers
 
     async def controller_ready(self, *, reconnect: bool = False) -> None:
