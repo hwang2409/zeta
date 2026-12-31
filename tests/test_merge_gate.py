@@ -1894,6 +1894,21 @@ def test_red_main_hold_starts_pr_macos_once_per_head_and_never_waits(gate: Harne
     assert "labels[]=macos" in post["argv"], post
 
 
+def test_red_main_hold_never_restarts_pr_macos_whose_shards_are_still_running(gate: Harness) -> None:
+    """The aggregate macOS check appears only after the shards finish: a head whose shards run is pending, so the
+    gate refuses without touching the label (a re-add would cancel the running run)."""
+    main_macos(gate, ["success", None, None, "failure", None], USED)
+    (gate.repo.work / "tests").mkdir(exist_ok=True)
+    head = gate.repo.pull(30, {"tests/test_x.py": "fix"})
+    gate.set("GET pulls/30", pr_reply(head, ("macos",)))
+    gate.set(f"GET commits/{head}/check-runs", runs_reply(
+        *[(name, "completed", "success") for name in [*REQUIRED, "merge resolution"]],
+        ("pytest (macos-latest, shard 1/2)", "in_progress", None), ("pytest (macos-latest, shard 2/2)", "queued", None)))
+    got, output = gate.run("run", "30", "--lane", "a", "--head", head)
+    assert got == 1 and gate.merges() == [] and f"macOS is pending on head {head[:12]}" in output, output
+    assert not [key for key in gate.call_keys() if key.startswith(("DELETE issues/", "POST issues/"))], output
+
+
 @pytest.mark.parametrize("push", ["success", None])
 def test_a_red_dispatch_run_on_a_main_sha_holds_nothing(gate: Harness, push: str | None) -> None:
     """A manual dispatch of ci-macos-main.yml (a self-hosted proof run) on main's sha reports under main's macOS

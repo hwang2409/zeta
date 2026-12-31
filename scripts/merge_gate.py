@@ -956,10 +956,17 @@ def macos_hold(gate: Gate, pr: int, head: str, red: tuple[str, set[str]] | None 
     held = sorted(tests & set(files.split())) if not code else sorted(tests)
     if not held:
         return
-    mac = outcome(gate.check_runs(head).get(MACOS_CHECK))
+    runs = gate.check_runs(head)
+    mac = outcome(runs.get(MACOS_CHECK))
+    # the aggregate check appears only after the shards finish: running shards are a pending run, not a missing one
+    if mac == "missing" and any(name.startswith(MACOS_SHARD_PREFIX) and outcome(run) == "pending"
+                                for name, run in runs.items()):
+        mac = "pending"
     if mac != "success":
         why = (request_macos(gate, pr) if mac == "missing"
-               else f"macOS is {mac} on head {head[:12]}; re-run once it is green")
+               else f"macOS is pending on head {head[:12]}; re-run once it is green" if mac == "pending"
+               else f"macOS is {mac} on head {head[:12]}; remove and re-add the `{MACOS_LABEL}` label for a fresh "
+                    "run, then re-run once it is green")
         raise GateExit(REFUSED, f"{named} fails {', '.join(held)}, which this PR changes; merge after main macOS is "
                                 f"green, or {why}")
     say(f"{named} fails {', '.join(held)}; admitted: macOS green on {head[:12]}")
