@@ -80,9 +80,12 @@ def _install_codex(
     return requests
 
 
-async def _run(tmp_path: Path, arguments: dict):
-    store = ConversationStore(tmp_path / "sessions")
-    registry = ToolRegistry(tmp_path, skill_catalog=SkillCatalog.empty(), session_store=store)
+async def _run(tmp_path: Path, arguments: dict, *, cwd: Path | None = None, **registry_options):
+    cwd = cwd or tmp_path
+    store = ConversationStore(tmp_path / "sessions", cwd=cwd, bash_cwd=cwd)
+    registry = ToolRegistry(
+        cwd, skill_catalog=SkillCatalog.empty(), session_store=store, **registry_options
+    )
     try:
         raw = await registry.execute(ToolCall("img-1", "generate_image", arguments))
         return raw, store.session_dir
@@ -106,6 +109,10 @@ async def test_generate_image_saves_file_returns_image_and_renders(monkeypatch, 
     assert raw["isError"] is False
     (tool,) = requests[0]["tools"]
     assert tool == {"type": "image_generation", "output_format": "png", "size": "1024x1024"}
+    (message,) = requests[0]["input"]
+    assert message["content"] == [{"type": "input_text", "text": "teal square"}]
+    assert "editor" not in requests[0]["instructions"]
+    assert "source" not in raw["structuredContent"]
     saved = Path(raw["structuredContent"]["path"])
     assert saved.parent == session_dir / "images"
     assert saved.read_bytes() == png
@@ -129,6 +136,145 @@ async def test_generate_image_saves_file_returns_image_and_renders(monkeypatch, 
     assert [block["type"] for block in wire["content_blocks"]] == ["text", "image"]
     assert wire["content_blocks"][1]["mimeType"] == "image/png"
     assert wire["structured_content"]["path"] == str(saved)
+
+
+def _completed(png: bytes) -> bytes:
+    return _sse(
+        _image_done(status="completed", result=base64.b64encode(png).decode(), size="12x8"),
+        {"type": "response.completed", "response": {"status": "completed"}},
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_image_edits_input_image_and_renders(monkeypatch, tmp_path):
+    source = _png(30, 20)
+    (tmp_path / "in.png").write_bytes(source)
+    edited = _png(12, 8)
+    requests = _install_codex(monkeypatch, 200, _completed(edited))
+
+    arguments = {"prompt": "add a red umbrella", "image": "in.png", "size": "auto"}
+    raw, session_dir = await _run(tmp_path, arguments)
+
+    assert raw["isError"] is False, raw
+    (request,) = requests
+    (message,) = request["input"]
+    assert message["content"] == [
+        {"type": "input_text", "text": "add a red umbrella"},
+        {"type": "input_image",
+         "image_url": "data:image/png;base64," + base64.b64encode(source).decode()},
+    ]
+    (tool,) = request["tools"]
+    assert tool == {"type": "image_generation", "output_format": "png", "size": "auto",
+                    "action": "edit"}
+    assert "edit the attached image" in request["instructions"]
+    saved = Path(raw["structuredContent"]["path"])
+    assert saved.parent == session_dir / "images"
+    assert saved.read_bytes() == edited
+    assert (tmp_path / "in.png").read_bytes() == source
+    resolved = (tmp_path / "in.png").resolve()
+    assert raw["structuredContent"]["source"] == str(resolved)
+    assert raw["content"][0]["text"] == f"edited 12x8 png {resolved} saved to {saved}"
+
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=ToolCall("img-1", "generate_image", arguments),
+        tool_result=_validated_tool_result(raw, "img-1"),
+    )
+    rendered = render_event(event)
+    assert isinstance(rendered, Fold)
+    assert rendered.summary.plain == f"⏺ edited 12x8 png {resolved} -> {saved}"
+    wire = event_contract.tool_end(event, fidelity=True)["tool_result"]
+    assert [block["type"] for block in wire["content_blocks"]] == ["text", "image"]
+    assert wire["structured_content"]["source"] == str(resolved)
+
+
+def _jpeg() -> bytes:
+    output = io.BytesIO()
+    Image.new("RGB", (20, 10), "navy").save(output, format="JPEG")
+    return output.getvalue()
+
+
+def _animated_gif() -> bytes:
+    output = io.BytesIO()
+    first, second = Image.new("RGB", (16, 16), "red"), Image.new("RGB", (16, 16), "blue")
+    first.save(output, format="GIF", save_all=True, append_images=[second], duration=50, loop=0)
+    return output.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "data", "prefix"), [
+    ("in.jpg", _jpeg(), "data:image/jpeg;base64,"),
+    ("in.gif", _animated_gif(), "data:image/"),
+], ids=["jpeg", "animated-gif"])
+async def test_generate_image_edit_sends_normalized_input(
+    monkeypatch, tmp_path, name, data, prefix
+):
+    (tmp_path / name).write_bytes(data)
+    requests = _install_codex(monkeypatch, 200, _completed(_png(12, 8)))
+
+    raw, _ = await _run(tmp_path, {"prompt": "x", "image": name})
+
+    assert raw["isError"] is False, raw
+    url = requests[0]["input"][0]["content"][1]["image_url"]
+    assert url.startswith(prefix)
+    header, encoded = url.split(",", 1)
+    sent = Image.open(io.BytesIO(base64.b64decode(encoded)))
+    # an animated input reaches Codex as one still frame
+    assert getattr(sent, "n_frames", 1) == 1
+    assert header == f"data:{Image.MIME[sent.format]};base64"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("setup", "image", "options", "kind", "message"), [
+    (None, "missing.png", {}, "error", "could not open path"),
+    ("text", "notes.txt", {}, "invalid_arguments", "is not a PNG, JPEG, GIF, or WebP image"),
+    ("directory", "folder", {}, "error", "is a directory"),
+    ("outside", "../outside.png", {"tool_allow": ["generate_image"]},
+     "sandbox_violation", "path escaped"),
+    ("png", "in.png", {"size": "1536x1024"}, "invalid_arguments",
+     "size cannot be set when editing; the edit keeps the input image's aspect ratio"),
+], ids=["missing", "text", "directory", "restricted-outside", "size"])
+async def test_generate_image_edit_input_errors_send_nothing(
+    monkeypatch, tmp_path, setup, image, options, kind, message
+):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    if setup == "text":
+        (cwd / image).write_text("not an image")
+    elif setup == "directory":
+        (cwd / image).mkdir()
+    elif setup == "outside":
+        (tmp_path / "outside.png").write_bytes(_png(4, 4))
+    elif setup == "png":
+        (cwd / image).write_bytes(_png(4, 4))
+    requests = _install_codex(monkeypatch, 200, _completed(_png(12, 8)))
+    arguments = {"prompt": "x", "image": image}
+    if "size" in options:
+        arguments["size"] = options.pop("size")
+
+    raw, session_dir = await _run(tmp_path, arguments, cwd=cwd, **options)
+
+    assert raw["isError"] is True
+    assert raw["structuredContent"]["error"]["kind"] == kind
+    assert message in raw["content"][0]["text"]
+    assert requests == []
+    assert not (session_dir / "images").exists()
+
+
+@pytest.mark.asyncio
+async def test_generate_image_edit_unreadable_input_is_invalid_arguments(monkeypatch, tmp_path):
+    (tmp_path / "in.png").write_bytes(_png(4, 4))
+    server = "The image data you provided does not represent a valid image."
+    _install_codex(monkeypatch, 400, json.dumps({"error": {
+        "code": "invalid_value", "type": "invalid_request_error", "param": "input",
+        "message": server,
+    }}).encode())
+
+    raw, session_dir = await _run(tmp_path, {"prompt": "x", "image": "in.png"})
+
+    assert raw["structuredContent"]["error"]["kind"] == "invalid_arguments"
+    assert raw["content"][0]["text"].endswith(f"Codex could not read the input image: {server}")
+    assert not (session_dir / "images").exists()
 
 
 _RESET = int((datetime.now(UTC) + timedelta(hours=3)).timestamp())
@@ -188,9 +334,9 @@ def _register(home: Path) -> None:
 
 
 async def _two_accounts(
-    monkeypatch: pytest.MonkeyPatch, limited: set[AccountId]
+    monkeypatch: pytest.MonkeyPatch, limited: set[AccountId], limit_body: bytes = _LIMIT_BODY
 ) -> tuple[Path, list[AccountId]]:
-    """Two registered Codex accounts; ``limited`` ones answer a usage-limit 429."""
+    """Two registered Codex accounts; ``limited`` ones answer a 429 with ``limit_body``."""
     home = account_home(None)
     await asyncio.to_thread(_register, home)
     served: list[AccountId] = []
@@ -202,7 +348,7 @@ async def _two_accounts(
         account = AccountId(*request.headers["x-test-account"].split(":", 1))
         served.append(account)
         if account in limited:
-            return httpx.Response(429, content=_LIMIT_BODY)
+            return httpx.Response(429, content=limit_body)
         return httpx.Response(200, content=_IMAGE_BODY)
 
     def client_factory(*args, **kwargs):
@@ -232,6 +378,30 @@ async def test_generate_image_limit_falls_back_to_next_codex_account(monkeypatch
     raw, _ = await _run(tmp_path, {"prompt": "teal square"})
     assert raw["isError"] is False, raw
     assert served == [_FIRST, _SECOND, _SECOND]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    json.dumps({"error": {"type": "rate_limit_exceeded"}}).encode(), b"",
+], ids=["rate-limit", "empty"])
+async def test_generate_image_unverified_429_is_unavailable(monkeypatch, tmp_path, body):
+    home, served = await _two_accounts(monkeypatch, limited={_FIRST}, limit_body=body)
+
+    raw, _ = await _run(tmp_path, {"prompt": "teal square"})
+
+    assert raw["structuredContent"]["error"]["kind"] == "unavailable", raw
+    assert "usage limit" not in raw["content"][0]["text"]
+    # an unverified 429 is no usage limit: nothing is recorded and no other account is tried
+    assert served == [_FIRST]
+    first = await asyncio.to_thread(read_usage, AccountStore(home), _FIRST)
+    assert not first.known_exhausted()
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=ToolCall("img-1", "generate_image", {"prompt": "teal square"}),
+        tool_result=_validated_tool_result(raw, "img-1"),
+    )
+    wire = event_contract.tool_end(event, fidelity=True)["tool_result"]
+    assert wire["structured_content"]["error"]["kind"] == "unavailable"
 
 
 @pytest.mark.asyncio

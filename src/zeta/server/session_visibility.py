@@ -26,12 +26,18 @@ from typing import TYPE_CHECKING
 from ..core.checkpoints import ConversationIntegrityError, load_session_json
 from ..core.project_context import (
     ProjectDiscovery,
-    discover_project,
     resolve_project_context_from_projects,
 )
-from ..core.session import SessionError, SessionNotFoundError, login_home
+from ..core.session import SessionError, SessionNotFoundError
 from ..core.session_files import child_directory, read_session_file, session_root
 from ..core.session_metadata import META_VERSION
+from ..project_context.session_project import (
+    SessionProjects,
+    discover,
+    known_project,
+    resolve,
+    session_project,
+)
 from ..project_registry import Project, ProjectRegistry, ProjectRegistryError
 from .protocol import ErrorDescriptor, ProtocolError, resource_error
 
@@ -45,16 +51,19 @@ if TYPE_CHECKING:
 class ReadScope:
     """The launch scope. Every pair shares one object, so a move is seen by all of them."""
 
-    def __init__(self, project_id: str | None, launch: ProjectDiscovery | None = None) -> None:
+    def __init__(
+        self, project_id: str | None, launch: ProjectDiscovery | None = None, *, launch_cwd: str | None = None,
+    ) -> None:
         self._project_id = project_id  # None is the project-less scope
         self._launch = launch  # set only while the scope may still move None -> P
         self._lock = threading.Lock()
+        self.launch_cwd = launch_cwd  # serve's launch directory, when it was captured
 
     @classmethod
     def at_launch(cls, projects: Sequence[Project], cwd: str | Path) -> ReadScope:
-        discovery = _discover(cwd)
-        project_id = _resolve(projects, discovery)
-        return cls(project_id, discovery if project_id is None else None)
+        discovery = discover(cwd)
+        project_id = resolve(projects, discovery)
+        return cls(project_id, discovery if project_id is None else None, launch_cwd=str(cwd))
 
     @property
     def project_id(self) -> str | None:
@@ -89,36 +98,6 @@ def list_scope(server: ZetaServer) -> ReadScope | None:
         return None
 
 
-def _discover(cwd: str | Path) -> ProjectDiscovery:
-    discovery = discover_project(cwd, user_home=login_home())
-    # git fails in a removed directory too; that path is still matched by containment
-    if discovery.git_unavailable and (not discovery.eligible or discovery.cwd.exists()):
-        raise ProjectRegistryError("cannot resolve the directory's project")
-    return discovery
-
-
-def _resolve(projects: Sequence[Project], discovery: ProjectDiscovery) -> str | None:
-    project = resolve_project_context_from_projects(discovery, tuple(projects))
-    return project.project_id if project is not None else None
-
-
-def cwd_project(projects: Sequence[Project], cwd: str | Path) -> str | None:
-    """The project the session project resolver puts ``cwd`` in. The resolver uses the
-    real path (symlinks followed, ``..`` removed); a cwd that no longer exists is matched
-    by that path. Raise ``ProjectRegistryError`` when git cannot answer for it."""
-    return _resolve(projects, _discover(cwd))
-
-
-def _known(projects: Sequence[Project], project_id: str | None) -> bool:
-    return project_id is not None and any(project.project_id == project_id for project in projects)
-
-
-def _session_project(projects: Sequence[Project], project_id: str | None, cwd: str) -> str | None:
-    if _known(projects, project_id):
-        return project_id
-    return cwd_project(projects, cwd)  # project-less, or its project was deleted
-
-
 class ListedSessions:
     """The rule above for the rows of one session list request. It reads the registry
     once and resolves each distinct stored cwd at most once. A list never fails or hides
@@ -129,8 +108,7 @@ class ListedSessions:
         self._projects = projects
         self._scope_id: str | None = None
         self._scope_known = False
-        self._cwds: dict[str, str | None] = {}
-        self._unresolved: set[str] = set()
+        self._resolver = SessionProjects(projects) if projects is not None else None
         if scope is not None and projects is not None:
             try:
                 self._scope_id = scope.resolve(projects)
@@ -150,28 +128,16 @@ class ListedSessions:
 
     def project(self, metadata: SessionMetadata) -> str | None:
         """The project the session counts as. Raise ``ProjectRegistryError`` when unknown."""
-        projects = self._projects
-        if projects is None:
+        if self._resolver is None:
             raise ProjectRegistryError("cannot read the project registry")
-        project_id = metadata.project_id
-        if project_id is not None and any(project.project_id == project_id for project in projects):
-            return project_id
-        cwd = metadata.cwd
-        if cwd not in self._cwds and cwd not in self._unresolved:
-            try:
-                self._cwds[cwd] = cwd_project(projects, cwd)
-            except (ProjectRegistryError, OSError, ValueError):
-                self._unresolved.add(cwd)
-        if cwd in self._unresolved:
-            raise ProjectRegistryError("cannot resolve the directory's project")
-        return self._cwds[cwd]
+        return self._resolver.project(metadata.project_id, metadata.cwd)
 
     def require_project(self, project_id: str) -> None:
         if self._projects is None:
             raise ProtocolError(
                 ErrorDescriptor.STATE_READ_UNAVAILABLE, "state unavailable", {"retryable": True},
             )
-        if not _known(self._projects, project_id):
+        if not known_project(self._projects, project_id):
             raise ProtocolError(
                 ErrorDescriptor.PROJECT_NOT_FOUND, f"project not found: {project_id}", {"project_id": project_id},
             )
@@ -182,6 +148,12 @@ class ListedSessions:
             return self.project(metadata)
         except ProjectRegistryError:
             return metadata.project_id
+
+    def scope_project(self) -> str | None:
+        """The scope's project (None: project-less). Raise ``ProjectRegistryError`` when unknown."""
+        if not self._scope_known:
+            raise ProjectRegistryError("cannot resolve the read scope")
+        return self._scope_id
 
     def in_scope(self, metadata: SessionMetadata) -> bool | None:
         """Whether the rule lets this connection read the session; None when unknown."""
@@ -212,9 +184,9 @@ def _require_visible(
             raise ProjectRegistryError("no project registry")
         projects = registry.list_projects_read_only()
         scope_id = scope.resolve(projects)
-        if cwd is None and not _known(projects, project_id):
+        if cwd is None and not known_project(projects, project_id):
             return
-        project_id = _session_project(projects, project_id, cwd)
+        project_id = session_project(projects, project_id, cwd)
     except (ProjectRegistryError, OSError, ValueError):
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
     if project_id != scope_id:

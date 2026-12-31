@@ -372,8 +372,9 @@ def _capture_stdio_call(
     async def write_request(
         process: asyncio.subprocess.Process,
         request: dict[str, object],
+        **kwargs,
     ) -> None:
-        await original_write(process, request)
+        await original_write(process, request, **kwargs)
         if request.get("method") == "tools/call":
             request_written.set()
 
@@ -5474,8 +5475,8 @@ for line in sys.stdin:
         request_written = asyncio.Event()
         write_request = client._write_request
 
-        async def observe_write(*args) -> None:
-            await write_request(*args)
+        async def observe_write(*args, **kwargs) -> None:
+            await write_request(*args, **kwargs)
             request = args[1]
             if request.get("method") == "resources/read":
                 request_written.set()
@@ -5485,10 +5486,10 @@ for line in sys.stdin:
         read_task = asyncio.create_task(
             mount.read_resource("srv", "mem://one", abort_signal=signal)
         )
-        await request_written.wait()
+        await await_or_fail(request_written.wait(), what="resource request written")
         signal.abort()
         with pytest.raises(MCPResourceError, match="unavailable"):
-            await read_task
+            await await_or_fail(read_task, what="aborted resource read settles")
         assert actor.status.state == "degraded"
         assert not cancel_marker.exists()
     finally:
