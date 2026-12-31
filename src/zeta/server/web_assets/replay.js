@@ -157,24 +157,46 @@ export function projection(toolNames = null) {
       const delivery = row.role === "user" && typeof row.delivery_id === "string" ? {deliveryId: row.delivery_id} : undefined;
       const extra = delivery ? {...baseMeta, ...delivery} : baseMeta;
       const blocks = Array.isArray(row.content) ? row.content : [];
+      let pendingText = "";
+      let pendingIdx = -1;
+      function flushText() {
+        if (!pendingText) return;
+        const stableKey = rowId ? `row:${rowId}:${pendingIdx}` :
+          (delivery ? `delivery:${delivery.deliveryId}:${pendingIdx}` : undefined);
+        const useReplace = !replaced && replaceKey !== undefined && row.role === "assistant";
+        const key = useReplace ? replaceKey : stableKey;
+        if (useReplace) replaced = true;
+        text(row.role, pendingText, key, extra);
+        pendingText = "";
+        pendingIdx = -1;
+      }
       for (let idx = 0; idx < blocks.length; idx++) {
         const block = blocks[idx];
-        const stableKey = rowId ? `row:${rowId}:${idx}` :
-          (delivery ? `delivery:${delivery.deliveryId}:${idx}` : undefined);
-        if (block.type === "text") {
-          const useReplace = !replaced && replaceKey !== undefined && row.role === "assistant" && block.text;
-          const key = useReplace ? replaceKey : stableKey;
-          if (useReplace) replaced = true;
-          text(row.role, block.text, key, extra);
-        } else if (block.type === "tool_use") tool(block.tool_call, null, null, null, baseMeta);
-        else if (block.type === "image") text(row.role, "[Image attachment]", stableKey, extra);
+        if (block?.type === "text") {
+          if (typeof block.text === "string" && block.text) {
+            if (pendingIdx === -1) pendingIdx = idx;
+            pendingText += block.text;
+          }
+        } else if (block?.type === "tool_use") {
+          flushText();
+          tool(block.tool_call, null, null, null, baseMeta);
+        } else if (block?.type === "image") {
+          flushText();
+          const stableKey = rowId ? `row:${rowId}:${idx}` :
+            (delivery ? `delivery:${delivery.deliveryId}:${idx}` : undefined);
+          text(row.role, "[Image attachment]", stableKey, extra);
+        }
       }
+      flushText();
     } else if (row.event === "delivery_status" && row.status === "dropped") {
       const droppedText = contentText(row.content);
       markDropped(row.delivery_id);
       const droppedKey = rowId ? `row:${rowId}:dropped` :
         (typeof row.delivery_id === "string" && row.delivery_id ? `delivery:${row.delivery_id}:dropped` : undefined);
       text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`, droppedKey, baseMeta);
+    } else if ((row.event === "served_turn_end" && row.data?.reason === "user_stop") || row.event === "turn_aborted") {
+      const stoppedKey = rowId ? `row:${rowId}:stopped` : undefined;
+      text("notice", "Stopped", stoppedKey, baseMeta);
     }
     return replaced;
   }
@@ -306,7 +328,7 @@ export function projection(toolNames = null) {
       case "tool_end": tool(frame.tool_call, frame.tool_result, frame.output); break;
       case "turn_aborted": settleTurn(true); break;
       case "served_turn_end":
-      case "agent_end": settleTurn(frame.data?.reason === "aborted"); break;
+      case "agent_end": settleTurn(frame.data?.reason === "aborted" || frame.data?.reason === "user_stop"); break;
       case "delivery_status": message(frame); break;
       case "error": text("notice", frame.error?.message ?? "The turn failed."); break;
     }

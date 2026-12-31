@@ -206,6 +206,13 @@ def offline_model():
                     }
                     self.wfile.write((json.dumps(payload) + "\n").encode())
                     return
+                if "ABORT_MULTI_CHUNK" in utext:
+                    self.frame({"content": "Fixture reply"}, False)
+                    for idx in range(8):
+                        self.frame({"content": f" word{idx}"}, False)
+                    release.wait(15)
+                    self.frame({"content": " tail"}, True)
+                    return
                 self.wfile.write(b'{"message":{"content":"Fixture reply: "},"done":false}\n')
                 self.wfile.flush()
                 release.wait(15)
@@ -1359,6 +1366,7 @@ def _seed_followup_sessions(zeta_home: Path, user_home: Path) -> str:
     partial.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("pg user 010")]), MessageOrigin.USER))
     partial.store.append_message(Message(MessageRole.ASSISTANT, [
         TextContent("partial group part A"),
+        ToolUseContent(ToolCall(id="pg_split_1", name="bash", arguments={"command": "true"})),
         TextContent("partial group part B"),
     ]))
     for i in range(11, 138):
@@ -1392,8 +1400,6 @@ def _seed_followup_sessions(zeta_home: Path, user_home: Path) -> str:
     live_split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent("run live split bash")]), MessageOrigin.USER))
     live_split.store.append_message(Message(MessageRole.ASSISTANT, [
         TextContent("call prefix A " + ("x" * 7900)),
-        TextContent("call prefix B " + ("x" * 7900)),
-        TextContent("call prefix C " + ("x" * 7900)),
         ToolUseContent(ToolCall(id="live_split_1", name="bash", arguments={"command": "echo live-split"})),
     ]))
     live_split.store.append_message(Message(
@@ -1401,7 +1407,7 @@ def _seed_followup_sessions(zeta_home: Path, user_home: Path) -> str:
     ))
     live_split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("after live split tool")]))
     pad = "p" * 7900
-    for i in range(64):
+    for i in range(65):
         live_split.store.append_message(with_message_origin(Message(MessageRole.USER, [TextContent(f"ls u {i:02d} {pad}")]), MessageOrigin.USER))
         live_split.store.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"ls a {i:02d} {pad}")]))
     live_split.store.close()
@@ -2189,6 +2195,176 @@ def check_followups(browser, base, tokens, home, release, artifacts):
     print("followup smoke: 390px phone layout/panels and B1-B6 transcript invariants passed")
 
 
+def _seed_aborted_stored_session(zeta_home: Path, user_home: Path) -> str:
+    import asyncio
+
+    from zeta.core.session import SessionManager
+    from zeta.protocol.types import (
+        ASSISTANT_RESPONSE_ABORTED,
+        ASSISTANT_RESPONSE_STATE,
+        Message,
+        MessageOrigin,
+        MessageRole,
+        TextContent,
+        with_message_origin,
+    )
+
+    manager = SessionManager(zeta_home, user_home=user_home)
+    opened = manager.create(
+        provider="ollama",
+        model="fixture:1",
+        cwd=user_home,
+        auto_project=False,
+        name="Aborted stored fixture",
+    )
+    try:
+        opened.store.append_message(
+            with_message_origin(
+                Message(MessageRole.USER, [TextContent("Stored abort prompt")]),
+                MessageOrigin.USER,
+            )
+        )
+        opened.store.append_message(
+            Message(
+                MessageRole.ASSISTANT,
+                [
+                    TextContent("Stored reply"),
+                    TextContent(" part1"),
+                    TextContent(" part2"),
+                    TextContent(" part3"),
+                ],
+                metadata={ASSISTANT_RESPONSE_STATE: ASSISTANT_RESPONSE_ABORTED},
+            )
+        )
+        asyncio.run(opened.store.append_turn_end_async("0" * 32, "user_stop"))
+        return opened.metadata.session_id
+    finally:
+        opened.store.close()
+
+
+def check_aborted_stream_replay(browser, base, tokens, home, release, artifacts):
+    from playwright.sync_api import expect
+
+    expected_live = "Fixture reply word0 word1 word2 word3 word4 word5 word6 word7"
+    expected_stored = "Stored reply part1 part2 part3"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stored_sid = pool.submit(_seed_aborted_stored_session, home / "zeta", home).result()
+
+    with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
+        page = ctx.new_page()
+        page_errors = []
+        page.on("pageerror", lambda _error: page_errors.append("uncaught page exception"))
+        page.goto(base)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+
+        page.get_by_role("button", name="New session").click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        root = page.locator("#session-meta").inner_text().split(" · ")[0]
+        release.clear()
+        try:
+            draft = page.get_by_role("textbox", name="Message")
+            draft.fill("ABORT_MULTI_CHUNK stop mid-stream")
+            page.get_by_role("button", name="Send", exact=True).click()
+            expect(page.locator('#entries li[data-kind="assistant"] .entry-text')).to_have_text(
+                expected_live, timeout=15000
+            )
+            page.locator("#stop").click()
+            expect(page.locator("#session-status")).to_have_text("Turn stopped.", timeout=15000)
+            expect(page.locator('#entries li[data-kind="assistant"]')).to_have_count(1, timeout=15000)
+            expect(page.locator('#entries li[data-kind="assistant"] .entry-text')).to_have_text(
+                expected_live, timeout=15000
+            )
+            expect(page.locator('#entries li[data-kind="notice"] .entry-text')).to_have_text(
+                "Stopped", timeout=15000
+            )
+        finally:
+            release.set()
+
+        # Reopen after switching to another session (live resident history).
+        page.locator(f'.session-select[data-session="{stored_sid}"]').click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+
+        page.locator(f'.session-select[data-session="{root}"]').click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        page.screenshot(path=artifacts / "m1-aborted-reopened.png")
+        reopened_assistants = page.locator('#entries li[data-kind="assistant"] .entry-text').all_inner_texts()
+        reopened_notices = page.locator('#entries li[data-kind="notice"] .entry-text').all_inner_texts()
+        assert reopened_assistants == [expected_live], (
+            f"M-1 reopen: expected 1 coalesced assistant entry, got {len(reopened_assistants)}: {reopened_assistants!r}"
+        )
+        assert reopened_notices == ["Stopped"], (
+            f"M-1 reopen: expected Stopped notice in history, got {reopened_notices!r}"
+        )
+
+        # Reload browser, reconnect, and reopen the aborted session.
+        page.reload()
+        expect(page.locator("#connection")).to_have_text("Offline", timeout=15000)
+        tok = page.get_by_label("Serve token")
+        tok.fill(tokens["controller_token"])
+        tok.press("Enter")
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.locator(f'.session-select[data-session="{root}"]').click()
+        expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        page.screenshot(path=artifacts / "m1-aborted-reloaded.png")
+        reloaded_assistants = page.locator('#entries li[data-kind="assistant"] .entry-text').all_inner_texts()
+        reloaded_notices = page.locator('#entries li[data-kind="notice"] .entry-text').all_inner_texts()
+        assert reloaded_assistants == [expected_live], (
+            f"M-1 reload: expected 1 coalesced assistant entry, got {len(reloaded_assistants)}: {reloaded_assistants!r}"
+        )
+        assert reloaded_notices == ["Stopped"], (
+            f"M-1 reload: expected Stopped notice in history, got {reloaded_notices!r}"
+        )
+
+        # Stored (non-resident) session read via session_history_read.
+        page.locator(f'.session-select[data-session="{stored_sid}"]').click()
+        expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
+        expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
+        page.screenshot(path=artifacts / "m1-aborted-stored.png")
+        stored_assistants = page.locator('#entries li[data-kind="assistant"] .entry-text').all_inner_texts()
+        stored_notices = page.locator('#entries li[data-kind="notice"] .entry-text').all_inner_texts()
+        assert stored_assistants == [expected_stored], (
+            f"M-1 stored: expected 1 coalesced assistant entry, got {len(stored_assistants)}: {stored_assistants!r}"
+        )
+        assert stored_notices == ["Stopped"], (
+            f"M-1 stored: expected Stopped notice in history, got {stored_notices!r}"
+        )
+        # Direct replay.js check: coalesces adjacent text across thinking, splits at tool_use,
+        # and emits Stopped only for user_stop (not completed).
+        replay_check = page.evaluate("""async () => {
+          const {projection} = await import("/web/replay.js");
+          const p = projection();
+          p.message({
+            id: "m-multi",
+            role: "assistant",
+            content: [
+              {type: "text", text: "alpha"},
+              {type: "thinking", text: "internal"},
+              {type: "text", text: " beta"},
+              {type: "tool_use", tool_call: {id: "t1", name: "bash", arguments: {}}},
+              {type: "text", text: "gamma"},
+              {type: "text", text: " delta"},
+            ],
+          });
+          p.message({id: "te-done", role: "system", event: "served_turn_end", data: {turn_id: "1", reason: "completed"}});
+          p.message({id: "te-stop", role: "system", event: "served_turn_end", data: {turn_id: "2", reason: "user_stop"}});
+          return [...p.entries.values()].map((r) => [r.kind, r.kind === "tool" ? r.name : r.text]);
+        }""")
+        assert replay_check == [
+            ["assistant", "alpha beta"],
+            ["tool", "bash"],
+            ["assistant", "gamma delta"],
+            ["notice", "Stopped"],
+        ], f"M-1 replay.js projection mismatch: {replay_check!r}"
+        assert not page_errors
+    print("M-1 smoke: aborted multi-chunk reply coalesces and keeps Stopped marker across stored/reopen/reload")
+
+
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
     from zeta.core.session import SessionManager
     from zeta.project_registry import ProjectRegistry
@@ -2312,6 +2488,7 @@ def check_browser(
             outer_resume_release, gamma_release, beta_release, artifacts,
         )
         check_followups(browser, base, tokens, home, release, artifacts)
+        check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
 
 
 def main(artifacts: Path) -> None:

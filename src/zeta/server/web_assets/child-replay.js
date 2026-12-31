@@ -33,7 +33,7 @@ function assistantSignature(message) {
     if (block?.type === "text" && typeof block.text === "string" && block.text) texts.push(block.text);
     else if (block?.type === "tool_use" && block.tool_call?.id) tools.push(block.tool_call.id);
   }
-  return JSON.stringify([texts, tools]);
+  return JSON.stringify([texts.join(""), tools]);
 }
 
 function markLastAssistantMidStream(model) {
@@ -50,7 +50,7 @@ export function childPage(page, runId, {hasNewer = false, terminal = false} = {}
   for (const row of page.messages) {
     if (own(row, runId)) {
       model.message({...row, agent_instance_id: undefined});
-      if (row?.event === "served_turn_end") model.settleStaticTools("Done");
+      if (row?.event === "served_turn_end") model.settleStaticTools(row.data?.reason === "user_stop" ? "Stopped" : "Done");
       else if (row?.event === "turn_aborted") model.settleStaticTools("Stopped");
     }
   }

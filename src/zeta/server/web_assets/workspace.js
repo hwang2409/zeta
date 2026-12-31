@@ -410,7 +410,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           groupKey: group,
         };
         transcript.message(row, undefined, meta);
-        if (row?.event === "served_turn_end") transcript.settleStaticTools("Done");
+        if (row?.event === "served_turn_end") transcript.settleStaticTools(row.data?.reason === "user_stop" ? "Stopped" : "Done");
         else if (row?.event === "turn_aborted") transcript.settleStaticTools("Stopped");
         if (endsHistoryGroup(row)) group++;
       }
@@ -434,7 +434,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         groupKey: storedGroup,
       };
       transcript.message(row, undefined, meta);
-      if (row?.event === "served_turn_end") transcript.settleStaticTools("Done");
+      if (row?.event === "served_turn_end") transcript.settleStaticTools(row.data?.reason === "user_stop" ? "Stopped" : "Done");
       else if (row?.event === "turn_aborted") transcript.settleStaticTools("Stopped");
       if (endsHistoryGroup(row)) storedGroup++;
     }
