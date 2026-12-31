@@ -35,6 +35,7 @@ from ..core.slash import (
     build_slash_status,
     create_slash_registry,
 )
+from ..input_redaction import redact_oauth_callbacks
 from ..protocol.types import Message, StreamEvent
 from ..runtime.foreground_events import ForegroundEventPublisher
 from ..runtime.loop import AgentLoop
@@ -86,7 +87,7 @@ from .slash_handlers.mcp_manager import MCPManagerMixin
 from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
 from .slash_handlers.tasks_panel import BackgroundTasksMixin
-from .theme import RICH_THEME
+from .theme import RICH_THEME, prompt_style_with_background
 from .todo import TodoWidget
 from .transcript import TranscriptPresenter, TranscriptWidget
 from .transcript.finder_runtime import FinderRuntimeMixin
@@ -139,19 +140,6 @@ def _status_card_lines(
         overlay.rule(),
         overlay.hint("↑/↓ or j/k scroll · pgup/pgdn page · home/end jump · esc close"),
     ]
-
-def _prompt_style_with_background(
-    foreground: str, background: str, *, background_first: bool = False
-) -> str:
-    """Build a prompt-toolkit style without emitting an empty ``bg:`` token."""
-
-    background_style = f"bg:{background}" if background else ""
-    parts = (
-        (background_style, foreground)
-        if background_first
-        else (foreground, background_style)
-    )
-    return " ".join(part for part in parts if part)
 
 class TUIApp(
     SubmissionMixin,
@@ -396,7 +384,7 @@ class TUIApp(
         self._agent_navigation.transcript_control.approval_cards = lambda path: (
             app.child_approval_cards(app._agent_navigation.child_handle(path))
         )
-        self._agent_navigation._on_view_change = lambda: app._viewed_session_changed()
+        self._agent_navigation._on_view_change = lambda: app._decisions_viewed_session_changed()
         self._agent_navigation.transcript_control.configure_history(
             root_path=self.loop.store.session_dir,
             root_source=self._history_source,
@@ -521,36 +509,36 @@ class TUIApp(
                         if focused
                         else f"fg:{theme.COMPOSER_BORDER}"
                     ),
-                    "text-area": _prompt_style_with_background(
+                    "text-area": prompt_style_with_background(
                         f"fg:{theme.BODY}", theme.COMPOSER_FILL
                     ),
-                    "text-area.prompt": _prompt_style_with_background(
+                    "text-area.prompt": prompt_style_with_background(
                         f"fg:{theme.ACCENT} bold", theme.COMPOSER_FILL
                     ),
                     # Prompt-toolkit's gray default is unreadable on a dark terminal.
                     # Rows use the highlight background; the current row takes
                     # the accent so the pick is unmistakable.
-                    "completion-menu": _prompt_style_with_background(
+                    "completion-menu": prompt_style_with_background(
                         f"fg:{theme.BODY}", theme.MENU_BG, background_first=True
                     ),
-                    "completion-menu.completion": _prompt_style_with_background(
+                    "completion-menu.completion": prompt_style_with_background(
                         f"fg:{theme.BODY}", theme.MENU_BG, background_first=True
                     ),
-                    "completion-menu.completion.current": _prompt_style_with_background(
+                    "completion-menu.completion.current": prompt_style_with_background(
                         f"fg:{theme.ON_ACCENT} bold",
                         theme.ACCENT,
                         background_first=True,
                     ),
-                    "completion-menu.meta.completion": _prompt_style_with_background(
+                    "completion-menu.meta.completion": prompt_style_with_background(
                         f"fg:{theme.DIM}", theme.MENU_BG, background_first=True
                     ),
-                    "completion-menu.meta.completion.current": _prompt_style_with_background(
+                    "completion-menu.meta.completion.current": prompt_style_with_background(
                         f"fg:{theme.ON_ACCENT}", theme.ACCENT, background_first=True
                     ),
-                    "scrollbar.background": _prompt_style_with_background(
+                    "scrollbar.background": prompt_style_with_background(
                         "", theme.MENU_BG
                     ),
-                    "scrollbar.button": _prompt_style_with_background("", theme.DIM),
+                    "scrollbar.button": prompt_style_with_background("", theme.DIM),
                     **agent_navigation_style_rules(),
                 }
             )
@@ -577,7 +565,7 @@ class TUIApp(
             tasks_active=lambda: app.tasks_panel_active,
             on_tasks_key=lambda key: app._tasks_key(key),
             decisions_active=lambda: app.decisions_panel_active,
-            decisions_answering=lambda: app._decisions_panel.mode == "answer",
+            decisions_answering=lambda: app._decisions_panel.mode in {"answer", "form"},
             on_decisions_open=lambda: app.open_decisions_panel(),
             on_decisions_key=lambda key: app._decisions_key(key),
             telemetry_active=lambda: app.telemetry_panel_active,
@@ -742,6 +730,7 @@ class TUIApp(
         self._render_resident_history()
         if self.pending_approvals:
             self._approval_units.clear()
+            self._approval_warnings.clear()
             self._present_pending_approvals()
 
     def _request_history_edge(self, direction: str, *, keep_view: bool = False) -> None:
@@ -1149,13 +1138,6 @@ class TUIApp(
 
         asyncio.create_task(load())
 
-    def _record_prompt(self, value: str, draft_revision: int | None = None) -> None:
-        self._agent_navigation.transcript_control.prompt_history.append(self._viewed_session_path(), value)
-        if draft_revision is None:
-            self._draft.clear()
-        else:
-            self._draft.clear_submitted(draft_revision)
-
     def _insert_paste_token(self, token: str) -> None:
         if isinstance(self._active_session, FullScreenPromptSession):
             self._active_session.app.current_buffer.insert_text(token)
@@ -1175,6 +1157,7 @@ class TUIApp(
             self.resume_choices.dismiss()
         if not internal and self._open_panel_command(value):
             return True
+        value = redact_oauth_callbacks(value)
         if self._startup_replay_active and self._input_loop_active:
             self._startup_submissions.append((value, internal, steer))
             return True

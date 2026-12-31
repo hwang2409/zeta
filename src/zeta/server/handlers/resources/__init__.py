@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+from ... import attention_forms
 from ...resource_protocol import Access, ResourceMethod
 from . import (
     account_list,
@@ -43,6 +44,7 @@ usage = SimpleNamespace(
 )
 
 FAMILIES = (
+    attention_forms,
     home_settings,
     agent_catalog,
     child_control,

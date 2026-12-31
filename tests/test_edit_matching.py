@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import random
 from itertools import pairwise
+from typing import TYPE_CHECKING
 
 import pytest
 
 from zeta.tools.edit import _match_replacements
+
+if TYPE_CHECKING:
+    from zeta.protocol.types import StructuredToolResult
 
 
 def _reference_match(
@@ -45,12 +49,47 @@ def _reference_match(
     return matches
 
 
+def _assert_match_result(
+    actual: list[tuple[int, int, str, int]] | StructuredToolResult,
+    expected: list[tuple[int, int, str, int]] | str,
+    content: str,
+    *,
+    case: object = None,
+) -> None:
+    if isinstance(expected, list):
+        assert actual == expected, case
+        return
+    assert isinstance(actual, dict), case
+    assert actual["isError"] is True, case
+    structured = actual["structuredContent"]
+    assert isinstance(structured, dict), case
+    assert structured["error"]["message"] == expected, case
+    blocks = actual["content"]
+    assert blocks and blocks[0]["text"] == expected, case
+    if expected.endswith("old_string not found in f"):
+        assert "current_excerpt" in structured, case
+        excerpt = structured["current_excerpt"]
+        assert isinstance(excerpt["start_line"], int), case
+        assert 1 <= excerpt["start_line"] <= content.count("\n") + 1, case
+        assert isinstance(excerpt["text"], str), case
+        assert len(excerpt["text"]) <= 800, case
+        assert excerpt["text"] in content, case
+        assert len(blocks) == 2, case
+        assert blocks[1]["text"] == (
+            f"current excerpt (from line {excerpt['start_line']}):\n{excerpt['text']}"
+        ), case
+    else:
+        assert "current_excerpt" not in structured, case
+        assert len(blocks) == 1, case
+
+
 @pytest.mark.parametrize(
     ("content", "replacements", "batch", "expected"),
     [
         ("aaaa", [("aa", "b")], False, "old_string found 3 times in f; must be unique"),
         ("abc", [("", "x")], False, "old_string found 4 times in f; must be unique"),
         ("", [("", "x")], False, [(0, 0, "x", 0)]),
+        ("abc", [("zz", "x")], False, "old_string not found in f"),
         ("abc", [("zz", "x")], True, "edits 1: old_string not found in f"),
         ("abcabc", [("a", "x"), ("abc", "y")], True, "edits 1: old_string found 2 times in f; must be unique"),
         ("abcd", [("cd", "x"), ("bc", "y")], True, "edits 2 and 1 overlap in f"),
@@ -66,7 +105,7 @@ def test_match_replacements_semantics(
     batch: bool,
     expected: list[tuple[int, int, str, int]] | str,
 ) -> None:
-    assert _match_replacements(content, replacements, "f", batch=batch) == expected
+    _assert_match_result(_match_replacements(content, replacements, "f", batch=batch), expected, content)
     assert _reference_match(content, replacements, "f", batch=batch) == expected
 
 
@@ -85,6 +124,10 @@ def test_match_replacements_equals_old_implementation_on_random_corpus() -> None
                 old_string = "".join(rng.choices(alphabet, k=rng.randrange(0, 4)))
             replacements.append((old_string, rng.choice(["", "x", "😀"])))
         batch = len(replacements) > 1 or rng.random() < 0.5
-        assert _match_replacements(content, replacements, "f", batch=batch) == (
-            _reference_match(content, replacements, "f", batch=batch)
-        ), (content, replacements)
+        expected = _reference_match(content, replacements, "f", batch=batch)
+        _assert_match_result(
+            _match_replacements(content, replacements, "f", batch=batch),
+            expected,
+            content,
+            case=(content, replacements),
+        )

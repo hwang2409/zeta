@@ -6,20 +6,27 @@ import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from rich.console import Console
 
 from tests.support.credentials import named_account_credentials
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts import AccountId, AccountStore
 from zeta.accounts.store import AccountCredentials
-from zeta.codex import CodexLoginRequiredError
+from zeta.codex import (
+    CodexBackendError,
+    CodexHTTPError,
+    CodexLoginRequiredError,
+    CodexStreamError,
+)
 from zeta.core.abort import AbortSignal
 from zeta.oauth import OAuthTokens
-from zeta.protocol.types import ToolCall
+from zeta.protocol.types import StreamEvent, StreamEventType, ToolCall, ToolResult
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry, _codex_side_call, websearch
 from zeta.tools.websearch import codex
@@ -136,7 +143,7 @@ def sse(*events: dict) -> bytes:
 def install_ddg_result(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     calls: list[str] = []
 
-    async def ddg(query, max_results, _web_clients):
+    async def ddg(query, max_results, _web_clients, _signal):
         calls.append(query)
         return [{"title": "D", "url": "https://d.example", "snippet": "s"}]
 
@@ -149,7 +156,7 @@ async def test_websearch_no_codex_login_uses_duckduckgo(monkeypatch, registry):
     async def no_login(query, signal, **_kwargs):
         raise CodexLoginRequiredError("no Codex OAuth login found; log in first")
 
-    async def ddg(query, max_results, _web_clients):
+    async def ddg(query, max_results, _web_clients, _signal):
         return [{"title": "D", "url": "https://d.example", "snippet": "s"}]
 
     monkeypatch.setattr(codex, "search", no_login)
@@ -186,11 +193,11 @@ async def test_websearch_codex_http_error_falls_back_to_duckduckgo(
     monkeypatch, registry, status
 ):
     async def hosted(query, signal, **_kwargs):
-        raise codex.CodexHTTPError(
+        raise CodexHTTPError(
             f"Codex search failed with HTTP {status}", status_code=status
         )
 
-    async def ddg(query, max_results, _web_clients):
+    async def ddg(query, max_results, _web_clients, _signal):
         return []
 
     monkeypatch.setattr(codex, "search", hosted)
@@ -203,13 +210,13 @@ async def test_websearch_codex_http_error_falls_back_to_duckduckgo(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
-    [codex.CodexStreamError("stream failed"), codex.CodexBackendError("timed out")],
+    [CodexStreamError("stream failed"), CodexBackendError("timed out")],
 )
 async def test_websearch_codex_failures_fall_back(monkeypatch, registry, failure):
     async def hosted(query, signal, **_kwargs):
         raise failure
 
-    async def ddg(query, max_results, _web_clients):
+    async def ddg(query, max_results, _web_clients, _signal):
         return []
 
     monkeypatch.setattr(codex, "search", hosted)
@@ -219,19 +226,125 @@ async def test_websearch_codex_failures_fall_back(monkeypatch, registry, failure
 
 
 @pytest.mark.asyncio
-async def test_websearch_both_fail_error_has_both_reasons(monkeypatch, registry):
-    async def hosted(query, signal, **_kwargs):
-        raise codex.CodexHTTPError("Codex is unavailable", status_code=500)
+async def test_websearch_serial_codex_503_and_ddg_timeout_report_safe_causes(
+    monkeypatch, registry
+):
+    calls = []
 
-    async def ddg(query, max_results, _web_clients):
-        raise ValueError("DuckDuckGo is unavailable")
+    async def hosted(query, signal, **_kwargs):
+        calls.append("Codex")
+        raise CodexHTTPError("synthetic-private-codex", status_code=503)
+
+    async def ddg_request(url, **_kwargs):
+        calls.append(url)
+        raise httpx.ReadTimeout("synthetic-private-ddg")
 
     monkeypatch.setattr(codex, "search", hosted)
-    monkeypatch.setattr(websearch, "_ddg_search", ddg)
+    monkeypatch.setattr(websearch, "get_response", ddg_request)
     result = await execute(registry)
     assert result["isError"] is True
-    assert "Codex is unavailable" in result["content"][0]["text"]
-    assert "DuckDuckGo is unavailable" in result["content"][0]["text"]
+    text = result["content"][0]["text"]
+    assert "synthetic-private" not in text
+    assert "Codex: HTTP 503" in text
+    assert "DuckDuckGo HTML: timed out" in text
+    assert "try again later" in text
+    assert calls == ["Codex", websearch.DDG_HTML_ENDPOINT]
+
+    call = ToolCall("search", "websearch", {"query": "zeta"})
+    event = StreamEvent(
+        StreamEventType.TOOL_EXECUTION_END,
+        tool_call=call,
+        tool_result=ToolResult(call.id, text, is_error=result["isError"]),
+    )
+    from zeta.tui.render import render_event
+
+    output = StringIO()
+    console = Console(file=output, width=80, color_system=None)
+    receipt = render_event(event)
+    assert receipt is not None
+    console.print(receipt)
+    shown = output.getvalue()
+    assert "Codex: HTTP 503" in shown
+    assert "DuckDuckGo HTML: timed out" in shown
+    assert "synthetic-private" not in shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_websearch_mixed_failure_reaches_serve_tool_end(monkeypatch, tmp_path):
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from tests.support.serve_close import close_serve
+    from tests.support.server_client import event, request
+    from tests.support.sockets import short_socket_path
+    from zeta.protocol.types import TextContent
+    from zeta.server import ZetaServer
+
+    async def hosted(query, signal, **_kwargs):
+        raise CodexHTTPError("synthetic-private-codex", status_code=503)
+
+    async def ddg_request(url, **_kwargs):
+        raise httpx.ReadTimeout("synthetic-private-ddg")
+
+    monkeypatch.setattr(codex, "search", hosted)
+    monkeypatch.setattr(websearch, "get_response", ddg_request)
+    call = ToolCall("search", "websearch", {"query": "zeta"})
+    backend = FakeBackend([ScriptedTurn(tool_calls=[call]), ScriptedTurn([TextContent("done")])])
+    server = ZetaServer(
+        home=tmp_path,
+        socket_path=short_socket_path(tmp_path),
+        provider="codex",
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    writer = None
+    try:
+        await await_or_fail(server.start(), what="serve listener startup")
+        reader, writer = await await_or_fail(
+            asyncio.open_unix_connection(str(server.socket_path)), what="serve socket connection"
+        )
+        await request(reader, writer, 1, "hello", {"protocol_version": "1.0"})
+        await request(reader, writer, 2, "new_session", {"provider": "codex"})
+        await request(reader, writer, 3, "send", {"text": "search the web"})
+        approval = await event(reader, "approval_request")
+        await request(reader, writer, 4, "approve", {"request_id": approval["request_id"]})
+        receipt = await event(reader, "tool_end")
+        result = receipt["tool_result"]
+        assert result["is_error"] is True
+        assert "Codex: HTTP 503" in result["content"]
+        assert "DuckDuckGo HTML: timed out" in result["content"]
+        assert "synthetic-private" not in result["content"]
+        await event(reader, "agent_end")
+    finally:
+        await close_serve(server, *(() if writer is None else (writer,)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [False, True], ids=["deadline", "abort"])
+async def test_websearch_ddg_stalled_route_stops_without_lite(
+    monkeypatch, registry, abort
+):
+    signal = AbortSignal()
+    calls = []
+
+    async def no_login(query, signal, **_kwargs):
+        raise CodexLoginRequiredError("not signed in")
+
+    async def stalled(url, **_kwargs):
+        calls.append(url)
+        if abort:
+            signal.abort()
+        await asyncio.wait_for(asyncio.Event().wait(), timeout=hang_guard())
+
+    monkeypatch.setattr(codex, "search", no_login)
+    monkeypatch.setattr(websearch, "get_response", stalled)
+    monkeypatch.setattr(websearch, "DDG_ROUTE_DEADLINE", 0.0)
+    call = ToolCall("search", "websearch", {"query": "zeta"})
+    result = await registry.execute(call, abort_signal=signal)
+    if abort:
+        assert result["isCanceled"] is True
+    else:
+        assert result["isError"] is True
+        assert "DuckDuckGo HTML: timed out" in result["content"][0]["text"]
+    assert calls == [websearch.DDG_HTML_ENDPOINT]
 
 
 @pytest.mark.asyncio
@@ -243,14 +356,14 @@ async def test_websearch_abort_does_not_fall_back(monkeypatch, registry):
     async def hosted(query, received, **_kwargs):
         raise ValueError("should not be converted to fallback")
 
-    async def ddg(query, max_results, _web_clients):
+    async def ddg(query, max_results, _web_clients, _signal):
         nonlocal called
         called = True
         return []
 
     monkeypatch.setattr(codex, "search", hosted)
     monkeypatch.setattr(websearch, "_ddg_search", ddg)
-    with pytest.raises(ValueError, match="should not be converted"):
+    with pytest.raises(asyncio.CancelledError):
         await websearch._websearch(registry, {"query": "zeta"}, signal)
     assert not called
 
@@ -266,7 +379,7 @@ async def test_websearch_login_checked_per_call(monkeypatch, registry):
             return CodexSearchResult("ok", [])
         raise CodexLoginRequiredError("no Codex OAuth login found; log in first")
 
-    async def ddg(query, max_results, _web_clients):
+    async def ddg(query, max_results, _web_clients, _signal):
         return []
 
     monkeypatch.setattr(codex, "search", hosted)
