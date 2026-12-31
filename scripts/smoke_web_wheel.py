@@ -2478,6 +2478,12 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
                     {"path": "src/b\x1b[31m.py", "edits": [{"old_string": "y = 1\n", "new_string": "y = 2\nz = 3\n"}]},
                 ],
             },
+            {
+                "files": [
+                    {"path": f"src/f_{i}.py", "edits": [{"old_string": f"v = {i}\n", "new_string": f"v = {i + 100}\n"}]}
+                    for i in range(18)
+                ],
+            },
         ]
         js_parity = page.evaluate(
             """async (cases) => {
@@ -2663,8 +2669,71 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
               mod.renderToolCard(dLong, {name: "edit", state: "Done", diff: lDiff, text: ""});
               const lCanExpand = Boolean(dLong.querySelector("button.diff-expand"));
               dLong.querySelector("button.diff-expand").click();
+              const lFullAdd = dLong.querySelectorAll(".diff-line.diff-add").length;
+              const lFullRem = dLong.querySelectorAll(".diff-line.diff-remove").length;
               const lFullCodes = [...dLong.querySelectorAll(".diff-code")].map((n) => n.textContent);
               dLong.remove();
+
+              // Change starting more than 3 lines into old_string (ctxStart > 0) with start_line set.
+              const ctxPrefix = Array.from({length: 10}, (_, i) => `prefix_${i}`);
+              const ctxSuffix = Array.from({length: 5}, (_, i) => `suffix_${i}`);
+              const ctxDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {
+                  path: "offset.py",
+                  old_string: [...ctxPrefix, "old_mid", ...ctxSuffix].join("\\n") + "\\n",
+                  new_string: [...ctxPrefix, "new_mid_1", "new_mid_2", ...ctxSuffix].join("\\n") + "\\n",
+                },
+                structured: {start_line: 100},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dCtx = document.createElement("details");
+              dCtx.open = true;
+              document.body.append(dCtx);
+              mod.renderToolCard(dCtx, {name: "edit", state: "Done", diff: ctxDiff, text: ""});
+              const ctxCanExpand = Boolean(dCtx.querySelector("button.diff-expand"));
+              dCtx.querySelector("button.diff-expand").click();
+              const ctxFullCodes = [...dCtx.querySelectorAll(".diff-code")].map((n) => n.textContent);
+              const ctxFullNums = [...dCtx.querySelectorAll(".diff-ln")].map((n) => n.textContent);
+              dCtx.remove();
+
+              // Multi-file edit with >16 files: summary counts cover all files, matching the full view.
+              const files18 = Array.from({length: 18}, (_, i) => ({
+                path: `multi/file_${i}.py`,
+                edits: [{old_string: `v = ${i}\\n`, new_string: `v = ${i + 100}\\n`}],
+              }));
+              const mfDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {files: files18},
+                structured: {},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const dMf = document.createElement("details");
+              dMf.open = true;
+              document.body.append(dMf);
+              mod.renderToolCard(dMf, {name: "edit", state: "Done", diff: mfDiff, text: ""});
+              const mfCanExpand = Boolean(dMf.querySelector("button.diff-expand"));
+              dMf.querySelector("button.diff-expand").click();
+              const mfFullAdd = dMf.querySelectorAll(".diff-line.diff-add").length;
+              const mfFullRem = dMf.querySelectorAll(".diff-line.diff-remove").length;
+              dMf.remove();
+
+              // Autojunk parity: 250-line region of mostly blank and "}" lines matches CPython SequenceMatcher(autojunk=True).
+              const ajOld = ["// head old"];
+              const ajNew = ["// head new"];
+              for (let i = 1; i < 249; i++) {
+                ajOld.push(i % 3 === 0 ? "}" : "");
+                ajNew.push(i % 3 === 0 ? "" : "}");
+              }
+              ajOld.push("// tail old");
+              ajNew.push("// tail new");
+              const ajDiff = mod.buildToolDiff({
+                name: "edit",
+                args: {path: "autojunk.js", old_string: ajOld.join("\\n") + "\\n", new_string: ajNew.join("\\n") + "\\n"},
+                structured: {start_line: 1},
+                hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+              });
+              const ajFull = ajDiff.buildFull();
 
               return {
                 wPreviewCount, wPreviewLabel, wFullAdd, wFullRem,
@@ -2679,7 +2748,20 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
                 eLastNum: eFullNums.at(-1) ?? "",
                 hFullLines, hCapNote,
                 lCanExpand,
+                lCounts: [lDiff.added, lDiff.removed],
+                lFullAdd, lFullRem,
                 lHasFullNew: lFullCodes.includes("+" + longLine + "NEW"),
+                ctxCanExpand,
+                ctxCounts: [ctxDiff.added, ctxDiff.removed],
+                ctxHunk: ctxFullCodes[0] ?? "",
+                ctxFirstNum: ctxFullNums[1] ?? "",
+                ctxLastNum: ctxFullNums.at(-1) ?? "",
+                mfCanExpand,
+                mfCounts: [mfDiff.added, mfDiff.removed],
+                mfFullAdd, mfFullRem,
+                ajCounts: [ajDiff.added, ajDiff.removed],
+                ajFullAdd: ajFull.lines.filter((l) => l.startsWith("+") && !l.startsWith("+++ ")).length,
+                ajFullRem: ajFull.lines.filter((l) => l.startsWith("-") && !l.startsWith("--- ")).length,
               };
             }""",
         )
@@ -2709,9 +2791,31 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
             and "5000-line display limit" in expand_unit["hCapNote"]
             and "53 more omitted" in expand_unit["hCapNote"]
         ), f"5000-line cap check failed: {expand_unit!r}"
-        assert expand_unit["lCanExpand"] and expand_unit["lHasFullNew"], (
-            f"long-line-only expand check failed: {expand_unit!r}"
-        )
+        assert (
+            expand_unit["lCanExpand"]
+            and expand_unit["lCounts"] == [1, 1]
+            and expand_unit["lFullAdd"] == 1
+            and expand_unit["lFullRem"] == 1
+            and expand_unit["lHasFullNew"]
+        ), f"long-line-only expand check failed: {expand_unit!r}"
+        assert (
+            expand_unit["ctxCanExpand"]
+            and expand_unit["ctxCounts"] == [2, 1]
+            and expand_unit["ctxHunk"] == "@@ -107,7 +107,8 @@"
+            and expand_unit["ctxFirstNum"] == "107"
+            and expand_unit["ctxLastNum"] == "114"
+        ), f"ctxStart > 0 hunk header offset check failed: {expand_unit!r}"
+        assert (
+            expand_unit["mfCanExpand"]
+            and expand_unit["mfCounts"] == [18, 18]
+            and expand_unit["mfFullAdd"] == 18
+            and expand_unit["mfFullRem"] == 18
+        ), f"multi-file >16 counts check failed: {expand_unit!r}"
+        assert (
+            expand_unit["ajCounts"] == [250, 250]
+            and expand_unit["ajFullAdd"] == 250
+            and expand_unit["ajFullRem"] == 250
+        ), f"autojunk popular-element parity check failed: {expand_unit!r}"
 
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)

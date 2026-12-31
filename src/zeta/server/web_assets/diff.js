@@ -166,7 +166,7 @@ function changedLineBounds(oldStr, newStr) {
   return [prefix, oldCount - suffix, newCount - suffix];
 }
 
-// Port of CPython difflib.SequenceMatcher + unified_diff (without ---/+++ header rows).
+// Port of CPython difflib.SequenceMatcher (with autojunk=True) + unified_diff (without ---/+++ header rows).
 function findLongestMatch(a, b, b2j, alo, ahi, blo, bhi) {
   let besti = alo;
   let bestj = blo;
@@ -190,6 +190,16 @@ function findLongestMatch(a, b, b2j, alo, ahi, blo, bhi) {
     }
     j2len = newj2len;
   }
+  // Extend the best match on both ends by non-junk elements (including popular elements
+  // excluded from b2j by the autojunk heuristic).
+  while (besti > alo && bestj > blo && a[besti - 1] === b[bestj - 1]) {
+    besti -= 1;
+    bestj -= 1;
+    bestsize += 1;
+  }
+  while (besti + bestsize < ahi && bestj + bestsize < bhi && a[besti + bestsize] === b[bestj + bestsize]) {
+    bestsize += 1;
+  }
   return [besti, bestj, bestsize];
 }
 
@@ -205,6 +215,18 @@ function getMatchingBlocks(a, b) {
       b2j.set(elt, indices);
     }
     indices.push(i);
+  }
+  // CPython difflib.SequenceMatcher autojunk heuristic: when len(b) >= 200,
+  // elements occurring more than floor(len(b) / 100) + 1 times are popular and excluded from b2j.
+  if (lb >= 200) {
+    const ntest = Math.floor(lb / 100) + 1;
+    const popular = [];
+    for (const [elt, idxs] of b2j) {
+      if (idxs.length > ntest) popular.push(elt);
+    }
+    for (const elt of popular) {
+      b2j.delete(elt);
+    }
   }
   const queue = [[0, la, 0, lb]];
   const matchingBlocks = [];
@@ -396,7 +418,27 @@ function memoizeFull(fn) {
   };
 }
 
-function fullUnifiedDiff(oldStr, newStr, {startLine = null, maxLines = MAX_FULL_DIFF_LINES} = {}) {
+function regionOpcodes(oldStr, newStr, prefix, oldChangeEnd, newChangeEnd, opcodeCache, getRegions = null) {
+  if (opcodeCache) {
+    const byNew = opcodeCache.get(oldStr);
+    if (byNew?.has(newStr)) return byNew.get(newStr);
+  }
+  const [oldRegion, newRegion] = getRegions ?
+    getRegions() :
+    [regionLines(oldStr, prefix, oldChangeEnd), regionLines(newStr, prefix, newChangeEnd)];
+  const opcodes = getOpcodes(oldRegion, newRegion);
+  if (opcodeCache) {
+    let byNew = opcodeCache.get(oldStr);
+    if (!byNew) {
+      byNew = new Map();
+      opcodeCache.set(oldStr, byNew);
+    }
+    byNew.set(newStr, opcodes);
+  }
+  return opcodes;
+}
+
+function fullUnifiedDiff(oldStr, newStr, {startLine = null, maxLines = MAX_FULL_DIFF_LINES, opcodeCache = null} = {}) {
   if (oldStr === newStr) return {lines: [], capped: 0};
   const [prefix, oldChangeEnd, newChangeEnd] = changedLineBounds(oldStr, newStr);
   if (prefix === oldChangeEnd && oldChangeEnd === newChangeEnd) {
@@ -420,9 +462,17 @@ function fullUnifiedDiff(oldStr, newStr, {startLine = null, maxLines = MAX_FULL_
     if (oldRegLen > 0) innerOpcodes.push(["delete", 0, oldRegLen, 0, 0]);
     if (newRegLen > 0) innerOpcodes.push(["insert", oldRegLen, oldRegLen, 0, newRegLen]);
   } else {
-    innerOpcodes = getOpcodes(
-      oldSlice.slice(beforeLen, beforeLen + oldRegLen),
-      newSlice.slice(beforeLen, beforeLen + newRegLen),
+    innerOpcodes = regionOpcodes(
+      oldStr,
+      newStr,
+      prefix,
+      oldChangeEnd,
+      newChangeEnd,
+      opcodeCache,
+      () => [
+        oldSlice.slice(beforeLen, beforeLen + oldRegLen),
+        newSlice.slice(beforeLen, beforeLen + newRegLen),
+      ],
     );
   }
 
@@ -475,7 +525,7 @@ function fullUnifiedDiff(oldStr, newStr, {startLine = null, maxLines = MAX_FULL_
   return {lines: out, capped};
 }
 
-function fullEditArgumentDiff(args, {startLine = null, maxLines = MAX_FULL_DIFF_LINES} = {}) {
+function fullEditArgumentDiff(args, {startLine = null, maxLines = MAX_FULL_DIFF_LINES, opcodeCache = null} = {}) {
   if (!isRecord(args)) return null;
   if (Array.isArray(args.files)) {
     const out = [];
@@ -487,7 +537,7 @@ function fullEditArgumentDiff(args, {startLine = null, maxLines = MAX_FULL_DIFF_
     for (const file of args.files) {
       if (!isRecord(file) || typeof file.path !== "string") continue;
       const remaining = Math.max(0, maxLines - out.length);
-      const diff = fullEditArgumentDiff({edits: file.edits}, {maxLines: remaining});
+      const diff = fullEditArgumentDiff({edits: file.edits}, {maxLines: remaining, opcodeCache});
       if (diff && (diff.lines.length || diff.capped)) {
         const path = stripTerminalControls(file.path);
         pushLine(`--- ${path}`);
@@ -501,7 +551,7 @@ function fullEditArgumentDiff(args, {startLine = null, maxLines = MAX_FULL_DIFF_
   const oldStr = args.old_string;
   const newStr = args.new_string;
   if (typeof oldStr === "string" && typeof newStr === "string") {
-    return fullUnifiedDiff(oldStr, newStr, {startLine, maxLines});
+    return fullUnifiedDiff(oldStr, newStr, {startLine, maxLines, opcodeCache});
   }
   if (Array.isArray(args.edits)) {
     const out = [];
@@ -517,7 +567,7 @@ function fullEditArgumentDiff(args, {startLine = null, maxLines = MAX_FULL_DIFF_
       const newPart = edit.new_string;
       if (typeof oldPart !== "string" || typeof newPart !== "string") continue;
       const remaining = Math.max(0, maxLines - out.length);
-      const snippet = fullUnifiedDiff(oldPart, newPart, {startLine: null, maxLines: remaining});
+      const snippet = fullUnifiedDiff(oldPart, newPart, {startLine: null, maxLines: remaining, opcodeCache});
       if (snippet.lines.length || snippet.capped) {
         let body = snippet.lines;
         let extraCapped = snippet.capped;
@@ -552,13 +602,13 @@ function editHasLongLine(args) {
   return false;
 }
 
-function changeCounts(oldStr, newStr, prefix, oldChangeEnd, newChangeEnd) {
+function changeCounts(oldStr, newStr, prefix, oldChangeEnd, newChangeEnd, opcodeCache = null) {
   if (oldChangeEnd - prefix > COUNT_DIFF_LINES || newChangeEnd - prefix > COUNT_DIFF_LINES) {
     return [newChangeEnd - prefix, oldChangeEnd - prefix];
   }
   let added = 0;
   let removed = 0;
-  const opcodes = getOpcodes(regionLines(oldStr, prefix, oldChangeEnd), regionLines(newStr, prefix, newChangeEnd));
+  const opcodes = regionOpcodes(oldStr, newStr, prefix, oldChangeEnd, newChangeEnd, opcodeCache);
   for (const [tag, i1, i2, j1, j2] of opcodes) {
     if (tag === "replace" || tag === "delete") removed += i2 - i1;
     if (tag === "replace" || tag === "insert") added += j2 - j1;
@@ -566,12 +616,31 @@ function changeCounts(oldStr, newStr, prefix, oldChangeEnd, newChangeEnd) {
   return [added, removed];
 }
 
-function boundedUnifiedDiffDetailed(oldStr, newStr) {
+function editListChangeCounts(edits, opcodeCache = null) {
+  let added = 0;
+  let removed = 0;
+  if (!Array.isArray(edits)) return [0, 0];
+  for (const edit of edits) {
+    if (!isRecord(edit)) continue;
+    const oldPart = edit.old_string;
+    const newPart = edit.new_string;
+    if (typeof oldPart !== "string" || typeof newPart !== "string" || oldPart === newPart) continue;
+    const [prefix, oldChangeEnd, newChangeEnd] = changedLineBounds(oldPart, newPart);
+    if (prefix === oldChangeEnd && oldChangeEnd === newChangeEnd) continue;
+    const [partAdded, partRemoved] = changeCounts(oldPart, newPart, prefix, oldChangeEnd, newChangeEnd, opcodeCache);
+    added += partAdded;
+    removed += partRemoved;
+  }
+  return [added, removed];
+}
+
+function boundedUnifiedDiffDetailed(oldStr, newStr, {opcodeCache = null} = {}) {
   if (oldStr === newStr) return {lines: [], omitted: 0, added: 0, removed: 0};
   const [prefix, oldChangeEnd, newChangeEnd] = changedLineBounds(oldStr, newStr);
   if (prefix === oldChangeEnd && oldChangeEnd === newChangeEnd) {
     return {lines: [], omitted: 0, added: 0, removed: 0};
   }
+  const [added, removed] = changeCounts(oldStr, newStr, prefix, oldChangeEnd, newChangeEnd, opcodeCache);
   const oldCount = cardLineCount(oldStr);
   const newCount = cardLineCount(newStr);
   const [oldStart, oldEnd] = diffWindowBounds(oldCount, prefix, oldChangeEnd);
@@ -580,12 +649,11 @@ function boundedUnifiedDiffDetailed(oldStr, newStr) {
   const newWindow = cardLineWindow(newStr, newStart, newEnd);
   let lines = unifiedDiff(oldWindow, newWindow);
   if (!lines.length) {
-    return {lines: [`${PAST_COL_PREFIX}${MAX_CARD_COLUMNS}`], omitted: 0, added: 0, removed: 0};
+    return {lines: [`${PAST_COL_PREFIX}${MAX_CARD_COLUMNS}`], omitted: 0, added, removed};
   }
   lines = lines.map((line) => (line.startsWith("@@") ? offsetHunkHeader(line, oldStart, newStart) : line));
   if (oldStart || newStart) lines.splice(1, 0, OMITTED_LINE);
   if (oldEnd < oldCount || newEnd < newCount) lines.push(OMITTED_LINE);
-  const [added, removed] = changeCounts(oldStr, newStr, prefix, oldChangeEnd, newChangeEnd);
   const [visible, omitted] = capDiffLines(lines);
   return {lines: visible, omitted, added, removed};
 }
@@ -609,22 +677,29 @@ function editLineRange(args, structured) {
   return first === last ? `:${first}` : `:${first}-${last}`;
 }
 
-function editArgumentDiffDetailed(args, {startLine = null} = {}) {
+function editArgumentDiffDetailed(args, {startLine = null, opcodeCache = null} = {}) {
   if (!isRecord(args)) return null;
   if (Array.isArray(args.files)) {
     const lines = [];
     let omitted = 0;
     let added = 0;
     let removed = 0;
-    for (const file of args.files.slice(0, 16)) {
+    for (let i = 0; i < args.files.length; i++) {
+      const file = args.files[i];
       if (!isRecord(file) || typeof file.path !== "string") continue;
-      const diff = editArgumentDiffDetailed({edits: file.edits});
-      if (diff && diff.lines.length) {
-        const path = stripTerminalControls(file.path).slice(0, MAX_CARD_COLUMNS);
-        lines.push(`--- ${path}`, `+++ ${path}`, ...diff.lines);
-        omitted += diff.omitted;
-        added += diff.added;
-        removed += diff.removed;
+      if (i < 16) {
+        const diff = editArgumentDiffDetailed({edits: file.edits}, {opcodeCache});
+        if (diff && diff.lines.length) {
+          const path = stripTerminalControls(file.path).slice(0, MAX_CARD_COLUMNS);
+          lines.push(`--- ${path}`, `+++ ${path}`, ...diff.lines);
+          omitted += diff.omitted;
+          added += diff.added;
+          removed += diff.removed;
+        }
+      } else {
+        const [fileAdded, fileRemoved] = editListChangeCounts(file.edits, opcodeCache);
+        added += fileAdded;
+        removed += fileRemoved;
       }
     }
     const [visible, hidden] = capDiffLines(lines);
@@ -633,7 +708,7 @@ function editArgumentDiffDetailed(args, {startLine = null} = {}) {
   const oldStr = args.old_string;
   const newStr = args.new_string;
   if (typeof oldStr === "string" && typeof newStr === "string") {
-    const result = boundedUnifiedDiffDetailed(oldStr, newStr);
+    const result = boundedUnifiedDiffDetailed(oldStr, newStr, {opcodeCache});
     const lines = Number.isSafeInteger(startLine) && startLine >= 1 ?
       result.lines.map((line) => (line.startsWith("@@") ? offsetHunkHeader(line, startLine - 1, startLine - 1) : line)) :
       unnumberedHunks(result.lines);
@@ -650,7 +725,7 @@ function editArgumentDiffDetailed(args, {startLine = null} = {}) {
       const oldPart = edit.old_string;
       const newPart = edit.new_string;
       if (typeof oldPart !== "string" || typeof newPart !== "string") continue;
-      const snippet = boundedUnifiedDiffDetailed(oldPart, newPart);
+      const snippet = boundedUnifiedDiffDetailed(oldPart, newPart, {opcodeCache});
       if (snippet.lines.length) {
         let body = unnumberedHunks(snippet.lines);
         if (body.length && body[0] === "@@") body = body.slice(1);
@@ -698,7 +773,8 @@ function diffFromStructured(structured, path) {
   const oldVal = structured.old_content ?? structured.before ?? structured.pre_image;
   const newVal = structured.new_content ?? structured.after;
   if (typeof oldVal === "string" && typeof newVal === "string") {
-    const body = boundedUnifiedDiffDetailed(oldVal, newVal);
+    const opcodeCache = new Map();
+    const body = boundedUnifiedDiffDetailed(oldVal, newVal, {opcodeCache});
     const [visible, hidden] = capDiffLines([`--- ${path}`, `+++ ${path}`, ...body.lines]);
     const omitted = body.omitted + hidden;
     const canExpand = omitted > 0 || hasPreviewArtifact(body.lines) || hasLongLine(oldVal) || hasLongLine(newVal);
@@ -707,6 +783,7 @@ function diffFromStructured(structured, path) {
       const fullBody = fullUnifiedDiff(oldVal, newVal, {
         startLine: 1,
         maxLines: Math.max(0, MAX_FULL_DIFF_LINES - header.length),
+        opcodeCache,
       });
       return {lines: [...header, ...fullBody.lines].slice(0, MAX_FULL_DIFF_LINES), capped: fullBody.capped};
     }) : null;
@@ -738,7 +815,8 @@ export function buildToolDiff({name, args, structured, hasResult, isError, isCan
     const isSingle = isRecord(args) && !Array.isArray(args.files) && !Array.isArray(args.edits);
     const startLine = isSingle && isRecord(structured) && Number.isSafeInteger(structured.start_line) && structured.start_line >= 1 ?
       structured.start_line : null;
-    const editDiff = editArgumentDiffDetailed(args, {startLine});
+    const opcodeCache = new Map();
+    const editDiff = editArgumentDiffDetailed(args, {startLine, opcodeCache});
     if (editDiff) {
       const lineRange = isSingle ? editLineRange(args, structured) : "";
       if (editDiff.lines.length) {
@@ -746,7 +824,7 @@ export function buildToolDiff({name, args, structured, hasResult, isError, isCan
           (Array.isArray(args.files) && args.files.length > 16) ||
           hasPreviewArtifact(editDiff.lines) ||
           editHasLongLine(args);
-        const buildFull = canExpand ? memoizeFull(() => fullEditArgumentDiff(args, {startLine}) ?? {lines: [], capped: 0}) : null;
+        const buildFull = canExpand ? memoizeFull(() => fullEditArgumentDiff(args, {startLine, opcodeCache}) ?? {lines: [], capped: 0}) : null;
         return {path, lineRange, ...editDiff, truncated, canExpand, buildFull};
       }
       if (truncated) {
