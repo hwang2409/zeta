@@ -1189,6 +1189,7 @@ async def test_approval_binding_lifecycle(
                 with monkeypatch.context() as patch:
                     if case in {"cancel_prepare_read", "cancel_execute_read"}:
                         patch.setattr(store, "approval_state", pause)
+                        patch.setattr(store, "approval_state_fresh", pause)
                     elif case == "cancel_worker":
                         # test-contract: seam hold the filesystem worker to cancel its caller
                         patch.setattr(approval, "_bind_approved_path", pause_capture)
