@@ -705,14 +705,17 @@ class ChildRunTransitionOwner:
     def recovered_report(self) -> dict[str, object] | None:
         return self._store.pending_prompt_queue.explicit_finish_report_snapshot()
 
-    def repair_terminal(self, status: str, text: str) -> None:
-        """Settle a recovered run while the caller holds its subtree lease off-loop."""
+    def repair_terminal(self, status: str, text: str, *, lost: bool = False) -> None:
+        """Settle a recovered run while the caller holds its subtree lease off-loop.
+
+        ``lost`` records that recovery, not the run, ended a canceled lifecycle.
+        """
         lifecycle = self._store.agent_lifecycle()
         running = lifecycle is not None and lifecycle.get("finished_at") is None
         if status == "canceled" and (lifecycle is None or running):
             self._store.mark_agent_canceled(
                 self._tool_call_id, reason=self._store.pending_prompt_queue.cancel_reason_snapshot(),
-                current_step="canceled",
+                current_step="canceled", lost=lost,
             )
             return
         if running:

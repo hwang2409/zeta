@@ -7,6 +7,7 @@ from io import StringIO
 
 import pytest
 from rich.console import Console
+from rich.text import Text
 
 from zeta.core.agent_progress import remove_live_agent_lifecycle
 from zeta.core.store import ConversationStore
@@ -138,3 +139,61 @@ def test_cancel_card_is_one_line_unless_it_failed() -> None:
     failed = cancel("agent error: unknown child handle", {}, True)
     assert "cancel → " in failed and "error" in failed
     assert "unknown child handle" in failed
+
+
+def test_agent_card_update_counts_turns_incrementally_without_rescanning_prior_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call = ToolCall("agent-turns", "agent", {"prompt": "inspect", "description": "inspect"})
+
+    varied_updates = [
+        "starting",
+        "worker: turn 1: reading files",
+        "no turn number here",
+        "worker: turn 2: running checks",
+        "return 99",
+        "turn 99x",
+        "worker: TURN 5: multi\nturn 3: lower",
+        "worker: turn",
+        "   ",
+        "",
+        "  8: split across updates",
+        "prefix turn   ",
+        "10 turn",
+        "12: chained split",
+        "still running",
+    ]
+    varied_card = AgentCard(call)
+    seen: list[str] = []
+    for chunk in varied_updates:
+        seen.append(chunk)
+        panel = varied_card.update(Text(chunk))
+        expected = AgentCard._turns_from_content("\n".join(seen))
+        assert varied_card._turns == expected
+        assert panel is not None
+    # Collapsed progress still reflects the latest step in _output.
+    assert "still running" in _plain(varied_card._progress())
+
+    scanned_bytes = 0
+    original_turns_from_content = AgentCard._turns_from_content.__func__
+
+    def counting_turns(cls: type[AgentCard], content: str) -> int:
+        nonlocal scanned_bytes
+        scanned_bytes += len(content)
+        return original_turns_from_content(cls, content)
+
+    # test-contract: complexity the turn scan must be linear in output; no public counter of scanned bytes exists
+    monkeypatch.setattr(AgentCard, "_turns_from_content", classmethod(counting_turns))
+
+    card = AgentCard(call)
+    updates = [
+        f"worker: turn {1 + index // 10}: tool: bash step-{index}"
+        for index in range(200)
+    ]
+    for line in updates:
+        card.update(Text(line))
+
+    expected_turns = original_turns_from_content(AgentCard, "\n".join(updates))
+    total_input_bytes = sum(len(line) for line in updates)
+    assert card._turns == expected_turns
+    assert scanned_bytes <= total_input_bytes

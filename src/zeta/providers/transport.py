@@ -380,10 +380,45 @@ def request_error[ErrorT: RuntimeError](
 
 
 
+async def _close_response(
+    close: Awaitable[object],
+    response: object,
+    aborted: bool,
+    report_failure: Callable[[BaseException], None],
+) -> object:
+    """Close a response; an aborted or cut close also drops its connection.
+
+    An abort cancels the stream again while httpx closes it, and the cut
+    httpx close still marks the response closed: its socket stays open, and
+    the provider keeps generating, until the client closes. An aborted
+    response therefore never keeps its connection.
+    """
+    try:
+        if aborted:
+            _drop_connection(response, report_failure)
+        return await close
+    except asyncio.CancelledError:
+        _drop_connection(response, report_failure)
+        raise
+
+
+def _drop_connection(
+    response: object, report_failure: Callable[[BaseException], None]
+) -> None:
+    """Close the response's socket without a graceful wait; nobody waits for it."""
+    extensions = getattr(response, "extensions", None)
+    stream = extensions.get("network_stream") if isinstance(extensions, Mapping) else None
+    if stream is not None:
+        _retain_background_closes(
+            (asyncio.ensure_future(stream.aclose()),),
+            lambda _index, error: report_failure(error),
+        )
+
+
 async def cleanup_transport[ErrorT: RuntimeError](
     *,
     stream_context: object | None,
-    entered: bool,
+    response: object | None,
     client: object,
     owns_client: bool,
     primary_exception: BaseException | None,
@@ -395,12 +430,17 @@ async def cleanup_transport[ErrorT: RuntimeError](
 
     closes: list[Awaitable[object]] = []
     resources: list[str] = []
-    if entered and stream_context is not None:
+    if response is not None and stream_context is not None:
         closes.append(
-            stream_context.__aexit__(  # type: ignore[attr-defined]
-                type(primary_exception) if primary_exception else None,
-                primary_exception,
-                primary_exception.__traceback__ if primary_exception else None,
+            _close_response(
+                stream_context.__aexit__(  # type: ignore[attr-defined]
+                    type(primary_exception) if primary_exception else None,
+                    primary_exception,
+                    primary_exception.__traceback__ if primary_exception else None,
+                ),
+                response,
+                primary_exception is not None and is_control_exception(primary_exception),
+                lambda error: schedule_failure(0, error),
             )
         )
         resources.append("response")

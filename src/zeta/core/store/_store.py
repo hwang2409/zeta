@@ -45,6 +45,7 @@ from ..checkpoints.mutation import (
     ConversationRow,
     register_conversation_target,
 )
+from ..child_notice import CHILD_CATEGORY, CHILD_DISPOSITION
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ..session_files import (
     child_directory,
@@ -88,6 +89,7 @@ from ._row_history import WAKE_START, RecentRowsMixin, TurnHistoryMixin
 from ._rows import (
     MessageFacts,
     NotificationEvidence,
+    NotificationHistorySnapshot,
     ResidentRows,
     RowRef,
     StartupFactsMixin,
@@ -478,9 +480,7 @@ class ConversationStore(
         ids: set[str] = set()
         approval_requests: dict[str, ConversationEntry] = {}
         approval_resolutions: set[str] = set()
-        notifications: set[str] = set()
-        notification_acks: set[str] = set()
-        notification_tui_presentations: set[str] = set()
+        notifications = DeliveryFold()
         pending_prompts: set[str] = set()
         pending_prompt_acks: set[str] = set()
         by_id = {ref.id: ref for ref in self._resident_rows.rows}
@@ -511,6 +511,7 @@ class ConversationStore(
                     f"missing prior parent {entry.parent_id} for {entry.id}"
                 )
             if entry.id not in active_ids:
+                notifications.apply_off_branch(entry)
                 ids.add(entry.id)
                 continue
             if (
@@ -561,30 +562,8 @@ class ConversationStore(
                         f"duplicate approval resolution: {request_id}"
                     )
                 approval_resolutions.add(request_id)
-            elif entry.type == "notification":
-                notifications.add(entry.id)
-            elif entry.type == "notification_ack":
-                notification_id = entry.data.get("notification_id")
-                if notification_id not in notifications:
-                    raise ConversationIntegrityError(
-                        f"notification acknowledgement is not linked: {notification_id}"
-                    )
-                if notification_id in notification_acks:
-                    raise ConversationIntegrityError(
-                        f"duplicate notification acknowledgement: {notification_id}"
-                    )
-                notification_acks.add(notification_id)
-            elif entry.type == "notification_tui_presented":
-                notification_id = entry.data.get("notification_id")
-                if notification_id not in notifications:
-                    raise ConversationIntegrityError(
-                        f"notification TUI presentation is not linked: {notification_id}"
-                    )
-                if notification_id in notification_tui_presentations:
-                    raise ConversationIntegrityError(
-                        f"duplicate notification TUI presentation: {notification_id}"
-                    )
-                notification_tui_presentations.add(notification_id)
+            elif entry.type in {"notification", "notification_ack", "notification_tui_presented"}:
+                notifications.apply(entry)
             elif entry.type == "pending_prompt":
                 pending_prompts.add(entry.id)
             elif entry.type == "pending_prompt_ack":
@@ -683,6 +662,10 @@ class ConversationStore(
         if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_CANCEL_REASON):
             raise StorageFormatError("a child cancel reason requires an advanced storage epoch")
 
+    @property
+    def child_notice_disposition_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_NOTICE_DISPOSITION)
+
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
         if entry_type == "terminal_transition" and "reason" in data:
             self._require_cancel_reason_epoch()
@@ -701,6 +684,12 @@ class ConversationStore(
         kind = data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND)
         if kind not in NOTIFICATION_KINDS:
             raise ValueError(f"unknown notification kind: {kind!r}")
+        if kind == "fleet_message" and not feature_enabled(
+            self._storage_lease.observed_epoch, StorageFeature.FLEET_DELIVERY,
+        ):
+            raise StorageFormatError("fleet delivery requires an advanced storage epoch")
+        if (CHILD_CATEGORY in data or CHILD_DISPOSITION in data) and not self.child_notice_disposition_enabled:
+            raise StorageFormatError("typed child notices require an advanced storage epoch")
         if DELIVERY_POLICY_BOUNDS in data and not feature_enabled(
             self._storage_lease.observed_epoch, StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED
         ):
@@ -1314,6 +1303,9 @@ class ConversationStore(
     def branch_refs(self):
         return self._resident_rows.branch_refs()
 
+    def recall_range_refs(self, seq_start: int, seq_end: int) -> tuple[RowRef, ...] | None:
+        return self._resident_rows.recall_range_refs(seq_start, seq_end)
+
     def unresolved_notification_evidence(
         self, pending: frozenset[tuple[str, str]],
     ) -> tuple[tuple[NotificationEvidence, ...], tuple[tuple[str, str, str], ...]]:
@@ -1324,9 +1316,13 @@ class ConversationStore(
             if (card := cards.get((handle, question_id))) is not None
         )
 
-    def notification_branch_snapshot(self) -> TranscriptRows:
+    def notification_branch_snapshot(self) -> NotificationHistorySnapshot:
         self._assert_owner_thread()
-        return self._resident_rows.notification_branch_snapshot(self.path)
+        fold = self._delivery_fold
+        fleet_ids = frozenset(fold.fleet_notification_ids)
+        return self._resident_rows.notification_branch_snapshot(
+            self.path, fleet_ids, (row_id for row_id in fleet_ids if not fold.undelivered(row_id)),
+        )
 
     def notification_generation(self) -> tuple[str | None, int, int]:
         self._assert_owner_thread()
