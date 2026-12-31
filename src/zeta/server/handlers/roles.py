@@ -70,7 +70,11 @@ async def role_open(client, request_id, params, controller):
         project_id = _launch_project(client)
         if project_id is None:
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "serve has no launch project")
-        return role_target(manager, project_id, role_id, new=new, cwd=str(controller.runtime.cwd), switch_id=switch_id)
+        runtime = controller.runtime
+        return role_target(
+            manager, project_id, role_id, new=new, cwd=str(runtime.cwd), switch_id=switch_id,
+            launch=(runtime._server_provider, runtime._server_model),
+        )
 
     try:
         target = await client.connections.run_blocking(resolve)

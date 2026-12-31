@@ -195,12 +195,13 @@ def open_root(
 
 def role_target(
     manager: SessionManager, project_id: str, role_id: str, *, new: bool, cwd: str | None = None,
-    switch_id: str | None = None,
+    switch_id: str | None = None, launch: tuple[str | None, str | None] = (None, None),
 ) -> RoleTarget:
     """Resolve a role open: its current root, or (`new`) stage a fresh root that takes it over.
 
     `new` is not idempotent: a replay after a lane commit returns `role_conflict`.
-    An unknown role with `new` adopts the fresh root. Sync; call off-loop.
+    An unknown role with `new` adopts the fresh root, on the host's `launch`
+    (provider, model) or else the home settings'. Sync; call off-loop.
     """
     from ..runtime.role_resume import RoleSwitch
 
@@ -218,7 +219,7 @@ def role_target(
         switch_id = _hex(project_id, role_id, str(0 if expected is None else expected.generation))
     check_id(switch_id)
     root = _hex(project_id, role_id, switch_id)
-    _stage_root(manager, root, project_id, expected, cwd)
+    _stage_root(manager, root, project_id, expected, cwd, launch)
     refs = () if expected is None else _carried_refs(manager, expected)
     return RoleTarget(project_id, role_id, root, RoleSwitch(expected, switch_id, refs))
 
@@ -229,6 +230,7 @@ def _hex(*parts: str) -> str:
 
 def _stage_root(
     manager: SessionManager, root: str, project_id: str, expected: RoleRecord | None, cwd: str | None,
+    launch: tuple[str | None, str | None],
 ) -> None:
     if (manager.sessions_dir / root).exists():
         return
@@ -239,7 +241,7 @@ def _stage_root(
         from ..config.settings import load_settings
 
         settings = load_settings(home=manager.home).settings
-        provider, model = settings.provider, settings.model
+        provider, model = launch[0] or settings.provider, launch[1] or settings.model
     if not provider or not model:
         raise RoleError("a new role root needs a configured provider and model")
     manager.create(
@@ -376,11 +378,15 @@ def _request_release(home: Path, role_id: str, root: str, pid: int, timeout: flo
 def _release_call(path: Path, role_id: str, root: str, timeout: float) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout + _SOCKET_MARGIN)
-        client.connect(str(path))
+        # A home deep enough to pass the AF_UNIX length limit may link a shorter socket path.
+        client.connect(os.path.realpath(path))
         reader = client.makefile("rb")
         hello = _rpc(client, reader, 1, "hello", {
             "protocol_version": "1.0", "client_version": "1.2", "features": ["multi_controller", "durable_roles_v1"],
         })
+        if (hello.get("error") or {}).get("code") == -32001:
+            # A legacy controller holds serve's controller slot: a client is attached.
+            return {"error": {"data": {"code": "role_busy", "holder": "serve client"}}}
         features = ((hello.get("result") or {}).get("capabilities") or {}).get("features") or ()
         if "durable_roles_v1" not in features:
             raise ValueError("serve does not support role release")

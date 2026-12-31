@@ -310,7 +310,10 @@ def _open_role_root(
         project = resolve_project_context(discover_project(str(cwd), user_home=manager.user_home), registry)
         if project is None:
             raise SessionError("--role needs a registered project in this directory")
-        target = role_target(manager, project.project_id, args.role, new=bool(getattr(args, "new", False)), cwd=str(cwd))
+        target = role_target(
+            manager, project.project_id, args.role, new=bool(getattr(args, "new", False)), cwd=str(cwd),
+            launch=(getattr(args, "provider", None), getattr(args, "model", None)),
+        )
         return open_root(
             manager, target.root_id, foreground=foreground, effects=manager.watch_effects, homes=homes, target=target,
         )

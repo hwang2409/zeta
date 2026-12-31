@@ -16893,12 +16893,21 @@
       },
       "result": {
         "properties": {
+          "attached": {
+            "const": "live_turn"
+          },
           "role_id": {
             "pattern": "^[0-9a-f]{32}$",
             "type": "string"
           },
-          "session_id": {
-            "type": "string"
+          "session": {
+            "$ref": "#/$defs/SessionMetadata"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
+          },
+          "session_tree_budget_window": {
+            "$ref": "#/$defs/SessionTreeBudgetWindow"
           },
           "took_over": {
             "oneOf": [
@@ -16926,7 +16935,7 @@
         },
         "required": [
           "role_id",
-          "session_id",
+          "session",
           "took_over"
         ],
         "type": "object"
