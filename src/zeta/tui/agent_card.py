@@ -887,7 +887,7 @@ class AgentNavigation:
         self._main_transcript_index: int | None = None
         self._external_view_container: Any = None
         self._external_view_transcript: Any = None
-        self._todo_control = AgentTodoControl(cwd=self.store.cwd)
+        self._todo_control = AgentTodoControl()
         self._metadata_cache: AgentMetadataCache = {}
         self._refresh_signature: tuple[object, ...] | None = None
         self._last_refresh_at = float("-inf")
