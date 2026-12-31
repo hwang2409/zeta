@@ -472,7 +472,8 @@ def test_input_during_a_tui_drain_declines_it_at_once_and_runs(tmp_path, monkeyp
         async with asyncio.timeout(hang_guard(10)):
             while not hooks.admission_closed():
                 await asyncio.sleep(0)
-        assert app._submit_input("/help"), "Enter during a drain must send, not keep the draft"
+        # A TUI-only command, not a read form: like a prompt it is new input.
+        assert app._submit_input("/keys"), "Enter during a drain must send, not keep the draft"
         assert not app._submissions.quiet, "the input runs now"
         # The drain ends at once, not at its deadline ten minutes later.
         assert not await await_or_fail(drain, timeout=hang_guard(10), what="declined drain")
