@@ -4,6 +4,7 @@ import fcntl
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -44,23 +45,30 @@ print("held", flush=True)
 sys.stdin.readline()
 time.sleep(0.005)
 fcntl.flock(fd, fcntl.LOCK_UN)
-print(repr(time.monotonic()), flush=True)
+print("released", flush=True)
 """
 
 
 @pytest.mark.platform
-def test_waiter_gets_a_short_held_lock_soon_after_another_process_releases_it(
+def test_lock_waiter_retries_on_the_backoff_schedule_while_another_process_holds_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from zeta.locking.poll import LOCK_POLL_CAP_SECONDS, LOCK_POLL_FIRST_SECONDS
 
     # Record the waiter's sleeps instead of timing it: wall time after the
-    # release depends on runner load, but the retry schedule does not.
+    # release depends on runner load, but the retry schedule does not. Only
+    # this thread's sleeps count, and the holder is told to release from the
+    # waiter's first sleep, so the waiter has always failed once by then.
     sleeps: list[float] = []
     real_sleep = time.sleep
+    waiter = threading.get_ident()
+    release = []
 
     def recording_sleep(seconds: float) -> None:
-        sleeps.append(seconds)
+        if threading.get_ident() == waiter:
+            if not sleeps:
+                release[0]()
+            sleeps.append(seconds)
         real_sleep(seconds)
 
     monkeypatch.setattr(time, "sleep", recording_sleep)
@@ -76,12 +84,17 @@ def test_waiter_gets_a_short_held_lock_soon_after_another_process_releases_it(
     try:
         assert holder.stdout is not None and holder.stdin is not None
         assert holder.stdout.readline().strip() == "held"
-        holder.stdin.write("go\n")
-        holder.stdin.flush()
+        stdin = holder.stdin
+
+        def tell_holder_to_release() -> None:
+            stdin.write("go\n")
+            stdin.flush()
+
+        release.append(tell_holder_to_release)
         ProjectLockingMixin._acquire_lock_with_timeout(
             fd, fcntl.LOCK_EX, timeout_seconds=5.0
         )
-        holder.stdout.readline()
+        assert holder.stdout.readline().strip() == "released"
         fcntl.flock(fd, fcntl.LOCK_UN)
         # The waiter really contended (the holder had the lock), and it retried
         # on the backoff schedule: 1 ms, doubling, capped at 50 ms. So after any
