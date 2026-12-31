@@ -51,7 +51,7 @@ from zeta.tui.layout import status_toolbar
 from zeta.tui.overlay import OverlayControl
 from zeta.tui.overlay_text_field import OverlayTextField
 from zeta.tui.render import format_status
-from zeta.tui.slash_handlers.decisions_panel import DecisionsMixin, _DecisionsScanOwner
+from zeta.tui.slash_handlers.decisions_panel import DecisionsMixin
 
 
 def _plain(lines: list[list[tuple[str, str]]]) -> str:
@@ -714,24 +714,17 @@ async def test_decisions_slash_labels_project_queue_owners(tmp_path: Path) -> No
         _request, other, project.project_id, "Other", "Not this one."
     )
 
-    app = SimpleNamespace(
-        _home=tmp_path,
-        _decisions_session_id=current.store.session_id,
-        _decisions_scan_owner=_DecisionsScanOwner(),
-        loop=current,
-        _run_attention_operation=lambda operation, *args: asyncio.to_thread(
-            operation, *args
-        ),
-        _attention_replies=lambda session_id: AttentionReplies(tmp_path, session_id),
-    )
-    output = await DecisionsMixin.slash_decisions(app, "")
-    assert "Current" in output
-    assert "Other" in output
-    assert current.store.session_id[:8] in output
-    assert other.store.session_id[:8] in output
-
-    await asyncio.to_thread(current.store.close)
-    await asyncio.to_thread(other.store.close)
+    app = _decisions_app(tmp_path, current)
+    try:
+        output = await app.slash_decisions("")
+        assert "Current" in output
+        assert "Other" in output
+        assert current.store.session_id[:8] in output
+        assert other.store.session_id[:8] in output
+    finally:
+        await app.close()
+        await asyncio.to_thread(current.store.close)
+        await asyncio.to_thread(other.store.close)
 
 
 def test_discussion_fork_decisions_use_source_session(tmp_path: Path) -> None:
@@ -758,7 +751,7 @@ def test_discussion_fork_decisions_use_source_session(tmp_path: Path) -> None:
 
 
 def _item(
-    session_id: str, title: str, why: str, options=(), recommendation=None
+    session_id: str, title: str, why: str, options=(), recommendation=None, default=None
 ) -> DecisionItem:
     from zeta.attention_records import AttentionRecord
 
@@ -775,6 +768,7 @@ def _item(
         options=tuple(options),
         recommendation=recommendation,
         status="open",
+        default=default,
     )
     return DecisionItem(session_id, "p", "proj", record)
 
@@ -1034,7 +1028,7 @@ async def test_decisions_overflow_indicator_uses_real_float_render(
                 "second option with enough detail to wrap",
                 "third option with enough detail to wrap",
             ],
-            recommendation="Use the first option because it is safest.",
+            default=0,
         )
         await app._open_decisions_panel()
         app._decisions_panel.set_items([item])
@@ -1065,11 +1059,14 @@ async def test_decisions_overflow_indicator_uses_real_float_render(
         first_screen, _ = await render()
         first = _screen_text(first_screen, width, height)
         assert "↓ more · pgdn" in first
+        # the ask, options, and default show before the long context
+        assert "third option" in first and "Default:" in first
+        assert first.index("Default:") < first.index("Why:")
         for _ in range(20):
             press(Keys.PageDown)
         bottom_screen, _ = await render()
         bottom = _screen_text(bottom_screen, width, height)
-        assert "Recommendation:" in bottom
+        assert "tail-marker" in bottom
         assert "↓ more · pgdn" not in bottom
         assert "↑ more · pgup" in bottom
 
@@ -1164,7 +1161,7 @@ def test_decisions_wraps_wide_unbroken_tokens_by_cells() -> None:
     )
 
 
-def test_decisions_detail_keeps_full_text_and_recommendation() -> None:
+def test_decisions_detail_keeps_full_text_and_default() -> None:
     panel = DecisionsPanel(OverlayTextField("DECISIONS_ANSWER"))
     panel.set_items(
         [
@@ -1174,14 +1171,16 @@ def test_decisions_detail_keeps_full_text_and_recommendation() -> None:
                 "A long explanation that should wrap across multiple rows instead of being truncated.",
                 ["The first option has enough text to wrap too."],
                 recommendation="Prefer the first option because it is safer.",
+                default=0,
             )
         ]
     )
     text = _plain(panel.render_lines())
     assert "A very long decision title that must remain readable" in text
     assert "truncated" in text
-    assert "Recommendation:" in text
-    assert "Prefer the first option" in text
+    assert "Default: 1. The first option" in text
+    assert "Recommendation: Prefer the first option" in text, "advice stays advice, never a default"
+    assert text.index("Options") < text.index("Default:") < text.index("Recommendation:") < text.index("Why:")
 
 
 @pytest.mark.platform

@@ -108,7 +108,9 @@ def _task_rows(fd, session_id, active):
         phase, exit_code = row.get("terminal_phase"), row.get("exit_code")
         if row.get("running") is True:
             status = "running" if active else "unknown"
-        elif phase in {"task_kill", "session_shutdown"}:
+        elif phase == "task_timeout" and type(exit_code) is int:
+            status = "failed"
+        elif phase in {"task_kill", "session_shutdown"} and type(exit_code) is int:
             status = "cancelled"
         elif type(exit_code) is int:
             status = "finished" if exit_code == 0 else "failed"
@@ -152,6 +154,7 @@ def _parse(method, params, collection, detail):
 
 def read_session_page(
     home, method, params, fits, active, *, collection=None, detail=False, read_scope=None, registry=None, in_scope=False,
+    attention_card=False,
 ):
     """Resolve visibility only after parsing. ``in_scope`` adds a scope flag to each session row."""
     sessions = collection is None and not detail
@@ -241,6 +244,7 @@ def read_session_page(
                         return attention_records.state_attention_page(
                             root / sid, epoch, start, limit, fits=fits,
                             shape=lambda items, cursor, session=session: detail_shape(session, items, cursor),
+                            card=attention_card,
                         )
                     if collection == "agents":
                         rows.extend(_agent_rows(fd, root / sid, sid))
