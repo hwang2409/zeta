@@ -2,7 +2,7 @@
 
 The bash card and the agent card render through ``render_event``; serve sees the same
 events through ``tool_end`` and the frame codec. The state itself is whatever this host
-gives (``on`` on macOS, ``unavailable (linux support not shipped)`` on Linux).
+gives (``on`` with Seatbelt on macOS and with landlock ABI >= 2 on Linux).
 """
 
 from __future__ import annotations
@@ -56,7 +56,12 @@ def _served(event: StreamEvent) -> dict:
 @pytest.mark.parametrize(
     ("sandbox", "line"),
     [
-        ({"state": "unavailable", "reason": "linux support not shipped"}, "sandbox unavailable: linux support not shipped"),
+        ({"state": "unavailable", "reason": "landlock abi 1"}, "sandbox unavailable: landlock abi 1"),
+        ({"state": "unavailable", "reason": "cwd too wide"}, "sandbox unavailable: cwd too wide"),
+        (
+            {"state": "on", "reason": "linux: running worktree /m/.worktrees/s1 inside /m/.worktrees not protected"},
+            "sandbox on: linux: running worktree /m/.worktrees/s1 inside /m/.worktrees not protected",
+        ),
         ({"state": "inherited", "reason": "zeta scope not applied"}, "sandbox inherited: zeta scope not applied"),
         ({"state": "off", "reason": None}, "sandbox off"),
         (
@@ -108,7 +113,7 @@ async def test_background_spawn_and_status_show_the_child_sandbox_state(tmp_path
         label = describe_sandbox(expected["state"], expected["reason"])
         assert structured["sandbox"] == expected
         assert f"\nsandbox: {label}" in end.tool_result.content
-        assert f"child sandbox: {label}" in _rendered(end)
+        assert f"child sandbox: {label}"[:60] in _rendered(end)  # a long reason wraps in the card
         assert _served(end)["sandbox"] == expected
 
         await await_or_fail(backend.child_started.wait(), what="child running")
@@ -143,7 +148,7 @@ async def test_foreground_receipt_and_child_bash_carry_the_sandbox_state(tmp_pat
             if event.type is StreamEventType.TOOL_EXECUTION_END and event.tool_call.name == "agent"
         ]
         sandbox = end.tool_result.structured_content["sandbox"]
-        assert f"child sandbox: {describe_sandbox(sandbox['state'], sandbox['reason'])}" in _rendered(end)
+        assert f"child sandbox: {describe_sandbox(sandbox['state'], sandbox['reason'])}"[:60] in _rendered(end)
         assert _served(end)["sandbox"] == sandbox
         child_store = ConversationStore(store.session_dir / "agents", session_id="1")
         try:
