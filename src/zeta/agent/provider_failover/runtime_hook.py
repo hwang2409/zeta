@@ -65,12 +65,18 @@ async def provider_recovery(
             and owner.provider_recovery_enabled and await _waits(failover)
         ):
             return Recovery(partial(_wait_for_account, hold_wake, failover, cause, outcome), "account")
-    if (
-        owner is not None and owner.provider_recovery_enabled and budget is not None
-        and budget.exhausted and budget.first_failure_retryable and not budget.committed
-    ):
+    if _recovers(owner, budget):
+        assert budget is not None
         return Recovery(partial(_suspend, owner, budget), "provider")
     return None
+
+
+def _recovers(owner: Any, budget: CompletionRetryBudget | None) -> bool:
+    """A background child's retryable failure that outlived its retries suspends for provider recovery."""
+    return (
+        owner is not None and owner.provider_recovery_enabled and budget is not None
+        and budget.exhausted and budget.first_failure_retryable and not budget.committed
+    )
 
 
 async def _waits(failover: ChildFailover) -> bool:

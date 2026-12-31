@@ -165,6 +165,8 @@ class ChildFailover:
             step = await await_joined_offload(
                 self._decide, store, cause, walk, held, provider, from_model, frozenset(failed), exclude_held,
             )
+            if isinstance(step, Exhausted) and detail is not None:
+                break
             if isinstance(step, Exhausted):
                 return self._not_switched(
                     base, "exhausted", f"no account has room for any model of {class_name or from_model}; "

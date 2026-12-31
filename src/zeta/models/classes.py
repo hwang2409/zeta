@@ -100,29 +100,9 @@ def resolve_model_class(
     return tuple(resolved_models)
 
 
-def next_model_for_other_provider(
-    models: Sequence[str],
-    *,
-    current_model: str | None,
-    held_provider: str | None,
-    provider_of: Callable[[str], str | None],
-) -> str | None:
-    """Return the next model in ``models`` whose provider differs from ``held_provider``."""
-    ordered: Sequence[str] = models
-    if current_model is not None and current_model in models:
-        index = models.index(current_model)
-        ordered = (*models[index + 1 :], *models[:index])
-    for model in ordered:
-        provider = provider_of(model)
-        if provider is not None and provider != held_provider:
-            return model
-    return None
-
-
 __all__ = [
     "DEFAULT_MODEL_CLASS",
     "PACKAGED_MODEL_CLASSES",
     "is_valid_model_class_name",
-    "next_model_for_other_provider",
     "resolve_model_class",
 ]

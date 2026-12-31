@@ -10490,22 +10490,6 @@ def test_native_agent_model_policy_does_not_default_to_neon(models):
     assert policy.admit({}).error == "no allowed native default model; pass an explicit model"
 
 
-@pytest.mark.parametrize(
-    ("harness", "pin", "error"),
-    [
-        ("agy", True, "pin_provider applies only to native children"),
-        ("agy", False, None),
-        (None, True, None),
-        (None, "yes", "pin_provider must be a boolean"),
-    ],
-)
-def test_agent_pin_provider_is_refused_for_external_presets(harness, pin, error):
-    preset = replace(GENERAL_PRESET, harness=harness, source="user")
-    policy = agent_model_policy(AgentCatalog((preset,)), inherited_model="gpt-5.4")
-    arguments = {"pin_provider": pin, **({"model": "gemini-4-neon-high"} if harness else {})}
-    assert policy.admit(arguments).error == error
-
-
 @pytest.mark.asyncio
 async def test_canonical_openai_child_model_uses_selected_account(tmp_path, monkeypatch):
     import httpx

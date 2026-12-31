@@ -320,6 +320,9 @@ class AccountPool:
                 account for name in (refused.available_on if refused else ())
                 if str(account := AccountId(*name.split(":", 1))) not in blocked
             ]
+            if refused is None and str(anchor) not in blocked and anchor in refusals:
+                # no account has fresh usage: the anchor (the caller's or the default) still serves
+                listed.append(anchor)
             chosen = pick_child_account(
                 anchor, displays, now, default=default, eligible=eligible,
                 fallback=sorted(listed, key=lambda account: account != default), penalty=penalty,

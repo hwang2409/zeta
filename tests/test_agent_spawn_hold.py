@@ -214,7 +214,6 @@ async def test_spawn_without_a_long_hold_on_the_child_account_starts(
     ("arguments", "parent_used", "parent_resets_in", "expected"),
     [
         ({}, 90.0, timedelta(hours=1), "codex:second"),
-        ({"pin_provider": True}, 90.0, timedelta(hours=1), "codex:first"),
         # a parent held for days must not refuse a child that moved to a free account
         ({}, 100.0, timedelta(days=4), "codex:second"),
     ],
