@@ -34,7 +34,10 @@
 .child-row button[aria-current="true"] { color: var(--accent); background: var(--tint); border-color: var(--accent); }
 .child-toggle, .child-toggle-spacer { flex: 0 0 1.75rem; width: 1.75rem; padding-inline: 0; text-align: center; }
 .child-row .child-toggle { text-align: center; }
-.child-row .tag { flex: 0 1 auto; max-width: 11rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.child-row .tag {
+  flex: 0 1 auto; min-width: 6.5rem; max-width: 11rem; text-align: center;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .child-level-note { margin-block: .2rem; padding-inline-start: 2.1rem; }
 .child-row .tag.child-failed { color: var(--danger); border-color: var(--danger); }
 .child-row .tag.child-approval, #child-back-root[data-pending="true"] {
@@ -65,6 +68,7 @@
 }
 @media (max-width: 44rem), (max-height: 30rem) {
   .child-row .tag { max-width: 8.5rem; }
+  #child-filter { flex-basis: 100%; }
   .child-toggle, .child-toggle-spacer { flex-basis: var(--touch-target); width: var(--touch-target); min-height: var(--touch-target); }
   #children {
     flex: 1; min-height: 0; height: auto;

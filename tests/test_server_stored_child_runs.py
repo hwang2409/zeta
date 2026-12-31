@@ -110,6 +110,7 @@ async def test_non_resident_root_children_are_read_only_and_scoped(tmp_path: Pat
             f"{sid}:3": (None, "running", False, False, 0),
         }, listed
         assert rows[f"{sid}:2"]["description"] == f"failed {sid}:2"
+        assert (rows[f"{sid}:1"]["final_result"], "final_result" in rows[f"{sid}:3"]) == ("completed result", False)
         assert all(row["session_id"] == sid for row in rows.values())
         branch = await observer.request("branch", "child_run_list", {"session_id": sid, "parent_run_id": f"{sid}:1"})
         assert [(row["run_id"], row["parent_run_id"], row["child_count"]) for row in branch["result"]["runs"]] == [

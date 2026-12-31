@@ -612,7 +612,8 @@ def stored_child_run_rows(
 ) -> list[dict[str, StructuredContentValue]]:
     """The public rows of one level of a root's child tree: the direct children of the
     root, or of ``parent_run_id``, read from the child lifecycle files only: never a
-    transcript, so the cost does not grow with log size. Each row has ``child_count``,
+    transcript, so the cost does not grow with log size. A finished row has its bounded
+    ``final_result``. Each row has ``child_count``,
     the number of child slots under that run, so a reader can load a branch on demand.
     No row accepts follow-ups here (a resident owner adds its own write state). A slot
     with no readable lifecycle yet (a child its owner is still creating) is skipped, as in
@@ -635,8 +636,8 @@ def stored_child_run_rows(
         for run_id, lifecycle, _background, child_fd, _path in child_run_slots(parent_fd, parent_dir, parent_id, session_id):
             if lifecycle is None:
                 continue
-            try:
-                item = project_agent_status(lifecycle, run_id, notifications=())
+            try:  # a finished run keeps its bounded final result, so a reader can show it
+                item = project_agent_status(lifecycle, run_id, notifications=(), requested_handle=run_id)
             except Exception as exc:  # noqa: BLE001 - every child needs a safe row
                 item = unreadable_agent_status(run_id, reason=_sanitize_status_reason(exc))
             row_session_id, row_parent_run_id = run_row_identity(run_id)

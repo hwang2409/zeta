@@ -2869,6 +2869,7 @@ that run's direct children. A `parent_run_id` that is not a run id of this root 
 `-32602`; a well-formed id with no recorded run returns `-32012 child_run_not_found`.
 Nested rows are read from the child lifecycle files, as for a root that is not
 resident, so a client loads any branch of a tree of any size one level at a time.
+A finished row read from those files includes its bounded `final_result`.
 The result is `runs` and, when more rows remain, `next_offset`.
 Every `child_run_list` row has `child_count`, the number of child slots under that
 run (a slot whose lifecycle is not written yet counts, but is not listed).
