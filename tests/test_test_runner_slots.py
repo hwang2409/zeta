@@ -253,7 +253,10 @@ def test_shim_signals_descendants_and_cleans_stubborn_group(tmp_path, slot_repo,
 import os, signal, sys
 
 def received(sig, _frame):
-    print(f"WORKER SIGNAL {sig}", flush=True)
+    # Not print(): CPython runs handlers inside stdout's flush after each
+    # write, with its buffer lock held, so a signal right after READY made a
+    # handler print raise "reentrant call" and kill the worker.
+    os.write(1, f"WORKER SIGNAL {sig}\\n".encode())
 
 signal.signal(signal.SIGINT, received)
 signal.signal(signal.SIGTERM, received)
