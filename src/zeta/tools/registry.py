@@ -336,8 +336,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         if mcp_limits is not None:
             self.spills.configure_transient_limit(mcp_limits.max_wire_bytes)
         self.policy = SandboxPolicy(
-            self.cwd,
-            allow_outside=not self.tool_policy.restricted,
+            self.cwd, allow_outside=not self.tool_policy.restricted, write_scope=self.write_scope
         )
         # Set by AgentLoop; copied into child session clones.  Kept optional so
         # registries used by standalone tool tests remain valid.
@@ -765,8 +764,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             byte_budget=clone._spill_byte_budget,
         )
         clone.policy = SandboxPolicy(
-            clone.cwd,
-            allow_outside=not clone.tool_policy.restricted,
+            clone.cwd, allow_outside=not clone.tool_policy.restricted, write_scope=write_scope
         )
         clone.background_tasks = background_tasks_for_session(
             store, command_niceness=clone.command_niceness, write_scope=write_scope
@@ -834,8 +832,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
             byte_budget=self._spill_byte_budget,
         )
         self.policy = SandboxPolicy(
-            self.cwd,
-            allow_outside=not self.tool_policy.restricted,
+            self.cwd, allow_outside=not self.tool_policy.restricted, write_scope=self.write_scope
         )
         bind_background_tasks_to_session(self.background_tasks, store)
         self.bash_cwd = store.bash_cwd

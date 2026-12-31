@@ -66,6 +66,21 @@ def test_most_specific_entry_wins(layout: Layout) -> None:
     assert f"write extra {zeta_home / 'sessions' / 'x'} refused" in refused.reason
 
 
+def test_write_extra_equal_to_literal_protected_file_opens_it(layout: Layout) -> None:
+    """S1 review r1 minor #3 (design 4.1/m6): an extra equal to ~/.npmrc opens it."""
+    home = layout.home
+    built = scope(layout, home, settings=Settings(sandbox_write=("~/.npmrc",)))
+    assert built.state == "on"
+    assert built.allows_write(home / ".npmrc")
+    assert not built.allows_write(home / ".gitconfig")
+    assert not built.allows_write(home / ".netrc")
+    payload = built.os_payload()
+    assert payload is not None
+    npmrc = str(home / ".npmrc")
+    assert any(layer.allow and npmrc in layer.literals for layer in payload.layers)
+    assert not any((not layer.allow) and npmrc in layer.literals for layer in payload.layers)
+
+
 def test_too_deep_nesting_is_unavailable(layout: Layout) -> None:
     """S1-c: five alternating levels give `unavailable (scope too deep)`."""
     zeta_home = layout.tmp / "z"

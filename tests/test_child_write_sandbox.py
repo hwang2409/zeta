@@ -516,3 +516,20 @@ def test_child_run_background_enforces_the_write_sandbox(layout: Layout) -> None
     assert EPERM in result["output"]
     assert not (layout.checkout / "x").exists()
     assert (work / "ok").exists()
+
+
+def test_write_extra_equal_to_literal_protected_file_is_writable_in_kernel(layout: Layout) -> None:
+    """S1 review r1 minor #3: a `[sandbox] write` entry equal to ~/.npmrc opens it under Seatbelt."""
+    scope = enforced(layout.scope(layout.home, sandbox_write=("~/.npmrc",)))
+    npmrc = layout.home / ".npmrc"
+    gitconfig = layout.home / ".gitconfig"
+    gitconfig.write_text("[core]\n", encoding="utf-8")
+    results = run(
+        layout, scope, layout.home,
+        f"echo registry=ok > {npmrc}",
+        f"echo bad >> {gitconfig}",
+    )
+    assert code(results[0]) == 0, stderr(results[0])
+    assert npmrc.read_text(encoding="utf-8") == "registry=ok\n"
+    assert code(results[1]) != 0 and EPERM in stderr(results[1])
+    assert gitconfig.read_text(encoding="utf-8") == "[core]\n"
