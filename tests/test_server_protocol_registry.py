@@ -329,6 +329,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
         features=frozenset(),
+        role="controller",
         connections=SimpleNamespace(run_blocking=run_blocking, run_read=run_read),
         logins=isolated_logins(tmp_path),
         mcp_auth_owner=None,

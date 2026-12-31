@@ -23,7 +23,8 @@ def _inode(info):
 @contextmanager
 def directory(parent, name, *, create=False, private=True):
     """`private=False` is for a shared parent (`run/`) other zeta parts create under their own
-    umask: it must still be owner-only for writes, but its mode stays the user's."""
+    umask: it must be the user's and not world-writable, but its mode stays the user's (a umask
+    002 home makes it group-writable). What it holds (`upgrade/`, `hosts/`) is strictly private."""
     if create:
         with suppress(FileExistsError):
             os.mkdir(name, 0o700, dir_fd=parent)
@@ -31,7 +32,7 @@ def directory(parent, name, *, create=False, private=True):
     try:
         info = os.fstat(fd)
         safe_mode = (info.st_mode == stat.S_IFDIR | 0o700 if private
-                     else stat.S_ISDIR(info.st_mode) and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+                     else stat.S_ISDIR(info.st_mode) and not info.st_mode & stat.S_IWOTH)
         if info.st_uid != os.geteuid() or not safe_mode or not _acl_has_no_grants(fd):
             raise ValueError("unsafe upgrade directory")
         if create:

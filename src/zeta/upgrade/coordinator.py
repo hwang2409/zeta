@@ -231,16 +231,27 @@ def recovery_required(home: Path) -> bool:
 # -- plan ------------------------------------------------------------------------------------------
 
 def plan(home: Path, *, install: Install | None = None, fetch: bool = True) -> Plan:
-    """What `apply` would do now. Fetches the target ref; changes no install or home state."""
+    """What `apply` would do now. Fetches the target ref unless `fetch` is False; changes no install or home state."""
     home = _canonical(home)
     install = install or Install.running()
     notes = []
-    if fetch and install.problem() is None:
-        try:
-            install.fetch()
-        except InstallError as exc:
-            notes.append(f"fetch failed, using local refs: {exc}")
+    if install.problem() is None:
+        if not fetch:
+            notes.append("origin/main was not fetched: this plan uses the last fetched ref")
+        else:
+            try:
+                install.fetch()
+            except InstallError as exc:
+                notes.append(f"{exc}; using the last fetched ref")
     return _plan(home, install, notes=tuple(notes))
+
+
+@dataclass(frozen=True)
+class _Target:
+    from_sha: str | None = None
+    to_sha: str | None = None
+    to_epoch: int | None = None
+    dependencies_changed: bool = False
 
 
 def _plan(home: Path, install: Install, *, notes: tuple[str, ...] = (), locked: bool = False) -> Plan:
@@ -254,39 +265,60 @@ def _plan(home: Path, install: Install, *, notes: tuple[str, ...] = (), locked: 
         blockers.append(str(exc))
     if journal is not None and journal.state == "recovery_required":
         blockers.append("an earlier upgrade needs recovery: see `zeta upgrade status`")
-    from_sha = to_sha = from_epoch = to_epoch = None
-    changed = False
-    if (problem := install.problem()) is not None:
-        blockers.append(problem)
-    else:
-        from_sha = install.head()
-        to_sha = install.resolve()
-        if to_sha is None:
-            blockers.append("no origin/main ref in the checkout")
-        elif not install.fast_forwards(from_sha, to_sha):
-            blockers.append(f"origin/main {to_sha[:12]} is not a fast-forward of {from_sha[:12]}")
-        else:
-            changed = install.dependencies_changed(from_sha, to_sha)
-            if changed and (tool := install.tool_problem()) is not None:
-                blockers.append(tool)
-            try:
-                to_epoch = install.epoch(to_sha)
-            except InstallError as exc:
-                blockers.append(str(exc))
+    target = _install_checks(install, blockers)
+    from_epoch = None
     try:
         from_epoch = _epoch(home)
     except lifecycle._INVALID:
         blockers.append("the home has no readable storage-format.json")
-    if to_epoch is not None and from_epoch is not None and to_epoch < from_epoch:
-        blockers.append(f"the target build writes epoch {to_epoch}, older than the home's epoch {from_epoch}")
+    if target.to_epoch is not None and from_epoch is not None and target.to_epoch < from_epoch:
+        blockers.append(f"the target build writes epoch {target.to_epoch}, older than the home's epoch {from_epoch}")
     hosts = _hosts(home)
+    blockers += _host_checks(home, install, hosts, target.from_sha, notes)
+    size, free = _disk_checks(home, blockers)
+    return Plan(str(home), str(install.checkout), target.from_sha, target.to_sha, from_epoch, target.to_epoch,
+                target.dependencies_changed, hosts, size, free, tuple(blockers), tuple(notes))
+
+
+def _install_checks(install: Install, blockers: list[str]) -> _Target:
+    if (problem := install.problem()) is not None:
+        blockers.append(problem)
+        return _Target()
+    from_sha, to_sha = install.head(), install.resolve()
+    if to_sha is None:
+        blockers.append("no origin/main ref in the checkout")
+        return _Target(from_sha)
+    if not install.fast_forwards(from_sha, to_sha):
+        blockers.append(f"origin/main {to_sha[:12]} is not a fast-forward of {from_sha[:12]}")
+        return _Target(from_sha, to_sha)
+    # The tool is reinstalled only when dependencies change, so only then must it be a uv tool.
+    changed = install.dependencies_changed(from_sha, to_sha)
+    if changed and (tool := install.tool_problem()) is not None:
+        blockers.append(tool)
+    try:
+        to_epoch = install.epoch(to_sha)
+    except InstallError as exc:
+        blockers.append(str(exc))
+        to_epoch = None
+    return _Target(from_sha, to_sha, to_epoch, changed)
+
+
+def _host_problems(hosts: tuple[Host, ...], from_sha: str | None) -> list[str]:
+    """Every host must prove one build, the checkout's: apply checks the hosts again under its lock."""
+    problems = []
     for host in hosts:
         if host.build is None:
-            blockers.append(f"{host.label()} cannot prove its build; restart it once to make it upgradable")
+            problems.append(f"{host.label()} cannot prove its build; restart it once to make it upgradable")
         elif host.build.sha != from_sha:
-            blockers.append(f"{host.label()} runs {host.build.sha[:12]}, not the checkout; restart it first")
+            problems.append(f"{host.label()} runs {host.build.sha[:12]}, not the checkout; restart it first")
     if len({host.build for host in hosts}) > 1:
-        blockers.append("the hosts run different builds; restart them first")
+        problems.append("the hosts run different builds; restart them first")
+    return problems
+
+
+def _host_checks(home: Path, install: Install, hosts: tuple[Host, ...], from_sha: str | None,
+                 notes: list[str]) -> list[str]:
+    blockers = _host_problems(hosts, from_sha)
     if not hosts and _writers_busy(home):
         blockers.append("a zeta process that cannot drain holds this home (headless, resident, or older build)")
     if (lock := _launch.install_lock(install.checkout)) is not None:
@@ -297,13 +329,16 @@ def _plan(home: Path, install: Install, *, notes: tuple[str, ...] = (), locked: 
             pids = ", ".join(map(str, others))
             blockers.append(f"pid {pids} runs this install but cannot drain (headless, resident, relay, or "
                             "older build); stop it first")
+    return blockers
+
+
+def _disk_checks(home: Path, blockers: list[str]) -> tuple[int, int]:
     size = _home_bytes(home)
     stat = os.statvfs(home.parent)
     free = stat.f_bavail * stat.f_frsize
     if free < _FREE_FLOOR + (0 if sys.platform == "darwin" else size):
         blockers.append(f"not enough disk: a backup must leave {_FREE_FLOOR >> 30} GiB free")
-    return Plan(str(home), str(install.checkout), from_sha, to_sha, from_epoch, to_epoch, changed, hosts, size,
-                free, tuple(blockers), tuple(notes))
+    return size, free
 
 
 def _holders(path: Path) -> set[int] | None:
@@ -404,6 +439,8 @@ def apply(home: Path, *, install: Install | None = None, target: str | None = No
 
 def _attempt(home: Path, install: Install, current: Plan, say, timing: Timing) -> Journal:
     hosts = _hosts(home, prune=True)
+    if _host_problems(hosts, current.from_sha):
+        raise UpgradeError("the hosts changed since the plan; plan again")
     journal = Journal(uuid4().hex, "draining", str(install.checkout), current.from_sha, current.to_sha,
                       current.from_epoch, current.to_epoch, current.dependencies_changed,
                       [host.to_json() for host in hosts])
@@ -423,6 +460,8 @@ def _attempt(home: Path, install: Install, current: Plan, say, timing: Timing) -
             _step(home, journal, say, "stopping the telemetry receiver")
             _drain_telemetry(home, time.monotonic() + 60)
             install_lock = _take_install(install, time.monotonic() + 30)
+            if attempt is not None:
+                parked = _late_hosts(home, attempt, journal, timing)
         except (_Abort, *lifecycle._INVALID) as stop:
             parked = getattr(stop, "parked", ()) or parked
             _abort(home, install, journal, attempt, parked, str(stop), say)
@@ -487,6 +526,27 @@ def _drain(home: Path, attempt: lifecycle.Attempt, hosts: tuple[Host, ...], timi
     raise _Abort("; ".join(busy), tuple(parked.values()))
 
 
+def _late_hosts(home: Path, attempt: lifecycle.Attempt, journal: Journal,
+                timing: Timing) -> tuple[lifecycle.Handoff, ...]:
+    """Every parked host, read again under the install lock, for the done receipt.
+
+    A host that started during the drain also finishes and parks, but `_drain` may have read
+    before it parked. With the install lock held no host runs the old build any more, so each
+    one that finished has parked or is about to: wait up to `settle` for it.
+    """
+    settle = time.monotonic() + timing.settle
+    finished, parked, _ = _evidence(home, attempt.attempt_id)
+    while any(key not in parked for key in finished) and time.monotonic() < settle:
+        time.sleep(0.2)
+        finished, parked, _ = _evidence(home, attempt.attempt_id)
+    known = {host["pid"] for host in journal.hosts}
+    for key, handoff in parked.items():
+        if handoff.pid not in known and key in finished:
+            journal.hosts.append({"pid": handoff.pid, "surface": handoff.surface,
+                                  "roots": list(finished[key]), "idle": True, "sha": attempt.old_build.sha})
+    return tuple(parked.values())
+
+
 def _alive(pid: int, birth: str) -> bool:
     try:
         return birth_of(pid) == birth
@@ -504,7 +564,8 @@ def _evidence(home: Path, attempt_id: str):
                 raw = _receipt.read(records, name)
                 if name.endswith(".finish.json"):
                     handoff = lifecycle.Handoff(**raw["proof"]["handoff"])
-                    finished[(handoff.pid, handoff.birth)] = handoff
+                    roots = tuple(item["root"]["session_id"] for item in raw["proof"]["roots"])
+                    finished[(handoff.pid, handoff.birth)] = roots
                 elif name.endswith(".parked.json"):
                     handoff = lifecycle.Handoff(**raw["handoff"])
                     parked[(handoff.pid, handoff.birth)] = handoff
@@ -642,6 +703,9 @@ def _settle(home: Path, install: Install, say) -> None:
     if journal is None or journal.state in _TERMINAL:
         return
     attempt = None if journal.attempt is None else lifecycle._decode_attempt(journal.attempt)
+    # No new host may drain into this attempt: it ends here, before its `drain_until`.
+    with suppress(*lifecycle._INVALID), _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
+        _receipt.remove(records, watch.request_name(journal.attempt_id))
     _, parked, _ = _evidence(home, journal.attempt_id)
     parked = tuple(parked.values())
     try:

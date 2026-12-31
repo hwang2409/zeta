@@ -40,17 +40,19 @@ class Install:
 
         return cls(Path(zeta.__file__).resolve().parents[2])
 
-    def _git(self, *args: str, isolated: bool = True, timeout: float = 30) -> str:
+    def _git(self, *args: str, isolated: bool = True, timeout: float = 30, detail: bool = True) -> str:
         env = ({"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
                if isolated else {**os.environ, "GIT_TERMINAL_PROMPT": "0"})
         try:
             done = subprocess.run(["git", "-C", str(self.checkout), *args], env=env, capture_output=True,
                                   timeout=timeout, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
+            if not detail:
+                raise InstallError(f"git {args[0]} failed ({type(exc).__name__})") from None
             raise InstallError(f"git {args[0]} failed: {exc}") from None
         if done.returncode != 0:
-            detail = done.stderr.decode(errors="replace").strip().splitlines()
-            raise InstallError(f"git {args[0]} failed" + (f": {detail[-1]}" if detail else ""))
+            lines = done.stderr.decode(errors="replace").strip().splitlines() if detail else []
+            raise InstallError(f"git {args[0]} failed" + (f": {lines[-1]}" if lines else f" (exit {done.returncode})"))
         return done.stdout.decode(errors="replace").strip()
 
     def problem(self) -> str | None:
@@ -61,9 +63,11 @@ class Install:
         try:
             if self._git("status", "--porcelain", "--untracked-files=no"):
                 return f"{self.checkout} has tracked changes"
-            self._git("symbolic-ref", "-q", "HEAD")
+            branch = self._git("symbolic-ref", "-q", "--short", "HEAD")
         except InstallError:
             return f"{self.checkout} is not on a branch"
+        if branch != TARGET_REF.removeprefix("origin/"):
+            return f"{self.checkout} is on branch {branch}, not main"
         return None
 
     def head(self) -> str:
@@ -76,7 +80,8 @@ class Install:
             return None
 
     def fetch(self) -> None:
-        self._git("fetch", "--quiet", "origin", isolated=False, timeout=300)
+        # Its stderr can name the remote URL, which plan notes would show to every client.
+        self._git("fetch", "--quiet", "origin", isolated=False, timeout=300, detail=False)
 
     def fast_forwards(self, old: str, target: str) -> bool:
         try:

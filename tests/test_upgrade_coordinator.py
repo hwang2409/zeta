@@ -336,6 +336,24 @@ def test_a_request_for_another_home_is_not_taken(world, tmp_path, monkeypatch):
     assert watch._requests(home, set()) is None
 
 
+def test_a_group_writable_run_dir_is_accepted_and_kept(tmp_path):
+    # A umask 002 home: other zeta parts made run/ 0o775. Upgrades must still work, and run/ keeps its mode.
+    home = tmp_path.resolve() / "home"
+    home.mkdir(mode=0o700)
+    (home / "run").mkdir()
+    os.chmod(home / "run", 0o775)
+    with life._receipt.home_dir(home) as (fd, _), life._receipt.records(fd, create=True) as records, \
+            life._receipt.directory(records, watch.HOSTS, create=True):
+        pass
+    assert (home / "run").stat().st_mode & 0o777 == 0o775
+    assert (home / "run" / "upgrade").stat().st_mode & 0o777 == 0o700
+    assert (home / "run" / "upgrade" / watch.HOSTS).stat().st_mode & 0o777 == 0o700
+    os.chmod(home / "run", 0o777)
+    with pytest.raises(ValueError, match="unsafe upgrade directory"), life._receipt.home_dir(home) as (fd, _), \
+            life._receipt.records(fd):
+        pass
+
+
 @pytest.mark.asyncio
 async def test_serve_maps_plan_status_and_a_confirmed_apply_over_the_real_handshake(tmp_path, monkeypatch):
     from websockets.asyncio.client import connect
@@ -349,6 +367,14 @@ async def test_serve_maps_plan_status_and_a_confirmed_apply_over_the_real_handsh
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
     server = ZetaServer(home=home, cwd=tmp_path, socket_path=short_socket_path(home), ws_port=0,
                         ws_discovery=home.parent / "ws.json", provider="codex")
+    fetches, plan_now = [], coordinator.plan
+
+    def recorded_plan(*args, fetch=True, **kwargs):
+        fetches.append(fetch)
+        return plan_now(*args, fetch=fetch, **kwargs)
+
+    # test-contract: seam record which callers may fetch with the user's Git credentials.
+    monkeypatch.setattr(coordinator, "plan", recorded_plan)
     try:
         await await_or_fail(server.start(), what="serve start")
         ws = server._websocket
@@ -366,6 +392,15 @@ async def test_serve_maps_plan_status_and_a_confirmed_apply_over_the_real_handsh
             assert refused["state"] == "refused" and refused["reason"]
             bad = await client.request("bad", "upgrade_apply", {"target": "not-a-sha"})
             assert bad["error"]["code"] == -32602
+        async with connect(f"ws://127.0.0.1:{ws.port}/",
+                           subprotocols=["zeta.v1", f"zeta.bearer.{ws.observer_token}"]) as wire:
+            observer = ServeClient(websocket=wire)
+            hello = await observer.request("hello", "hello", {"protocol_version": "1.2", "role": "observer",
+                                                              "features": ["upgrade_v1", "serve_observers"]})
+            assert "result" in hello, hello
+            assert "blockers" in (await observer.request("plan", "upgrade_plan", {}))["result"]
+        # The controller's plan fetches; apply plans against the fetched ref; an observer never fetches.
+        assert fetches == [True, False, False], fetches
         assert coordinator.status(home)["state"] == "none", "a refused apply must not start an attempt"
     finally:
         await await_or_fail(server.close(), what="serve close")
@@ -554,6 +589,130 @@ def test_spawned_apply_writes_its_output_to_the_upgrade_log(world):
         deadline = time.monotonic() + hang_guard(60)
         while "zeta upgrade: " not in text and time.monotonic() < deadline:
             text += stream.read()
-            time.sleep(0)
+            # test-contract: latency the detached coordinator is another process with no readiness signal
+            time.sleep(0.05)
     assert "zeta upgrade: the plan changed" in text, text
     assert log.stat().st_mode & 0o777 == 0o600
+
+
+def _publish_record(home: Path, name: str, value: dict) -> None:
+    with life._receipt.home_dir(home) as (fd, _), life._receipt.records(fd, create=True) as records:
+        life._receipt.publish(records, name, value)
+
+
+def _record_names(home: Path) -> list[str]:
+    with life._receipt.home_dir(home) as (fd, _), life._receipt.records(fd) as records:
+        return sorted(os.listdir(records))
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_parks_while_the_install_lock_waits_is_named_in_the_done_receipt(world, monkeypatch):
+    home, repo = world
+    host = Host(home, repo, monkeypatch)
+    # A host started during the drain window: not in the coordinator's host list. Another
+    # process, so its identity differs from this process's in-process host.
+    late_process = await asyncio.create_subprocess_exec(sys.executable, "-c", "import sys; sys.stdin.read()",
+                                                        stdin=subprocess.PIPE)
+    late: list[life.Handoff] = []
+    drain_telemetry, take_install = coordinator._drain_telemetry, coordinator._take_install
+
+    def attempt_now() -> life.Attempt:
+        return life._decode_attempt(coordinator._read_journal(home).attempt)
+
+    def finish_after_the_drain_read(*args):
+        attempt = attempt_now()
+        handoff = life.Handoff(attempt.attempt_id, "tui", late_process.pid, coordinator.birth_of(late_process.pid),
+                               uuid4().hex)
+        proof = life.FinishProof(attempt, handoff, (life.RootProof(life.Root("late", "2" * 32), "finished"),))
+        _publish_record(home, f"{handoff.key}.finish.json", life._encode_finish(proof))
+        late.append(handoff)
+        return drain_telemetry(*args)
+
+    def park_while_the_lock_waits(*args):
+        _publish_record(home, f"{late[0].key}.parked.json", asdict(life.ParkedProof(late[0])))
+        return take_install(*args)
+
+    # test-contract: seam the late host finishes after `_drain` returned its parked set.
+    monkeypatch.setattr(coordinator, "_drain_telemetry", finish_after_the_drain_read)
+    # test-contract: seam the late host parks once its close released the install lock.
+    monkeypatch.setattr(coordinator, "_take_install", park_while_the_lock_waits)
+    try:
+        _, journal = await run_with_host(host, lambda: coordinator.apply(
+            home, install=FixtureInstall(repo.root), target=repo.target, timing=FAST))
+    finally:
+        late_process.stdin.close()
+        await await_or_fail(late_process.wait(), what="late host exit")
+    assert journal.state == "done", journal
+    (handoff,) = late
+    with life._receipt.home_dir(home) as (fd, _), life._receipt.records(fd) as records:
+        receipt = life._receipt.read(records, f"{journal.attempt_id}.json")
+    named = {entry["parked"]["handoff"]["generation"] for entry in receipt["hosts"]}
+    assert handoff.generation in named, "the done receipt must name a host that parked after the drain read"
+    assert {item["pid"] for item in journal.hosts} == {os.getpid(), late_process.pid}
+    assert sorted(journal.parked) == sorted([os.getpid(), late_process.pid])
+    assert {item["pid"]: item["roots"] for item in coordinator.status(home)["attempt"]["hosts"]}[
+        late_process.pid] == ["late"]
+
+
+def test_settling_a_crashed_attempt_withdraws_its_drain_request(world, monkeypatch):
+    home, repo = world
+    host = Host(home, repo, monkeypatch)
+
+    def crash(*_args):
+        raise _Crash
+
+    # test-contract: seam the coordinator process dies after its hosts drained, before any change.
+    monkeypatch.setattr(coordinator, "_drain_telemetry", crash)
+
+    async def crash_with_host():
+        with pytest.raises(_Crash):
+            await run_with_host(host, lambda: coordinator.apply(
+                home, install=FixtureInstall(repo.root), target=repo.target, timing=FAST))
+
+    asyncio.run(crash_with_host())
+    (attempt_id,) = [name.removesuffix(watch.REQUEST) for name in _record_names(home) if name.endswith(watch.REQUEST)]
+    monkeypatch.undo()
+    with pytest.raises(coordinator.UpgradeError, match="plan changed"):
+        coordinator.apply(home, install=FixtureInstall(repo.root), target="f" * 40, timing=FAST)
+    assert coordinator.status(home)["state"] == "aborted"
+    assert watch._requests(home, set()) is None, "a new host must not drain into the settled attempt"
+    assert watch.request_name(attempt_id) not in _record_names(home)
+
+
+def test_a_host_that_appears_after_the_plan_without_a_build_refuses_apply(world, monkeypatch):
+    home, repo = world
+    plan_now = coordinator._plan
+    pid, birth = life.process_identity()
+
+    def a_host_appears(*args, **kwargs):
+        found = plan_now(*args, **kwargs)
+        with life._receipt.home_dir(home) as (fd, _), life._receipt.records(fd, create=True) as records, \
+                life._receipt.directory(records, watch.HOSTS, create=True) as hosts:
+            life._receipt.replace(hosts, f"{pid}.json", {"pid": pid, "birth": birth, "surface": "tui",
+                                                          "build": None, "roots": ["lead"], "idle": True})
+        return found
+
+    # test-contract: seam a host publishes presence between the plan and the attempt.
+    monkeypatch.setattr(coordinator, "_plan", a_host_appears)
+    with pytest.raises(coordinator.UpgradeError, match="hosts changed since the plan"):
+        coordinator.apply(home, install=FixtureInstall(repo.root), target=repo.target, timing=FAST)
+    assert coordinator.status(home)["state"] == "none" and repo.head() == repo.old and epoch(home) == OLD_EPOCH
+
+
+def test_plan_fetch_failure_names_only_the_exit_code(world):
+    home, repo = world
+    # A refused local port: git fails at once and its stderr names the remote URL.
+    secret = "fixture-remote-path-x9"
+    repo.git("remote", "add", "origin", f"https://127.0.0.1:9/{secret}.git")
+    plan = coordinator.plan(home, install=Install(repo.root))
+    assert secret not in " ".join(plan.notes), plan.notes
+    assert any("fetch failed (exit" in note for note in plan.notes), plan.notes
+    unfetched = coordinator.plan(home, install=FixtureInstall(repo.root), fetch=False)
+    assert any("not fetched" in note for note in unfetched.notes), unfetched.notes
+
+
+def test_an_install_checkout_off_main_is_refused(world):
+    home, repo = world
+    repo.git("checkout", "--quiet", "-b", "feature/x")
+    plan = coordinator.plan(home, install=FixtureInstall(repo.root))
+    assert any("not main" in item for item in plan.blockers), plan.blockers

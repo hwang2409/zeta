@@ -4682,8 +4682,10 @@ I/O and the Git check run off the event loop.
 ### local upgrade (`upgrade_v1` feature)
 
 The same coordinator as `zeta upgrade` and `/upgrade`, for this server's home and
-its editable install. `upgrade_plan` takes `{}`, fetches `origin/main`, and
-returns what an upgrade would do now: `from_sha`/`to_sha`, `from_epoch`/`to_epoch`,
+its editable install. `upgrade_plan` takes `{}` and returns what an upgrade would
+do now. A controller's plan fetches `origin/main` first; an observer's plan starts
+no network or Git credential use, plans against the last fetched ref, and says so
+in `notes`. The plan returns `from_sha`/`to_sha`, `from_epoch`/`to_epoch`,
 whether dependencies change, each live TUI or serve `hosts` entry with its roots
 and whether it is `idle`, the backup size against `free_bytes` and the 20 GiB
 `free_floor_bytes`, and `blockers` (non-empty means `upgrade_apply` refuses).

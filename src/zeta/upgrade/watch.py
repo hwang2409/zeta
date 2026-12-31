@@ -91,7 +91,7 @@ Presence = tuple[tuple[str, ...], bool]
 async def announce(home: Path, surface: lifecycle.Surface, fence: WatchedFence,
                    published: Presence | None = None) -> Presence | None:
     """Publish presence when it changed. A host awaits the first one before it serves, so its
-    home writes happen at startup and on real state changes, never during a read-only request."""
+    home writes happen at startup and on host state changes (busy or idle)."""
     await fence.refresh()
     state = (fence.session_ids(), fence.inventory() is not None)
     if state != published:
