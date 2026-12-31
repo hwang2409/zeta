@@ -37,6 +37,10 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.config.settings", "_openai_model_override", "settings"),
     ("zeta.core.checkpoints.workspace", "_prune_stale_entries", "in-memory value"),
     ("zeta.core.delivery_tool_policy.__init__", "from_wire", "rpc params"),
+    # operator-owned ~/.zeta/project-hooks.toml pins; zeta never writes it
+    # hook stdout feedback: checked in memory, then stored only as harness_notice text
+    ("zeta.core.hooks", "_feedback", "in-memory value"),
+    ("zeta.core.hooks", "_trust_pins", "settings"),
     ("zeta.core.session_files", "copy_session_tree", "in-memory value"),
     ("zeta.core.transcript_recovery.__init__", "reconcile_pending", "in-memory value"),
     ("zeta.mcp.forms.__init__", "dispatch", "rpc params"),

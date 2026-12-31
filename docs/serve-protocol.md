@@ -3513,6 +3513,14 @@ for the new session or resumed session. Its `data` has `notification_id`,
 or replayed. It uses the existing `sub_agent_receipt` event envelope, so this is
 additive and older clients can ignore the unknown `kind` and continue normally.
 
+A command hook can return feedback that zeta does not use: output with the
+expected keys but a wrong shape, output over the stdout limit, or a second stop
+block after the turn's one stop retry. For each, the server sends one live
+`hook_notice` notification for that session. Its `data` has `notification_id`,
+`kind` (`hook_notice`), and `text`. It is not persisted, replayed, or sent to the
+model, and it uses the same `sub_agent_receipt` envelope, so older clients can
+ignore it. Accepted feedback is a persisted `harness_notice` instead.
+
 `child_hold` is sent once per hold when a
 background child waits more than 15 minutes on a provider rate limit or a
 subscription limit; its data has `reason` (`rate_limit` or

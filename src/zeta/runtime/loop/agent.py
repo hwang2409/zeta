@@ -379,6 +379,7 @@ class AgentLoop(
         self.hooks = hooks
         if self.hooks is not None:
             self.hooks.bind_session(store.session_id)
+            self.hooks.diagnostic_sink = self._publish_hook_diagnostic
             if self.tool_registry.pre_execute_hook is None:
                 self.tool_registry.set_pre_execute_hook(self.hooks.pre_tool)
         self._resource_notice = ResourceNotice()
@@ -630,7 +631,6 @@ class AgentLoop(
                     task.cancel()
                 await asyncio.gather(*tracked_tasks, return_exceptions=True)
                 if self.hooks is not None:
-                    self.hooks.stop()
                     await self.hooks.close()
                 if self._mcp_mount_task is not None and not self._mcp_mount_task.done():
                     self._mcp_mount_task.cancel()
@@ -842,6 +842,7 @@ class AgentLoop(
         if system_message is None and persist_user_message:
             await self._append_turn_message(user_message)
         await self._flush_live_config_notices()
+        await self._begin_hook_turn()
         inbox_status_message = self._project_inbox_status_message()
         if inbox_status_message is not None:
             scanner = self._inbox_scanner
@@ -1474,6 +1475,7 @@ class AgentLoop(
                 self._schedule_transcript_index()
                 yield StreamEvent(StreamEventType.AGENT_END)
                 return
+            await self._apply_post_tool_feedback()
             await self._check_project_inbox()
             if self.child_turn_control is not None:
                 self.child_turn_control.finish_completion()

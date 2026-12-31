@@ -691,6 +691,10 @@ def _project_notification(
     if kind == "harness_notice":
         text = event.data.get("text")
         return Text(text, style=theme.NOTICE) if isinstance(text, str) else None
+    if kind == "hook_notice":
+        # a live hook diagnostic; never stored and never model context
+        text = event.data.get("text")
+        return Text(f"[zeta] {text}", style=theme.WARNING) if isinstance(text, str) else None
     if kind == "project_registry_busy":
         # the same startup notice a local session prints
         text = event.data.get("text")
