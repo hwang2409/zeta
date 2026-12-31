@@ -10,6 +10,12 @@
   --tint: #dcebe1;
   --warning: #84530c;
   --danger: #9d3025;
+  --diff-add-bg: #e1f1e6;
+  --diff-add-ink: #174b32;
+  --diff-del-bg: #f9e3e0;
+  --diff-del-ink: #8a231a;
+  --diff-hunk-bg: #ebeae2;
+  --diff-hunk-ink: #475245;
   --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
   --radius-tag: 2px;
   --radius-control: 3px;
@@ -31,6 +37,12 @@
     --tint: #2a3e32;
     --warning: #ebbf7e;
     --danger: #ffab9e;
+    --diff-add-bg: #1d3427;
+    --diff-add-ink: #a6e3ba;
+    --diff-del-bg: #3b201e;
+    --diff-del-ink: #ffb0a4;
+    --diff-hunk-bg: #262c26;
+    --diff-hunk-ink: #aeb7a8;
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
@@ -119,7 +131,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 }
 
 /* The catalog becomes a rail once a transcript is selected. */
-.layout.in-session { grid-template-columns: minmax(15rem, 19rem) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: calc(100dvh - 3.25rem); }
+.layout.in-session { grid-template-columns: minmax(0, 304px) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: calc(100dvh - 3.25rem); }
 .layout.in-session .rail { padding: .8rem 1rem; }
 .layout.in-session .rail h2 { display: none; }
 .layout.in-session .identity { margin: 0 0 .35rem; }
@@ -145,12 +157,40 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .entry[data-kind="user"] .entry-label { color: var(--accent); }
 .entry[data-dropped="true"] { opacity: .65; }
 .entry-text, .tool-output { white-space: pre-wrap; overflow-wrap: anywhere; margin: .15rem 0 0; max-width: 88ch; }
-.tool { border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--canvas); }
+.entry-action { margin-top: .35rem; }
+.tool { border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--canvas); min-width: 0; max-width: 100%; }
 .tool summary { cursor: pointer; padding: .45rem .65rem; }
 .tool summary:focus-visible { outline-offset: -2px; }
 .tool summary span { margin-inline-start: .75rem; color: var(--muted); font-size: .75rem; }
-.tool-body { border-top: 1px solid var(--line); padding: .55rem .65rem; }
+.tool-diff summary { overflow-wrap: anywhere; }
+.tool-diff .diff-path { margin-inline-start: .55rem; color: var(--ink); font-size: .8125rem; overflow-wrap: anywhere; }
+.tool-diff .diff-counts { margin-inline-start: .55rem; white-space: nowrap; font: 650 .75rem/1.4 var(--mono); color: var(--muted); }
+.tool-diff .diff-counts span { margin-inline-start: 0; font-size: inherit; }
+.tool-diff .diff-count-add { color: var(--diff-add-ink); }
+.tool-diff .diff-count-del { color: var(--diff-del-ink); }
+.tool-diff .diff-truncated { margin-inline-start: .5rem; white-space: nowrap; color: var(--warning); border-color: var(--warning); vertical-align: baseline; }
+.tool-body { border-top: 1px solid var(--line); padding: .55rem .65rem; min-width: 0; }
 .tool-output { font: inherit; max-height: 14rem; overflow: auto; }
+.diff-view { display: grid; gap: .35rem; min-width: 0; }
+.diff-lines {
+  overflow: auto; max-width: 100%; max-height: 20rem;
+  border: 1px solid var(--line); border-radius: var(--radius-control);
+  background: var(--surface); font: .8125rem/1.45 var(--mono);
+}
+.diff-line { display: flex; min-width: max-content; }
+.diff-ln {
+  flex: none; min-width: 2.5rem; padding: 0 .45rem; text-align: right;
+  color: var(--muted); user-select: none; border-inline-end: 1px solid var(--line);
+}
+.diff-code { flex: 1; white-space: pre; padding: 0 .5rem; }
+.diff-add { background: var(--diff-add-bg); color: var(--diff-add-ink); }
+.diff-remove { background: var(--diff-del-bg); color: var(--diff-del-ink); }
+.diff-hunk { background: var(--diff-hunk-bg); color: var(--diff-hunk-ink); font-weight: 600; }
+.diff-context { color: var(--ink); }
+.diff-meta { color: var(--muted); }
+.diff-omitted { font: .75rem/1.4 var(--mono); color: var(--accent); }
+.diff-note, .diff-result { font: .75rem/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.diff-result { margin-top: .35rem; white-space: pre-wrap; }
 .transcript-nav { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); padding-block: .4rem; }
 .transcript-nav p, .work-status { color: var(--muted); font: .75rem/1.5 var(--mono); }
 .work-status p:not(:empty) { padding-block: .25rem; }
@@ -255,6 +295,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   }
   .layout.in-session[data-panel="approvals"] .panel-close { display: inline-flex; align-items: center; justify-content: center; }
   .layout.in-session[data-panel="approvals"] #approval-title { margin: 0; font-size: 1rem; line-height: 1.25; }
+  .layout.in-session[data-panel="approvals"] #approval-cards > li:first-child { border-top: 0; padding-top: 0; }
 
   .layout.in-session[data-panel="inbox"] .transcript { display: none; }
   .layout.in-session[data-panel="inbox"] .catalog {
@@ -324,12 +365,15 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .inbox-controls, #inbox-compose:not([hidden]), #inbox-message-fields:not([hidden]) { display: grid; gap: .35rem; min-width: 0; }
 .inbox-controls, #inbox-compose:not([hidden]) { margin-block: .5rem; }
 #inbox-rows #inbox-compose { margin-top: .5rem; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); }
+#inbox-compose .actions { flex-wrap: wrap; }
+#inbox-compose .actions button { max-width: 100%; white-space: normal; text-align: center; }
+#inbox-rows #inbox-feedback:not(:empty) { margin-block: 0 .45rem; padding: .35rem .5rem; border: 1px solid var(--accent); border-radius: var(--radius-control); background: var(--tint); color: var(--accent); }
+#inbox-rows > li > #inbox-feedback:last-child:not(:empty) { margin-block: .45rem 0; }
 .inbox-question { padding: .45rem .55rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); display: grid; gap: .3rem; min-width: 0; }
 #inbox-rows #inbox-compose .inbox-question { background: var(--canvas); }
 .question-options { margin: 0; padding-inline-start: 1.25rem; font-size: .875rem; display: grid; gap: .2rem; max-height: 7rem; overflow: auto; }
 .question-recommendation { font-size: .875rem; overflow-wrap: anywhere; max-height: 5rem; overflow: auto; }
 @media (min-width: 44.01rem) {
-  .layout.in-session:has(#inbox-compose:not([hidden])) { grid-template-columns: minmax(24rem, 46%) minmax(0, 1fr); }
   #project-inbox .question-why { max-height: min(34rem, 50dvh); }
   .question-options { max-height: min(12rem, 20dvh); }
   .question-recommendation { max-height: min(10rem, 16dvh); }

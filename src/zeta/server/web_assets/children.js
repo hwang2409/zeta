@@ -3,11 +3,14 @@ import {childFeatures, childPage, childReplay, childTranscript, isTerminal} from
 import {childTree, childName} from "./child-tree.js";
 
 const has = (link, method, feature) => link?.requests.includes(method) && link.features.includes(feature);
+const hasFeature = (link, feature) => Boolean(link?.features?.includes(feature));
 const note = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
 const countLabel = (n, singular) => `${n} ${n === 1 ? singular : `${singular}s`}`;
 const preDeliveryRefusal = new Set([-32601, -32602, -32003, -32004, -32005, -32008, -32012, -32014]);
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const maxNestedRefresh = 8;
+const discoverHint = "Open a run to discover its nested children.";
+const deliveredNotice = "Follow-up delivered.";
 const readError = (error) => ({
   [-32001]: "No observer slot for this root. Close another view and refresh.",
   [-32003]: "This observer connection cannot access the selected root on this serve.",
@@ -240,12 +243,22 @@ export function childrenView() {
     }
     $("child-title").focus();
   }
+  function hasUndiscoveredNested() {
+    const discoveredParents = new Set();
+    for (const row of nested.values()) {
+      if (row.parent_run_id) discoveredParents.add(row.parent_run_id);
+    }
+    for (const id of childHints) {
+      if (!discoveredParents.has(id)) return true;
+    }
+    return false;
+  }
   function writeScope(s, row) {
     if (!scope?.rows || !s?.live || !root.catalog?.connected) return "Live child access is required to send.";
     if (root.catalog.role === "observer") return "Observer · read-only. Only the parent owner can send to this child.";
     if (root.authority === "participant") return "Participant · read-only for child follow-ups. Root writes remain available in the parent transcript.";
     if (!has(root.owner, "child_run_send", "child_runs")) return "Only the live parent owner can send follow-ups.";
-    if (isTerminal(row?.status) && s.draft.notice === "Delivered · child finished") return "";
+    if (isTerminal(row?.status) && s.draft.notice === deliveredNotice) return "";
     if (scope.rows.get(s.id)?.accepts_send !== true) return "This child is not accepting follow-ups now.";
     return "Queues at the child’s next safe point.";
   }
@@ -253,11 +266,15 @@ export function childrenView() {
     if (!paneOpen()) return;
     updateBackRoot();
     setActionDisabled($("child-refresh"), Boolean(scope?.manualListing));
+    if ($("child-list-status").textContent === discoverHint && nested.size > 0 && !hasUndiscoveredNested()) {
+      note("child-list-status", "");
+    }
     const s = selection;
     const listedRow = scope?.rows?.get(s?.id);
     const row = listedRow ?? nested.get(s?.id) ?? s?.baseline;
     tree.update(scope?.rows, nested, s?.id, {stale: staleNested, hints: childHints, approvals: approvalRunIds()});
     detail.hidden = !s;
+    $("child-detail-empty").hidden = Boolean(s);
     if (!s) return;
     const terminal = isTerminal(row?.status);
     const stale = !listedRow && !terminal && staleNested.has(s.id);
@@ -291,7 +308,7 @@ export function childrenView() {
     transcript(page?.model, s.joining ? "Opening child transcript…" : page ? "No messages on this page." : "No child transcript loaded.", reset);
     if (terminal && s.draft.queued && !s.draft.pending && !s.draft.uncertain) {
       s.draft.queued = false;
-      s.draft.notice = "Delivered · child finished";
+      s.draft.notice = deliveredNotice;
     }
     const why = writeScope(s, row);
     const canWrite = scope?.rows && s.live && root.catalog?.connected && root.catalog.role === "controller" &&
@@ -413,7 +430,7 @@ export function childrenView() {
         }
       }
       note("child-list-status", rows.size ? (offset != null ? "First 1,000 listed runs shown." :
-        "Open a run to discover its nested children.") : "No child runs under this parent.");
+        (nested.size === 0 || hasUndiscoveredNested()) ? discoverHint : "") : "No child runs under this parent.");
       if (selection && !known(selection.id)) {
         selection.live = false;
         selection.receiver = null;
@@ -443,6 +460,7 @@ export function childrenView() {
     s.notice = "Opening child transcript…";
     const query = params(s);
     let invalid = false;
+    const fidelity = hasFeature(reader.link, "session_history_fidelity");
     const stream = childReplay(root.id, s.id, () => { if (current() && s.live) paint(); }, () => {
       invalid = true;
       if (!current()) return;
@@ -476,7 +494,7 @@ export function childrenView() {
         void syncSelectedHistory(s, reader);
         scheduleFastRefresh();
       }
-    });
+    }, {fidelity});
     s.stream = stream;
     s.receiver = stream.receive;
     paint(true);
@@ -485,7 +503,7 @@ export function childrenView() {
         if (!has(reader.link, "child_run_history", "child_run_history")) throw {code: -32601};
         const page = await reader.link.rpc.call("child_run_history", query);
         if (!current()) return;
-        s.newest = childPage(page, s.id, {terminal: isTerminal((scope?.rows?.get(s.id) ?? nested.get(s.id))?.status)});
+        s.newest = childPage(page, s.id, {terminal: isTerminal((scope?.rows?.get(s.id) ?? nested.get(s.id))?.status), fidelity});
         discover(s, page.messages);
         s.older = null;
         s.historyOnly = true;
@@ -495,7 +513,7 @@ export function childrenView() {
       const page = await reader.link.rpc.call("child_run_events", query);
       if (!current()) return;
       if (page.child?.run_id !== s.id || page.child.session_id !== query.session_id) throw new Error("Invalid child target");
-      const newest = childPage(page, s.id, {terminal: isTerminal(page.child?.status)});
+      const newest = childPage(page, s.id, {terminal: isTerminal(page.child?.status), fidelity});
       discover(s, page.messages);
       stream.install(page, newest.model);
       if (invalid) throw {code: -32009};
@@ -534,7 +552,7 @@ export function childrenView() {
     try {
       const response = await reader.link.rpc.call("child_run_history", {...params(s), before: page.before, history_validator: page.validator});
       if (scope === reader && selection === s && (s.live || s.historyOnly)) {
-        s.older = childPage(response, s.id, {hasNewer: true});
+        s.older = childPage(response, s.id, {hasNewer: true, fidelity: hasFeature(reader.link, "session_history_fidelity")});
         discover(s, response.messages, true);
       }
     } catch (error) {
@@ -597,6 +615,11 @@ export function childrenView() {
     if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
     if (ev.target === draft && draft.value) return;
     ev.preventDefault();
+    if (window.matchMedia?.("(max-width: 64rem)")?.matches && panel.dataset.narrow === "detail") {
+      panel.dataset.narrow = "tree";
+      tree.focus(selection?.id);
+      return;
+    }
     close(true);
   });
   $("child-older").onclick = older;

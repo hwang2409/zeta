@@ -204,8 +204,8 @@ function hello(role, sessionId, extra = []) {
 }
 
 function capabilities(target, result) {
-  target.features = result?.capabilities?.features ?? [];
-  target.requests = result?.capabilities?.requests ?? [];
+  target.features = Array.isArray(result?.capabilities?.features) ? result.capabilities.features : [];
+  target.requests = Array.isArray(result?.capabilities?.requests) ? result.capabilities.requests : [];
   target.instance = result?.instance_id;
 }
 
@@ -291,8 +291,13 @@ async function negotiate(state, role, restoring = false) {
     $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
     $("refresh").disabled = false;
     await loadSessions(state, [0]);
-    if (!restoring && state === current && role === "controller" && requests.includes("list_projects")) {
-      loadProjects(state);
+    if (!restoring && state === current) {
+      if (document.activeElement === $("disconnect") || document.activeElement === document.body) {
+        ($("rows").querySelector(".session-select") ?? $("catalog-title")).focus();
+      }
+      if (role === "controller" && requests.includes("list_projects")) {
+        loadProjects(state);
+      }
     }
   } catch (error) {
     if (current !== state) return;

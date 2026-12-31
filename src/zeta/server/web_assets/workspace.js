@@ -4,8 +4,8 @@ import {deliveries} from "./delivery.js";
 import {approvalView} from "./approvals.js";
 
 export const workFeatures = ["session_replay_seq", "in_flight_replay", "session_history_read_v1",
-  "shared_session_interaction", "assistant_reset", "approval_reconnect", "turn_reconnect", "approval_history",
-  "served_turn_end", "delivery_id", "delivery_session_guard", "user_message_delivery_id"];
+  "session_history_fidelity", "shared_session_interaction", "assistant_reset", "approval_reconnect", "turn_reconnect",
+  "approval_history", "served_turn_end", "delivery_id", "delivery_session_guard", "user_message_delivery_id"];
 
 const joinMethod = "session_history_and_subscribe";
 const sharedMethod = "session_interaction_join";
@@ -18,6 +18,7 @@ const endsHistoryGroup = (row) => Boolean(row && (
 ));
 const has = (link, method, ...features) => link?.requests.includes(method) &&
   features.every((name) => link.features.includes(name));
+const hasFeature = (link, name) => Boolean(link?.features?.includes(name));
 const canReplay = (link) => has(link, joinMethod, "session_replay_seq", "in_flight_replay");
 const reclaimable = (link) => link?.features.includes("approval_reconnect") && link.features.includes("turn_reconnect");
 const ownerConnected = (error) => error?.code === -32014 ||
@@ -27,7 +28,7 @@ const failed = (error) => {
     return "This live session has no connected owner right now. Reclaim session to take control, or refresh the list.";
   }
   return ({
-    [-32014]: "Another controller owns this session. Refresh the list and select it again.",
+    [-32014]: "Another tab or device now controls this session.",
     [-32003]: "This session is no longer live. Refresh the session list to reopen it.",
     [-32004]: "This session is busy or already owned. Wait, then try the action again.",
     [-32005]: "Serve could not open the session. Check its provider setup and storage on the host.",
@@ -36,10 +37,20 @@ const failed = (error) => {
 };
 
 export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged, projectChanged) {
-  const view = transcriptView(() => saveReading(selected));
+  const view = transcriptView(() => saveReading(selected), (text) => {
+    const s = selected;
+    if (!s?.session_id || !controller()) return;
+    if (delivery.copyToDraft(s.session_id, text)) {
+      s.draft = delivery.draft(s.session_id);
+      paint();
+      if (!$("composer").hidden && !$("draft").disabled) $("draft").focus();
+    }
+  });
   const delivery = deliveries(paint);
   const readingPositions = new Map();
   const sessionToolNames = new Map();
+  const ownedSessions = new Set();
+  let ownedInstance;
   const maxSavedPositions = 32;
   const phoneQuery = window.matchMedia?.(phoneMedia);
   const isPhoneLayout = () => Boolean(phoneQuery?.matches);
@@ -93,8 +104,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   const cancelReclaim = () => {
     clearTimeout(reclaimTimer);
     reclaimTimer = undefined;
-    if (selected?.reclaiming) {
+    if (selected?.reclaiming || selected?.probing) {
       selected.reclaiming = false;
+      selected.probing = false;
       notifyLink();
     }
   };
@@ -159,7 +171,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     prior?.rpc.close();
   };
   async function checkBackgroundWork(s, target, {fromTimer = false} = {}) {
-    if (!active(s) || link !== target || !s.live || s.authority !== "owner" || s.turn !== "idle") return;
+    if (!active(s) || link !== target || !s.live || s.authority !== "owner") return;
     const canAgents = has(target, "state_agents", "state_read_v1");
     const canTasks = has(target, "state_background_tasks", "state_read_v1");
     if (!canAgents && !canTasks) return;
@@ -174,21 +186,25 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     if (canTasks) calls.push(target.rpc.call("state_background_tasks", params));
     const settled = await Promise.allSettled(calls);
     if (seq !== bgSeq || epoch !== generation || !active(s) || link !== target ||
-        !s.live || s.authority !== "owner" || s.turn !== "idle") return;
+        !s.live || s.authority !== "owner") return;
     const fulfilled = settled.filter((r) => r.status === "fulfilled");
     if (!fulfilled.length) {
+      s.unloadWork = 0;
       if (s.backgroundWork) { s.backgroundWork = 0; paint(); }
       return;
     }
     const count = fulfilled.reduce((sum, r) => sum + (Array.isArray(r.value?.items) ? r.value.items.length : 0), 0);
+    s.unloadWork = count;
     const inboxOpen = Boolean($("project-inbox")?.open);
-    const capped = count > 0 && inboxOpen && bgPolls >= bgMaxPolls;
-    const nextCount = capped ? 0 : count;
-    if (s.backgroundWork !== nextCount) {
-      s.backgroundWork = nextCount;
-      paint();
+    const capped = count > 0 && bgPolls >= bgMaxPolls;
+    if (s.turn === "idle" && (!fromTimer || inboxOpen)) {
+      const nextCount = capped ? 0 : count;
+      if (s.backgroundWork !== nextCount) {
+        s.backgroundWork = nextCount;
+        paint();
+      }
     }
-    if (count > 0 && inboxOpen && !capped) {
+    if (count > 0 && !capped) {
       bgPolls++;
       bgTimer = setTimeout(() => {
         bgTimer = undefined;
@@ -196,9 +212,23 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       }, bgPollIntervalMs);
     }
   }
+  function markTakenOver(s) {
+    s.row = {...s.row, resident: true};
+    s.live = false;
+    s.interrupted = false;
+    s.reclaiming = false;
+    s.probing = false;
+    s.reclaimable = false;
+    s.authority = null;
+    s.takenOver = true;
+    s.unloadWork = 0;
+    dropSavedSession(s.session_id);
+    delivery.turnEnded(s.session_id);
+    s.note = "Another tab or device now controls this session.";
+  }
   function action(s) {
     if (!controller() || !s || !canReplay(catalog) || !reclaimable(catalog) || s.authority) return null;
-    if (s.reclaiming) return null;
+    if (s.reclaiming || s.probing) return null;
     if (s.reclaimable && resident(s) && !s.interrupted) return ["Reclaim session", "reclaim"];
     if (resident(s) && !s.interrupted && has(catalog, sharedMethod, "shared_session_interaction")) return ["Join live work", "participant"];
     if ((s.interrupted || (stored(s) && s.row.in_use === false)) && has(catalog, "resume")) return ["Resume session", "owner"];
@@ -247,6 +277,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       live: Boolean(s?.live),
       writable: actionable,
       readOnly: Boolean(s?.live && !s.authority),
+      observer: catalog?.role === "observer",
       disconnected: Boolean(s?.interrupted && !s?.live),
       pending: showPending ? s.pendingApprovals : null,
       truncated: showPending && s.approvalsTruncated,
@@ -276,6 +307,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       s.live ? ({owner: "Live · owner", participant: "Live · participant"}[s.authority] ?? "Live · read-only") :
       s.interrupted ? "Interrupted" :
       s.reclaiming ? "Reconnecting…" :
+      s.probing ? "Opening…" :
       s.mode === "stored" ? "Stored · read-only" : "No live access";
     $("acquire").hidden = !next;
     setActionDisabled($("acquire"), busy);
@@ -284,8 +316,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     setActionDisabled($("reload-history"), busy);
     const bg = !running && s.backgroundWork > 0 ?
       ` · ${s.backgroundWork} ${s.backgroundWork === 1 ? "background task" : "background tasks"} running` : "";
-    const approvalHint = isPhoneLayout() ? "tap Approvals to review" : "review in Pending approvals above";
-    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · ${approvalHint}` : ""}` : "");
+    const approvalHint = !controller() ? "" : isPhoneLayout() ? "tap Approvals to review" : "review in Pending approvals above";
+    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting${approvalHint ? ` · ${approvalHint}` : ""}` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
     if (s.older) $("transcript").dataset.browsingHistory = "true";
@@ -311,9 +343,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     $("delivery-status").textContent = value?.notice || (write && !canDeliver ? "This server did not negotiate guarded delivery. Update zeta to send." : "");
     const emptyText = !s.transcript ? (s.note || "No transcript loaded.") :
       (hasOlder || s.older || s.transcript.trimmed) ? "No messages on this page." : "No messages yet.";
-    view.update(s.older ?? s.transcript, emptyText, reset, anchor);
+    const canCopy = Boolean(value && controller() && !value.pending);
+    view.update(s.older ?? s.transcript, emptyText, reset, anchor, {canCopy});
   }
-  function initialize(row, note, {focus = true, reclaiming = false} = {}) {
+  function initialize(row, note, {focus = true, reclaiming = false, probing = false} = {}) {
     saveReading(selected);
     cancelReclaim();
     close();
@@ -321,7 +354,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     receiver = undefined;
     selected = {
       row, ...row, note, cursors: [], eventRevision: 0,
-      reclaiming, reclaimable: false,
+      reclaiming, probing, reclaimable: false, takenOver: false, unloadWork: 0,
     };
     view.show(selected);
     catalogChanged();
@@ -393,10 +426,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (s.transcript && s.transcript !== pageTranscript) s.transcript.resolveToolNames(names);
     } catch { /* Best-effort bounded name lookup; keep fallback when history changed or unavailable. */ }
   }
-  function setPage(s, response, mode, pageEnd = response?.history_validator?.end, {hasNewer = false} = {}) {
+  function setPage(s, response, mode, pageEnd = response?.history_validator?.end, {hasNewer = false, fidelity = false} = {}) {
     if (!Array.isArray(response?.messages)) throw new Error("Invalid history page");
     const names = s?.session_id ? (s.toolNames ??= getToolNames(s.session_id)) : null;
-    const transcript = projection(names);
+    const transcript = projection(names, {fidelity});
     if (mode === "live") {
       const base = response.next_before ?? 0;
       let groupCount = 0;
@@ -453,8 +486,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   async function read(s, {restore = true, tryReclaim = false} = {}) {
     if (resident(s) && canReplay(catalog)) {
       if (tryReclaim && controller() && reclaimable(catalog) && s.session_id) {
-        s.reclaiming = true;
-        s.note = "Reconnecting to your session…";
+        const wasOwner = ownedSessions.has(s.session_id);
+        s.reclaiming = wasOwner;
+        s.probing = !wasOwner;
+        s.note = wasOwner ? "Reconnecting to your session…" : "Loading transcript…";
         paint();
         try {
           await connect(s, "owner", null, {id: s.session_id, instance: catalog.instance}, {restore});
@@ -464,6 +499,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           if (!active(s) || !catalog) return;
           if (!ownerConnected(error)) {
             s.reclaiming = false;
+            s.probing = false;
             throw error;
           }
           try {
@@ -471,7 +507,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
             return;
           } catch (readerError) {
             close();
-            if (active(s)) s.reclaiming = false;
+            if (active(s)) { s.reclaiming = false; s.probing = false; }
             throw readerError;
           }
         }
@@ -486,7 +522,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const connection = catalog;
     const response = await readStored(s);
     if (!active(s) || catalog !== connection) return;
-    Object.assign(s, setPage(s, response, "stored"), {mode: "stored", newest: response.next_cursor, cursors: [], older: null,
+    const fidelity = hasFeature(connection, "session_history_fidelity");
+    Object.assign(s, setPage(s, response, "stored", undefined, {fidelity}), {mode: "stored", newest: response.next_cursor, cursors: [], older: null,
       note: s.row.in_use ? "Owned by another process. This is a stored snapshot, not a live feed." :
         action(s) ? "Stored history. Resume to work here." : "Stored snapshot. This connection is read-only."});
     let anchor = null;
@@ -496,7 +533,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         try {
           const olderResp = await readStored(s, saved.cursors.at(-1));
           if (!active(s) || catalog !== connection) return;
-          const olderPage = setPage(s, olderResp, "stored", undefined, {hasNewer: true});
+          const olderPage = setPage(s, olderResp, "stored", undefined, {hasNewer: true, fidelity});
           s.cursors = [...saved.cursors];
           s.older = olderPage.transcript;
           s.next = olderPage.next;
@@ -591,7 +628,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     catch { return; }
     if (!currentRecord() || s.turn !== "idle" || !Array.isArray(page?.messages)) return;
     if (!s.older) {
-      const livePage = setPage(s, page, "live");
+      const livePage = setPage(s, page, "live", undefined, {fidelity: hasFeature(target, "session_history_fidelity")});
       livePage.transcript.settleStaticTools("Done");
       Object.assign(s, livePage, {newest: livePage.next});
       paint();
@@ -622,11 +659,14 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         if (frame.event === "tool_start") {
           s.turn = "tool"; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
         }
-        if (frame.event === "tool_end" && s.turn === "tool") s.turn = "running";
+        if (frame.event === "tool_end") {
+          if (s.turn === "tool") s.turn = "running";
+          if (installed && s.authority === "owner") void checkBackgroundWork(s, target);
+        }
         if (frame.event === "user_message" && frame.mode === "send") {
           s.turn = "running"; s.backgroundWork = 0; cancelParticipantCheck(); cancelBackgroundCheck();
         }
-        delivery.event(id, frame);
+        delivery.event(id, frame, {owner: s.authority === "owner"});
         if (installed && ["agent_end", "served_turn_end"].includes(frame.event)) {
           if (s.authority === "owner" && has(target, "delivery_status", "delivery_id")) {
             void delivery.check({rpc: target.rpc, id}, s.draft);
@@ -657,9 +697,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (receiver === feed.receive) receiver = undefined;
       throw new Error("Invalid interaction");
     }
-    const livePage = setPage(s, page, "live");
+    const fidelity = hasFeature(target, "session_history_fidelity");
+    const livePage = setPage(s, page, "live", undefined, {fidelity});
     Object.assign(s, livePage, {turn: page.status.state, mode: "live", newest: livePage.next,
-      older: null, cursors: [], note: "", interrupted: false, reclaiming: false, backgroundWork: 0,
+      older: null, cursors: [], note: "", interrupted: false, reclaiming: false, probing: false, takenOver: false, backgroundWork: 0,
       reclaimable: kind === "reader" ? Boolean(resident(s) && s.reclaimable) : false});
     feed.install(page);
     if (invalid) {
@@ -674,6 +715,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     s.approvals = s.pendingApprovals.size;
     s.approvalsTruncated = page.status.pending_approvals_truncated === true;
     s.authority = kind === "reader" ? null : kind;
+    if (s.authority === "owner" && id) ownedSessions.add(id);
     if (s.turn === "idle") s.transcript.settleStaticTools("Done");
     if (!active(s) || link !== target) return;
     let anchor = null;
@@ -686,7 +728,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
             session_id: id, before: savedBefore, history_validator: saved.validator,
           });
           if (active(s) && link === target && s.live) {
-            const olderPage = setPage(s, olderResp, "live", savedBefore, {hasNewer: true});
+            const olderPage = setPage(s, olderResp, "live", savedBefore, {hasNewer: true, fidelity});
             s.cursors = [...saved.cursors];
             s.older = olderPage.transcript;
             s.next = olderPage.next;
@@ -703,7 +745,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     });
     if (!active(s) || link !== target || !s.live) return;
     paint(true, anchor);
-    if (s.authority === "owner" && s.turn === "idle") void checkBackgroundWork(s, target);
+    if (s.authority === "owner") void checkBackgroundWork(s, target);
     const canCheck = kind === "owner" && has(target, "delivery_status", "delivery_id");
     if (canCheck) {
       delivery.reconcile(id, page.messages, {checkPending: false, idle: false});
@@ -762,6 +804,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       Object.assign(s, result.session);
       s.row = {...s.row, ...result.session, resident: true};
       s.authority = "owner";
+      if (s.session_id) ownedSessions.add(s.session_id);
       view.show(s);
       catalogChanged(true);
     }
@@ -782,12 +825,15 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           s.reclaiming = false;
         } catch (error) {
           if (epoch === generation && active(s)) { close(); s.live = false; }
-          if (error?.upgrade && attempt + 1 < reclaimMaxTries && epoch === generation && active(s) && catalog && s.interrupted) {
+          if (error?.code === -32014 && epoch === generation && active(s)) {
+            markTakenOver(s);
+          } else if (error?.upgrade && attempt + 1 < reclaimMaxTries && epoch === generation && active(s) && catalog && s.interrupted) {
             s.note = "Reconnecting to the resident session…";
             scheduleReclaim(s, instance, attempt + 1);
           } else {
             s.reclaiming = false;
             dropSavedSession(s.session_id);
+            delivery.turnEnded(s.session_id);
             s.note = "Could not reclaim this session. Resume to reopen it explicitly.";
           }
         }
@@ -796,9 +842,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   }
   function lost(s, target, kind) {
     if (!active(s) || target !== link) return;
-    if (s.reclaiming && !s.interrupted && !s.authority) return;
+    if ((s.reclaiming || s.probing) && !s.interrupted && !s.authority) return;
     close();
     s.live = false;
+    s.unloadWork = 0;
     s.note = "Connection lost. Writes are disabled.";
     if (s.authority !== "owner" || kind !== "owner") {
       s.authority = null;
@@ -827,6 +874,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       } catch (error) {
         if (active(s)) close();
         s.live = false;
+        if (error?.code === -32014) {
+          markTakenOver(s);
+          return;
+        }
         if (kind === "participant" && error?.code === -32003 && error?.reason === "session_mismatch" && resident(s)) {
           s.reclaimable = true;
         } else if (reclaim) {
@@ -941,7 +992,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     }
     if (!active(s) || (s.mode === "live" && (!s.live || link !== target))) return;
     const connection = catalog;
-    const page = setPage(s, response, s.mode, cursor, {hasNewer: true});
+    const page = setPage(s, response, s.mode, cursor, {
+      hasNewer: true,
+      fidelity: hasFeature(s.mode === "stored" ? connection : target, "session_history_fidelity"),
+    });
     if (s.toolNames?.size) s.transcript?.resolveToolNames(s.toolNames);
     s.cursors.push(cursor); // Keep cursors, not previous pages.
     s.older = page.transcript;
@@ -1010,7 +1064,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   });
   $("new-session").onclick = () => {
     if ($("new-session").getAttribute("aria-disabled") === "true" || busy || !catalog) return;
-    acquire(initialize({name: "New session"}, "Opening a new session…"), "owner", "new_session");
+    acquire(initialize({name: "New session"}, "Opening a new session…"), "owner", "new_session", {focusComposer: true});
   };
   $("acquire").onclick = () => {
     if ($("acquire").getAttribute("aria-disabled") === "true") return;
@@ -1103,13 +1157,29 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (active(s) && link === source) s.note = "Stop was not confirmed. Check the live turn state.";
     } finally {
       s.stopping = false;
-      if (active(s)) paint();
+      if (active(s)) {
+        paint();
+        if (!$("composer").hidden && !$("draft").disabled) {
+          $("draft").focus();
+        }
+      }
     }
   };
+  window.addEventListener("beforeunload", (event) => {
+    if (selected?.live && selected.authority === "owner" && (selected.unloadWork > 0 || selected.backgroundWork > 0)) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
   return {
     get id() { return selected?.session_id; },
     get busy() { return busy; },
-    attach(state) { catalog = state; paint(); },
+    attach(state) {
+      if (state?.instance && ownedInstance && state.instance !== ownedInstance) ownedSessions.clear();
+      if (state?.instance) ownedInstance = state.instance;
+      catalog = state;
+      paint();
+    },
     offline() {
       saveReading(selected);
       catalog = undefined;
@@ -1122,8 +1192,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (selected) {
         selected.interrupted ||= selected.authority === "owner";
         selected.reclaiming = false;
+        selected.probing = false;
         selected.live = false;
         selected.authority = null;
+        selected.unloadWork = 0;
         selected.note = "Offline. Connect to read or resume this session.";
       }
       paint();
@@ -1157,7 +1229,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         if (row.project_id !== undefined) selected.project_id = row.project_id;
       };
       // A scheduled owner reclaim keeps the selection; a reader reload here would drop ownership.
-      if (selected.reclaiming || (selected.authority && selected.live && fresh.resident === true)) {
+      if (selected.reclaiming || selected.probing || (selected.takenOver && fresh.resident === true) ||
+          (selected.authority && selected.live && fresh.resident === true)) {
         applyRow(fresh);
         view.show(selected);
         paint();
@@ -1188,7 +1261,11 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
         return;
       }
       const tryReclaim = Boolean(row.resident === true && row.session_id && controller() && canReplay(catalog) && reclaimable(catalog));
-      const s = initialize(row, tryReclaim ? "Reconnecting to your session…" : "Loading transcript…", {reclaiming: tryReclaim});
+      const wasOwner = tryReclaim && ownedSessions.has(row.session_id);
+      const s = initialize(row, wasOwner ? "Reconnecting to your session…" : "Loading transcript…", {
+        reclaiming: wasOwner,
+        probing: tryReclaim && !wasOwner,
+      });
       void lock(s, () => read(s, {tryReclaim}));
     },
   };

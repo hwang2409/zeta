@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -93,6 +94,57 @@ def _now() -> str:
 
 
 MAX_UNVERIFIED_REPLIES = 5
+# New requests only; stored records keep whatever bounds their writer had.
+MAX_ASK_CHARS = 160
+MAX_WHY_CHARS = 600
+# Calls that still use the old title/recommendation names keep the old bounds.
+_LEGACY_MAX_WHY_CHARS = 32_000
+_MAX_RECOMMENDATION_CHARS = 8_000
+
+
+# A reply's own bound; closing an item stores it as the decision.
+MAX_REPLY_BYTES = 32_000
+# Every character a reply may hold can encode to six JSON bytes (``\\u0001``).
+_WORST_REPLY = "\x01" * MAX_REPLY_BYTES
+_WORST_TEXT = "x" * 64
+
+
+def call_attention_id(session_id: str, tool_call_id: str) -> str:
+    """The item id of one tool call: a replay of the call finds its item, a new call gets a new one."""
+    return hashlib.sha256(f"request_attention\0{session_id}\0{tool_call_id}".encode()).hexdigest()[:32]
+
+
+def require_closable(record: AttentionRecord, decision: str | None, resolved_by: ResolvedBy | None) -> None:
+    """Refuse, before any reply is sent, a closure the reader would reject."""
+    encode_record(replace(record, status="resolved", resolved_at=_now(), decision=decision, resolved_by=resolved_by))
+
+
+def _require_reply_room(record: AttentionRecord) -> None:
+    """A new item keeps room for the largest valid reply, fork link, and reply metadata."""
+    worst = UnverifiedReply("0" * 32, "inbox", _WORST_TEXT, _WORST_TEXT, _WORST_TEXT)
+    closed = replace(
+        record, fork_session_id="f" * 32,
+        unverified_replies=(worst,) * MAX_UNVERIFIED_REPLIES if record.kind == "decision" else (),
+    )
+    try:
+        require_closable(closed, _WORST_REPLY, ResolvedBy("0" * 32, _WORST_TEXT, _WORST_TEXT))
+    except ValueError:
+        raise ValueError(
+            "attention item is too large: options, why, and ask must leave room for a "
+            f"{MAX_REPLY_BYTES}-byte reply within {_MAX_RECORD_BYTES} stored bytes"
+        ) from None
+
+
+def _single_line(value: str) -> str:
+    """Fold whitespace runs to one space and drop other control characters."""
+    return "".join(character for character in " ".join(value.split()) if character.isprintable())
+
+
+def _one_line(value: object, name: str) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    if not text or len(text) > MAX_ASK_CHARS or not text.isprintable():
+        raise ValueError(f"{name} must be one nonempty line of at most {MAX_ASK_CHARS} characters")
+    return text
 
 
 def _is_hex_id(value: object) -> bool:
@@ -186,6 +238,9 @@ class AttentionRecord:
     kind: AttentionKind = "decision"
     resolved_by: ResolvedBy | None = None
     unverified_replies: tuple[UnverifiedReply, ...] = ()
+    # index into options of the choice the agent takes without an answer; recommendation
+    # stays free-text advice and never implies a default
+    default: int | None = None
 
     @property
     def requires_action(self) -> bool:
@@ -231,11 +286,20 @@ class AttentionRecord:
                 record.recommendation is None
                 or isinstance(record.recommendation, str)
             )
+            or (
+                record.default is not None
+                and (
+                    type(record.default) is not int
+                    or record.kind != "decision"
+                    or not 0 <= record.default < len(record.options)
+                )
+            )
         ):
             raise ValueError("invalid attention record")
         return record
 
-    def state_row(self) -> dict[str, Any]:
+    def state_row(self, *, card: bool = False) -> dict[str, Any]:
+        """``card`` adds what a decision card shows: options and default before why."""
         from .state_snapshot import timestamp_ns
 
         row: dict[str, Any] = {
@@ -249,6 +313,11 @@ class AttentionRecord:
             row["resolved_by"] = self.resolved_by.to_dict()
         if self.unverified_replies:
             row["unverified_replies"] = [item.to_dict() for item in self.unverified_replies]
+        if card:
+            row.update(
+                options=list(self.options), default=self.default,
+                recommendation=self.recommendation, why=self.why,
+            )
         return row
 
     def to_dict(self) -> dict[str, Any]:
@@ -275,6 +344,8 @@ class AttentionRecord:
             result["resolved_by"] = self.resolved_by.to_dict()
         if self.unverified_replies:
             result["unverified_replies"] = [item.to_dict() for item in self.unverified_replies]
+        if self.default is not None:
+            result["default"] = self.default
         return result
 
     @property
@@ -301,9 +372,19 @@ class AttentionStore:
         why: str,
         options: list[str] | tuple[str, ...] = (),
         recommendation: str | None = None,
+        default: str | None = None,
         lane: str = "orchestrator",
         kind: AttentionKind = "decision",
+        legacy: bool = False,
+        attention_id: str | None = None,
     ) -> AttentionRecord:
+        """Store one request; ``attention_id`` (from :func:`call_attention_id`) makes a replay
+        of the same call return its stored item, open or resolved, once it is durable.
+
+        ``title`` holds the one-line ask; ``default`` names one of ``options`` and is stored as
+        its index; ``recommendation`` is free-text advice. ``legacy`` accepts a call made with
+        the old title/recommendation names: the title folds to one line and why keeps its old bound.
+        """
         require_closed_variant("attention.kind", kind)
         if kind != "decision" and not feature_enabled(
             self.writer_epoch, StorageFeature.ATTENTION_KINDS
@@ -314,48 +395,67 @@ class AttentionStore:
                 f"zeta storage-format advance --expected-epoch {self.writer_epoch} "
                 f"--target-epoch {required_epoch}"
             )
-        if kind != "decision" and (options or recommendation is not None):
+        if kind != "decision" and (options or recommendation is not None or default is not None):
             raise ValueError(
-                "non-decision attention kinds cannot have options or recommendation"
+                "non-decision attention kinds cannot have options, a default, or a recommendation"
             )
-        if (
-            not isinstance(title, str)
-            or not title.strip()
-            or len(title) > 160
-            or not isinstance(why, str)
-            or not why.strip()
-            or len(why) > 32_000
-            or len(options) > 20
-            or any(
-                not isinstance(item, str) or not item.strip() or len(item) > 2_000
-                for item in options
-            )
-            or (
-                recommendation is not None
-                and (
-                    not isinstance(recommendation, str)
-                    or not recommendation.strip()
-                    or len(recommendation) > 8_000
+        ask = _one_line(_single_line(title) if legacy and isinstance(title, str) else title, "ask")
+        why = why.strip() if isinstance(why, str) else ""
+        why_limit = _LEGACY_MAX_WHY_CHARS if legacy else MAX_WHY_CHARS
+        if not why or len(why) > why_limit:
+            raise ValueError(f"why must be nonempty and at most {why_limit} characters")
+        options = tuple(item.strip() if isinstance(item, str) else "" for item in options)
+        if len(options) > 20 or any(not item or len(item) > 2_000 for item in options):
+            raise ValueError("options must be 1 to 20 nonempty texts of at most 2000 characters")
+        if recommendation is not None:
+            recommendation = recommendation.strip() if isinstance(recommendation, str) else ""
+            if not recommendation or len(recommendation) > _MAX_RECOMMENDATION_CHARS:
+                raise ValueError(
+                    f"recommendation must be nonempty and at most {_MAX_RECOMMENDATION_CHARS} characters"
                 )
-            )
-        ):
-            raise ValueError("attention request fields are invalid or too large")
+        default_index = None
+        if default is not None:
+            selected = default.strip() if isinstance(default, str) else None
+            if selected not in options:
+                raise ValueError("default must equal one of the options")
+            if not feature_enabled(self.writer_epoch, StorageFeature.ATTENTION_DEFAULT):
+                raise ValueError(
+                    "a default needs a newer storage epoch; omit default, or run "
+                    f"zeta storage-format advance --expected-epoch {self.writer_epoch} "
+                    f"--target-epoch {FEATURE_EPOCHS[StorageFeature.ATTENTION_DEFAULT]}"
+                )
+            default_index = options.index(selected)
+        if attention_id is not None:
+            _check_id(attention_id)
         record = AttentionRecord(
-            id=uuid.uuid4().hex,
+            id=attention_id or uuid.uuid4().hex,
             created_at=_now(),
             session_id=session_id,
             project_id=project_id,
             entry_id=entry_id,
             entry_seq=entry_seq,
             lane=lane,
-            title=title.strip(),
-            why=why.strip(),
-            options=tuple(item.strip() for item in options),
-            recommendation=recommendation.strip() if recommendation else None,
+            title=ask,
+            why=why,
+            options=options,
+            recommendation=recommendation,
             status="open",
             kind=kind,
+            default=default_index,
         )
-        self.replace(record, create_directory=True)
+        self._check_epoch(record)
+        _require_reply_room(record)
+        with self._resolution_lock(create=True) as attention_fd:
+            if attention_id is not None:
+                try:
+                    existing = self._read_at(attention_fd, attention_id)
+                except FileNotFoundError:
+                    pass
+                else:
+                    # an earlier run may have failed after its rename: sync before reporting
+                    _sync_record(attention_fd, attention_id)
+                    return existing
+            self._write_at(attention_fd, record)
         return record
 
     def _broken(
@@ -420,6 +520,10 @@ class AttentionStore:
             self.writer_epoch, StorageFeature.ATTENTION_MESSAGE_REPLY
         ):
             raise ValueError("attention reply origin needs a newer storage epoch")
+        if record.default is not None and not feature_enabled(
+            self.writer_epoch, StorageFeature.ATTENTION_DEFAULT
+        ):
+            raise ValueError("an attention default needs a newer storage epoch")
 
     def _relative_path(self, path: Path) -> str:
         return path.relative_to(self.session_dir).as_posix()
@@ -458,14 +562,16 @@ class AttentionStore:
                 self._write_at(attention_fd, replace(record, fork_session_id=None))
 
     @contextmanager
-    def _resolution_lock(self) -> Iterator[int]:
+    def _resolution_lock(self, *, create: bool = False) -> Iterator[int]:
         with (
             session_directory(self.session_dir.parent, self.session_dir.name) as (
                 _,
                 session_fd,
             ),
-            child_directory(session_fd, "attention") as attention_fd,
+            child_directory(session_fd, "attention", create=create) as attention_fd,
         ):
+            if create:
+                os.fsync(session_fd)  # the attention directory entry itself
             fcntl.flock(attention_fd, fcntl.LOCK_EX)
             try:
                 lock_fd = open_session_file(
@@ -539,14 +645,27 @@ class AttentionStore:
 
     @staticmethod
     def _write_at(attention_fd: int, record: AttentionRecord) -> None:
-        write_session_file(
-            attention_fd,
-            f"{record.id}.json",
-            (
-                json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":"))
-                + "\n"
-            ).encode(),
-        )
+        data = encode_record(record)
+        write_session_file(attention_fd, f"{record.id}.json", data)
+
+
+def _sync_record(attention_fd: int, attention_id: str) -> None:
+    fd = os.open(f"{attention_id}.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=attention_fd)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.fsync(attention_fd)
+
+
+def encode_record(record: AttentionRecord) -> bytes:
+    """The exact stored bytes; refuse a record the reader would reject as too large or different."""
+    data = (json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
+    if len(data) > _MAX_RECORD_BYTES:
+        raise ValueError(f"attention record is too large: {len(data)} bytes, limit {_MAX_RECORD_BYTES}")
+    if AttentionRecord.from_dict(json.loads(data)) != record:
+        raise ValueError("attention record does not survive a stored round trip")
+    return data
 
 
 def _state_attention_files(session_dir: Path) -> tuple[Path, ...]:
@@ -567,7 +686,7 @@ def state_attention_slots(session_dir: Path) -> Iterator[str]:
             continue
 
 
-def state_attention_rows(session_dir: Path, observed_epoch: int) -> list[dict[str, Any]]:
+def state_attention_rows(session_dir: Path, observed_epoch: int, *, card: bool = False) -> list[dict[str, Any]]:
     store = AttentionStore(session_dir, writer_epoch=observed_epoch)
     rows = []
     for path in _state_attention_files(session_dir):
@@ -577,16 +696,16 @@ def state_attention_rows(session_dir: Path, observed_epoch: int) -> list[dict[st
             continue
         if isinstance(state, Broken) or state.value.session_id != session_dir.name:
             raise ValueError("invalid attention record")
-        rows.append(state.value.state_row())
+        rows.append(state.value.state_row(card=card))
     return rows
 
 
-def state_attention_page(session_dir, observed_epoch, start, limit, *, fits, shape):
+def state_attention_page(session_dir, observed_epoch, start, limit, *, fits, shape, card=False):
     """Page one session's attention using its updated time and id."""
     from .read_page import Key, descending_page
 
     return descending_page(
-        state_attention_rows(session_dir, observed_epoch),
+        state_attention_rows(session_dir, observed_epoch, card=card),
         (Key("updated_ns", int, True), Key("attention_id", str, True)),
         start, limit, fits=fits, shape=shape, total=1000,
     )
@@ -617,10 +736,10 @@ def state_attention_home_generation(sessions_dir: Path, *, include_owner: bool =
 
 
 def state_attention_home_rows(
-    sessions_dir: Path, epoch: int, project_id: str | None, status: str | None,
+    sessions_dir: Path, epoch: int, project_id: str | None, status: str | None, *, card: bool = False,
 ):
     return [
-        row for path in _attention_sessions(sessions_dir) for row in state_attention_rows(path, epoch)
+        row for path in _attention_sessions(sessions_dir) for row in state_attention_rows(path, epoch, card=card)
         if (project_id is None or row["project_id"] == project_id)
         and (status is None or row["status"] == status)
     ]

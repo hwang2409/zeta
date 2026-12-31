@@ -1,3 +1,5 @@
+import {renderToolCard} from "./diff.js";
+
 export const $ = (id) => document.getElementById(id);
 export const phoneMedia = "(max-width: 44rem), (max-height: 30rem)";
 
@@ -12,14 +14,7 @@ function entry(row) {
   const li = element("li", "entry");
   li.dataset.kind = row.kind;
   if (row.kind === "tool") {
-    const details = element("details", "tool");
-    const summary = element("summary");
-    summary.append(element("strong"), element("span"));
-    const body = element("div", "tool-body");
-    body.append(element("p", "entry-label", "Arguments"), element("pre", "tool-output"),
-      element("p", "entry-label", "Output"), element("pre", "tool-output"));
-    details.append(summary, body);
-    li.append(details);
+    li.append(element("details", "tool"));
   } else {
     li.append(element("p", "entry-label", {user: "You", assistant: "Assistant", notice: "Session"}[row.kind]),
       element("p", "entry-text"));
@@ -27,24 +22,29 @@ function entry(row) {
   return li;
 }
 
-function render(li, row) {
+function render(li, row, {canCopy = false, onCopyToDraft = null} = {}) {
   if (row.kind === "tool") {
-    const [summary, body] = li.firstChild.children;
-    summary.firstChild.textContent = row.name;
-    summary.lastChild.textContent = row.state;
-    body.children[1].textContent = row.args || "Not available";
-    body.children[3].textContent = row.text || "No output";
+    renderToolCard(li.firstChild, row);
   } else {
     if (row.kind === "user") {
       li.firstChild.textContent = row.dropped ? "You · dropped" : "You";
       if (row.dropped) li.dataset.dropped = "true";
       else delete li.dataset.dropped;
     }
-    li.lastChild.textContent = row.text;
+    li.children[1].textContent = row.text;
+    const existingAction = li.querySelector(".entry-action");
+    if (row.kind === "notice" && row.droppedText && canCopy && onCopyToDraft) {
+      const btn = existingAction ?? element("button", "entry-action", "Copy to draft");
+      btn.type = "button";
+      btn.onclick = () => onCopyToDraft(row.droppedText);
+      if (!existingAction) li.append(btn);
+    } else if (existingAction) {
+      existingAction.remove();
+    }
   }
 }
 
-export function transcriptView(onBeforeHide) {
+export function transcriptView(onBeforeHide, onCopyToDraft = null) {
   const layout = document.querySelector(".layout");
   const scroll = $("transcript-scroll");
   $("skip").addEventListener("click", () => {
@@ -56,6 +56,7 @@ export function transcriptView(onBeforeHide) {
   let visible;
   let scheduled = false;
   let model;
+  let canCopyDraft = false;
   let shownSession = null;
   let follow = true;
   let pendingAnchor = null;
@@ -80,11 +81,11 @@ export function transcriptView(onBeforeHide) {
     }
     for (const [key, row] of model?.entries ?? []) {
       const previous = nodes.get(key);
-      if (previous?.row === row) continue;
+      if (previous?.row === row && previous?.canCopy === canCopyDraft) continue;
       const li = previous?.li ?? entry(row);
-      render(li, row);
+      render(li, row, {canCopy: canCopyDraft, onCopyToDraft});
       if (!previous) list.append(li);
-      nodes.set(key, {row, li});
+      nodes.set(key, {row, li, canCopy: canCopyDraft});
     }
     $("transcript-empty").hidden = nodes.size !== 0;
     if (pendingAnchor && nodes.size) {
@@ -156,7 +157,7 @@ export function transcriptView(onBeforeHide) {
       }
       return {follow: false, anchor: chosen};
     },
-    update(next, empty, reset = false, anchor = null) {
+    update(next, empty, reset = false, anchor = null, {canCopy = false} = {}) {
       if (anchor) {
         pendingAnchor = anchor;
         follow = false;
@@ -165,6 +166,7 @@ export function transcriptView(onBeforeHide) {
         follow = true;
       }
       model = next;
+      canCopyDraft = Boolean(canCopy);
       $("transcript-empty").textContent = empty;
       if (!scheduled) {
         scheduled = true;

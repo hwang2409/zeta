@@ -1,5 +1,6 @@
 import {projection, staticSettleState} from "./replay.js";
 import {$} from "./transcript.js";
+import {renderToolCard, sameDiff} from "./diff.js";
 
 export const childFeatures = ["child_runs", "child_run_events", "child_run_history", "child_recovery"];
 export const isTerminal = (status) => status === "completed" || status === "failed" || status === "canceled";
@@ -44,9 +45,21 @@ function markLastAssistantMidStream(model) {
   }
 }
 
-export function childPage(page, runId, {hasNewer = false, terminal = false} = {}) {
+function markFollowups(model, hasEarlier) {
+  let sawPrompt = Boolean(hasEarlier);
+  for (const [key, row] of model.entries) {
+    if (row.kind !== "user") continue;
+    if (sawPrompt) {
+      if (!row.followup) model.entries.set(key, {...row, followup: true});
+    } else {
+      sawPrompt = true;
+    }
+  }
+}
+
+export function childPage(page, runId, {hasNewer = false, terminal = false, fidelity = false} = {}) {
   if (!Array.isArray(page?.messages)) throw new Error("Invalid child history");
-  const model = projection();
+  const model = projection(null, {fidelity});
   for (const row of page.messages) {
     if (own(row, runId)) {
       model.message({...row, agent_instance_id: undefined});
@@ -54,6 +67,7 @@ export function childPage(page, runId, {hasNewer = false, terminal = false} = {}
       if (settled) model.settleStaticTools(settled);
     }
   }
+  markFollowups(model, page.next_before != null);
   if (hasNewer) model.settleStaticTools("Result on newer page");
   else if (terminal) model.settleStaticTools("Done");
   return {model, before: page.next_before, validator: page.history_validator};
@@ -61,7 +75,7 @@ export function childPage(page, runId, {hasNewer = false, terminal = false} = {}
 
 // Each sequenced frame advances the cursor, including ignored descendant events.
 // Only this child's tool cards reflect pending approvals; the root panel owns decisions.
-export function childReplay(sessionId, runId, changed, invalidated, lifecycle, onActivity) {
+export function childReplay(sessionId, runId, changed, invalidated, lifecycle, onActivity, {fidelity = false} = {}) {
   let stream, seq, model;
   let queued = [];
   let bytes = 0;
@@ -71,6 +85,7 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
   let partialText = "";
   let partialMidStream = false;
   let lastLiveAssistant = null;
+  let hasEarlier = false;
   const pendingApprovals = new Map();
   function receive(frame) {
     if (invalid || frame?.session_id !== sessionId || typeof frame.stream_id !== "string") return;
@@ -119,10 +134,12 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
       lastLiveAssistant = null;
       if (typeof frame.text === "string" && frame.text) {
         model.event(unscoped(frame));
+        markFollowups(model, hasEarlier);
         onActivity?.({event: frame.event, frame});
         changed();
       } else if (frame.message) {
         model.message({...frame.message, agent_instance_id: undefined, delegated: undefined});
+        markFollowups(model, hasEarlier);
         onActivity?.({event: frame.event, frame});
         changed();
       }
@@ -166,7 +183,7 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
     hasPendingApprovals() { return pendingApprovals.size > 0; },
     hasUncommittedAssistant() { return Boolean(lastLiveAssistant); },
     syncHistory(page) {
-      const fresh = childPage(page, runId);
+      const fresh = childPage(page, runId, {fidelity});
       const liveTools = [];
       for (const row of model?.entries.values() ?? []) {
         if (row.kind === "tool" && (row.state === "Running" || row.state === "Waiting for approval")) liveTools.push(row);
@@ -183,6 +200,11 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
             args: existing?.args || live.args,
             text: (live.text?.length ?? 0) >= (existing?.text?.length ?? 0) ? live.text : existing.text,
             state: existing?.state === "Waiting for approval" ? "Waiting for approval" : live.state,
+            ...(fidelity ? {
+              rawArgs: live.rawArgs ?? existing?.rawArgs,
+              argumentsTruncated: live.argumentsTruncated || existing?.argumentsTruncated || false,
+              diff: live.diff ?? existing?.diff ?? null,
+            } : {}),
           });
         }
       }
@@ -204,6 +226,7 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
         if (partialMidStream) markLastAssistantMidStream(fresh.model);
       }
       model = fresh.model;
+      hasEarlier = fresh.before != null;
       return fresh;
     },
     install(response, proj) {
@@ -211,6 +234,7 @@ export function childReplay(sessionId, runId, changed, invalidated, lifecycle, o
           !Number.isSafeInteger(response.replay.history_seq)) throw new Error("Invalid child replay");
       ({stream_id: stream, history_seq: seq} = response.replay);
       model = proj;
+      hasEarlier = response.next_before != null;
       joinedWhileRunning = Boolean(response.child && !isTerminal(response.child.status) && response.child.current_step !== "starting");
       for (const request of response.status?.pending_approvals ?? []) {
         if (request?.agent_instance_id === runId && request.tool_call?.id) {
@@ -236,9 +260,9 @@ function sameRow(a, b) {
   if (a === b) return true;
   if (!a || !b || a.kind !== b.kind) return false;
   if (a.kind === "tool") {
-    return a.name === b.name && a.state === b.state && a.args === b.args && a.text === b.text;
+    return a.name === b.name && a.state === b.state && a.args === b.args && a.text === b.text && sameDiff(a.diff, b.diff);
   }
-  return a.text === b.text && Boolean(a.midStream) === Boolean(b.midStream);
+  return a.text === b.text && Boolean(a.midStream) === Boolean(b.midStream) && Boolean(a.followup) === Boolean(b.followup);
 }
 
 export function childTranscript() {
@@ -273,28 +297,14 @@ export function childTranscript() {
         const open = li.firstChild?.open;
         if (row.kind === "tool") {
           const details = li.firstChild ?? element("details", "tool");
-          if (!prior) {
-            const summary = element("summary", "");
-            summary.append(element("strong", ""), element("span", ""));
-            const body = element("div", "tool-body");
-            body.append(
-              element("p", "entry-label", "Arguments"), element("pre", "tool-output"),
-              element("p", "entry-label", "Output"), element("pre", "tool-output"),
-            );
-            details.append(summary, body);
-            li.append(details);
-          }
+          if (!prior) li.append(details);
           details.open = Boolean(open);
-          const [summary, body] = details.children;
-          summary.firstChild.textContent = row.name;
-          summary.lastChild.textContent = row.state;
-          body.children[1].textContent = row.args || "Not available";
-          body.children[3].textContent = row.text || "No output";
+          renderToolCard(details, row);
         } else {
           if (!prior) li.append(element("p", "entry-label", ""), element("p", "entry-text"));
           li.firstChild.textContent = row.kind === "assistant" ?
             (row.midStream ? "Child assistant · joined mid-message" : "Child assistant") :
-            row.kind === "user" ? "Child prompt" : "Child event";
+            row.kind === "user" ? (row.followup ? "Your follow-up" : "Child prompt") : "Child event";
           li.lastChild.textContent = row.text;
         }
       }
