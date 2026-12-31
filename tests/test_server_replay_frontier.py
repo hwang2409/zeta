@@ -515,7 +515,7 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
         seed_child_question(store,
             child_instance_id="child-w", question_id="question-2", question="which?"
         ),
-        store.close_child_questions("child-w", reason="finished"),
+        store.close_child_questions("child-w", reason="finished", root=True),
     ),
 }
 

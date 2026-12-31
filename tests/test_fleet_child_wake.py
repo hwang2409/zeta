@@ -363,3 +363,97 @@ async def test_board_only_root_rows_show_one_client_frame_and_never_wake(tmp_pat
             })) is not None
         ]
         assert [entry.id for entry in visible] == [row_id], "replay shows the row's card exactly once"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("durable", "delivered"), [(True, False), (True, True), (False, False)],
+                         ids=["durable-pending", "durable-delivered", "legacy-pending"])
+@pytest.mark.parametrize("withdraw_first", [True, False], ids=["withdraw_first", "complete_first"])
+async def test_question_withdrawn_by_board_only_success_shows_one_frame_and_drains(
+    tmp_path, withdraw_first, durable, delivered,
+):
+    """A child that asks, then succeeds: the question wakes once; its withdrawal is board-only, never stranded."""
+    from zeta.agent.child_run_owner import ChildRunTransitionOwner
+    from zeta.agent.turn_limit import project_notification_data
+    from zeta.protocol.types import StreamEvent, StreamEventType
+    from zeta.tui.render import render_event
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+    async with _store(tmp_path) as store, _store(tmp_path, "child") as child_store:
+        channel, frames, wakes = _root_tree(store, child_store)
+        if durable:
+            owner = ChildRunTransitionOwner(child_store, "fixture", background=True)
+            owner.run_id, owner._tree = "root:1", channel._owner
+            channel._owner._runs["root:1"] = owner
+            assert owner.durable_questions
+
+            async def withdraw():
+                await owner.withdraw_questions()
+        else:
+            async def withdraw():
+                await channel.close_questions("root:1", reason="finished")
+        flow = channel._delivery_targets[None].flow
+        await channel.publish_question(child_instance_id="root:1", question_id="q1", question="continue?", options=None)
+        question, = store.agent_notifications(pending_only=False)
+        assert wakes == ["notification"], "the question wakes the root once"
+        if delivered:
+            claim = await flow.claim_request("after_tools")
+            assert claim.staged.notification_ids == (question.id,)
+            await flow.acknowledge_active()
+        if withdraw_first:
+            await withdraw()
+            completion = await _complete(channel, "completed")
+        else:
+            completion = await _complete(channel, "completed")
+            await withdraw()
+        shown = [event for event in frames if event.type is StreamEventType.AGENT_NOTIFICATION]
+        withdrawals = [event for event in shown if event.data["kind"] == "child_question_withdrawn"]
+        assert len(withdrawals) == 1, "the withdrawal shows exactly one client frame"
+        assert render_event(withdrawals[0]) is None, "the TUI keeps a withdrawal out of scrollback"
+        assert wakes == ["notification"], "neither the withdrawal nor the success wakes the root again"
+        assert store.agent_notifications() == [], "nothing stays pending"
+        withdrawn, = [row for row in store.agent_notifications(pending_only=False) if row.data["kind"] == "child_question_withdrawn"]
+        assert withdrawn.data["child_disposition"] == "board_only"
+        assert withdrawals[0].data["notification_id"] == withdrawn.id and withdrawals[0].row_seq == withdrawn.seq
+        staged = await flow.claim_request("after_tools", include_update_digest=True)
+        assert staged.staged.notification_ids == () and staged.staged.notification_message is None
+        flow.release_active()
+
+    async with _store(tmp_path) as store, _store(tmp_path, "child") as child_store:
+        channel, frames, wakes = _root_tree(store, child_store)
+        flow = channel._delivery_targets[None].flow
+        flow.initialize_resident_edges()
+        assert not flow.has_pending_edge and not wakes and not frames
+        assert store.agent_notifications() == [], "a reopen finds nothing pending"
+        stored = store.agent_notifications(pending_only=False)
+        assert [row.data["kind"] for row in stored].count("child_question_withdrawn") == 1
+        visible = [
+            entry for entry in stored
+            if render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={
+                "notification_id": entry.id, **project_notification_data(entry.data),
+            })) is not None
+        ]
+        assert [entry.id for entry in visible] == [question.id, completion.id], "replay shows each card once"
+
+
+@pytest.mark.asyncio
+async def test_restart_withdraws_orphaned_question_board_only_with_one_frame(tmp_path):
+    """Recovery withdraws a question whose child did not survive through the same admission."""
+    from types import SimpleNamespace
+
+    from zeta.agent.conversation_channel import recover_orphaned_questions
+    from zeta.protocol.types import StreamEventType
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+    async with _store(tmp_path) as store, _store(tmp_path, "child") as child_store:
+        channel, _frames, _wakes = _root_tree(store, child_store)
+        await channel.publish_question(child_instance_id="root:1", question_id="q1", question="continue?", options=None)
+
+    async with _store(tmp_path) as store, _store(tmp_path, "child") as child_store:
+        channel, frames, wakes = _root_tree(store, child_store)
+        await asyncio.to_thread(recover_orphaned_questions, SimpleNamespace(store=store, _background_owner=channel._owner))
+        withdrawn, = [row for row in store.agent_notifications(pending_only=False) if row.data["kind"] == "child_question_withdrawn"]
+        shown = [event.data["notification_id"] for event in frames if event.type is StreamEventType.AGENT_NOTIFICATION]
+        assert shown == [withdrawn.id], "recovery shows the withdrawal once"
+        assert withdrawn.data["child_disposition"] == "board_only"
+        assert store.agent_notifications() == [] and wakes == [], "the withdrawal neither stays pending nor wakes"

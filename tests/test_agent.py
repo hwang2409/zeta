@@ -11584,7 +11584,7 @@ async def _stage_terminal_edge(
                 dedupe_key=_GC_QUESTION_ID,
             )
         )
-        store.close_child_questions(_GC, reason="finished")
+        store.close_child_questions(_GC, reason="finished", root=False)
     elif kind == "child_completion":
         await flow.produce(
             pending_delivery_module.NotificationInput(

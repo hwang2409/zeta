@@ -10,7 +10,7 @@ type ChildIdleCategory = Literal["idle", "note", "decision", "blocker", "schedul
 type ChildDisposition = Literal["deliver", "mirror", "board_only"]
 
 _IDLE = frozenset({"idle", "note", "decision", "blocker", "scheduler_stall", "repository_stall"})
-_BOARD = frozenset({"completed", "canceled", "idle", "note", "recovering_hold"})
+_BOARD = frozenset({"completed", "canceled", "idle", "note", "recovering_hold", "question_withdrawn"})
 
 
 def completion_category(data: Mapping[str, object]) -> Literal["blocked", "failed", "completed", "canceled"]:
@@ -35,6 +35,7 @@ def validate_child_notice(data: Mapping[str, object]) -> None:
                 and "report_status" not in data
             )
             or kind == "child_hold" and category in {"recovering_hold", "unrecovering_hold"}
+            or kind == "child_question_withdrawn" and category == "question_withdrawn"
         ):
             raise ValueError("invalid child notice category")
     if CHILD_DISPOSITION in data and (
@@ -42,6 +43,18 @@ def validate_child_notice(data: Mapping[str, object]) -> None:
         or recipient_disposition(data, root=True) != "board_only"
     ):
         raise ValueError("invalid child notice disposition")
+
+
+def admit_child_notice(data: Mapping[str, object], *, enabled: bool, root: bool) -> dict[str, object]:
+    """One recipient's copy of a typed notice: its category kept only at an epoch that
+    stores it, and the board-only disposition set where that recipient admits it."""
+    result = dict(data)
+    result.pop(CHILD_DISPOSITION, None)
+    if not enabled:
+        result.pop(CHILD_CATEGORY, None)
+    elif recipient_disposition(result, root=root) == "board_only":
+        result[CHILD_DISPOSITION] = "board_only"
+    return result
 
 
 def recipient_disposition(data: Mapping[str, object], *, root: bool) -> ChildDisposition:
