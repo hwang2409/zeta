@@ -37,7 +37,7 @@ from zeta.storage_format import advance
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(EventDescriptor) == 61  # main adds model_successor, fleet adds fleet_message, account_failover
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 56, "connection": 2, "global": 2,
+        "session": 57, "connection": 2, "global": 2,
     }
     # fleet_message: a session notification for owner, subscribers and read observers, replayed from the transcript.
     fleet = EventDescriptor.FLEET_MESSAGE
