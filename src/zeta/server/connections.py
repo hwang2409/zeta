@@ -25,7 +25,8 @@ from ..core.thread_call import ThreadCallWorkers
 from ..protocol.types import without_tool_timing
 from . import content, event_contract
 from .diagnostics import log_controller_refusal
-from .handlers import history, session, settings, validation
+from .handlers import child_runs, history, session, settings, validation
+from .handlers.child_runs import ChildRoot
 from .handlers.history_projection import message_image_attachment
 from .protocol import (
     ErrorDescriptor,
@@ -1245,24 +1246,26 @@ class ConnectionRegistry(ReplayOutput):
                 ErrorDescriptor.INVALID_PARAMS,
                 "session_id and run_id are required child history parameters",
             )
-        with connection.server.controllers.selected(connection, params["session_id"]) as selected:
+        features = self._connections[connection].features
+
+        def read(root: ChildRoot):
+            with self.child_readers.hold((root.session_id, params["run_id"])) as slot:
+                return self._read_child_history_locked(root, slot, params, features)
+
+        try:
+            selected = connection.server.controllers.selected(connection, params["session_id"])
+        except ProtocolError as error:
+            if not child_runs.not_resident(error):
+                raise
+            # not resident here: read-only from the stored child files, as the TUI reads a child log
+            result = await self.run_blocking(lambda: child_runs.read_stored(connection.server, params["session_id"], read))
+            return self._shape_history_for_features(connection, result)
+        with selected:
             runtime = selected.runtime
             if runtime.opened is None or params["session_id"] != runtime.session_id:
                 raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-            features = self._connections[connection].features
-            root_store = runtime.opened.store
-
-            def read():
-                with self.child_readers.hold((root_store.session_id, params["run_id"])) as slot:
-                    return self._read_child_history_locked(
-                        root_store, slot, params,
-                        fidelity="session_history_fidelity" in features,
-                        approval_origin="tool_approval_origin" in features,
-                        delivery_policy="delivery_tool_policy_v1" in features,
-                        notification_context="notification_context_v1" in features,
-                    )
-
-            result = await self.run_read(connection, read, selected)
+            root = ChildRoot.of(runtime.opened.store)
+            result = await self.run_read(connection, lambda: read(root), selected)
         return self._shape_history_for_features(connection, result)
 
     async def read_child_run_events(
@@ -1284,15 +1287,10 @@ class ConnectionRegistry(ReplayOutput):
         )
 
         def read():
-            with self.child_readers.hold((root_store.session_id, params["run_id"])) as slot:
-                result = self._read_child_history_locked(
-                    root_store, slot, params,
-                    fidelity="session_history_fidelity" in features,
-                    approval_origin="tool_approval_origin" in features,
-                    delivery_policy="delivery_tool_policy_v1" in features,
-                    notification_context="notification_context_v1" in features,
-                )
-                reader = self._child_reader_for_locked(root_store, slot, params["run_id"])
+            root = ChildRoot.of(root_store)
+            with self.child_readers.hold((root.session_id, params["run_id"])) as slot:
+                result = self._read_child_history_locked(root, slot, params, features)
+                reader = self._child_reader_for_locked(root, slot, params["run_id"])
                 lifecycle, _ = read_child_lifecycle(root_store, reader.session_dir.absolute())
                 marker = child_run_marker(root_store, params["run_id"])
 
@@ -1314,17 +1312,13 @@ class ConnectionRegistry(ReplayOutput):
 
     def _read_child_history_locked(
         self,
-        root_store: ConversationStore,
+        root: ChildRoot,
         slot: _ChildReaderSlot,
         params: dict[str, Any],
-        *,
-        fidelity: bool,
-        approval_origin: bool,
-        delivery_policy: bool,
-        notification_context: bool,
+        features: Iterable[str],
     ) -> dict:
         try:
-            parse_child_run_id(root_store.session_id, params["run_id"])
+            parse_child_run_id(root.session_id, params["run_id"])
         except ValueError as exc:
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid child run id") from exc
         history_params = {key: value for key, value in params.items() if key != "run_id"}
@@ -1333,7 +1327,7 @@ class ConnectionRegistry(ReplayOutput):
         def produce(final: bool) -> object:
             try:
                 return self._child_reader_for_locked(
-                    root_store, slot, params["run_id"], allow_stale=final
+                    root, slot, params["run_id"], allow_stale=final
                 )
             except (FileNotFoundError, OSError) as exc:
                 raise ProtocolError(
@@ -1344,10 +1338,10 @@ class ConnectionRegistry(ReplayOutput):
             return history.child_history(
                 produce,
                 history_params,
-                fidelity=fidelity,
-                approval_origin=approval_origin,
-                delivery_policy=delivery_policy,
-                notification_context=notification_context,
+                fidelity="session_history_fidelity" in features,
+                approval_origin="tool_approval_origin" in features,
+                delivery_policy="delivery_tool_policy_v1" in features,
+                notification_context="notification_context_v1" in features,
             )
         except ObserverSnapshotChanged as exc:
             raise ProtocolError(
@@ -1357,7 +1351,7 @@ class ConnectionRegistry(ReplayOutput):
 
     def _child_reader_for_locked(
         self,
-        root_store: ConversationStore,
+        root: ChildRoot,
         slot: _ChildReaderSlot,
         run_id: str,
         *,
@@ -1368,10 +1362,10 @@ class ConnectionRegistry(ReplayOutput):
             if not allow_stale:
                 reader.refresh()
             return reader
-        path = child_run_path(root_store.session_dir, run_id)
+        path = child_run_path(root.session_dir, run_id)
         with ExitStack() as cleanup:
-            directory_fd = root_store.directory_fd
-            components = path.relative_to(root_store.session_dir).parts
+            directory_fd = root.directory_fd
+            components = path.relative_to(root.session_dir).parts
             directory_fd = cleanup.enter_context(
                 descend_directory(directory_fd, components)
             )
@@ -1389,10 +1383,10 @@ class ConnectionRegistry(ReplayOutput):
                 _read_only=True,
                 _observer_snapshot=True,
                 _must_exist=True,
-                _storage_lease=root_store._storage_lease,
+                _storage_lease=root.storage_lease,
             )
         except TranscriptLoadError as exc:
-            exc.session_id = root_store.session_id
+            exc.session_id = root.session_id
             raise
         reader._child_history_reader = True
         slot.reader = reader
