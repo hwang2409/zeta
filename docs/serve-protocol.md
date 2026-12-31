@@ -5948,6 +5948,7 @@ The shared slash registry has this order and surface availability:
 | `tasks` | no | inspect background processes |
 | `watch` | no | register, list or cancel watches for this view |
 | `role` | no | list this project's roles, or take one over: /role [<role-id>] |
+| `lane` | no | list or steer managed lanes: /lane [hold, release, retry, skip or queue <lane> ...] |
 | `pin` | yes | pin the attached root session |
 | `unpin` | yes | unpin the attached root session |
 | `retention` | yes | show or change session retention: /retention [arm|disarm] |
