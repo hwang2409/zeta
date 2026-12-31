@@ -97,13 +97,17 @@ def alert_attention_id(episode: str) -> str:
     return hashlib.sha256(f"account_pool\0{episode}".encode()).hexdigest()[:32]
 
 
-def root_session(session_dir: Path) -> tuple[Path, str] | None:
-    """The sessions directory and root session id of any session or child directory."""
-    found = None
-    for path in (session_dir, *session_dir.parents):
-        if path.parent.name == "sessions":
-            found = (path.parent, path.name)
-    return found
+def root_session(store: AccountStore, session_dir: Path) -> str | None:
+    """The root session id of a session or child directory in the account home, else None.
+
+    The alert records only a session id, so every item lives in the account home's
+    sessions: a process of another zeta home sharing this account home files nothing.
+    """
+    try:
+        relative = session_dir.resolve().relative_to((store.home / "sessions").resolve())
+    except (OSError, ValueError):
+        return None
+    return relative.parts[0] if relative.parts else None
 
 
 # -- entry points (off the event loop; never raise) -----------------------------
@@ -111,23 +115,28 @@ def root_session(session_dir: Path) -> tuple[Path, str] | None:
 
 def class_exhausted(store: AccountStore, session_dir: Path, class_name: str, models: Sequence[str]) -> None:
     """The Exhausted hook: file or extend the one item for ``class_name``'s spent accounts."""
-    root = root_session(session_dir)
+    root = root_session(store, session_dir)
     if root is None:
         return
     try:
         store.pool.marks.wait_idle(DRAIN_WAIT_SECONDS)
         # pool.json bounds each stored class name
-        _run(store, root[0], (root[1], _providers(models), _clip(class_name, _MAX_CLASS)))
+        _run(store, (root, _providers(models), _clip(class_name, _MAX_CLASS)))
     except (AccountError, OSError, ValueError, StorageFormatError) as exc:
         logger.warning("account pool alert failed: %s", type(exc).__name__)
 
 
-def review(store: AccountStore) -> None:
-    """A pool reader saw a usable-again fact: close or narrow the open alert's item."""
+def review(store: AccountStore, *, wake: bool) -> None:
+    """A pool reader saw a usable-again fact: close or narrow the open alert's item.
+
+    With ``wake`` (the caller woke no one), closing an item that lists several classes
+    bumps ``pool.wake`` once, so held children of a class still out re-decide and file
+    a new item. Filing never wakes, so this cannot loop.
+    """
     try:
         state = store.pool.read()
-        if state is not None and state.alert is not None:
-            _run(store, store.home / "sessions", None)
+        if state is not None and state.alert is not None and _run(store, None) and wake:
+            store.pool.wake()
     except (AccountError, OSError, ValueError, StorageFormatError) as exc:
         logger.warning("account pool alert review failed: %s", type(exc).__name__)
 
@@ -138,9 +147,11 @@ def review(store: AccountStore) -> None:
 type Claim = tuple[str, frozenset[str], str]
 
 
-def _run(store: AccountStore, sessions_dir: Path, claim: Claim | None, *, retry: bool = True) -> None:
+def _run(store: AccountStore, claim: Claim | None, *, retry: bool = True) -> bool:
+    """One alert transaction and its attention I/O; True when it closed an item listing several classes."""
     from .pool import _mtime
 
+    sessions_dir = store.home / "sessions"
     displays = [item for item in store.list_display() if item.account.provider in _POOL_PROVIDERS]
     credentials = {str(item.account): _mtime(store.credential_path(item.account)) for item in displays}
     now = time.time()
@@ -148,12 +159,15 @@ def _run(store: AccountStore, sessions_dir: Path, claim: Claim | None, *, retry:
     def decide(state: PoolState):
         statuses = account_statuses(displays, state, credentials, now)
         alert, actions = next_alert(state.alert, statuses, claim, now)
-        return alert, (alert, actions, statuses)
+        shared = state.alert is not None and len(_strings(state.alert["classes"])) > 1 and (
+            alert is None or alert["episode"] != state.alert["episode"]
+        )
+        return alert, (alert, actions, statuses, shared)
 
     outcome = store.pool.update_alert(decide)
     if outcome is None:
-        return
-    alert, actions, statuses = outcome
+        return False
+    alert, actions, statuses, shared = outcome
     for action in actions:
         if isinstance(action, Resolve):
             _resolve(sessions_dir, action)
@@ -166,12 +180,13 @@ def _run(store: AccountStore, sessions_dir: Path, claim: Claim | None, *, retry:
                 None if state.alert is not None and state.alert["episode"] == episode else state.alert, None,
             ))
             if claim is not None and retry and _still_out(store, claim):
-                _run(store, sessions_dir, claim, retry=False)
+                _run(store, claim, retry=False)
             continue
         current = store.pool.read()
         if current is None or current.alert is None or current.alert["episode"] != action.episode:
             # a reviewer closed this episode between the claim and the request: no orphan item
             _resolve(sessions_dir, Resolve(action.session_id, action.attention_id, "accounts available again"))
+    return shared
 
 
 def account_statuses(
@@ -208,6 +223,16 @@ def next_alert(
     alert: Mapping[str, object] | None, statuses: Mapping[str, Status], claim: Claim | None, now: float,
 ) -> tuple[Mapping[str, object] | None, list[Action]]:
     """The pure alert step: close it when a listed account serves again, then file or extend a claim."""
+    alert, actions = _close_or_narrow(alert, statuses, refile=claim is None)
+    if claim is None:
+        return alert, actions
+    return _extend(alert, actions, statuses, claim, now)
+
+
+def _close_or_narrow(
+    alert: Mapping[str, object] | None, statuses: Mapping[str, Status], *, refile: bool,
+) -> tuple[Mapping[str, object] | None, list[Action]]:
+    """Close the alert when a listed account serves again (or none is left), else drop dead accounts and refs."""
     actions: list[Action] = []
     if alert is not None:
         listed = [account for account in _strings(alert["accounts"]) if account in statuses]
@@ -225,10 +250,15 @@ def next_alert(
                 # a ref dies when its account logs in
                 "refs": {account: ref for account, ref in refs.items() if _needs_login(statuses.get(account))},
             }
-            if claim is None and isinstance(session_id, str) and isinstance(attention_id, str):
+            if refile and isinstance(session_id, str) and isinstance(attention_id, str):
                 actions.append(File(session_id, attention_id, str(alert["episode"])))
-    if claim is None:
-        return alert, actions
+    return alert, actions
+
+
+def _extend(
+    alert: Mapping[str, object] | None, actions: list[Action], statuses: Mapping[str, Status], claim: Claim, now: float,
+) -> tuple[Mapping[str, object] | None, list[Action]]:
+    """Mint an episode or add the claimer's spent accounts and class to the open one."""
     owner, providers, class_name = claim
     spent = sorted(
         account for account, status in statuses.items()

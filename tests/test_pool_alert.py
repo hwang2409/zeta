@@ -82,6 +82,11 @@ def _alert(home: Path) -> dict | None:
     return None if state.alert is None else dict(state.alert)
 
 
+def _wake_seq(home: Path) -> int:
+    wake = home / "accounts" / "pool.wake"
+    return json.loads(wake.read_text())["seq"] if wake.exists() else 0
+
+
 def test_default_and_a_user_class_on_the_same_accounts_file_one_item_listing_both(tmp_path: Path) -> None:
     home, root, other = _home(tmp_path)
     until = _spend(home, CODEX_FIRST, CODEX_SECOND, CLAUDE_FIRST)
@@ -167,6 +172,57 @@ def test_a_review_between_claim_and_request_leaves_no_orphan_open_item(tmp_path:
     (item,) = _items(home)
     assert (item["status"], item["decision"]) == ("resolved", "accounts available again")
     assert _alert(home) is None
+
+
+def test_a_second_zeta_home_on_the_same_account_home_leaves_no_orphan_open_item(tmp_path: Path) -> None:
+    home, root, _ = _home(tmp_path)
+    # another zeta home whose sessions use ``home`` as their account home (ZETA_ACCOUNT_HOME)
+    elsewhere = tmp_path / "elsewhere"
+    advance(elsewhere, expected_epoch=0)
+    opened = SessionManager(elsewhere).create(provider="codex", model=CODEX, cwd=tmp_path)
+    foreign = opened.store.session_dir
+    opened.store.close()
+    _spend(home, CODEX_FIRST, CODEX_SECOND)
+    store = AccountStore(home)
+    # a claimer in the other home files nothing: no later review could ever resolve its item
+    class_exhausted(store, foreign / "agents" / "1", "codex_only", [CODEX])
+    assert _alert(home) is None and _items(elsewhere) == []
+    class_exhausted(store, root, "codex_only", [CODEX])
+    claimed = _alert(home)
+    assert claimed is not None and claimed["session_id"] == root.name
+    # the other home's next claimer neither drops the account home's episode nor files its own
+    class_exhausted(store, foreign, "default", [OPUS, CODEX])
+    assert _alert(home) == claimed and _items(elsewhere) == []
+    # the review (in the account home) resolves the one item it recorded
+    assert store.pool.commit([PoolFact(str(CODEX_FIRST), "mark", None)])
+    (item,) = _items(home)
+    assert (item["id"], item["status"]) == (claimed["attention_id"], "resolved") and _alert(home) is None
+    assert [row for row in (*_items(home), *_items(elsewhere)) if row["status"] == "open"] == []
+
+
+def test_a_choose_time_review_closing_a_two_class_item_wakes_held_children_once(tmp_path: Path) -> None:
+    home, root, other = _home(tmp_path)
+    _spend(home, CODEX_FIRST, CODEX_SECOND)
+    _seed_usage(home, CLAUDE_FIRST, 100.0)
+    store = AccountStore(home)
+    class_exhausted(store, root, "claude_only", [OPUS])
+    class_exhausted(store, other, "codex_only", [CODEX])
+    shared = _alert(home)
+    assert shared is not None and shared["classes"] == ["claude_only", "codex_only"]
+    before = _wake_seq(home)
+    # claude's cached usage resets with no mark: only a pick of the listed account sees it
+    _seed_usage(home, CLAUDE_FIRST, 10.0)
+    choice = store.pool.choose([OPUS], CLAUDE_FIRST)
+    assert choice is not None and str(choice.account) == "anthropic:first"
+    (item,) = _items(home)
+    assert item["status"] == "resolved" and _alert(home) is None
+    assert _wake_seq(home) == before + 1, "one wake for the held codex_only children"
+    # a woken codex_only child's next Deciding pass files a new item; filing wakes no one
+    class_exhausted(store, other, "codex_only", [CODEX])
+    refiled = _alert(home)
+    assert refiled is not None and refiled["classes"] == ["codex_only"] and refiled["episode"] != shared["episode"]
+    assert [row["id"] for row in _items(home) if row["status"] == "open"] == [refiled["attention_id"]]
+    assert _wake_seq(home) == before + 1
 
 
 def test_the_attention_write_runs_with_the_pool_lock_free(tmp_path: Path, monkeypatch) -> None:

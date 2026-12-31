@@ -13,7 +13,8 @@ Rules:
 - every file call runs off the event loop. Session code only enqueues facts into
   ``PoolMarks``; one short-lived worker thread drains them.
 - ``pool.wake`` changes only on a usable-again fact (a mark, extra-usage, or login
-  flag removed), never on a pick, a new mark, or a write that changes nothing.
+  flag removed) or when a review closes an alert item shared by several classes,
+  never on a pick, a new mark, a filed alert, or a write that changes nothing.
 - below ``StorageFeature.ACCOUNT_POOL``'s epoch nothing is read or written and
   ``choose`` ranks by cached usage alone, as before the pool.
 """
@@ -379,16 +380,17 @@ class AccountPool:
                 return False
             self._write(accounts_fd, after)
             if woke:
-                raw = _read_bounded(accounts_fd, POOL_WAKE)
-                try:
-                    seq = _decode_wake(raw) if raw is not None else 0
-                except ValueError:
-                    seq = 0
-                atomic_publish(accounts_fd, POOL_WAKE, json.dumps({"version": 1, "seq": seq + 1}).encode())
-                fsync_directory(accounts_fd)
+                _bump_wake(accounts_fd)
         if woke and after.alert is not None:
-            self._review_alert()
+            # this commit already woke every held child
+            self._review_alert(wake=False)
         return True
+
+    def wake(self) -> None:
+        """Bump ``pool.wake`` so every held child re-decides (a shared alert item closed)."""
+        with self._locked() as accounts_fd:
+            if accounts_fd is not None:
+                _bump_wake(accounts_fd)
 
     def update_alert[T](self, decide: Callable[[PoolState], tuple[Mapping[str, object] | None, T]]) -> T | None:
         """Replace the alert with ``decide``'s under the lock; None below the epoch.
@@ -405,10 +407,10 @@ class AccountPool:
                 self._write(accounts_fd, replace(state, alert=alert))
             return result
 
-    def _review_alert(self) -> None:
+    def _review_alert(self, *, wake: bool = True) -> None:
         from .pool_alert import review
 
-        review(self._store)
+        review(self._store, wake=wake)
 
     @contextmanager
     def _locked(self) -> Iterator[int | None]:
@@ -595,6 +597,16 @@ def decode_pool(raw: bytes) -> PoolState:
     except (KeyError, TypeError, StorageFormatError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError("malformed account pool") from exc
     return PoolState(picks, marks, frozenset(extra), login, alert)
+
+
+def _bump_wake(accounts_fd: int) -> None:
+    raw = _read_bounded(accounts_fd, POOL_WAKE)
+    try:
+        seq = _decode_wake(raw) if raw is not None else 0
+    except ValueError:
+        seq = 0
+    atomic_publish(accounts_fd, POOL_WAKE, json.dumps({"version": 1, "seq": seq + 1}).encode())
+    fsync_directory(accounts_fd)
 
 
 def _decode_wake(raw: bytes) -> int:
