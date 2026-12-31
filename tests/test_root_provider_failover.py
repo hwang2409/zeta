@@ -374,7 +374,7 @@ async def test_logged_out_root_with_no_account_left_waits_held_and_resumes_after
         await await_or_fail(turn, what="root turn after the login")
     finally:
         turn.cancel()
-        await asyncio.wait_for(asyncio.gather(turn, return_exceptions=True), 10)
+        await await_or_fail(asyncio.gather(turn, return_exceptions=True), what="cancelled root turn")
         await loop.close()
         opened.store.close()
     waits = [event.data for event in events if event.type is StreamEventType.RETRY]
