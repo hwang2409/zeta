@@ -419,3 +419,82 @@ def test_per_name_flock_still_refuses_concurrent_holder(tmp_path: Path) -> None:
     # Legacy create_worktree still produces the existing epoch-20 record shape without base_sha.
     legacy = child_worktree.create_worktree(WorktreeRequest("w-legacy", "main", "w-legacy"), repo_a, "parent:2")
     assert legacy == {"name": "w-legacy", "path": str(repo_a / ".worktrees/w-legacy"), "branch": "w-legacy"}
+
+
+def _git_config_get(cwd: Path, key: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "config", "--get", key],
+        cwd=cwd,
+        check=False,
+        timeout=GUARD,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def test_reserve_or_recover_sets_upstream_from_base_and_supports_plain_push(tmp_path: Path) -> None:
+    repo_a, base_sha = _init_repo(tmp_path / "repo-a")
+
+    # Repo with no remote: no upstream configured and no error.
+    target_none = resolve_target(WorktreeRequest("w-none", "main", "feat/none"), repo_a)
+    reserve_or_recover(target_none, "parent:1")
+    assert _git_config_get(repo_a, "branch.feat/none.remote") is None
+    assert _git_config_get(repo_a, "branch.feat/none.merge") is None
+
+    # Repo with one remote and base given as a SHA: selects that sole remote.
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", str(origin))
+    _git(repo_a, "remote", "add", "origin", str(origin))
+    _git(repo_a, "push", "-q", "origin", "main")
+    target_sha = resolve_target(WorktreeRequest("w-sha", base_sha, "feat/sha"), repo_a)
+    reserve_or_recover(target_sha, "parent:1")
+    assert _git_config_get(repo_a, "branch.feat/sha.remote") == "origin"
+    assert _git_config_get(repo_a, "branch.feat/sha.merge") == "refs/heads/feat/sha"
+
+    # Repo with two remotes and base on upstream/main: selects upstream and plain git push reaches it.
+    upstream = tmp_path / "upstream.git"
+    _git(tmp_path, "init", "-q", "--bare", str(upstream))
+    _git(repo_a, "remote", "add", "upstream", str(upstream))
+    _git(repo_a, "push", "-q", "upstream", "main")
+    _git(repo_a, "fetch", "-q", "upstream")
+    target_up = resolve_target(WorktreeRequest("w-up", "upstream/main", "feat/up"), repo_a)
+    reserve_or_recover(target_up, "parent:1")
+    assert _git_config_get(repo_a, "branch.feat/up.remote") == "upstream"
+    assert _git_config_get(repo_a, "branch.feat/up.merge") == "refs/heads/feat/up"
+
+    wt_up = Path(target_up.path)
+    pushed_sha = _commit_file(wt_up, "up.txt", "upstream\n")
+    _git(wt_up, "-c", "push.autoSetupRemote=false", "push", "-q")
+    assert _git(upstream, "rev-parse", "refs/heads/feat/up").strip() == pushed_sha
+
+    # Recovery case 2 (registered worktree without receipt) sets missing upstream.
+    target_adopt = resolve_target(WorktreeRequest("w-adopt", "upstream/main", "feat/adopt"), repo_a)
+    _git(repo_a, "worktree", "add", "-q", "-b", "feat/adopt", str(target_adopt.path), base_sha)
+    assert _git_config_get(repo_a, "branch.feat/adopt.remote") is None
+    adopted = reserve_or_recover(target_adopt, "parent:1")
+    assert adopted.outcome == "adopted_without_receipt"
+    assert _git_config_get(repo_a, "branch.feat/adopt.remote") == "upstream"
+    assert _git_config_get(repo_a, "branch.feat/adopt.merge") == "refs/heads/feat/adopt"
+
+
+def test_reserve_or_recover_succeeds_without_upstream_when_config_lock_is_held(tmp_path: Path) -> None:
+    repo_a, _ = _init_repo(tmp_path / "repo-a")
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", str(origin))
+    _git(repo_a, "remote", "add", "origin", str(origin))
+    _git(repo_a, "push", "-q", "origin", "main")
+    target = resolve_target(WorktreeRequest("w-locked", "main", "feat/locked"), repo_a)
+
+    lock_file = repo_a / ".git" / "config.lock"
+    lock_file.write_text("")
+    try:
+        reserved = reserve_or_recover(target, "parent:1")
+    finally:
+        lock_file.unlink(missing_ok=True)
+
+    assert reserved.outcome == "created"
+    assert Path(target.path).is_dir()
+    assert (repo_a / ".git/worktree-receipts/w-locked.json").is_file()
+    assert _git_config_get(repo_a, "branch.feat/locked.remote") is None
+    assert _git_config_get(repo_a, "branch.feat/locked.merge") is None
