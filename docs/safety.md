@@ -185,7 +185,77 @@ on_error = "deny"
 timeout_seconds = 5
 ```
 
-Other hook events are non-blocking and reject `on_error` in the configuration.
+Other hook events reject `on_error` in the configuration and never stop zeta:
+a failure, timeout, or bad output shows a notice and the turn goes on.
+
+### Hook feedback
+
+| event | when it runs | the turn waits | stdout that reaches the model |
+|---|---|---|---|
+| `session_start` | session opens (startup is not delayed) | first turn waits for it | `{"additional_context": "..."}` |
+| `user_prompt_submit` | a prompt is sent | no | none |
+| `pre_tool` | before a tool | yes | none (exit 2 denies) |
+| `post_tool` | after a tool result is saved | before the next model call | `{"decision": "block", "reason": "..."}` |
+| `stop` | the agent ends a reply to a prompt | yes | `{"decision": "block", "reason": "..."}` |
+
+Only one JSON object with exactly these keys, from a hook that exits 0, is
+used. Any other stdout is ignored, as before. Zeta reads stdout to its end but
+keeps at most 16 KiB; a longer output is ignored. A reason keeps at most 2048
+characters and context at most 8192, with control characters removed.
+
+Feedback enters the conversation as a labelled zeta message, not as user text,
+and the TUI and serve clients show it as a zeta notice:
+
+- `session_start` context is added once, at the start of the first turn after
+  the session opens, labelled with its source (global or project file).
+- a `post_tool` block does not undo the tool. The tool already ran and its
+  result stands; the model gets the reason before its next call.
+- a `stop` block asks the model to continue once. Each prompt turn gets at most
+  one stop retry. The stop hook runs again when the retry ends, with
+  `"retried": true` in its input; a second block only shows a notice. A stop
+  hook does not run for background notification turns or after an error.
+  Input that arrives while a stop hook runs joins the same turn and keeps the
+  retry unused; a cancel ends the turn.
+
+Feedback zeta does not use (a wrong shape, output over the limit, or a second
+stop block) shows a live notice in the TUI and in serve clients. The notice is
+not stored and the model does not see it.
+
+For example, a post-edit lint check:
+
+```toml
+[[hook]]
+event = "post_tool"
+tools = ["edit", "write"]
+command = "ruff check --quiet . >/dev/null || echo '{\"decision\": \"block\", \"reason\": \"ruff check fails; fix it\"}'"
+```
+
+### Project hooks
+
+A repository can ship `.zeta/hooks.toml` with the same format. It is
+executable configuration that anyone with write access to the repository
+controls, so zeta does not run it until the operator pins it in the global
+file `~/.zeta/project-hooks.toml`:
+
+```toml
+[[project]]
+root = "/Users/me/src/app"     # the canonical checkout root, as `pwd -P` shows
+sha256 = "<sha256 of .zeta/hooks.toml>"   # shasum -a 256 .zeta/hooks.toml
+```
+
+- the pin names one exact checkout. Each worktree is a separate root and needs
+  its own pin.
+- any change to the file changes its hash, so a changed file stops running
+  until it is pinned again. `/status` lists an unpinned file with its current
+  hash.
+- zeta reads the file once, with no symlink at `.zeta` or `hooks.toml`, and
+  runs only the commands from the exact bytes that matched the pin.
+- the pin covers only the file. A pinned command that calls a script in the
+  repository runs whatever that script contains when the hook runs, so trust
+  the repository code the command calls as well.
+- project hooks run in the checkout root, after global hooks, with no
+  credential environment variables, even ones the operator passes through to
+  tools. Restricted sessions run them only with `--allow-hooks`, as above.
 
 TUI `!` commands, custom `exec` slash commands, and inline shell spans use the
 registered `bash` tool, so tool policy applies to them. Python modules in

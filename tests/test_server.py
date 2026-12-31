@@ -13,6 +13,7 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -98,7 +99,7 @@ from zeta.accounts import (
 )
 from zeta.attention_records import AttentionStore
 from zeta.config.settings import SettingsError
-from zeta.core.approval import ApprovalPolicy, ApprovalRequest
+from zeta.core.approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 from zeta.core.session import SessionManager, SessionMetadata, persist_metadata_change
 from zeta.core.session_files import read_reference_generation
 from zeta.core.slash import compaction_history as original_history
@@ -6593,7 +6594,7 @@ async def test_close_kill_cause_reaches_live_serve_event(
         task_rows = [
             row
             for row in history
-            if row.get("notification", {}).get("kind") == "task_exited"
+            if (row.get("notification") or {}).get("kind") == "task_exited"
         ]
         assert len(task_rows) == 1
         assert task_cause in task_rows[0]["content"][0]["text"]
@@ -9445,7 +9446,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
     rows = fixture.read_text().splitlines()
     assert rows[0] == (
         "# baseline origin/main 66c084d8; accepted deltas: "
-        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh"
+        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, brief"
     )
     assert [without_instance_id(line) for line in observed] == rows[1:]
 
@@ -14207,5 +14208,138 @@ async def test_orphaned_notice_field_in_live_event_and_history(
             assert "orphaned_from" in props
         receipt_variants = schema["sub_agent_receipt"]["params"]["properties"]["data"]["anyOf"]
         assert "orphaned_from" in receipt_variants[0]["properties"]
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("version", ["1.2", "1.1"])
+async def test_run_background_limits_reach_live_serve_and_history(tmp_path: Path, version: str) -> None:
+    launch = ToolCall("deadline-launch", "run_background", {
+        "command": "trap 'exit 0' TERM; read -r line",
+        "timeout": 2, "max_output": 4,
+    })
+    backend = FakeBackend([ScriptedTurn(tool_calls=[launch]), ScriptedTurn([TextContent("done")]), ScriptedTurn([TextContent("done")])])
+    server = ZetaServer(home=tmp_path, port=0, provider="codex",
+                        backend_factory=lambda provider, model, home: (backend, model or "offline"))
+    reader, writer, session_id = await _ready_extensions(server)
+    writer.close()
+    await asyncio.wait_for(writer.wait_closed(), TIMEOUT)
+    reader, writer = await asyncio.wait_for(open_serve_tcp(server), TIMEOUT)
+    try:
+        hello = (await _request(reader, writer, 10, "hello", {
+            "protocol_version": version, "features": ["state_read_v1"] if version == "1.2" else [],
+        }))[-1]["result"]
+        assert hello["protocol_version"] == version
+        registry = server.controllers.attached().runtime.loop.tool_registry
+        registry.approval_policy.default = ApprovalDecision.ALLOW
+        sent = (await _request(reader, writer, 11, "send", {"text": "start a deadline"}))[-1]
+        assert "result" in sent, sent
+        started = (await _event(reader, "tool_end"))["tool_result"]
+        assert started.get("is_error") is not True, "the live tool must accept limits"
+        task_id = started["structured_content"]["task_id"]
+        await await_or_fail(registry.background_tasks.wait(task_id), what="durable deadline exit")
+        event_name = "task_exit_notification" if version == "1.2" else "sub_agent_receipt"
+        terminal = (await _event(reader, event_name))["data"]
+        assert terminal["background_phase"] == "task_timeout"
+        assert terminal["exit_code"] == 0
+        assert terminal["note"] == "timed out after 2s"
+        rows = (await _request(reader, writer, 12, "session_history", {"session_id": session_id}))[-1]["result"]["messages"]
+        exits = [row for row in rows if (row.get("notification") or {}).get("kind") == "task_exited"]
+        assert len(exits) == 1
+        assert "timed out" in exits[0]["content"][0]["text"]
+        assert terminal["task_id"] == task_id
+        await _event(reader, "agent_end")
+        writer.close()
+        await asyncio.wait_for(writer.wait_closed(), TIMEOUT)
+        reader, writer = await asyncio.wait_for(open_serve_tcp(server), TIMEOUT)
+        await _request(reader, writer, 13, "hello", {
+            "protocol_version": "1.2", "features": ["state_read_v1"],
+        })
+        resumed = (await _request(reader, writer, 14, "resume", {"session_id": session_id}))[-1]
+        assert "result" in resumed, resumed
+        replay = (await _request(reader, writer, 15, "session_history", {"session_id": session_id}))[-1]
+        replay_exits = [row for row in replay["result"]["messages"]
+                        if (row.get("notification") or {}).get("kind") == "task_exited"]
+        assert replay_exits == exits
+        catalog = (await _request(reader, writer, 16, "state_background_tasks", {
+            "session_id": session_id,
+        }))[-1]
+        assert [(row["task_id"], row["status"]) for row in catalog["result"]["items"]] == [
+            (terminal["task_id"], "failed"),
+        ]
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fidelity", [False, True], ids=["legacy-wire", "fidelity-wire"])
+async def test_workspace_files_send_live_and_history(tmp_path, fidelity, monkeypatch):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep is not installed")
+    target = tmp_path / "workspace.txt"
+    target.write_text("outside selection\nneedle old\nneedle second\n")
+    unlink = os.unlink
+
+    def fail_backup_cleanup(path, **kwargs):
+        if str(path).startswith(".zeta-edit."):
+            # Let a missing staged name raise FileNotFoundError as it normally would.
+            os.stat(path, dir_fd=kwargs.get("dir_fd"))
+            raise OSError("backup cleanup failure")
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", fail_backup_cleanup)
+    path = str(target)
+    calls = [
+        ToolCall("legacy-read", "read", {"path": path, "offset": 1, "limit": 1}),
+        ToolCall("ranges", "read", {"files": [{"path": path, "ranges": [[2, 2]]}]}),
+        ToolCall("limited", "search", {"pattern": "needle", "paths": [path], "max": 1}),
+        ToolCall("change", "edit", {"files": [{"path": path, "edits": [{"old_string": "needle old", "new_string": "changed"}]}]}),
+        ToolCall("miss", "edit", {"files": [{"path": path, "edits": [{"old_string": "needle old", "new_string": "retry"}]}]}),
+    ]
+    backend = FakeBackend([*(ScriptedTurn(tool_calls=[call]) for call in calls), ScriptedTurn([TextContent("done")])])
+    server = ZetaServer(home=tmp_path, provider="codex", socket_path=_socket_path(tmp_path),
+                        backend_factory=lambda provider, model, home: (backend, model or "offline"))
+    reader, writer = await _connect(server)
+    try:
+        hello = {"protocol_version": "1.1", "features": ["session_history_fidelity"] if fidelity else []}
+        await _request(reader, writer, 1, "hello", hello)
+        session = (await _request(reader, writer, 2, "new_session", {"provider": "codex"}))[-1]["result"]["session"]
+        frames = await _request(reader, writer, 3, "send", {"text": "workspace tools"})
+        for index, call in enumerate(calls, 4):
+            if not any(event["request_id"] == call.id for event in _named_events(frames, "approval_request")):
+                frames += await _frames_until_event(reader, "approval_request")
+            assert _named_events(frames, "approval_request")[-1]["request_id"] == call.id
+            frames += await _request(reader, writer, index, "approve", {"request_id": call.id})
+        if not _named_events(frames, "agent_end"):
+            frames += await _frames_until_event(reader, "agent_end")
+        live = {event["tool_call"]["id"]: event for event in _named_events(frames, "tool_end")}
+        history = (await _request(reader, writer, 20, "session_history", {"session_id": session["session_id"]}))[-1]["result"]["messages"]
+        replay = {row["tool_result"]["tool_call_id"]: row["tool_result"] for row in history if row.get("role") == "tool_result"}
+        assert live.keys() == replay.keys() == {call.id for call in calls}
+        for call in calls:
+            assert live[call.id]["tool_call"]["arguments"] == call.arguments
+            assert live[call.id]["tool_result"]["content"] == replay[call.id]["content"]
+        assert replay["legacy-read"]["content"] == "needle old"
+        assert "2\tneedle old" in replay["ranges"]["content"]
+        assert "needle second" not in replay["limited"]["content"]
+        assert "match cap" in replay["limited"]["content"]
+        assert not live["change"]["tool_result"]["is_error"]
+        assert not replay["change"]["is_error"]
+        assert "committed with 1 cleanup warning" in replay["change"]["content"]
+        assert replay["miss"]["is_error"] and "current excerpt" in replay["miss"]["content"]
+        if fidelity:
+            committed = replay["change"]["structured_content"]
+            assert committed["outcome"] == "committed"
+            (backup,) = target.parent.resolve().glob(".zeta-edit.*.tmp")
+            assert str(backup) in committed["cleanup_warnings"][0]
+            assert "backup cleanup failure" in committed["cleanup_warnings"][0]
+            assert committed == live["change"]["tool_result"]["structured_content"]
+            conflict = replay["miss"]["structured_content"]
+            assert conflict["error"]["message"].startswith("edits 1: old_string not found")
+            assert "changed" in conflict["current_excerpt"]["text"]
+        assert target.read_text() == "outside selection\nchanged\nneedle second\n"
     finally:
         await close_serve(server, writer)

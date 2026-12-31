@@ -533,3 +533,36 @@ def test_write_extra_equal_to_literal_protected_file_is_writable_in_kernel(layou
     assert npmrc.read_text(encoding="utf-8") == "registry=ok\n"
     assert code(results[1]) != 0 and EPERM in stderr(results[1])
     assert gitconfig.read_text(encoding="utf-8") == "[core]\n"
+
+
+def test_child_bash_inside_code_enforces_the_write_sandbox(layout: Layout) -> None:
+    """A child's bash call from inside `code` (the owned argv spawn) runs in the write sandbox."""
+    work = layout.t / "fake" / "work"
+    work.mkdir()
+    scope = enforced(layout.scope(work))
+
+    async def nested_bash() -> dict:
+        store = ConversationStore(
+            layout.t / "sessions", session_id=uuid.uuid4().hex, cwd=str(work), bash_cwd=str(work),
+        )
+        root = ToolRegistry(work, skill_catalog=SkillCatalog.empty())
+        child = root.clone_for_session(store, cwd=work, write_scope=scope)
+        try:
+            return await child.execute(
+                ToolCall("call-code-bash", "bash", {
+                    "command": f"touch ./ok; touch {layout.checkout}/x", "timeout": hang_guard(60),
+                }),
+                _code_frame=True,
+            )
+        finally:
+            await child.close()
+            await root.close()
+            store.close()
+
+    result = asyncio.run(nested_bash())
+    content = result["structuredContent"]
+    assert content["exit_code"] != 0 and EPERM in content["stderr"], result
+    assert content["error"]["kind"] == "exit_nonzero"
+    assert content["sandbox"] == {"state": "on", "reason": None}
+    assert (work / "ok").exists()
+    assert not (layout.checkout / "x").exists()
