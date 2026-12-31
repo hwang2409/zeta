@@ -2353,6 +2353,9 @@ The result acknowledges scheduling with `accepted` (`true`) and `session_id`.
 Streaming starts as notifications. Only one turn can run at a time. With the
 `user_message_event` feature, a `user_message` event with `mode: "send"`
 precedes the acknowledgement.
+When the serving account's fresh model list omits the session's model, it returns
+`-32005` (`model_unavailable` data with `model_availability_v1`, else
+`state_unavailable`) and stores nothing (see "model availability").
 
 ```json
 {"jsonrpc":"2.0","id":5,"method":"send","params":{"text":"hello"}}
@@ -2370,6 +2373,9 @@ feature, params can also contain `delivery_id` as described below. An optional
 queues this user message at the next safe provider boundary. A turn must be
 running. With the `user_message_event` feature, a `user_message` event with
 `mode: "steer"` precedes the acknowledgement.
+When the serving account's fresh model list omits the session's model, it returns
+`-32005` (`model_unavailable` data with `model_availability_v1`, else
+`state_unavailable`) and stores nothing (see "model availability").
 
 ```json
 {"jsonrpc":"2.0","id":6,"method":"steer","params":{"text":"also check the tests"}}
@@ -3794,7 +3800,7 @@ the same handle as in `child_run_list`; the existing `child_started`,
 for `reason`. It returns `{data: {accepted: true, run_id, state}}`, with
 `state: "cancelling"` when cancellation is admitted. A terminal run is unchanged
 and returns `"completed"`, `"failed"`, or `"canceled"`. No revision is required
-for either command. On a home at storage epoch 30 or later, a canceled run
+for either command. On a home at storage epoch 31 or later, a canceled run
 records why: its `ChildRun` row carries optional `cancel_reason` (one of
 `user_cancelled`, `superseded`, `no_longer_needed`, `blocked`, `wrong_scope`,
 `other`, `unspecified`, `parent_cancelled`, `session_abort`, `session_shutdown`,
@@ -3904,6 +3910,76 @@ to epoch 21 is a shared one-way format boundary: stop all writers, back up the
 whole home, advance once with `zeta storage-format advance`, and restart
 compatible writers. Epoch-20 binaries refuse an epoch-21 home; rollback
 requires stopping writers and restoring the pre-advance home backup.
+
+### model availability (`model_availability_v1` feature)
+
+A model is refused before anything changes only when the account that would
+serve it has a fresh, complete model list that omits it. No list, a stale or
+advisory list, or an account whose login instance is unknown admits the model;
+the provider then decides. The check reads memory only and makes no network
+call. `set_settings` and `new_session` check the model routes by name only
+while validating, then check availability off the event loop: `new_session`
+before the session is created (on the account it then pins), `set_settings`
+on the account of the prepared backend, before settings change.
+`child_run_spawn` checks the child's account before any child, operation
+reservation, or worktree exists. `send`, `send_images`, and `steer` check the
+account of the backend that would serve the request after a duplicate
+`delivery_id` replays and before any user message, delivery row, or turn
+exists. `new_session` checks only a `model` or `provider` the client named; a
+start on the configured default opens, and its first turn is checked instead.
+A turn whose serving account cannot use the model ends before it starts:
+`error` with code `model_not_found` and the account detail in `message`, then
+`agent_end`, with no `turn_start` and no stored user message. On protocol 1.1
+and later the code is `model_access_error`, or `model_reverted` when a pending
+model choice is restored to its fallback, as for a provider refusal. A refusal found
+during a turn (the list changed, or memory or compaction) ends that request
+the same way through the turn's normal terminal path.
+
+With `model_availability_v1` negotiated, a refusal returns `-32005` with
+`message` naming the account and its available models, and closed
+`data`:
+
+```json
+{"code":"model_unavailable","reason":"model_not_in_accessible_catalog","model":"gpt-x","account":"codex:work1","available_models":["gpt-a","gpt-b"],"available_count":2,"available_on":["codex:work2"],"checked_at":"2026-12-30T09:14:00Z"}
+```
+
+`available_models` and `available_on` hold at most 12 names;
+`available_count` is the full count. Without the feature, `set_settings` and
+`new_session` return `-32602` (`invalid model or approval mode`, or `invalid
+initial session settings` for an `operation_id` request) and `child_run_spawn`
+returns `-32005 state_unavailable`; `send`, `send_images`, and `steer` return
+`-32005 state_unavailable` with the same `message`. A refused `child_run_spawn` whose
+`operation_id` was already reserved records the operation as durable `failed`;
+that refusing call returns the refusal and later retries of the operation
+return `state_unavailable`. A refusal before reservation leaves the operation
+retryable.
+
+### model successor (`model_successor_v1` feature)
+
+A configured default model is a profile `model` or `fallback_model`, the
+settings `model` or `memory_model`, or the built-in default for a provider.
+When no account can serve it, it runs on a successor instead of being
+refused. "No account can serve it" means every fresh, complete model list of
+its provider omits it; with no such list (unknown, stale, or advisory) nothing
+changes. The successor is the model of the same provider and the same tier
+family (the word tokens of the name: `gpt-5.6-sol` is family `sol`,
+`claude-opus-4-7` is `opus`) with the highest numeric version on those lists.
+A hidden model is never a successor. With no candidate, the normal refusal
+stands. A model a client or user named (`set_settings`, `new_session`,
+`child_run_spawn`, or `agent` tool `model`, `/model`) is never substituted and
+keeps its `model_unavailable` refusal. A new session on a configured default
+starts on the successor; a resumed session keeps its stored model.
+
+The first substitution of each configured model and successor pair in the
+serve process sends one `model_successor` event, to clients that negotiated
+`model_successor_v1` only:
+
+```json
+{"configured_model":"gpt-5.6-sol","successor_model":"gpt-6.2-sol","provider":"codex","source":"settings","account":"codex:work1"}
+```
+
+`source` is `profile`, `settings`, or `default`; `account` is an account
+whose list holds the successor. The event is live only and is not stored.
 
 ### home settings (`home_settings_v1` feature)
 
@@ -5084,6 +5160,7 @@ Error descriptors are:
 | `home_instruction_not_applicable` | `-32005` | `home_instruction_not_applicable` | session prompt recipe is not eligible for home instruction refresh |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
 | `secret_detected` | `-32602` | `secret_detected` | document looks like it contains a secret |
+| `model_unavailable` | `-32005` | `model_unavailable` | the serving account's current model list does not include the requested model |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -5183,6 +5260,7 @@ Event routing is:
 | `child_message_delivered` | none | `read` | session | no | none | none |
 | `account_limit` | none | `read` | session | no | none | none |
 | `account_state_unknown` | none | `read` | session | no | none | none |
+| `model_successor` | `model_successor_v1` | `read` | session | no | none | none |
 | `turn_end` | none | `read` | session | no | none | none |
 | `served_turn_end` | none | `read` | session | no | none | none |
 | `agent_end` | none | `read` | session | no | none | none |
@@ -5834,7 +5912,8 @@ error code and message. Provider status and origin remain internal.
   them as a reset then. `reset_known` and `detail` are additive: older clients
   still receive both reset strings and can ignore the new fields.
 - `set_settings`: takes either `{session_id, model, approval_mode}` (`model`
-  from that catalog and `approval_mode` of `ask`, `allow`, or `deny`), or —
+  a bounded name that routes to a provider, which need not be in that catalog,
+  and `approval_mode` of `ask`, `allow`, or `deny`), or —
   when `relay_assignment_senders_v1` is negotiated — a standalone
   `{session_id, relay_assignment_senders}` full-set replacement, never both in
   one request. Negotiation gates the settings fields, event fields, and slash
@@ -5896,7 +5975,9 @@ error code and message. Provider status and origin remain internal.
   and `send_images_delivery_id` negotiated, it also accepts `delivery_id` with
   the validation, idempotency, status, echo, and history behavior described
   above. Without `send_images_delivery_id`, supplying the parameter returns
-  `-32602`; this keeps clients from assuming support on older servers. Supported types are
+  `-32602`; this keeps clients from assuming support on older servers. A model the
+  serving account's fresh model list omits returns `-32005` and keeps no image
+  file, as for `send` (see "model availability"). Supported types are
   `image/png`, `image/jpeg`, `image/gif`, and `image/webp`. The combined decoded
   limit is 524,288 bytes. Names are plain filenames of at most 128 characters.
   Invalid base64, signatures, names, counts, types, or sizes return `-32602`.
@@ -6218,6 +6299,8 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `model_availability_v1` | none | none | `set_settings`, `new_session`, `child_run_spawn`, `send`, `send_images`, and `steer` refuse a model the serving account cannot use with `-32005` `model_unavailable` and bounded typed data; see [model availability](#model-availability-model_availability_v1-feature) |
+| `model_successor_v1` | none | none | adds the `model_successor` event: a configured default model no account can serve runs on its successor; see [model successor](#model-successor-model_successor_v1-feature) |
 | `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 | `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |

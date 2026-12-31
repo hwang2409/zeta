@@ -314,12 +314,12 @@ def test_create_succeeds_without_upstream_when_config_lock_is_held(repo: Path) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("epoch", [29, 30])
+@pytest.mark.parametrize("epoch", [30, 31])
 async def test_canceled_child_keeps_its_clean_worktree_and_records_why(tmp_path: Path, repo: Path, epoch: int) -> None:
     from zeta.core.abort import AbortSignal
     from zeta.tools.agent_control import agent_cancel
 
-    # Pin the home manifest before first open: epoch 30 records the reason and HEAD; 29 keeps the tree only.
+    # Pin the home manifest before first open: epoch 31 records the reason and HEAD; 30 keeps the tree only.
     (tmp_path / "storage-format.json").write_text(json.dumps({"writer_epoch": epoch}) + "\n")
     ready = repo / ".worktrees/w1-ready"
     arguments = {"worktree": {"name": "w1", "base": "main"}, "background": True}
@@ -356,7 +356,7 @@ async def test_canceled_child_keeps_its_clean_worktree_and_records_why(tmp_path:
     head = git(path, "rev-parse", "HEAD").strip()
     assert lifecycle["state"] == "canceled"
     assert lifecycle["worktree"]["state"] == "kept: canceled"
-    if epoch >= 30:
+    if epoch >= 31:
         from zeta.tui.layout import _child_state_label, _child_worktree_label
 
         assert lifecycle["cancel_reason"] == "superseded"

@@ -31,6 +31,7 @@ from ..providers.recovery_schedule import RecoverySchedule
 from ..runtime.offload import await_joined_offload
 
 if TYPE_CHECKING:
+    from ..models.catalog import ModelUnavailable
     from ..runtime.loop import AgentLoop
     from .background_owner import BackgroundAgentOwner, CancellationRequest
     from .turn_limit import ChildTurnControl
@@ -740,10 +741,14 @@ class ChildRunTransitionOwner:
 
 
 class ChildControlError(Exception):
-    def __init__(self, code: str, *, detail: str | None = None) -> None:
+    def __init__(
+        self, code: str, *, detail: str | None = None, refusal: ModelUnavailable | None = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.detail = detail
+        # code "model_unavailable": the local listing refusal, for typed serve data
+        self.refusal = refusal
 
 
 async def cancel_child_run(loop: AgentLoop, run_id: str, reason: str) -> str:

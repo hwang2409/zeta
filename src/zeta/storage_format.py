@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 30
+WRITER_EPOCH: Final = 31
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -73,6 +73,8 @@ class StorageFeature(StrEnum):
     EVICTION_VIEW_ZLIB = "eviction_view_zlib"
     REPLY_CAUSE = "reply_cause"  # resident reply_intent rows and relay inbox records
     ATTENTION_DEFAULT = "attention_default"
+    CATALOG_LOGIN_ID = "catalog_login_id"
+    MODEL_LISTING = "model_listing"
     CHILD_CANCEL_REASON = "child_cancel_reason"  # cancel reason and retained-worktree handoff
 
 
@@ -110,9 +112,11 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: 26,
     StorageFeature.MODEL_CATALOG_TERMINAL_ERROR: 27,
     StorageFeature.REPLY_CAUSE: 28,
+    StorageFeature.CATALOG_LOGIN_ID: 30,
+    StorageFeature.MODEL_LISTING: 30,  # accounts/<p>/<n>/models.json
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
-    StorageFeature.CHILD_CANCEL_REASON: 30,  # terminal_transition cancel reason, lifecycle cancel_reason, worktree head/dirty
+    StorageFeature.CHILD_CANCEL_REASON: 31,  # terminal_transition cancel reason, lifecycle cancel_reason, worktree head/dirty
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -223,6 +227,14 @@ GATED_HOME_PATHS: Final[tuple[tuple[str, str], ...]] = (
 # Python type names, so a conditional variant can be compared independently.
 ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "acp_config": frozenset({"agents"}),
+    # accounts/<provider>/<name>/models.json, MODEL_LISTING
+    "account_model_listing": frozenset({
+        "version", "account", "login_id", "home", "source", "complete", "checked_at",
+        "expires_at", "etag", "models", "attempt",
+    }),
+    "account_model_listing.home": frozenset({"device", "inode", "path"}),
+    "account_model_listing.model": frozenset({"id", "rank", "listed"}),
+    "account_model_listing.attempt": frozenset({"started_at", "outcome", "error"}),
     "acp_agent_config": frozenset({"command", "args", "enabled"}),
     # Retired: stored google entries stay readable; no writer.
     "oauth.google": frozenset({
@@ -460,6 +472,11 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         "checkpoint", "fork", "approval_resolution", "approval_history", "notification",
         "notification_ack", "notification_tui_presented", "pending_prompt",
         "pending_prompt_ack", "pending_queue_closed", "terminal_transition",
+    }),
+    "account_model_listing.version": frozenset({1}),
+    "account_model_listing.attempt_outcome": frozenset({"in_flight", "succeeded", "failed"}),
+    "account_model_listing.attempt_error": frozenset({
+        "auth_failed", "rate_limited", "network", "invalid_response", "provider_error", "canceled",
     }),
     "inbox.kind": frozenset(
         {"bug_report", "change_request", "question", "info", "reply"}
