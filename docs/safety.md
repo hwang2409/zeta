@@ -1,7 +1,9 @@
 # Safety and tool policy
 
-Zeta's file and shell tools run on the host as the current user. Zeta is not a
-security sandbox.
+Zeta's file and shell tools run on the host as the current user. A root
+session's tools are not sandboxed. A child agent's shell commands run in an OS
+write sandbox on macOS and Linux (see below); it limits where they can write, not what
+they can read or which hosts they can reach.
 
 ## Tool availability
 
@@ -103,6 +105,74 @@ policy; approval cannot enable a tool that is unavailable. Conversely, an
 advertised tool can still stop for approval. Child agents inherit the parent's
 policy and can only remove tools.
 
+## Child agent write sandbox
+
+Every `bash` command and background task of a child agent runs in a write-only
+OS sandbox: on macOS under `/usr/bin/sandbox-exec`, on Linux under landlock
+(ABI 2 or later, applied by the launcher before it runs the command). Reads,
+network access, and process creation are not limited. The child can write:
+
+- its cwd, the OS temp dirs (`/private/tmp`, `/private/var/tmp`, the per-user
+  folder that holds `$TMPDIR` on macOS; `/tmp`, `/var/tmp`, `/dev/shm` on Linux),
+  `/dev`, and tool caches (`~/.cache`, `~/.npm`,
+  `~/Library/Caches`, uv and cargo caches, and the dirs named by
+  `UV_CACHE_DIR`, `XDG_CACHE_HOME`, and `npm_config_cache`);
+- `~/.zeta/scratch`;
+- in a linked worktree: its own git dir, the repository's objects, refs, branch
+  reflogs, `packed-refs` (macOS only), `.worktrees/`, worktree metadata, and
+  `merge-gate`;
+- in a plain repository: its `.git`, except `config`, `hooks`, and `info`.
+
+It cannot write the rest of `~/.zeta` (sessions, accounts, settings, agents,
+projects, telemetry), the zeta checkout that runs (and its `.git`), the rest
+of a linked worktree's `.git` (such as `config`), credential stores (`~/.ssh`,
+`~/.gnupg`, `~/.aws`, `~/.config/gh`, `~/.config/git`, `Library/Keychains`,
+and others), shell startup files, `~/.gitconfig`, or the host tmux socket dir.
+It also cannot rename a directory that holds one of these. The most specific
+entry wins: `~/.zeta/scratch` is writable inside the protected `~/.zeta`.
+A cwd inside a protected tree (for example a child started in the zeta
+checkout without a worktree) is not writable; the spawn result, `agent_status`,
+and each bash result say so.
+
+Children also get `branch.autoSetupMerge=false`, `gc.auto=0`, and
+`maintenance.auto=false` as git config (after any `GIT_CONFIG_COUNT` entries
+of the user's), and a private `TMUX_TMPDIR`, so `tmux -L` servers of one child
+are out of reach of others.
+
+The state is `on`, `inherited` (zeta already runs in a macOS sandbox; profiles
+cannot nest, so zeta adds none; landlock stacks, so Linux has no such state),
+`unavailable` (no `sandbox-exec`, a scope too deep to express, a kernel without
+landlock or with landlock ABI 1, or a cwd too wide for 512 landlock rules), or
+`off`. Programs
+that apply their own macOS sandbox (headless Chrome, SwiftPM, zeta's telemetry
+capture worker) fail inside a child; use their no-sandbox option.
+
+Global settings only:
+
+```toml
+[sandbox]
+children = true           # false turns the sandbox off for every child
+write = ["~/data"]        # extra writable roots; never /, $HOME, or live ~/.zeta state
+```
+
+This sandbox guards against accidental writes by cooperative agents, not a
+hostile process. Known residuals:
+
+| Residual | Effect |
+|---|---|
+| Network and unix sockets | Outbound network and `connect` stay open; a child can call `zeta serve` or drive an existing tmux server with `tmux -S <socket>`. |
+| Gitfile and `commondir` indirection | A worktree's `.git` file and `<gitdir>/commondir` stay writable for normal git, so `<common>/config` protection stops direct edits only. |
+| Refs and `objects/info/alternates` | `<common>/refs` and `<common>/objects` stay writable for commits, fetches, and pushes; a child can move branch refs or add alternates. |
+| Sibling worktrees | Linked-worktree children share `.worktrees/`, `<common>/worktrees`, receipts, and `merge-gate` (a running zeta worktree's files stay protected, though its gitdir under `<common>/worktrees` is writable). |
+| Scripts in `~/.zeta/scratch` | Scratch stays writable for lane files, test records, and leases, so a child can edit helper scripts stored there that unsandboxed processes run later. |
+| `launchd` and `open` | Programs started via `launchd`, `open -a`, or `osascript` run outside the sandbox. |
+| Keychain writes | Mach access to `securityd` stays open for `gh` and git credentials, so keychain writes are allowed. |
+| Linux: new entries in an expanded dir | Landlock can only allow. A root that holds a protected entry (cwd = `$HOME` holds `~/.ssh`) is granted child by child, so no new file or dir can be created directly in it, and entries created there after the child starts are not writable. |
+| Linux: temp roots | `/tmp` is granted whole, so the host tmux dir, other children's tmux dirs, and a `$ZETA_HOME` or zeta checkout inside `/tmp` (`--no-session`, replays, test homes) stay writable; `reason` names a `$ZETA_HOME` or checkout. |
+| Linux: the running zeta worktree | When zeta runs from `<main>/.worktrees/<w>`, `.worktrees/` is granted whole, so that worktree is writable; `reason` names it. The main checkout and `.git` stay protected. |
+| Linux: plain-repository `.git` | A child whose cwd is a plain repository can write its `.git/config`, `hooks`, and `info`; `reason` says so. `packed-refs` cannot be granted, so `git branch -D` and `push --delete` fail in a linked worktree. |
+| `scripts/worktree.py prepare` upstream | Cannot write branch upstream config inside a child because `<common>/config` is protected (`git push -u origin <branch>` still pushes with a harmless config error; zeta sets upstream on the parent side for worktrees it creates). |
+
 ## Host execution and extensions
 
 Command hooks in `~/.zeta/hooks.toml` execute host shell commands. They are
@@ -124,7 +194,77 @@ on_error = "deny"
 timeout_seconds = 5
 ```
 
-Other hook events are non-blocking and reject `on_error` in the configuration.
+Other hook events reject `on_error` in the configuration and never stop zeta:
+a failure, timeout, or bad output shows a notice and the turn goes on.
+
+### Hook feedback
+
+| event | when it runs | the turn waits | stdout that reaches the model |
+|---|---|---|---|
+| `session_start` | session opens (startup is not delayed) | first turn waits for it | `{"additional_context": "..."}` |
+| `user_prompt_submit` | a prompt is sent | no | none |
+| `pre_tool` | before a tool | yes | none (exit 2 denies) |
+| `post_tool` | after a tool result is saved | before the next model call | `{"decision": "block", "reason": "..."}` |
+| `stop` | the agent ends a reply to a prompt | yes | `{"decision": "block", "reason": "..."}` |
+
+Only one JSON object with exactly these keys, from a hook that exits 0, is
+used. Any other stdout is ignored, as before. Zeta reads stdout to its end but
+keeps at most 16 KiB; a longer output is ignored. A reason keeps at most 2048
+characters and context at most 8192, with control characters removed.
+
+Feedback enters the conversation as a labelled zeta message, not as user text,
+and the TUI and serve clients show it as a zeta notice:
+
+- `session_start` context is added once, at the start of the first turn after
+  the session opens, labelled with its source (global or project file).
+- a `post_tool` block does not undo the tool. The tool already ran and its
+  result stands; the model gets the reason before its next call.
+- a `stop` block asks the model to continue once. Each prompt turn gets at most
+  one stop retry. The stop hook runs again when the retry ends, with
+  `"retried": true` in its input; a second block only shows a notice. A stop
+  hook does not run for background notification turns or after an error.
+  Input that arrives while a stop hook runs joins the same turn and keeps the
+  retry unused; a cancel ends the turn.
+
+Feedback zeta does not use (a wrong shape, output over the limit, or a second
+stop block) shows a live notice in the TUI and in serve clients. The notice is
+not stored and the model does not see it.
+
+For example, a post-edit lint check:
+
+```toml
+[[hook]]
+event = "post_tool"
+tools = ["edit", "write"]
+command = "ruff check --quiet . >/dev/null || echo '{\"decision\": \"block\", \"reason\": \"ruff check fails; fix it\"}'"
+```
+
+### Project hooks
+
+A repository can ship `.zeta/hooks.toml` with the same format. It is
+executable configuration that anyone with write access to the repository
+controls, so zeta does not run it until the operator pins it in the global
+file `~/.zeta/project-hooks.toml`:
+
+```toml
+[[project]]
+root = "/Users/me/src/app"     # the canonical checkout root, as `pwd -P` shows
+sha256 = "<sha256 of .zeta/hooks.toml>"   # shasum -a 256 .zeta/hooks.toml
+```
+
+- the pin names one exact checkout. Each worktree is a separate root and needs
+  its own pin.
+- any change to the file changes its hash, so a changed file stops running
+  until it is pinned again. `/status` lists an unpinned file with its current
+  hash.
+- zeta reads the file once, with no symlink at `.zeta` or `hooks.toml`, and
+  runs only the commands from the exact bytes that matched the pin.
+- the pin covers only the file. A pinned command that calls a script in the
+  repository runs whatever that script contains when the hook runs, so trust
+  the repository code the command calls as well.
+- project hooks run in the checkout root, after global hooks, with no
+  credential environment variables, even ones the operator passes through to
+  tools. Restricted sessions run them only with `--allow-hooks`, as above.
 
 TUI `!` commands, custom `exec` slash commands, and inline shell spans use the
 registered `bash` tool, so tool policy applies to them. Python modules in
