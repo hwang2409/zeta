@@ -345,11 +345,10 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
-            controllers=SimpleNamespace(require_current=lambda *_args: None),
+            controllers=SimpleNamespace(require_current=lambda *_args: None, resident=lambda _session_id: None),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
             manager=manager, read_scope=lambda: ReadScope("test-project"),
-            controllers=SimpleNamespace(resident=lambda _session_id: None),
         ),
     )
     controller = SimpleNamespace(
