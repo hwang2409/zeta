@@ -17,7 +17,7 @@ from zeta.config.settings import Settings
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import ToolCall
 from zeta.skills import SkillCatalog
-from zeta.tools._shared.sandbox import ChildWriteScope, child_write_scope
+from zeta.tools._shared.write_scope import ChildWriteScope, child_write_scope
 from zeta.tools.registry import ToolRegistry
 
 GUARD = 60

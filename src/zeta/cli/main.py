@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
 from ..core.commands.completion import completion_script
+from ..core.gc_policy import freeze_heap_at_exit
 from ..core.session import SessionError, account_home, env_home
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR
 from ..remote.update import add_remote_parser, run_remote_update
@@ -351,6 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     accounts_parser.add_argument("--profile")
     accounts_parser.add_argument("--paste", action="store_true")
     from .decisions import add_subcommand as _add_decisions_subcommand
+    from .fleet import add_subcommand as _add_fleet_subcommand
     from .inbox import add_subcommand as _add_inbox_subcommand
     from .project import add_subcommand as _add_project_subcommand
     from .session import add_subcommand as _add_session_subcommand
@@ -360,6 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_project_subcommand(commands)
     _add_inbox_subcommand(commands)
     _add_decisions_subcommand(commands)
+    _add_fleet_subcommand(commands)
     _add_usage_subcommand(commands)
 
     otel = commands.add_parser("otel", help="OpenTelemetry tools")
@@ -419,6 +422,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_parser.add_argument(
         "--ws", dest="ws_port", type=int, help="also listen for WebSocket clients"
+    )
+    serve_parser.add_argument(
+        "--web", action="store_true", help="host the web app on the loopback WebSocket listener"
+    )
+    serve_parser.add_argument(
+        "--web-origin", metavar="URL", help="private HTTPS reverse-proxy origin (requires --web)"
     )
     serve_parser.add_argument(
         "--ws-discovery", help="write WebSocket discovery data to PATH instead of the default"
@@ -1198,15 +1207,23 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     return await run_fork_stack(app, build_fork)
 
 
-def _main(argv: list[str] | None = None) -> int:
+def _main(
+    argv: list[str] | None = None, *, name_process: Callable[[], None] | None = None,
+) -> int:
     original_argv = list(sys.argv[1:] if argv is None else argv)
     entrypoint = sys.argv[0]
     if original_argv[:2] == ["subscription-proxy", "codex"]:
         from ..subscription_proxy.codex_command import run_codex
 
+        if name_process is not None:
+            name_process()
         return asyncio.run(run_codex(original_argv[2:]))
     parser = build_parser()
     args = parser.parse_args(original_argv)
+    # The installed launcher names the process only once the route is known, so a
+    # read-only route (it sets names_process=False) never publishes the alias.
+    if name_process is not None and getattr(args, "names_process", True):
+        name_process()
     if args.command == "relay":
         return args.relay_handler(args)
     if args.command == "resident":
@@ -1367,6 +1384,10 @@ def _main(argv: list[str] | None = None) -> int:
         from .inbox import run as _run_inbox
 
         return _run_inbox(args)
+    if args.command == "fleet":
+        from .fleet import run as _run_fleet
+
+        return _run_fleet(args)
     if args.command == "serve" and args.serve_devices is not None:
         from .devices import run as _run_devices
 
@@ -1382,6 +1403,8 @@ def _main(argv: list[str] | None = None) -> int:
                 socket_path=args.socket_path,
                 port=args.port,
                 ws_port=args.ws_port,
+                web=args.web,
+                web_origin=args.web_origin,
                 ws_discovery=args.ws_discovery,
                 ws_origins=tuple(args.ws_origins),
                 provider=args.serve_provider or args.provider,
@@ -1478,9 +1501,12 @@ def _raise_open_file_limit() -> None:
         pass  # kern.maxfilesperproc may be lower; keep the inherited limit
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None, *, name_process: Callable[[], None] | None = None,
+) -> int:
+    freeze_heap_at_exit()
     _raise_open_file_limit()
-    return _run_console(lambda: _main(argv))
+    return _run_console(lambda: _main(argv, name_process=name_process))
 
 
 __all__ = ["build_parser", "main"]

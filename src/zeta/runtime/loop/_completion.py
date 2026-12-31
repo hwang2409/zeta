@@ -302,6 +302,23 @@ def hold_probes(loop: Any) -> dict[str, Callable[[], object] | None]:
     }
 
 
+class ProviderRecoveryMixin:
+    """Suspend a turn for provider recovery once its retry budget is spent."""
+
+    @staticmethod
+    def _can_recover_provider(owner, budget: CompletionRetryBudget | None) -> bool:
+        return (
+            owner is not None and owner.provider_recovery_enabled and budget is not None
+            and budget.exhausted and budget.first_failure_retryable and not budget.committed
+        )
+
+    @staticmethod
+    async def _suspend_for_provider(owner, budget: CompletionRetryBudget, *, reset: bool) -> AsyncIterator[StreamEvent]:
+        if reset:
+            yield StreamEvent(StreamEventType.ASSISTANT_RESET)
+        await owner.provider_suspend(budget.first_failure_code, budget.failure_elapsed)
+
+
 def task_is_cancelling() -> bool:
     task = asyncio.current_task()
     return task is not None and task.cancelling() > 0

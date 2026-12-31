@@ -203,6 +203,24 @@ async def test_agent_error_keeps_a_bounded_printable_reason(agent):
     assert reason.isprintable(), "the kept reason is one line without control characters"
 
 
+async def test_failed_prompt_never_keeps_a_cut_secret_fragment(agent):
+    fake = agent("partial-cut-failure")
+    with pytest.raises(ACPError) as failure:
+        await fake.run()
+    assert (failure.value.kind, failure.value.reason) == ("acp_limit", "inbound frame")
+    assert failure.value.partial_report == "Checked the workspace."
+    assert "cutfragcanary" not in failure.value.partial_report, "a cut chunk's last line reached the receipt"
+
+
+async def test_agent_error_reason_redacts_oauth_callbacks(agent):
+    fake = agent("agent-error-callback")
+    with pytest.raises(ACPError) as failure:
+        await fake.run()
+    assert failure.value.kind == "acp_agent_error"
+    assert "oauthcodecanary9876" not in failure.value.reason, failure.value.reason
+    assert "[OAuth callback redacted]" in failure.value.reason
+
+
 def _usage(gemini=(0.5, 0.5), other=(1, 1), reset=True):
     def bucket(name, fraction, hours):
         stamp = {"reset_time": f"2030-01-01T{hours:02d}:00:00Z"} if reset else {}
@@ -378,6 +396,31 @@ async def test_close_kills_an_agent_that_ignores_eof(agent, monkeypatch):
     with pytest.raises(ProcessLookupError):
         os.killpg(process.pid, 0)
     assert not (fake.cwd / "external-process.lock").exists()
+
+
+async def test_acp_close_keeps_record_when_group_stop_is_unconfirmed(agent, monkeypatch):
+    fake = agent("oversize")
+    process = await _started_past_eof(fake)
+    original_stop = process.stop
+    record = fake.cwd / "external-process.lock"
+    before = record.read_bytes()
+
+    async def reap_but_lose_group_evidence(grace):
+        await original_stop(grace)
+        return False
+
+    # test-contract: seam the leader is reaped, but ownership cannot exclude a live writer.
+    monkeypatch.setattr(process, "stop", reap_but_lose_group_evidence)
+    try:
+        outcomes = await await_or_fail(
+            asyncio.gather(fake.session.close(), fake.session.close(), return_exceptions=True),
+            what="join external close",
+        )
+        assert record.exists(), "a close without stop proof must preserve the launch record"
+        assert record.read_bytes() == before
+        assert all(isinstance(error, processes.ExternalTreeUnproven) for error in outcomes)
+    finally:
+        await await_or_fail(original_stop(0), what="reap external leader")
 
 
 async def test_cancelled_close_still_kills_the_agent(agent, monkeypatch):

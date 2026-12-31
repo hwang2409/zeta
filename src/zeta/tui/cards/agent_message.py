@@ -25,6 +25,7 @@ from ...agent.receipt import (
 )
 from ...core.child_lifecycle import STORED_SWITCH_REASONS, resolve_recorded_child_model
 from ...core.child_questions import answer_question_id
+from ...core.process.os_sandbox import describe_sandbox
 from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
 from .. import theme
@@ -381,6 +382,14 @@ def _agent_status_row(
         if isinstance(state, str) and type(count) is int
     ]):
         row += "\n  follow-ups: " + " · ".join(parts)
+    sandbox = child.get("sandbox")
+    if isinstance(sandbox, Mapping) and isinstance(state := sandbox.get("state"), str) and (
+        state != "on" or sandbox.get("reason") or sandbox.get("denials")
+    ):  # a plain `on` with no denials says nothing new
+        sandbox_reason = sandbox.get("reason")
+        row += "\n  sandbox: " + describe_sandbox(
+            state, sandbox_reason if isinstance(sandbox_reason, str) else None, sandbox.get("denials")
+        )
     return row
 
 

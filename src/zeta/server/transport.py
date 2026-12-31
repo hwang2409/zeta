@@ -37,6 +37,7 @@ from ..locking import open_created, socket_lock
 from ..runtime.offload import await_joined_offload
 from ..web_devices import WebDevices, WebDevicesError
 from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
+from .web import SOCKET_PATH, WebApp, WebConnection
 
 if TYPE_CHECKING:
     from .server import ZetaServer, _Client
@@ -312,11 +313,13 @@ class WebSocketServer:
         accept: Callable[[object, object], Awaitable[None]],
         instance_id: str,
         devices: WebDevices | None = None,
+        web: WebApp | None = None,
     ) -> None:
         if not 0 <= port <= 65535:
             raise ValueError("ws_port must be between 0 and 65535")
         self.port = port
         self.origins = validate_origins(origins)
+        self.web = web
         self.path = path
         self.lock_path = lock_path
         self.secure_parent = secure_parent
@@ -353,6 +356,7 @@ class WebSocketServer:
             "127.0.0.1",
             self.port,
             process_request=self._authorize,
+            create_connection=WebConnection if self.web else None,
             subprotocols=["zeta.v1"],
             select_subprotocol=lambda _connection, protocols: (
                 "zeta.v1" if "zeta.v1" in protocols else None
@@ -390,9 +394,49 @@ class WebSocketServer:
             file=sys.stderr,
         )
 
+        if self.web:
+            print(f"zeta serve: web app: {self.web.local_origin(self.port)}/", file=sys.stderr)
+            if self.web.proxy_origin:
+                print(f"zeta serve: web proxy URL: {self.web.proxy_origin}/", file=sys.stderr)
+            print(f"zeta serve: web credentials file: {self.path}", file=sys.stderr)
+
+    def _authorize_bearer(
+        self, connection: ServerConnection, bearer: str | None
+    ) -> Response | None:
+        if token_matches(bearer, self.controller_token):
+            connection.max_role = "controller"
+            return None
+        if token_matches(bearer, self.observer_token):
+            connection.max_role = "observer"
+            return None
+        return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+
+    async def _authorize_app(
+        self, connection: ServerConnection, request: Request
+    ) -> Response | None:
+        assert self.web is not None
+        if not self.web.browser_origin(request, self.port, required=True):
+            return connection.respond(HTTPStatus.FORBIDDEN, "Forbidden\n")
+        auth_kind, bearer = _parse_subprotocol_auth(
+            request.headers.get_all("Sec-WebSocket-Protocol")
+        )
+        if auth_kind in {"device", "pair"}:
+            # the hosted app's origin is already checked; a paired device signs in like a bearer
+            return await self._authorize_device(connection, auth_kind, bearer)
+        if auth_kind != "bearer":
+            return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        return self._authorize_bearer(connection, bearer)
+
     async def _authorize(
         self, connection: ServerConnection, request: Request
     ) -> Response | None:
+        if self.web:
+            assert isinstance(connection, WebConnection)
+            response = self.web.http_response(connection, request, self.port)
+            if response is not None:
+                return response
+        if self.web and request.path == SOCKET_PATH:
+            return await self._authorize_app(connection, request)
         auth_kind, bearer = _parse_subprotocol_auth(
             request.headers.get_all("Sec-WebSocket-Protocol")
         )
@@ -404,12 +448,9 @@ class WebSocketServer:
                 connection, auth_kind, bearer
             )
         if auth_kind == "bearer":
-            if token_matches(bearer, self.controller_token):
-                connection.max_role = "controller"
-            elif token_matches(bearer, self.observer_token):
-                connection.max_role = "observer"
-            else:
-                return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+            response = self._authorize_bearer(connection, bearer)
+            if response is not None:
+                return response
         else:
             supplied = parse_qs(
                 urlsplit(request.path).query, keep_blank_values=True

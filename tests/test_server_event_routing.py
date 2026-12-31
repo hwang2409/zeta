@@ -18,6 +18,7 @@ from tests.test_server_replay_table import _backend_factory
 from zeta.core.abort import AbortSignal
 from zeta.mcp.forms import FormConnection, FormOperation
 from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
+from zeta.server.event_contract import NOTIFICATION_WIRE_EVENTS
 from zeta.server.protocol import Access, EventDescriptor
 from zeta.storage_format import advance
 
@@ -34,10 +35,14 @@ from zeta.storage_format import advance
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 60
+    assert len(EventDescriptor) == 61  # main adds model_successor, fleet adds fleet_message, account_failover
     assert Counter(event.destination for event in EventDescriptor) == {
         "session": 56, "connection": 2, "global": 2,
     }
+    # fleet_message: a session notification for owner, subscribers and read observers, replayed from the transcript.
+    fleet = EventDescriptor.FLEET_MESSAGE
+    assert (fleet.destination, fleet.access, fleet.features, fleet.legacy_observers) == ("session", Access.READ, set(), False)
+    assert NOTIFICATION_WIRE_EVENTS["fleet_message"] is fleet
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
     assert EventDescriptor.MODEL_SUCCESSOR.features == {"model_successor_v1"}
     assert EventDescriptor.ACCOUNT_FAILOVER.features == {"account_failover_v1"}

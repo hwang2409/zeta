@@ -291,8 +291,8 @@ async def test_codex_held_child_switches_to_claude_and_replays_safely(tmp_path: 
     async def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         markers.append(tree.opened.store.agent_children()[tree.run_id()]["resume"])
-        # the hold lands after the root's turn and wakes at once; the child cannot complete
-        # while this request is open, so every wake counted here is the hold's
+        # the hold lands after the root's turn; the child cannot complete while this
+        # request is open, so every wake counted here is the hold's
         wakes.append(tree.wakes)
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SSE, request=request)
 
@@ -533,7 +533,9 @@ async def test_held_child_that_cannot_switch_stays_held_and_says_why(
         assert hold["provider_switch"]["reason"] == reason
         assert hold["provider_switch"]["to_model"] is None
         assert f"No account switch: {text}" in str(hold["text"]), hold["text"]
-        assert tree.wakes == 1, "one wake for the hold, no loop"
+        # The codex reset is known, so the hold recovers by itself: board-only at root, no wake.
+        assert hold["child_category"] == "recovering_hold" and hold["child_disposition"] == "board_only"
+        assert tree.wakes == 0, "a recovering hold wakes nothing and does not loop"
         assert tree.failovers() == []
         assert "provider_switch" not in tree.lifecycle()
         (item,) = await asyncio.to_thread(_attention_items, tree.home)
@@ -588,41 +590,44 @@ async def test_two_roots_see_one_switch_and_only_the_moved_child_reports_it(tmp_
 
 
 @pytest.mark.asyncio
-async def test_hold_that_lands_in_the_parent_turn_and_is_not_delivered_still_wakes_once(
+async def test_recovering_hold_that_lands_in_the_parent_turn_is_never_staged_or_woken(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    """ZETA-588: the parent's in-turn claim stages the hold, its request fails, the hold must still wake."""
+    """A recovering hold during the parent's turn is board-only: no claim stages it and nothing wakes."""
     child = ChildBackend("codex", "gpt-6.2-sol", failures=[_codex_limit()])
     # a codex-only class with no other codex account in fresh use: the child stays held
     tree = await asyncio.to_thread(
         Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={},
         catalog=(_profile("worker", "codex_only"),),
     )
-    armed = asyncio.Event()
-    on_edge = tree.loop._on_step_delivery_edge
+    from zeta.agent.conversation_channel import ConversationChannel
 
-    def edge(source: str) -> None:
+    armed = asyncio.Event()
+    publish_hold = ConversationChannel.publish_hold
+
+    async def published(self, **kwargs) -> None:
+        await publish_hold(self, **kwargs)
         armed.set()
-        on_edge(source)
 
     async def parent_turn() -> None:
         async for event in tree.loop.run_turn("start", origin=MessageOrigin.USER):
             if event.type is StreamEventType.TURN_END:
                 # the hold lands before the parent's turn decides whether to continue
-                await await_or_fail(armed.wait(), what="hold edge")
+                await await_or_fail(armed.wait(), what="hold commit")
 
-    # test-contract: seam orders the child's hold inside the parent's one scripted turn
-    monkeypatch.setattr(tree.loop, "_on_step_delivery_edge", edge)
+    # test-contract: seam orders the child's committed hold inside the parent's one scripted turn
+    monkeypatch.setattr(ConversationChannel, "publish_hold", published)
     _spawn_on(monkeypatch, child)
     _switch_to(monkeypatch, AssertionError("no target backend is built"))
     try:
         await await_or_fail(parent_turn(), what="parent turn")
         tree.watch_child_end()
         await await_or_fail(child.held.wait(), what="child hold")
-        # the parent's backend has no second scripted turn, so the request carrying the hold fails
-        assert len(tree.loop.backend.calls) == 2, "the parent's turn tried to deliver the hold"
-        assert tree.loop.step_delivery.has_pending_edge, "the hold is still pending"
-        assert tree.wakes == 1, "the pending hold woke nothing"
+        (hold,) = tree.holds()
+        assert hold["child_disposition"] == "board_only"
+        assert len(tree.loop.backend.calls) == 1, "the parent's turn never tries to deliver a board-only hold"
+        assert not tree.loop.step_delivery.has_pending_edge, "a board-only hold is never pending"
+        assert tree.wakes == 0
     finally:
         await tree.close()
 

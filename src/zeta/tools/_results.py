@@ -47,6 +47,9 @@ class _BoundedText:
         if len(value) > remaining:
             self.truncated = True
 
+    def add_truncated_bytes(self, byte_count: int) -> None:
+        self._full_size += byte_count
+
 
     def begin_line(self) -> None:
         if self._has_line:

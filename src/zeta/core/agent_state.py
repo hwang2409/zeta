@@ -203,6 +203,8 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
     blocked = lifecycle.get("recovery_blocked")
     if "recovery_blocked" in lifecycle and (state != "suspended" or type(blocked) is not str or not 0 < len(blocked) <= 160):
         raise ValueError("invalid child recovery reason")
+    if "lost" in lifecycle and (lifecycle["lost"] is not True or state != "canceled"):
+        raise ValueError("invalid child lost marker")
     if state in _TERMINAL_AGENT_STATES and finished_at is None:
         raise ValueError("terminal state has no finished_at")
     if state not in _TERMINAL_AGENT_STATES and finished_at is not None:
@@ -778,8 +780,13 @@ class AgentStateMixin:
                 self._agent_parent = None
             self._write_session_state(self.bash_cwd, self._todo_items)
 
-    def mark_agent_canceled(self, parent_tool_call_id: str, *, current_step: str | None = None) -> None:
-        """Persist a child cancellation and its terminal lifecycle."""
+    def mark_agent_canceled(
+        self, parent_tool_call_id: str, *, current_step: str | None = None, lost: bool = False,
+    ) -> None:
+        """Persist a child cancellation and its terminal lifecycle.
+
+        ``lost`` marks a running lifecycle that recovery ended for a lost run.
+        """
 
         if not parent_tool_call_id:
             raise ValueError("parent tool call id must be nonempty")
@@ -805,6 +812,8 @@ class AgentStateMixin:
                 self._agent_lifecycle["elapsed"] = _lifecycle_elapsed(
                     self._agent_lifecycle
                 )
+                if lost:
+                    self._agent_lifecycle["lost"] = True
             self._write_session_state(self.bash_cwd, self._todo_items)
             if lifecycle_was_running:
                 self._write_agent_lifecycle()

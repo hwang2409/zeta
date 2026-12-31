@@ -453,6 +453,23 @@ async def test_child_run_list_and_safe_point_send_over_real_transport(
         assert "handle" not in before
         assert (before["execution_kind"], before["harness"]) == ("native", None)
         assert before.get("account_status") == account_status, "child_run_list must expose the held account"
+        assert before["child_count"] == 0
+
+        # test-contract: seam a nested run of the live child; one branch lists from its lifecycle files
+        nested_slot = root.session_dir / "agents" / "1" / "agents" / "1"
+        nested_slot.mkdir(parents=True)
+        (nested_slot / "agent_lifecycle.json").write_text(json.dumps({
+            **lifecycle, "handle": f"{run_id}:1", "depth": 2, "description": "nested child",
+        }))
+        relisted = await observer.request("observer-relist", "child_run_list", {"session_id": session_id})
+        assert [row["child_count"] for row in relisted["result"]["runs"]] == [1], relisted
+        for reader in (client, observer):
+            branch = await reader.request("branch", "child_run_list", {"session_id": session_id, "parent_run_id": run_id})
+            assert [(row["run_id"], row["parent_run_id"], row["description"], row["accepts_send"], row["child_count"])
+                    for row in branch["result"]["runs"]] == [(f"{run_id}:1", run_id, "nested child", False, 0)], branch
+        for parent, code in ((f"{session_id}:9", -32012), (f"{run_id}:1:x", -32602), ("other:1", -32602)):
+            refused = await client.request("branch-refused", "child_run_list", {"session_id": session_id, "parent_run_id": parent})
+            assert refused["error"]["code"] == code, (parent, refused)
 
         assert sent["result"] == {"accepted": True, "run_id": run_id}
         backend.release_children.set()
@@ -1342,16 +1359,22 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             await publish(lambda: channel.publish_completion(**facts, text=text))
             first = await check(kind, live=parent is None)
             if parent is None:
+                # Only an urgent completion reaches the root model; success and cancel are board-only.
                 assert any(
                     item.get("notification_id") == first.id and item["status"] == facts["status"]
                     for request, _ in backend.calls for message in request
                     for item in message.metadata.get("notifications", ())
-                )
+                ) == (scenario == "error")
+                assert (first.data.get("child_disposition") == "board_only") == (scenario != "error")
             await channel.publish_completion(**facts, text="duplicate")
             assert [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind] == [first]
             if parent is not None:
                 [receipt] = parent.agent_notifications(pending_only=False)
-                assert {**receipt.data, "display_only": True} == first.data
+                # Only root admission differs: the lead's receipt is delivered, the root mirror is board-only.
+                assert first.data.get("child_disposition") == "board_only" and "child_disposition" not in receipt.data
+                assert {**receipt.data, "display_only": True} == {
+                    key: value for key, value in first.data.items() if key != "child_disposition"
+                }
             return
         notice = await check(kind)
         if scenario == "note":
@@ -1364,7 +1387,9 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             assert "result" in sent, sent
             await await_or_fail(client.event("turn_end"), what="digest turn end")
             (request,) = backend.request_bytes
-            assert b"Ordinary child updates" in request
+            # A root note is board-only: it never reaches the model, not even as a digest.
+            assert notice.data["child_disposition"] == "board_only"
+            assert b"Ordinary child updates" not in request and notice.data["text"].encode() not in request
             assert notice.id not in root.delivery_fold.active_notifications
             after = await client.request("runs-after", "child_run_list", scope)
             [after_row] = after["result"]["runs"]

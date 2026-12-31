@@ -39,6 +39,7 @@ from ._pending_prompts import (
 )
 from ._store import ConversationStore
 from ._async_writes._write_gate import ConversationStoreClosedError
+from ._session_state import parse_session_state
 from ._validation import MAX_AGENT_NOTIFICATION_TEXT
 
 __all__ = [
@@ -73,4 +74,5 @@ __all__ = [
     "TranscriptLoadError",
     "UserTurnMessageAfter",
     "commit_conversation_async",
+    "parse_session_state",
 ]

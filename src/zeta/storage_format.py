@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 34  # dev epoch on feature/account-autopilot; main+1 at the port
+WRITER_EPOCH: Final = 35
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -57,6 +57,8 @@ class StorageFeature(StrEnum):
     DELIVERY_TOOL_POLICY_ACCEPTANCE = "delivery_tool_policy_acceptance"
     STAGED_NOTIFICATION_CONTEXT = "staged_notification_context"
     NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION = "notification_context_terminal_association"
+    CHILD_NOTICE_DISPOSITION = "child_notice_disposition"
+    FLEET_DELIVERY = "fleet_delivery"
     NOTIFICATION_CONTEXT = "notification_context"
     IDEMPOTENT_NEW_SESSION = "idempotent_new_session"
     SESSION_TREE_BUDGET_WINDOWS = "session_tree_budget_windows"
@@ -75,6 +77,7 @@ class StorageFeature(StrEnum):
     ATTENTION_DEFAULT = "attention_default"
     CATALOG_LOGIN_ID = "catalog_login_id"
     MODEL_LISTING = "model_listing"
+    INBOX_RETIREMENT = "inbox_retirement"  # operator-retired inbox rows kept as a replay fence
     WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
     ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
     # child_hold notices for a failover child waiting on a refused login or model
@@ -100,6 +103,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.DELIVERY_TOOL_POLICY: 16,  # reserved root/revision format
     StorageFeature.DELIVERY_TOOL_POLICY_ACCEPTANCE: 16,  # live delivery rows
     StorageFeature.DELIVERY_TOOL_POLICY_DEFERRED: 16,
+    StorageFeature.CHILD_NOTICE_DISPOSITION: 34,  # child notice category and disposition
+    StorageFeature.FLEET_DELIVERY: 33,  # fleet message delivery
     StorageFeature.NOTIFICATION_CONTEXT: 16,
     StorageFeature.STAGED_NOTIFICATION_CONTEXT: 16,
     StorageFeature.NOTIFICATION_CONTEXT_TERMINAL_ASSOCIATION: 17,
@@ -119,16 +124,16 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MODEL_LISTING: 30,  # accounts/<p>/<n>/models.json
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
+    StorageFeature.INBOX_RETIREMENT: 32,  # 31 is claimed by open PR #2733
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
-    # Every epoch is a fixed int literal (test_storage_feature_epochs forbids
-    # referencing WRITER_EPOCH here); recheck main+1 at the final merge.
+    # Every epoch is a fixed int literal (test_storage_feature_epochs forbids WRITER_EPOCH); recheck main+1 at merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
-    StorageFeature.WEB_DEVICES: 32,  # dev epoch on feature/account-autopilot; main+1 at the port
-    StorageFeature.ACCOUNT_POOL: 33,  # dev epoch on feature/account-autopilot; main+1 at the port
-    StorageFeature.ACCOUNT_FAILOVER: 34,  # dev epoch on feature/account-autopilot; main+1 at the port
+    StorageFeature.WEB_DEVICES: 35,  # run/web-devices.json
+    StorageFeature.ACCOUNT_POOL: 35,  # accounts/pool.json, pool.wake
+    StorageFeature.ACCOUNT_FAILOVER: 35,  # child_hold login_required and model_unavailable
 }
 
 
@@ -253,6 +258,9 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "child_recovered_notification": frozenset({
         "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only", "harness",
     }),
+    "fleet_notification": frozenset({"kind", "origin", "event_id", "operation_id", "fleet"}),
+    "fleet_message_envelope": frozenset({"origin", "author", "authority", "from", "text", "on_behalf_of"}),
+    "fleet_attribution_claim": frozenset({"label"}),
     "child_resume": frozenset({
         "preset", "requested_model", "model", "provider", "requested_max_turns",
         "effective_max_turns", "depth", "cwd", "description", "background",
@@ -373,7 +381,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     'response_action': frozenset({'action'}),
     'response_action_report': frozenset({'action', 'report'}),
     'response_report': frozenset({'head_sha', 'status', 'summary', 'verdict'}),
-    'child_idle_notification': frozenset({'ask_parent_question_id', 'child_instance_id', 'child_session_path', 'description', 'display_only', 'kind', 'origin', 'status', 'text', "harness"}),
+    'child_idle_notification': frozenset({'ask_parent_question_id', 'child_category', 'child_disposition', 'child_instance_id', 'child_session_path', 'description', 'display_only', 'kind', 'origin', 'status', 'text', "harness"}),
     'project_registry_record': frozenset({'canonical_integration_root', 'created_at', 'lanes', 'name', 'project_id', 'repo_agents', 'schema_version', 'scope', 'updated_at'}),
     'memory_state_root': frozenset({'compacted_through_version', 'entries', 'format', 'generation', 'project_id', 'schema'}),
     'memory_schema': frozenset({'kinds', 'profile', 'version'}),
@@ -485,6 +493,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         {"bug_report", "change_request", "question", "info", "reply"}
     ),
     "inbox.schema_version": frozenset({1}),
+    "inbox.disposition": frozenset({"undeliverable", "discarded"}),
     "provider_cause.code": frozenset({"logged_out", "usage_limit", "provider_error"}),
     # login_required and model_unavailable since ACCOUNT_FAILOVER
     "child_hold.reason": frozenset({"rate_limit", "subscription_limit", "login_required", "model_unavailable"}),
@@ -543,9 +552,7 @@ def reject_unknown_keys(payload: Mapping[str, object], shape: str) -> None:
         raise StorageFormatError(f"stored key shape is not registered: {shape}")
     unknown = set(payload) - accepted
     if unknown:
-        raise StorageFormatError(
-            f"unknown keys for {shape}: {sorted(unknown)!r}"
-        )
+        raise StorageFormatError(f"unknown keys for {shape}: {sorted(unknown)!r}")
 
 
 def require_closed_variant(shape: str, value: object) -> object:
@@ -578,9 +585,7 @@ def registry_dump() -> dict[str, object]:
     }
 
 
-def compare_registry_dumps(
-    predecessor: Mapping[str, object], candidate: Mapping[str, object]
-) -> None:
+def compare_registry_dumps(predecessor: Mapping[str, object], candidate: Mapping[str, object]) -> None:
     """Reject registry changes unless the candidate epoch is strictly newer."""
 
     previous_epoch = predecessor.get("writer_epoch")
@@ -1093,9 +1098,7 @@ def verify(home: str | Path, *, capability: int = WRITER_EPOCH) -> VerificationR
     with directory:
         epoch = _read_manifest(path, directory.fd)
     if epoch > capability:
-        raise StorageFormatError(
-            f"stored format {epoch} is newer than writer capability {capability}"
-        )
+        raise StorageFormatError(f"stored format {epoch} is newer than writer capability {capability}")
     return VerificationReport(writer_epoch=epoch)
 
 

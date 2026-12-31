@@ -208,7 +208,8 @@ DEFS: dict[str, dict[str, object]] = {
             "elapsed_seconds": {"type": "number"},
         },
         {"account_status": OBJECT, "terminal_error": True, "final_result": STRING, "latest_update": STRING,
-         "delivery_tool_policy": _ref("DeliveryToolPolicySummary"), "worktree": _ref("ChildRunWorktree")},
+         "delivery_tool_policy": _ref("DeliveryToolPolicySummary"), "worktree": _ref("ChildRunWorktree"),
+         "child_count": INTEGER},
     ),
     "McpServer": _object({
         "name": STRING, "scope": _MCP_SCOPE, "enabled": BOOLEAN, "trusted": BOOLEAN, "status": STRING,
@@ -758,7 +759,8 @@ _SESSION = {
         {"allOf": [_ref("HistoryJoin")], **_object({"child": _ref("ChildRun"), "revision": INTEGER})},
     ),
     "child_run_list": (
-        _object(_SESSION_ID, {"offset": _NONNEGATIVE, "limit": _LIMIT}), _object({"runs": _array(_ref("ChildRun"))}),
+        _object(_SESSION_ID, {"parent_run_id": STRING, "offset": _NONNEGATIVE, "limit": _LIMIT}),
+        _object({"runs": _array(_ref("ChildRun"))}, {"next_offset": _NONNEGATIVE}),
     ),
     "child_run_send": (
         _object({"run_id": STRING, "text": STRING}, {"session_id": STRING}),
@@ -1096,6 +1098,136 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     "resident_health": {
         "params": _params({"session_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),
         "result": _ref("ResidentHealth"),
+    },
+    "fleet.list": {
+        "params": _params(optional={
+            "limit": _PAGE,
+            "cursor": _CURSOR,
+            "project_id": _nullable(_TEXT),
+            "role": _nullable(_TEXT),
+        }),
+        "result": _object({
+            "machine_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+            "hostname": _nullable(STRING),
+            "items": _array(_object({
+                "machine_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "hostname": _nullable(STRING),
+                "session_id": _TEXT,
+                "project_id": _nullable(STRING),
+                "role": _TEXT,
+                "surface": _enum("tui", "serve", "headless"),
+                "name": _nullable(STRING),
+                "cwd": STRING,
+                "activation_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "execution_epoch": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "activated_at": STRING,
+                "address": _object({
+                    "machine_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    "session_id": _TEXT,
+                    "activation_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    "execution_epoch": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                }),
+            })),
+            "next_cursor": _CURSOR,
+        }),
+    },
+    "fleet.brief": {
+        "params": _params(
+            {"root": _params({
+                "machine_id": _HEX_ID,
+                "session_id": {"type": "string", "minLength": 1, "maxLength": 240},
+                "activation_id": _HEX_ID,
+                "execution_epoch": _HEX_ID,
+            })},
+            {"limit": {"type": "integer", "minimum": 1, "maximum": 32}, "cursor": _CURSOR},
+        ),
+        "result": _object({
+            "machine_id": _HEX_ID,
+            "root": _object({
+                "machine_id": _HEX_ID, "session_id": _TEXT, "activation_id": _HEX_ID, "execution_epoch": _HEX_ID,
+            }, closed=True),
+            "current_address": _nullable(_object({
+                "machine_id": _HEX_ID, "session_id": _TEXT, "activation_id": _HEX_ID, "execution_epoch": _HEX_ID,
+            }, closed=True)),
+            "stale_address": BOOLEAN,
+            "board_status": _enum("current", "partial", "unavailable"),
+            "incomplete": BOOLEAN,
+            "watermark": _nullable(_object({"sequence": INTEGER, "row_id": _nullable(STRING)}, closed=True)),
+            "attention": _object({"action": INTEGER, "fyi": INTEGER, "broken": INTEGER, "elsewhere": INTEGER}, closed=True),
+            "children": _array(_object({
+                "child_instance_id": _TEXT,
+                "depth": {"type": "integer", "minimum": 1},
+                "state": _TEXT,
+                "live": BOOLEAN,
+                "report_status": _nullable(STRING),
+                "recovery_unknown": BOOLEAN,
+                "agent_type": STRING,
+                "description": STRING,
+                "last_progress_at": _nullable(STRING),
+                "finished_at": _nullable(STRING),
+                "detail_kind": _nullable(_enum("update", "reason", "result", "step")),
+                "detail": _nullable(STRING),
+                "questions": _array(_object({
+                    "question_id": _TEXT, "pending": _nullable({"const": True}),
+                }, closed=True)),
+                "questions_truncated": BOOLEAN,
+                "hold": _nullable(_object({
+                    "kind": _enum("rate_limit", "subscription_limit", "provider_retry", "provider_hold"),
+                    "active": _nullable(BOOLEAN),
+                    "until": _nullable(STRING),
+                    "automatic_recovery": _nullable(BOOLEAN),
+                }, closed=True)),
+                "issue": _nullable(_enum(
+                    "blocked", "blocker", "decision", "stall", "scheduler_stall", "repository_stall",
+                )),
+                "ci": _nullable(_object({
+                    "repository": _TEXT,
+                    "pr_number": {"type": "integer", "minimum": 1},
+                    "expected_head": STRING,
+                    "observed_head": STRING,
+                    "state": _enum("superseded", "unknown", "failed", "pending", "passed"),
+                    "checks": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+                }, closed=True)),
+                "incomplete": _array(_enum("lifecycle", "questions", "hold", "ci")),
+            }, closed=True)),
+            "next_cursor": _CURSOR,
+        }, closed=True),
+    },
+    "fleet.send": {
+        "params": _params(
+            {
+                "target": _params({
+                    "machine_id": _HEX_ID,
+                    "session_id": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "activation_id": _HEX_ID,
+                    "execution_epoch": _HEX_ID,
+                }),
+                "operation_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                },
+                "text": {"type": "string", "minLength": 1, "maxLength": 8192},
+            },
+            {
+                "on_behalf_of": _nullable(_params({
+                    "label": {"type": "string", "minLength": 1, "maxLength": 192},
+                })),
+            },
+        ),
+        "result": _object(
+            {
+                "state": {"const": "accepted"},
+                "target": _object({
+                    "machine_id": _HEX_ID,
+                    "session_id": _TEXT,
+                    "activation_id": _HEX_ID,
+                    "execution_epoch": _HEX_ID,
+                }),
+                "operation_id": STRING,
+                "event_id": {"type": "string", "pattern": "^fleet:[0-9a-f]{32}$"},
+            },
+            closed=True,
+        ),
     },
     **{name: {"params": params, "result": result} for name, (params, result) in {
         **_STATE, **_TELEMETRY, **_SESSION,

@@ -713,6 +713,7 @@ class SlashSession(Protocol):
     async def slash_resident_budget(self, args: str) -> str: ...
 
     async def slash_resident_health(self, args: str) -> str: ...
+    async def slash_fleet(self, args: str) -> str: ...
 
     def slash_theme(self, args: str) -> str: ...
 
@@ -1312,24 +1313,13 @@ def _register_builtins(
         ("name", "slash_name", "name the current session for the picker", loop_owned),
     ):
         registry.register(safe(name, delegate(method), description, reason=reason))
-    registry.register(
-        safe(
-            "project",
-            delegate("slash_project"),
-            "show or initialize the current project",
-            serve=ServeSlash(mutates=_project_mutates, runs_while_busy=_no_args),
-            reason=native,
-        )
-    )
-    registry.register(
-        safe(
-            "inbox",
-            delegate("slash_inbox"),
-            "list this project's inbox or send a message: /inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>",
-            serve=ServeSlash(mutates=never, runs_while_busy=_no_args),
-            reason=native,
-        )
-    )
+    registry.register(safe(
+        "project", delegate("slash_project"), "show or initialize the current project",
+        serve=ServeSlash(mutates=_project_mutates, runs_while_busy=_no_args), reason=native))
+    registry.register(safe(
+        "inbox", delegate("slash_inbox"),
+        "list this project's inbox or send a message: /inbox send [--in-reply-to <attention-id>] <project> <kind> <title> -- <body>",
+        serve=ServeSlash(mutates=never, runs_while_busy=_no_args), reason=native))
     registry.register(
         safe(
             "relay-authority",
@@ -1351,6 +1341,9 @@ def _register_builtins(
         serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="resident_health_v1"),
         reason=native,
     ))
+    registry.register(safe(
+        "fleet", delegate("slash_fleet"), "list active fleet roots: /fleet [list [cursor]]; send in TUI: /fleet send <session-id>[@<activation-id>] <text>",
+        serve=ServeSlash(mutates=never, runs_while_busy=always, required_feature="fleet_read_v1"), reason=native))
     registry.register(
         safe(
             "memory",
@@ -1362,15 +1355,9 @@ def _register_builtins(
             reason=native,
         )
     )
-    registry.register(
-        safe(
-            "repair-transcript",
-            delegate("slash_repair_transcript"),
-            "repair one corrupt transcript: /repair-transcript <session> confirm",
-            serve=ServeSlash(mutates=always),
-            reason=native,
-        )
-    )
+    registry.register(safe(
+        "repair-transcript", delegate("slash_repair_transcript"),
+        "repair one corrupt transcript: /repair-transcript <session> confirm", serve=ServeSlash(mutates=always), reason=native))
     registry.register(safe("brief", delegate("slash_brief"), "show this session's children, their progress, and open attention; no model call",
                            serve=ServeSlash(mutates=never, runs_while_busy=always), reason=native))
     for name, method, description, reason in (

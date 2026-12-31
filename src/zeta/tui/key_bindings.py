@@ -36,6 +36,7 @@ from prompt_toolkit.output import Output
 from ..input_redaction import redact_oauth_callbacks
 from . import hyperlinks, scroll_diff
 from .errors import TerminalRenderError
+from .runtime.key_redraw import InputFirstKeyProcessor
 from .word_wrap import WordWrapWindow
 
 # --- keybinding remap layer ------------------------------------------------
@@ -305,6 +306,7 @@ class FullScreenPromptSession(PromptSession[str]):
         )
         _report_modified_keys_with_paste(application.output)
         _guard_redraw(application)
+        application.key_processor.__class__ = InputFirstKeyProcessor
         return application
 
     def restore_terminal(self) -> None:
@@ -380,6 +382,7 @@ def build_key_bindings(
     on_telemetry_key: Callable[[str], None] | None = None,
     on_page_up: Callable[[], None] | None = None,
     on_page_down: Callable[[], None] | None = None,
+    on_history_top: Callable[[], None] | None = None,
     on_history_bottom: Callable[[], None] | None = None,
     on_finder_open: Callable[[], None] | None = None,
     on_history_previous: Callable[[Buffer], None],
@@ -1183,6 +1186,19 @@ def build_key_bindings(
         def page_down(event: KeyPressEvent) -> None:
             del event
             on_page_down()
+
+    if on_history_top is not None:
+        # At the composer's start (or when empty) Home has nothing to edit, so it jumps to the transcript top.
+        composer_at_start = Condition(
+            lambda: not get_app().current_buffer.text
+            or get_app().current_buffer.cursor_position == 0
+        )
+
+        @bindings.add("home", filter=composer_at_start & ~panel_mode)
+        @bindings.add("c-home", filter=~panel_mode)
+        def history_top(event: KeyPressEvent) -> None:
+            del event
+            on_history_top()
 
     if on_history_bottom is not None:
         # At the composer's end these keys have nothing to edit, so they go to the transcript tail.
