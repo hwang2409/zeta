@@ -1,13 +1,16 @@
 """The repository files a failing test file reaches at one commit: what a change must touch to be able to fail it.
 
-Static and conservative (ZETA-643): the test file, every repo-local module it imports transitively (an `ast` walk over
-src/zeta, tests, and scripts at the commit via `git show`, relative imports resolved, package `__init__.py` files
-included; a tests/ file's imports inside functions count, a module's import inside a function is a lazy import the
-test may never run and does not), every scripts/ file a reached file names in a string (tests
-run scripts by path), the data files beside a reached module, every conftest.py on the test's path with what it
-imports at load time (its fixtures' imports reach only the tests that use them), and the files that reach every test (CI_FILES: the macOS workflow, its actions, its runner scripts, the
-project and lock files). A walk that cannot read a file or passes max_modules raises ReachError: the caller then
-treats every change as reaching the test.
+Static and conservative (ZETA-643), over src/zeta, tests, and scripts at the commit (every source read in one
+`git grep`): the test file and every conftest.py on its path (the root one included); every repo-local module they
+import, transitively, with relative imports resolved and package `__init__.py` files included. A test-side file (under
+tests/, or a conftest.py) also counts its imports inside functions (fixtures, autouse fixtures) and the zeta.* /
+tests.* modules it names in a string (`pytest_plugins`, `import_module`); any other module counts only its load-time
+imports (an import inside a function is a lazy import the test may never run). Also: every scripts/ file a test-side
+file or a script names in a string (tests run scripts by path), the data files beside a reached module, and the files
+that reach every test (CI_FILES: the macOS workflow, its actions, its runner scripts, the project and lock files).
+Not followed: code a test runs in a subprocess from a string (`python -c "..."`, `-m zeta`), a lazy import inside a
+src module, and modules a package scan loads by name. A walk that cannot read a file or passes max_modules raises
+ReachError: the caller then treats every change as reaching the test.
 """
 
 from __future__ import annotations
@@ -17,11 +20,12 @@ import re
 from pathlib import PurePosixPath
 from typing import Protocol
 
-MAX_MODULES = 1000
+MAX_MODULES = 3000
 CI_FILES = ("pyproject.toml", "uv.lock", ".github/workflows/ci-macos-main.yml", ".github/workflows/pytest/",
             ".github/workflows/stored-format/", "scripts/ci_runner/")
 ROOTS = ("src/zeta", "tests", "scripts")
 _TOKEN = re.compile(r"[\w./-]+")
+_MODULE = re.compile(r"(?:zeta|tests)(?:\.\w+)+")
 
 
 class GitRunner(Protocol):
@@ -35,23 +39,54 @@ class ReachError(Exception):
 def file_reach(git: GitRunner, commit: str, test_files: list[str] | set[str],
                max_modules: int = MAX_MODULES) -> frozenset[str]:
     """Repository paths (and CI_FILES prefixes ending in "/") that test_files reach at commit."""
+    tree = _tree(git, commit)
+    reach = _walk(_sources(git, commit, tree), commit, tree, _start(tree, test_files, commit), max_modules)
+    packages = {str(PurePosixPath(p).parent) for p in tree if p.endswith("/__init__.py")}
+    dirs = {str(PurePosixPath(p).parent) for p in reach if p.endswith(".py")}
+    for path in tree - reach:  # data files beside a reached module (up to the nearest package)
+        if not path.endswith(".py") and _package_dir(path, packages) in dirs:
+            reach.add(path)
+    return frozenset(reach | set(CI_FILES))
+
+
+def _tree(git: GitRunner, commit: str) -> set[str]:
     code, out = git("ls-tree", "-r", "--name-only", commit, "--", *ROOTS, "conftest.py")
     if code:
         raise ReachError(f"cannot list the tree of {commit[:12]}")
-    tree = set(out.splitlines())
-    packages = {str(PurePosixPath(p).parent) for p in tree if p.endswith("/__init__.py")}
-    scripts = [p for p in tree if p.startswith("scripts/")]
-    stems = {PurePosixPath(p).stem: p for p in scripts if p.endswith(".py")}
+    return set(out.splitlines())
+
+
+def _sources(git: GitRunner, commit: str, tree: set[str]) -> dict[str, str]:
+    """The text of every *.py and *.sh file of tree at commit, read in one `git grep` (a file with no line is empty)."""
+    code, out = git("grep", "--null", "-I", "-e", "", commit, "--", "*.py", "*.sh")
+    if code not in (0, 1):
+        raise ReachError(f"cannot read the files of {commit[:12]}")
+    lines: dict[str, list[str]] = {p: [] for p in tree if p.endswith((".py", ".sh"))}
+    prefix = f"{commit}:"
+    for line in out.split("\n") if code == 0 else ():
+        name, _, text = line.partition("\0")
+        if (path := name.removeprefix(prefix)) in lines:
+            lines[path].append(text)
+    return {path: "\n".join(text) for path, text in lines.items()}
+
+
+def _start(tree: set[str], test_files: list[str] | set[str], commit: str) -> set[str]:
+    """The test files and every conftest.py on their paths (the root one included)."""
     start = set()
     for test in test_files:
         if test not in tree:
             raise ReachError(f"{test} is not in {commit[:12]}")
         start.add(test)
-        for parent in [*PurePosixPath(test).parents][:-1]:
-            if f"{parent}/conftest.py" in tree:
-                start.add(f"{parent}/conftest.py")
+        start.update(f"{parent}/conftest.py" for parent in [*PurePosixPath(test).parents][:-1]
+                     if f"{parent}/conftest.py" in tree)
         if "conftest.py" in tree:
             start.add("conftest.py")
+    return start
+
+
+def _walk(sources: dict[str, str], commit: str, tree: set[str], start: set[str], max_modules: int) -> set[str]:
+    scripts = [p for p in tree if p.startswith("scripts/")]
+    stems = {PurePosixPath(p).stem: p for p in scripts if p.endswith(".py")}
     reach, todo = set(), sorted(start)
     while todo:
         path = todo.pop()
@@ -60,25 +95,33 @@ def file_reach(git: GitRunner, commit: str, test_files: list[str] | set[str],
         reach.add(path)
         if len(reach) > max_modules:
             raise ReachError(f"the walk passed {max_modules} files")
-        if not path.endswith((".py", ".sh")):
-            continue
-        code, text = git("show", f"{commit}:{path}")
-        if code:
-            raise ReachError(f"cannot read {path} at {commit[:12]}")
-        found = set(_named_scripts(text, scripts, stems if path.startswith("scripts/") else {})
-                    if path.startswith(("tests/", "scripts/")) or "/" not in path else ())
-        if path.endswith(".py"):
-            try:
-                found |= _imports(ast.parse(text, filename=path), path, tree,
-                                  lazy=path.startswith("tests/") and not path.endswith("/conftest.py"))
-            except (SyntaxError, ValueError) as error:
-                raise ReachError(f"cannot parse {path}: {error}") from error
-        todo.extend(sorted(found - reach))
-    dirs = {str(PurePosixPath(p).parent) for p in reach if p.endswith(".py")}
-    for path in tree - reach:  # data files beside a reached module (up to the nearest package)
-        if not path.endswith(".py") and _package_dir(path, packages) in dirs:
-            reach.add(path)
-    return frozenset(reach | set(CI_FILES))
+        if path.endswith((".py", ".sh")):
+            todo.extend(sorted(_named(sources, commit, path, tree, scripts, stems) - reach))
+    return reach
+
+
+def _named(sources: dict[str, str], commit: str, path: str, tree: set[str], scripts: list[str],
+           stems: dict[str, str]) -> set[str]:
+    """The repo files one reached file brings in. A test-side file (tests/, a conftest.py) counts its imports inside
+    functions (a fixture's, an autouse fixture's) and the zeta.*/tests.* modules it names in a string (pytest_plugins,
+    import_module); any other module counts only its load-time imports."""
+    if (text := sources.get(path)) is None:
+        raise ReachError(f"cannot read {path} at {commit[:12]}")
+    test_side = path.startswith("tests/") or PurePosixPath(path).name == "conftest.py"
+    found = set(_named_scripts(text, scripts, stems if path.startswith("scripts/") else {})
+                if test_side or path.startswith("scripts/") else ())
+    if not path.endswith(".py"):
+        return found
+    try:
+        module = ast.parse(text, filename=path)
+    except (SyntaxError, ValueError) as error:
+        raise ReachError(f"cannot parse {path}: {error}") from error
+    found |= _imports(module, path, tree, lazy=test_side)
+    if test_side:
+        for node in ast.walk(module):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and _MODULE.fullmatch(node.value):
+                found.update(_module_path(node.value, tree))
+    return found
 
 
 def reaches(reach: frozenset[str], files: list[str]) -> list[str]:

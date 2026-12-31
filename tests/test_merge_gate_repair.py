@@ -416,14 +416,16 @@ class Reach(Main):
 
     def __init__(self, gate: Harness, pr22: dict[str, str], pr23: dict[str, str],
                  test: str = "from zeta.lock import poll\n\n\ndef test_a():\n    assert poll()\n",
-                 train: bool = False) -> None:
-        for folder in ("tests", "src/zeta"):
+                 train: bool = False, base: dict[str, str] | None = None, owned: bool = True) -> None:
+        for folder in ("tests/support", "src/zeta"):
             (gate.repo.work / folder).mkdir(parents=True, exist_ok=True)
-        gate.repo.advance_main({"tests/__init__.py": "", "tests/conftest.py": "import pytest\n", "tests/test_x.py": "",
+        gate.repo.advance_main({"tests/__init__.py": "", "tests/conftest.py": "import pytest\n",
+                                "tests/test_x.py": "" if owned else test,
                                 "src/zeta/__init__.py": "", "src/zeta/lock.py": "def poll():\n    return True\n",
-                                "src/zeta/other.py": "X = 1\n", "src/zeta/broken.py": "def (:\n"})
+                                "src/zeta/other.py": "X = 1\n", "src/zeta/broken.py": "def (:\n", **(base or {})})
         self.base = gate.repo.main
-        land(gate, 20, {"tests/test_x.py": test})
+        if owned:
+            land(gate, 20, {"tests/test_x.py": test})
         self.good = land(gate, 21, {"pr21.txt": "x"})
         if train:
             self.red = self.tip = land_train(gate, 30, {22: pr22, 23: pr23})
@@ -486,6 +488,38 @@ def test_red_member_changing_conftest_reaches_every_test(gate: Harness) -> None:
     output = confirmed(gate, main)
     assert intent(gate, main.red)["phase"] == "proposed", output
     assert reverted(gate, main) == ["tests/conftest.py"]
+
+
+PLUGINS = {  # what pytest loads for every test beyond the test file's own imports
+    "conftest.py": 'pytest_plugins = ("tests.support.guard",)\n',
+    "tests/conftest.py": "import pytest\n\n\n@pytest.fixture(autouse=True)\ndef held():\n"
+                         "    from zeta import held\n\n    return held\n",
+    "tests/support/__init__.py": "", "tests/support/guard.py": "from zeta.guarded import G\n",
+    "src/zeta/guarded.py": "G = 1\n", "src/zeta/held.py": "H = 1\n",
+}
+
+
+@pytest.mark.parametrize("changed", ["tests/support/guard.py", "src/zeta/guarded.py", "src/zeta/held.py"])
+def test_red_member_changing_a_pytest_plugin_or_fixture_import_reaches_every_test(gate: Harness, changed: str) -> None:
+    # a pytest_plugins module, its own import, and a module an autouse conftest fixture imports load for every test
+    main = Reach(gate, {changed: "X = 2\n"}, {"src/zeta/other.py": "X = 2\n"}, base=PLUGINS)
+    output = confirmed(gate, main)
+    state = intent(gate, main.red)
+    assert state["phase"] == "proposed", output
+    assert [(m["pr"], m["matched"]) for m in state["attribution"]["members"]] == [(22, [changed]), (23, [])]
+    assert reverted(gate, main) == [changed]
+
+
+def test_unattributed_red_with_no_test_owner_tells_every_pr_of_the_range(gate: Harness) -> None:
+    # the failing test file's last change is no PR merge: someone must still be told to fix forward
+    main = Reach(gate, {"src/zeta/other.py": "X = 2\n"}, {"pr23.txt": "x"}, owned=False)
+    output = confirmed(gate, main)
+    state = intent(gate, main.red)
+    assert state["phase"] == "unattributed", output
+    assert state["attribution"]["orphans"] == ["tests/test_x.py"]
+    assert "every PR of the range is told" in state["reason"], state
+    assert count(gate, "POST issues/22/comments") == count(gate, "POST issues/23/comments") == 1
+    assert count(gate, "POST pulls") == 0
 
 
 def test_red_with_unknown_reach_reverts_the_whole_range(gate: Harness) -> None:

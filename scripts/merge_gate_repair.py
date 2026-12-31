@@ -14,7 +14,7 @@ and no main run is rerun. A dispatch recorded but not listed is retried at most 
 unreproduced; red on none of the first run's nodes: inconclusive; red on some: confirmed. Confirmed attributes
 the red (repair_attribute, ZETA-643): only a member of the range that changed a file the failing test files reach
 (scripts/macos_test_reach.py) is reverted; none: unattributed, nothing is reverted and the PR that last changed
-each failing test file is told; a reach that cannot be read reverts the whole range. Then it builds one commit with
+each failing test file is told (every PR of the range when no PR merge last changed one); a reach that cannot be read reverts the whole range. Then it builds one commit with
 the exact rollback tree (scripts/macos_revert_tree.py: the matched members' merges reverted onto origin/main), pushes it as REVERT_BRANCH (red and boundary in the name) and opens one same-repo PR, adopting a
 branch or PR an earlier pass left once its tree is exact. It comments once per phase on every suspect PR (the matched members once attributed;
 marker-checked, so a crash never double-posts) with the owner lanes from the merge receipts, and keeps one
@@ -203,13 +203,13 @@ def range_members(gate: Gate, intent: dict) -> list[dict]:
         trains.setdefault(owner["merge"], []).append(owner)
     for merge, rows in trains.items():
         units: dict[int, str] = {}
-        if len(rows) > 1:
+        if inside := set(train_members(gate, merge)):
             code, out = gate.git("log", "--first-parent", "--format=%H %s", f"{merge}^1..{merge}^2")
             for line in out.splitlines() if not code else []:
                 sha, _, subject = line.partition(" ")
                 if match := re.match(r"Merge pull request #(\d+)\b", subject):
                     units.setdefault(int(match.group(1)), sha)
-            rows = rows[1:]
+            rows = [row for row in rows if row["pr"] in inside]  # the train PR's own row is only its members
         for row in rows:
             commit = units.get(row["pr"], merge)
             code, out = gate.git("diff", "--no-renames", "--name-only", f"{commit}^1", commit)
@@ -241,7 +241,8 @@ def last_changers(gate: Gate, red: str, tests: list[str]) -> list[dict]:
 def repair_attribute(gate: Gate, intent: dict) -> None:
     """A confirmed red is a member's only when that member changed a file the failing test files reach at red
     (scripts/macos_test_reach.py): attribution.revert names the merges to undo, matched members only. None reached:
-    unattributed, nothing is reverted and the PR that last changed each failing test file is told. A reach or a
+    unattributed, nothing is reverted and the PR that last changed each failing test file is told (every PR of the
+    range too when no PR merge last changed one: someone must fix forward). A reach or a
     member change that cannot be read keeps the old rule: every merge of the range (revert None)."""
     tests = sorted({node.split("::")[0] for node in intent["nodes"]})
     attribution = intent["attribution"] = {"tests": tests, "reach": None, "fallback": None, "revert": None,
@@ -259,9 +260,15 @@ def repair_attribute(gate: Gate, intent: dict) -> None:
     attribution["revert"] = list(dict.fromkeys(m["commit"] for m in attribution["members"] if m["matched"]))
     if attribution["revert"]:
         return gate.state.write_repair(intent)
-    attribution["tell"] = last_changers(gate, intent["red"], tests)
+    tell = attribution["tell"] = last_changers(gate, intent["red"], tests)
+    orphans = sorted(set(tests) - {t["test"] for t in tell})
+    if orphans:  # no PR merge last changed these test files: nobody owns them, so every PR of the range is told
+        told = {t["pr"] for t in tell}
+        tell.extend({**o, "test": None} for o in intent["owners"] if o["pr"] not in told)
+        attribution["orphans"] = orphans
     repair_set(gate, intent, "unattributed", f"no PR merged in {intent['boundary'][:12]}..{intent['red'][:12]} changes "
-                                             f"a file the failing tests reach ({len(reach)} files)")
+                                             f"a file the failing tests reach ({len(reach)} files)"
+               + (f"; no PR merge last changed {', '.join(orphans)}: every PR of the range is told" if orphans else ""))
 
 
 def reach_module():
@@ -431,9 +438,17 @@ REPAIR_NOTES = {
     "inconclusive": "the confirmation gave no matching test failure: nothing is reverted",
     "conflict": "the revert conflicts with current main: nothing is reverted; fix forward",
     "blocked": "the controller stopped: nothing more is reverted automatically",
-    "unattributed": "no PR merged in this range changes a file the failing tests reach, so nothing is reverted; this "
-                    "PR last changed the failing test file: please fix forward",
+    "unattributed": "no PR merged in this range changes a file the failing tests reach, so nothing is reverted; please "
+                    "fix forward",
 }
+
+
+def told_heading(intent: dict) -> str:
+    if intent["phase"] != "unattributed":
+        return "Suspect PRs"
+    if (intent.get("attribution") or {}).get("orphans"):
+        return "Last changers of the failing test files, and every PR of the range (none reaches them)"
+    return "Last changer of the failing test file"
 
 
 def repair_notify(gate: Gate, intent: dict) -> None:
@@ -453,7 +468,7 @@ def repair_notify(gate: Gate, intent: dict) -> None:
             f"{intent.get('initial', {}).get('run')}): "
             f"{REPAIR_NOTES[phase].format(pr=intent.get('pr'))}. {intent.get('reason', '')}\n\n"
             f"Failed test nodes: {', '.join(f'`{n}`' for n in intent.get('nodes') or intent.get('initial', {}).get('nodes', [])) or 'none'}"
-            f"{scope}\n\n{'Last changer of the failing test file' if phase == 'unattributed' else 'Suspect PRs'} "
+            f"{scope}\n\n{told_heading(intent)} "
             f"and owner lanes:\n{owners}")
     for pr in dict.fromkeys(o["pr"] for o in told):
         key = f"{pr}:{phase}"
