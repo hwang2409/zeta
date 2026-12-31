@@ -2708,6 +2708,235 @@ async def test_forced_interleaving_sender_replacement_after_publication_blocks_e
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backlog", ["fleet-only", "inbox", "registered-completion"])
+async def test_fleet_dispatch_survives_inbox_io(tmp_path, monkeypatch, backlog):
+    from tests.test_notification_context_registry import TASK, _register, _task_catalog
+    from zeta.attention_forks import create_discussion_fork_async
+    from zeta.attention_records import AttentionStore
+    from zeta.core.context import ContextAssembler
+    from zeta.core.store.notification_context import claimed_event
+    from zeta.fleet.provenance import FleetIngress, FleetSendRequest
+    from zeta.fleet.spool import accept_fleet_send
+    from zeta.resident import _execution
+    from zeta.runtime.loop import fleet_delivery
+    from zeta.storage_format import WRITER_EPOCH
+
+    mixed = backlog != "fleet-only"
+    registered = backlog == "registered-completion"
+
+    home, _, sid, project_id, relay_address = await _create_resident_fixture_async(tmp_path)
+    await asyncio.to_thread(_write_account, home)
+    # test-contract: seam shorten the polling clock while keeping spool admission real.
+    monkeypatch.setattr(fleet_delivery, "_FLEET_POLL_SECONDS", 0.01)
+    wire = _RelayWire()
+    await _enroll_relay(home, wire)
+    sender_client, _ = await _join_sender(wire)
+    aid = _hex_id(921)
+    calls = []
+    scanned = asyncio.Event()
+    staged = asyncio.Event()
+    run_pass = asyncio.Event()
+    release_barrier = asyncio.Event()
+    frozen = []
+    original_sources = []
+    owner_loop = asyncio.get_running_loop()
+
+    def fail_scan(*_args):
+        owner_loop.call_soon_threadsafe(scanned.set)
+        raise OSError("project inbox unavailable")
+
+    async def handle_complete(step, messages, _tools, control):
+        assert step == 1
+        notices = [msg for msg in messages if msg.metadata.get("zeta_event") == "agent_notifications"]
+        bodies = notices[-1].metadata["notifications"]
+        if not calls:
+            assert len(notices) == 1, "fleet fallback included unvalidated inbox context"
+        state = {row.assignment_id: row.state for row in await resident.budget.resident_reconciliation()}
+        calls.append((bodies, state, claimed_event(notices[-1])))
+        lease = await control.session_tree_turn.admit_attempt()
+        usage = {"input_tokens": 12, "output_tokens": 3}
+        try:
+            yield StreamEvent(type=StreamEventType.MESSAGE_START)
+            yield StreamEvent(
+                type=StreamEventType.MESSAGE_END,
+                message=Message(MessageRole.ASSISTANT, [TextContent("noted")]),
+                data={"usage": usage, "stop_reason": "end_turn"},
+            )
+        finally:
+            await lease.settle(usage)
+
+    backends = []
+    async def open_resident():
+        return await ResidentSession.open(
+            home, sid, project_id, backend_builder=_make_backend_builder(handle_complete, backends),
+            relay_transport=wire, clock=_MutableClock(_DAY_1),
+        )
+
+    resident = await open_resident()
+    original_scan = _execution._scan_new_trusted_assignments_sync
+    original_inspect = _execution._inspect_inbox_records_sync
+    try:
+        await await_or_fail(resident.wait_until_idle(), what="initial empty idle")
+        if mixed:
+            run_once = resident._execution._run_pass
+
+            async def gated_pass():
+                await await_or_fail(run_pass.wait(), what="mixed backlog ready")
+                return await run_once()
+
+            async def park_before_dispatch(prepared, flow, _state):
+                frozen.extend(
+                    entry.data["kind"] for entry in flow.active_publications.notifications
+                    if entry.id in prepared.notification_ids
+                )
+                (batch,) = resident.loop.store.delivery_fold.staged_notification_batches.newest_first
+                original_sources.append(batch.source)
+                assert (claimed_event(batch.message) is not None) == registered
+                staged.set()
+                await await_or_fail(release_barrier.wait(), what="stop before dispatch")
+                return False
+
+            # test-contract: seam pause the worker until all input is durable, then stop at the
+            # pre-dispatch boundary without making an assignment start or a provider call.
+            monkeypatch.setattr(resident._execution, "_run_pass", gated_pass)  # test-contract: seam gate scheduling
+            monkeypatch.setattr(resident._execution, "_admit_dispatch_barrier", park_before_dispatch)  # test-contract: seam park after staging
+        else:
+            # test-contract: seam fail inbox I/O, not the production dispatch barrier.
+            monkeypatch.setattr(_execution, "_scan_new_trusted_assignments_sync", fail_scan)
+        if mixed:
+            await asyncio.to_thread(
+                _publish_relay_inbox_message, home, project_id, sid, relay_address, message_id=aid,
+            )
+            state = await asyncio.to_thread(
+                _execution._inspect_inbox_record_sync, resident._execution._inbox(), project_id, aid,
+            )
+            assert state is not None and state.trusted
+            await resident.budget.admit_assignments([aid])
+            # test-contract: seam seed the real durable notification from a prior pass.
+            await resident._execution._publish_reserved_notification(aid, state)
+        if registered:
+            store = resident.loop.store
+            await asyncio.to_thread(_task_catalog, store, [TASK])
+            registration = await _register(store)
+            assert isinstance(registration, dict) and registration["accepted"]
+            store.append_task_notification(task_id=TASK, command="true", exit_code=0)
+        assignments_before_fleet = resident.health().assignments["used"]
+        request = FleetSendRequest.from_wire({
+            "target": resident.loop.fleet_presence.address.to_wire(),
+            "operation_id": "resident-fleet-io", "text": "status only",
+        })
+        receipt = await asyncio.to_thread(accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER)
+        async with asyncio.timeout(hang_guard(20)):
+            while not resident.loop.store.delivery_fold.fleet_notifications.get(receipt.event_id):
+                await asyncio.sleep(0)
+        run_pass.set()
+        if mixed:
+            resident.wake_inbox()
+            await await_or_fail(staged.wait(), what="original receipt persisted before inbox failure")
+            assert resident.backend_owner.dispatch_count == 0
+            await await_or_fail(resident.close("sigterm"), what="restart after durable staging")
+            execution_type = type(resident._execution)
+            original_pass = execution_type._run_pass
+            retry = asyncio.Event()
+
+            async def gated_retry(execution):
+                await await_or_fail(retry.wait(), what="runtime inbox fault installed")
+                return await original_pass(execution)
+
+            # test-contract: seam let startup reconcile, then fail runtime inbox reads before the retry.
+            with monkeypatch.context() as startup:
+                startup.setattr(execution_type, "_run_pass", gated_retry)  # test-contract: seam hold retry until fault installed
+                try:
+                    resident = await open_resident()
+                    # test-contract: seam inject I/O errors after the real startup.
+                    monkeypatch.setattr(_execution, "_scan_new_trusted_assignments_sync", fail_scan)
+                    # test-contract: seam inject the same fault during reservation reconciliation.
+                    monkeypatch.setattr(_execution, "_inspect_inbox_records_sync", fail_scan)
+                finally:
+                    retry.set()
+            assert await asyncio.to_thread(
+                accept_fleet_send, home, request, ingress=FleetIngress.FLEET_CONTROLLER,
+            ) == receipt
+        scanned.clear()
+        resident.wake_inbox()
+        await await_or_fail(scanned.wait(), what="degraded inbox scan")
+        await await_or_fail(resident.wait_until_idle(), what="resident settled after scan")
+        assert resident.backend_owner.dispatch_count == 1, "inbox I/O blocked independent fleet dispatch"
+        ((fleet,), fleet_state, fleet_context), = calls
+        assert fleet_context is None
+        assert fleet["event_id"] == receipt.event_id
+        assert fleet["fleet"]["authority"] == "information"
+        assert fleet_state == ({aid: "reserved"} if mixed else {})
+        assert resident.health().assignments["used"] == assignments_before_fleet
+        pending = resident.loop.store.agent_notifications()
+        expected_pending = {"project_inbox"} if mixed else set()
+        if registered:
+            expected_pending.add("task_exited")
+        assert {entry.data["kind"] for entry in pending} == expected_pending
+        if mixed:
+            # test-contract: seam restore real inbox reads for recovery.
+            monkeypatch.setattr(_execution, "_scan_new_trusted_assignments_sync", original_scan)
+            # test-contract: seam restore reservation reconciliation reads.
+            monkeypatch.setattr(_execution, "_inspect_inbox_records_sync", original_inspect)
+            resident.wake_inbox()
+            await await_or_fail(resident.wait_until_idle(), what="assignment recovered behind the barrier")
+            assert resident.backend_owner.dispatch_count == 2, "staged context stranded the restored assignment"
+            assignments, assignment_state, assignment_context = calls[1]
+            assert {body["kind"] for body in assignments} == expected_pending
+            assert (assignment_context is not None) == registered, "restored inbox lost its frozen registered context"
+            assert assignment_state == {aid: "started"}
+            assert aid in resident.loop.store.delivery_fold.completed_inbox_message_ids
+            assert not resident.loop.store.agent_notifications()
+            store = resident.loop.store
+
+            async def assert_one_historical_fleet(history_store):
+                messages = await ContextAssembler(history_store, token_budget=10_000).assemble()
+                event_ids = [
+                    body.get("event_id") for message in messages
+                    if message.metadata.get("zeta_event") == "agent_notifications"
+                    for body in message.metadata["notifications"]
+                ]
+                assert event_ids.count(receipt.event_id) == 1, "a staged fleet event replayed twice"
+
+            await assert_one_historical_fleet(store)
+            assert set(frozen) == expected_pending, "original stage mixed fleet with nonfleet input"
+            refs = store.resident_refs()
+            rows = await asyncio.to_thread(lambda: tuple(store.stream_rows(refs)))
+            nonfleet_sources = [
+                (entry.id, entry.seq) for entry in rows
+                if entry.type == "message" and any(
+                    body["kind"] == "project_inbox"
+                    for body in entry.data["message"].get("metadata", {}).get("notifications", [])
+                )
+            ]
+            assert nonfleet_sources == original_sources, "restored inbox replaced its staged receipt"
+            anchor = await store.append_message_async(Message(MessageRole.ASSISTANT, [TextContent("Need a choice")]))
+            record = await asyncio.to_thread(
+                AttentionStore(store.session_dir, writer_epoch=WRITER_EPOCH).request,
+                session_id=sid, project_id=project_id, entry_id=anchor.id, entry_seq=anchor.seq,
+                title="Pick one", why="Decide how to continue",
+            )
+            fork_id = await create_discussion_fork_async(home, sid, record.id)
+            manager = await asyncio.to_thread(SessionManager, home)
+            try:
+                fork = await asyncio.to_thread(manager.open, fork_id)
+                try:
+                    await assert_one_historical_fleet(fork.store)
+                    assert not fork.store.agent_notifications()
+                finally:
+                    await asyncio.to_thread(fork.store.close)
+            finally:
+                await asyncio.to_thread(manager._storage_lease.close)
+                if manager.project_registry is not None:
+                    await asyncio.to_thread(manager.project_registry._storage_lease.close)
+    finally:
+        run_pass.set()
+        release_barrier.set()
+        await resident.close("sigterm")
+        await sender_client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_resident_inbox_failed_wake_does_not_spin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

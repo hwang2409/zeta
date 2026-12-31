@@ -50,7 +50,7 @@ from ..context_eviction import _fact_floor
 from ..context_eviction.source_messages import SourceMessages
 from ..context_eviction.notification_lanes import (
     PendingQuestionSnapshot, RawNotificationSource,
-    is_notification_receipt, notification_lane_candidate, parse_bundle,
+    is_inherited_notification_history, is_notification_receipt, notification_lane_candidate, parse_bundle,
 )
 from ..compaction import (
     CompactionPolicy,
@@ -1043,7 +1043,10 @@ class ContextAssembler(ContextMarkerMixin):
             allows=lambda seq: seq not in unconsumed and source_start <= seq <= source_end,
         )
         records = lanes.records
-        sources = sources.without(seq for seq, message in records if is_notification_receipt(message))
+        sources = sources.without(
+            seq for seq, message in records
+            if is_notification_receipt(message) or is_inherited_notification_history(message)
+        )
         fixed = [
             *system_messages,
             *([] if latest_user_item is None else [latest_user_item.message]),
@@ -1349,17 +1352,15 @@ class ContextAssembler(ContextMarkerMixin):
     def _total_tokens(self, messages: Sequence[Message]) -> int:
         return self._request_budget.calibrated_tokens(self._count(messages))
 
-    def _is_pending_delivery_metadata(self, metadata: Mapping[str, Any]) -> bool:
+    def _is_undelivered_input(self, metadata: Mapping[str, Any]) -> bool:
         prompt_id = metadata.get("zeta.pending_prompt_id")
         if (
             type(prompt_id) is str
             and prompt_id in self.store.delivery_fold.active_prompts
         ):
             return True
-        return any(
-            notification_id in self.store.delivery_fold.active_notifications
-            for notification_id in staged_notification_ids(metadata)
-        )
+        fold = self.store.delivery_fold
+        return any(fold.undelivered(notification_id) for notification_id in staged_notification_ids(metadata))
 
     def _visible_items(
         self,
@@ -1428,14 +1429,14 @@ class ContextAssembler(ContextMarkerMixin):
                 covered
                 and type(raw_metadata) is dict
                 and not raw_metadata.get(FAILED_TURN_MARKER)
-                and not self._is_pending_delivery_metadata(raw_metadata)
+                and not self._is_undelivered_input(raw_metadata)
             ):
                 if excluded is not None:
                     excluded[Decision.EXCLUDED_SUPERSEDED] += 1
                 continue
             # Read-only: the cache owns this object; items get provider copies.
             message = projections.decoded(entry)
-            if self._is_pending_delivery_metadata(message.metadata):
+            if self._is_undelivered_input(message.metadata):
                 if excluded is not None:
                     excluded[Decision.EXCLUDED_ROLE] += 1
                     excluded[Decision.NOTIFICATION_PENDING] += len(staged_notification_ids(message.metadata))

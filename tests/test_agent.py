@@ -1000,7 +1000,7 @@ async def test_background_owner_waits_for_child_close_before_unregister(
         await asyncio.wait_for(wait_started.wait(), timeout=10)
         assert completion_published.is_set()
         # test-contract: durability the completion receipt precedes final store close.
-        assert parent_store.agent_notifications()[0].data["status"] == "completed"
+        assert _board_only_completion(parent_store).data["status"] == "completed"
         assert not waiting.done()
         assert not cleanup_called.is_set()
     finally:
@@ -1419,7 +1419,7 @@ async def test_background_completion_truncates_long_killed_task_id(
         background_owner=owner,
     )
 
-    notification = parent_store.agent_notifications()[0]
+    notification = _board_only_completion(parent_store)
     assert notification.data["killed_task_ids"] == [long_task_id[:64]]
     assert notification.data["killed_task_count"] == 1
     assert notification.data["killed_task_ids_truncated"] is True
@@ -1540,6 +1540,7 @@ class BackgroundBackend(OfflineBackend):
     def __init__(self, calls: Sequence[ToolCall]) -> None:
         self.calls = list(calls)
         self.child_text = "child complete"
+        self.child_fails = False
         self.child_started = asyncio.Event()
         self.release_child = asyncio.Event()
 
@@ -1569,7 +1570,9 @@ class BackgroundBackend(OfflineBackend):
             blocks = [ToolUseContent(call) for call in self.calls]
         elif last_user == "inspect the task":
             self.child_started.set()
-            await self.release_child.wait()
+            await await_or_fail(self.release_child.wait(), what="background child release")
+            if self.child_fails:
+                raise RuntimeError("child failed")
             blocks = [TextContent(self.child_text)]
         else:
             blocks = [TextContent("parent continued")]
@@ -2581,6 +2584,17 @@ class ParallelNestedReadBackend(OfflineBackend):
         )
 
 
+def _board_only_completion(store: ConversationStore) -> ConversationEntry:
+    """A root child's success or cancel is stored for the board and owes no model wake."""
+    receipt = next(
+        entry for entry in reversed(store.agent_notifications(pending_only=False))
+        if entry.data.get("kind", "agent_completion") == "agent_completion"
+    )
+    assert receipt.data["child_disposition"] == "board_only"
+    assert receipt.id not in {entry.id for entry in store.agent_notifications()}
+    return receipt
+
+
 def _background_agent_call(call_id: str = "background-1") -> ToolCall:
     return ToolCall(
         call_id,
@@ -2697,40 +2711,35 @@ async def test_background_agent_returns_handle_and_parent_continues(
 
 
 @pytest.mark.asyncio
-async def test_background_completion_wakes_idle_parent(
+async def test_background_completion_reaches_idle_root_board_without_wake(
     tmp_path: Path,
 ) -> None:
     backend = BackgroundBackend([_background_agent_call()])
     store = ConversationStore(tmp_path)
     loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
     background_events: list[StreamEvent] = []
-    wake_events: list[StreamEvent] = []
-    wake_task: asyncio.Task[None] | None = None
-    wake_called = asyncio.Event()
+    wakes: list[None] = []
     loop.set_background_event_sink(background_events.append)
-
-    async def consume_wake() -> None:
-        wake_events.extend(await _collect(loop.run_notification_turn()))
-
-    def wake() -> None:
-        nonlocal wake_task
-        if wake_task is None or wake_task.done():
-            wake_task = asyncio.create_task(consume_wake())
-            wake_called.set()
-
-    loop.set_background_wake_callback(wake)
+    loop.set_background_wake_callback(lambda: wakes.append(None))
 
     await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
     backend.release_child.set()
-    await await_or_fail(wake_called.wait(), what="background wake callback")
-    assert wake_task is not None
-    await await_or_fail(wake_task, what="background notification turn")
+    await wait_background_owner(loop)
 
-    receipt = next(
-        event
-        for event in wake_events
+    # The success is a board-only root fact: clients get the card, the model gets no turn.
+    stored = _board_only_completion(store)
+    terminal_index, terminal = next(
+        (index, event) for index, event in enumerate(background_events)
+        if event.type is StreamEventType.TOOL_EXECUTION_END
+    )
+    receipt_index, receipt = next(
+        (index, event) for index, event in enumerate(background_events)
         if event.type is StreamEventType.AGENT_NOTIFICATION
     )
+    assert terminal_index < receipt_index
+    assert receipt.data["notification_id"] == stored.id
+    assert receipt.row_seq == stored.seq
+    assert receipt.data["child_disposition"] == "board_only"
     assert receipt.data["text"].startswith("child complete")
     assert receipt.data["text"].count("error=false") == 1
     assert receipt.data["text"].count("canceled=false") == 1
@@ -2740,22 +2749,16 @@ async def test_background_completion_wakes_idle_parent(
     assert "background research :1 · completed" in rendered_text
     assert "error=false" not in rendered_text
     assert "canceled=false" not in rendered_text
-    terminal = next(
-        event
-        for event in background_events
-        if event.type is StreamEventType.TOOL_EXECUTION_END
-    )
     assert terminal.tool_result is not None
     assert terminal.tool_result.content.count("error=false") == 1
-    wake_message = next(
-        message
+    assert wakes == []
+    assert not any(
+        message.metadata.get("zeta_event") == "agent_notifications"
         for message in branch_messages(store)
-        if message.metadata.get("zeta_event") == "agent_notifications"
     )
-    assert wake_message.role is MessageRole.SYSTEM
-    assert "child complete" in wake_message.content[0].text
     assert loop.store.agent_notifications() == []
     await loop.close()
+    store.close()
 
 
 @pytest.mark.asyncio
@@ -3279,7 +3282,9 @@ async def test_notification_during_wake_setup_waits_for_next_delivery(
 async def test_background_completion_during_setup_is_drained_at_turn_start(
     tmp_path: Path,
 ) -> None:
+    # A failed child is urgent at root, so its completion still enters the turn.
     backend = BackgroundBackend([_background_agent_call()])
+    backend.child_fails = True
     store = ConversationStore(tmp_path)
     loop = AgentLoop(
         backend,
@@ -3292,21 +3297,31 @@ async def test_background_completion_during_setup_is_drained_at_turn_start(
     await _collect(loop.run_turn("start", origin=MessageOrigin.USER))
     setup_started = asyncio.Event()
 
+    committed = asyncio.Event()
+
+    def watch_terminal(event: StreamEvent) -> None:
+        # The terminal row carries the receipt id only after the receipt commits.
+        if event.type is StreamEventType.TOOL_EXECUTION_END and event.data.get("notification_id"):
+            committed.set()
+
+    loop.set_background_event_sink(watch_terminal)
+
     async def delayed_setup() -> None:
         setup_started.set()
         backend.release_child.set()
-        async with asyncio.timeout(hang_guard(10)):
-            while not store.agent_notifications():
-                await asyncio.sleep(0)
+        await await_or_fail(committed.wait(), what="failed child completion")
 
     loop.ensure_mcp_servers_for_dispatch = delayed_setup
-    events = await _collect(loop.run_turn("follow up", origin=MessageOrigin.USER))
+    events = await await_or_fail(
+        _collect(loop.run_turn("follow up", origin=MessageOrigin.USER)), what="follow-up turn"
+    )
 
     assert setup_started.is_set()
     receipt = next(
         event for event in events if event.type is StreamEventType.AGENT_NOTIFICATION
     )
-    assert receipt.data["status"] == "completed"
+    assert receipt.data["status"] == "error"
+    assert receipt.data["child_category"] == "failed"
     assert events[0].type is StreamEventType.AGENT_START
     assert store.agent_notifications() == []
     await loop.close()
@@ -4078,7 +4093,7 @@ async def test_follow_up_wakes_worker_waiting_in_finish_gate(
         await asyncio.wait_for(backend.follow_up_processed.wait(), 10)
         assert backend.follow_up_prompts == ["follow-up while waiting"]
         await asyncio.wait_for(completion_published.wait(), 10)
-        assert store.agent_notifications()[-1].data["status"] == "completed"
+        assert _board_only_completion(store).data["status"] == "completed"
     finally:
         backend.release_grandchild.set()
         channel.wake(child_handle)
@@ -4135,7 +4150,7 @@ async def test_follow_up_after_finish_gate_queue_check_is_delivered(
         await asyncio.wait_for(backend.follow_up_processed.wait(), 10)
         assert backend.follow_up_prompts == ["follow-up after queue check"]
         await asyncio.wait_for(completion_published.wait(), 10)
-        assert store.agent_notifications()[-1].data["status"] == "completed"
+        assert _board_only_completion(store).data["status"] == "completed"
     finally:
         backend.release_grandchild.set()
         release_queue_check.set()
@@ -4186,7 +4201,7 @@ async def test_follow_up_between_gate_turns_is_delivered_once(
 
         await asyncio.wait_for(backend.follow_up_processed.wait(), 10)
         await asyncio.wait_for(completion_published.wait(), 10)
-        assert store.agent_notifications()[-1].data["status"] == "completed"
+        assert _board_only_completion(store).data["status"] == "completed"
         assert backend.follow_up_prompts == ["follow-up between gate turns"]
     finally:
         release_wait.set()
@@ -4247,7 +4262,7 @@ async def test_pending_follow_up_is_processed_before_finish_gate_timeout(
         await asyncio.wait_for(backend.follow_up_processed.wait(), 10)
         assert backend.follow_up_prompts == ["follow-up before bound"]
         await asyncio.wait_for(completion_published.wait(), 10)
-        assert store.agent_notifications()[-1].data["status"] == "completed"
+        assert _board_only_completion(store).data["status"] == "completed"
     finally:
         backend.release_gate_turn.set()
         backend.release_grandchild.set()
@@ -5293,7 +5308,7 @@ class _BlockingTransportClose:
         finally:
             primary = await cleanup_transport(
                 stream_context=self,
-                entered=True,
+                response=self,
                 client=self,
                 owns_client=True,
                 primary_exception=primary,
@@ -5874,7 +5889,7 @@ async def test_resume_recovers_killed_task_provenance_from_terminal_lifecycle(
     resumed = ConversationStore(tmp_path, session_id="parent")
     loop = AgentLoop(BackgroundBackend([]), resumed, skill_catalog=SkillCatalog.empty())
     await loop.activate()
-    notification = resumed.agent_notifications()[0]
+    notification = _board_only_completion(resumed)
     assert notification.data["killed_task_ids"] == ["task-a"]
     assert notification.data["killed_task_count"] == 100
     assert notification.data["killed_task_ids_truncated"] is True
@@ -5923,7 +5938,7 @@ async def test_resume_drops_corrupt_lifecycle_killed_task_metadata(
     with pytest.warns(RuntimeWarning, match="dropping it"):
         await loop.activate()
 
-    notification = resumed.agent_notifications()[0]
+    notification = _board_only_completion(resumed)
     assert notification.data["status"] == "completed"
     assert notification.data["text"].startswith("done")
     assert "killed_task_ids" not in notification.data
@@ -6988,6 +7003,7 @@ async def test_child_profile_allowlist_applies_to_inherited_and_late_registered_
     child_store = ConversationStore(
         parent_store.session_dir / "agents", session_id="1", cwd=tmp_path
     )
+    parent_loop._background_owner.track_store(child_store)
     child_loop, _ = await agent_runner_module._build_child_loop(
         parent_loop,
         child_backend=FakeBackend([]),
@@ -7236,6 +7252,7 @@ async def test_monitor_shape_resolves_against_the_live_session_registry(
     child_store = ConversationStore(
         parent_store.session_dir / "agents", session_id="1", cwd=tmp_path
     )
+    parent_loop._background_owner.track_store(child_store)
     child_loop, _ = await agent_runner_module._build_child_loop(
         parent_loop,
         child_backend=FakeBackend([]),
@@ -11573,7 +11590,7 @@ async def _stage_terminal_edge(
                 dedupe_key=_GC_QUESTION_ID,
             )
         )
-        store.close_child_questions(_GC, reason="finished")
+        store.close_child_questions(_GC, reason="finished", root=False)
     elif kind == "child_completion":
         await flow.produce(
             pending_delivery_module.NotificationInput(
@@ -11793,18 +11810,18 @@ async def test_terminal_reroute_moves_running_grandchild_idle_to_effective_paren
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "urgent"), [("completed", False), ("error", True)])
 async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
-    tmp_path: Path,
+    tmp_path: Path, status: str, urgent: bool,
 ) -> None:
     """A grandchild completion that lands after its parent settled reaches root.
 
     In window C the grandchild's completion commits into the dead child's store
     (its direct parent) with a display-only mirror on root. On main
     ``reroute_questions_from`` moves only questions/idle/hold, so the completion
-    reaches no model and the effective parent's marker for the grandchild never
-    clears. ``drain_terminal`` reroutes the completion to the live ancestor,
-    upgrading the root mirror to the model-visible report, and finishes the
-    stale marker.
+    never reaches the effective parent and its marker for the grandchild never
+    clears. ``drain_terminal`` finishes the marker and promotes the root mirror
+    only when the outcome needs attention.
     """
 
     root_store = ConversationStore(tmp_path / "root", session_id="root")
@@ -11843,7 +11860,7 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
         "marker_key": "gc",
         "child_session_path": _GC_PATH,
         "description": "grandchild",
-        "status": "completed",
+        "status": status,
         "text": "grandchild done",
         "stats": None,
         "killed_task_ids": None,
@@ -11873,11 +11890,16 @@ async def test_drain_terminal_reroutes_late_grandchild_completion_to_root(
             if entry.data.get("kind") == "agent_completion"
             and entry.data.get("child_instance_id") == "gc"
         ]
-        # Exactly one model-visible completion on root (the upgraded mirror);
-        # agent_notifications() excludes display-only rows.
-        assert len(root_completions) == 1
-        assert root_completions[0].data.get("display_only") is not True
-        assert root_completions[0].data["orphaned_from"] == "child"
+        # Only the urgent mirror may become a model-visible completion.
+        if urgent:
+            assert len(root_completions) == 1
+            assert root_completions[0].data.get("display_only") is not True
+            assert root_completions[0].data["orphaned_from"] == "child"
+        else:
+            assert not root_completions
+            receipt = root_store.sync_agent_completion_notification("gc")
+            assert receipt is not None
+            assert receipt.data["child_disposition"] == "board_only"
         # The dead store no longer holds the completion...
         assert not any(
             entry.data.get("kind") == "agent_completion"
@@ -12062,6 +12084,17 @@ async def test_child_to_parent_publisher_window(
             and entry.data.get("child_instance_id") == "gc"
         )
 
+    def stored(store: ConversationStore) -> int:
+        rows = [
+            entry for entry in store.agent_notifications(pending_only=False)
+            if entry.data.get("kind") == durable and entry.data.get("child_instance_id") == "gc"
+        ]
+        assert all(
+            entry.data.get("child_disposition") == "board_only"
+            for entry in rows if entry.data.get("kind") in {"agent_completion", "child_hold"}
+        )
+        return len(rows)
+
     try:
         if window == "parent_live":
             # The direct parent is alive; the notice lands in its store once and
@@ -12099,8 +12132,20 @@ async def test_child_to_parent_publisher_window(
             release.set()
             await await_or_fail(task, what=f"{kind} retry to root")
             # The notice re-resolved to the live ancestor (root) exactly once and
-            # never landed in the sealed child store.
-            assert visible(root_store) == 1
+            # never landed in the sealed child store. At root a success and a
+            # recovering hold are board-only facts: stored, never model-visible.
+            board = kind in {"completion", "hold"}
+            assert visible(root_store) == (0 if board else 1)
+            if kind == "completion":
+                # The retry upgrades the board-only root mirror to the client-visible receipt.
+                rows = [
+                    entry for entry in root_store.agent_notifications(pending_only=False)
+                    if entry.data.get("kind") == durable and entry.data.get("child_instance_id") == "gc"
+                ]
+                assert stored(root_store) == 2
+                assert [entry.data.get("display_only") for entry in rows] == [True, None]
+            else:
+                assert stored(root_store) == 1
             assert visible(child_store) == 0
             if kind == "completion":
                 assert "gc" not in root_store.agent_children()
@@ -23802,14 +23847,19 @@ async def test_lead_finishes_past_worker_routine_note_and_note_reaches_root(
         await channel.drain_terminal(lead_store)
 
         # The routine note is not lost: it moves to the live ancestor's history,
-        # still as an ordinary update that wakes nobody.
+        # where root admits it board-only, so it wakes nobody.
         assert note.id not in lead_store.delivery_fold.active_notifications
         rerouted = [
-            entry for entry in root_store.delivery_fold.active_notifications.values()
+            entry for entry in root_store.agent_notifications(pending_only=False)
             if "tests green on branch" in str(entry.data.get("text"))
         ]
-        assert len(rerouted) == 1, root_store.delivery_fold.active_notifications
+        assert len(rerouted) == 1, root_store.agent_notifications(pending_only=False)
         assert rerouted[0].data.get("display_only") is True
+        assert rerouted[0].data["child_disposition"] == "board_only"
+        fold = root_store.delivery_fold
+        assert rerouted[0].id in fold.notification_ids
+        assert rerouted[0].id not in fold.active_notifications
+        assert rerouted[0].id not in fold.active_ordinary_updates
     finally:
         await registry.close()
         lead_store.close()
