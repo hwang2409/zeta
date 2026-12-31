@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from ..project_inbox import (
     InboxBusyError,
     InboxError,
+    _id,
     _InboxNotFound,
     _storage_errors,
 )
@@ -44,6 +45,24 @@ def snapshot(
             if _stamp(inbox, project_id) == before:
                 return result
         raise InboxBusyError("inbox changed during read; retry")
+
+
+def visible_in_order(
+    result: dict[str, list[dict[str, Any]]], session_id: str | None
+) -> None:
+    """``list()``'s session filter and per-status order, in place. Only messages to
+    every session or to ``session_id`` stay. The order is deterministic, so tool
+    pages are stable between calls."""
+    if session_id is not None:
+        session_id = _id(session_id, "session id")
+        for status in ("new", "claimed", "done"):
+            result[status] = [
+                record
+                for record in result[status]
+                if record.get("to_session") in {None, session_id}
+            ]
+    for status, key in (("new", "created_at"), ("claimed", "claimed_at"), ("done", "done_at")):
+        result[status].sort(key=lambda item, key=key: (item.get(key, ""), item.get("id", "")), reverse=status == "done")
 
 
 def _stamp(inbox: ProjectInbox, project_id: str) -> object:
@@ -92,4 +111,4 @@ def _read_once(
     return result
 
 
-__all__ = ["snapshot"]
+__all__ = ["snapshot", "visible_in_order"]
