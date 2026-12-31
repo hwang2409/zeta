@@ -385,10 +385,11 @@ def test_a_tui_and_its_observer_take_part_as_one_tui_host(tmp_path, monkeypatch,
         watcher = start_watch(app, home)
         hosts = home / "run" / "upgrade" / "hosts"
         async with asyncio.timeout(hang_guard(10)):
-            while not hosts.is_dir() or not list(hosts.iterdir()):
+            # Only named records: the writer's `.<hex>.tmp` exists until its rename.
+            while not hosts.is_dir() or not list(hosts.glob("*.json")):
                 assert watcher is not None and not watcher.done(), watcher and watcher.result()
                 await asyncio.sleep(0)
-        (record,) = hosts.iterdir()
+        (record,) = hosts.glob("*.json")
         assert json.loads(record.read_text())["surface"] == "tui"
         with _receipt.home_dir(home) as (fd, identity):
             epoch = _receipt.epoch(fd)
