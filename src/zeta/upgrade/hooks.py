@@ -1,6 +1,6 @@
 """Host upgrade seams and the process-wide admission gate.
 
-Keep module import a leaf: no host, runtime, or lifecycle imports at import time.
+Keep module import a leaf: no host, runtime, lifecycle, or asyncio imports at import time.
 The gate stays open unless an upgrade drain closes it on the owning loop; while
 open, every hook is a no-op. Admission that arrives while closed is either
 refused (TUI input keeps its draft) or held and counted, so a drain inventory
@@ -9,12 +9,13 @@ sees it as busy and never proves a host that still has queued work.
 
 from __future__ import annotations
 
-import asyncio
-import os
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    import asyncio
 
 # The private exec channel a parked upgrade host passes to its relaunch.
 HANDOFF_ENV = "_ZETA_UPGRADE_HANDOFF_FD"
@@ -68,6 +69,8 @@ def admission_held() -> int:
 
 
 async def _hold() -> None:
+    import asyncio  # the console entry imports this module before naming the process
+
     _gate.held += 1
     try:
         while _gate.closed:
@@ -84,11 +87,9 @@ def cli_startup() -> None:
     Call after process naming: a Darwin alias exec keeps the handoff environment
     and inheritable channel, so only the image that runs the host consumes them.
     """
-    if HANDOFF_ENV in os.environ:
-        # Only an exec from a parked upgrade host reaches this import.
-        from .host import enter_handoff
+    from . import _launch
 
-        enter_handoff()
+    _launch.enter()
 
 
 def tui_root_opening(home: Path, session_id: str) -> AbstractContextManager[None]:

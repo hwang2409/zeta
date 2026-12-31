@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
@@ -187,7 +188,7 @@ async def test_failed_close_request_reopens_the_finished_host(upgrade_home, fres
             host._finished[0]._pin.close()
 
 
-@pytest.mark.parametrize("replaced", [False, True])
+@pytest.mark.parametrize("replaced", [False, "before-open", "during-open"])
 def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp_path, monkeypatch, replaced):
     from tests.test_session import _args
     from zeta.session_incarnation import SIDECAR, current_owner
@@ -233,8 +234,21 @@ def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp
     # test-contract: seam one process-wide startup slot; restored after the test.
     monkeypatch.setattr(hooks, "_startup", None, raising=False)
     host.enter_handoff()
+    if replaced == "during-open":
+        from zeta.core.session import SessionManager
+
+        open_root = SessionManager.open
+
+        def replaced_while_opening(manager, *args, **kwargs):
+            # After the claim's precheck, before the leased check under the opened root.
+            (home / "sessions" / session_id / SIDECAR).write_text("3" * 32 + "\n", encoding="utf-8")
+            return open_root(manager, *args, **kwargs)
+
+        # test-contract: seam a replacement racing the open; only the leased check can see it.
+        monkeypatch.setattr(SessionManager, "open", replaced_while_opening)
     if replaced:
-        (home / "sessions" / session_id / SIDECAR).write_text("3" * 32 + "\n", encoding="utf-8")
+        if replaced == "before-open":
+            (home / "sessions" / session_id / SIDECAR).write_text("3" * 32 + "\n", encoding="utf-8")
         with pytest.raises(life.RecoveryRequired, match=session_id):
             create_app(_args("--resume", session_id))
         assert not hooks.tui_input_admission(None), "input must stay held while recovery is required"
@@ -243,9 +257,25 @@ def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp
     app = create_app(_args("--resume", session_id))
     try:
         assert not hooks.tui_input_admission(app), "input must wait for the restore"
-        asyncio.run(hooks.tui_startup())
+
+        async def observer_then_restore():
+            # The TUI's observer starts beside first paint; the TUI host owns the restore.
+            await app.observer_host.start()
+            try:
+                assert not hooks.tui_input_admission(app), "the observer must not restore or reopen input"
+                await hooks.tui_startup()
+            finally:
+                await app.observer_host.close()
+
+        asyncio.run(observer_then_restore())
         assert hooks.tui_input_admission(app)
         assert life.pending_reopens(home=home, surface="tui") == ()
+        # Restored: a later open in this process (a discussion fork resumes its own id)
+        # and a later startup are ordinary, not claimed roots.
+        with hooks.tui_root_opening(home, "discussion-fork"):
+            pass
+        asyncio.run(hooks.tui_startup())
+        assert hooks.tui_input_admission(app)
     finally:
         asyncio.run(close_owned_app(app))
 
@@ -300,7 +330,8 @@ async def test_serve_drain_holds_new_work_then_closes_and_parks(tmp_path, monkey
                 await asyncio.sleep(0)
         assert not await drain_serve(server, attempt=attempt, drain_deadline=time.monotonic() + 0.05,
                                      park_deadline=time.monotonic() + hang_guard(10))
-        assert not server.stop_requested.is_set() and not (home / "run" / "upgrade").exists()
+        # The server's own presence record may exist; a refused drain publishes no proof.
+        assert not server.stop_requested.is_set() and not list((home / "run").glob("upgrade/*.finish.json"))
         second_id = (await await_or_fail(pending, what="held new_session after reopen"))[-1]["result"]
         second_id = second_id["session"]["session_id"]
 
@@ -319,5 +350,69 @@ async def test_serve_drain_holds_new_work_then_closes_and_parks(tmp_path, monkey
         for client in clients:
             client.writer.close()
         await server.close()
+        if host._finished is not None:
+            host._finished[0]._pin.close()
+
+
+def test_a_tui_and_its_observer_take_part_as_one_tui_host(tmp_path, monkeypatch, fresh_host):
+    from tests.test_session import _args
+    from zeta.tui.bootstrap import create_app
+    from zeta.tui.runtime.upgrade_host import start_watch
+    from zeta.upgrade import _receipt, watch
+
+    home = tmp_path.resolve() / "home"
+    home.mkdir(mode=0o700)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    monkeypatch.chdir(project)
+    build = life.Build("1" * 40, "/old/src/zeta/__init__.py", "/old/bin/python")
+    # test-contract: seam inject pinned launch evidence; real provenance has a subprocess test.
+    monkeypatch.setattr(life, "_launch", life._Launch(build, life.process_identity()))
+    # test-contract: seam poll the request records at once instead of each second.
+    monkeypatch.setattr(watch, "POLL_SECONDS", 0.01)
+    app = create_app(_args())
+    closes = []
+
+    async def run():
+        from zeta.tui.fork_session import ForkStackController
+
+        controller = ForkStackController(app, pytest.fail)  # run_fork_stack's controller, without its run
+        # test-contract: seam the ordinary `/restart` close; this app has no running prompt to exit.
+        controller.request_restart = lambda: closes.append(True)
+        await app.observer_host.start()
+        assert app.observer_host._server._upgrade_watch is None, "a borrowed observer runs no second watch"
+        watcher = start_watch(app, home)
+        hosts = home / "run" / "upgrade" / "hosts"
+        async with asyncio.timeout(hang_guard(10)):
+            while not hosts.is_dir() or not list(hosts.iterdir()):
+                assert watcher is not None and not watcher.done(), watcher and watcher.result()
+                await asyncio.sleep(0)
+        (record,) = hosts.iterdir()
+        assert json.loads(record.read_text())["surface"] == "tui"
+        with _receipt.home_dir(home) as (fd, identity):
+            epoch = _receipt.epoch(fd)
+        attempt = life.Attempt("a" * 32, identity, build, replace(build, sha="2" * 40), epoch, epoch + 1)
+        wall = time.time()
+        with _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
+            _receipt.publish(records, watch.request_name(attempt.attempt_id), {
+                "attempt": asdict(attempt), "drain_until": wall + hang_guard(10),
+                "park_until": wall + hang_guard(20)})
+        await await_or_fail(watcher, timeout=hang_guard(20), what="tui upgrade watch")
+        assert closes == [True]
+        (finish,) = (home / "run" / "upgrade").glob("*.finish.json")
+        assert '"surface":"tui"' in finish.read_text()
+        assert host._finished[0].proof.handoff.surface == "tui"
+        assert not list(hosts.iterdir()), "the one presence record is withdrawn at the close"
+
+    async def run_and_close():
+        try:
+            await run()
+        finally:
+            await close_owned_app(app)
+
+    try:
+        asyncio.run(run_and_close())
+    finally:
         if host._finished is not None:
             host._finished[0]._pin.close()

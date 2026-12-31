@@ -90,7 +90,7 @@ _EXPECTED_OWNERSHIP = {
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
         project_init_v1:project_init openai_account_import_v1:account_import_key login_callback_submit_v1:login_complete
         session_tree_budget_set_v1:session_tree_budget_set
-        session_compact_v1:session_compact
+        session_compact_v1:session_compact upgrade_v1:upgrade_apply
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -122,7 +122,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
-        resident_health_v1:resident_health
+        resident_health_v1:resident_health upgrade_v1:upgrade_plan upgrade_v1:upgrade_status
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -301,6 +301,9 @@ _OWNER_FAILURE_CASES = {
     "session_compact": (
         "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
     ),
+    "upgrade_plan": ("zeta.upgrade.coordinator.plan", {}),
+    "upgrade_status": ("zeta.upgrade.coordinator.status", {}),
+    "upgrade_apply": ("zeta.upgrade.coordinator.plan", {"target": "a" * 40}),
 }
 
 
@@ -615,6 +618,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "resident-health",
         "retention",
         "status",
+        "upgrade",
         "vim",
     }
     assert all(

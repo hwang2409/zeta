@@ -32,6 +32,7 @@ from ..upgrade.lifecycle import RecoveryRequired
 from .relay import add_relay_parser
 from .resident import add_resident_parser
 from .retention import create_tui_app
+from .upgrade.command import add_upgrade_parser
 
 if TYPE_CHECKING:
     import httpx
@@ -490,6 +491,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_remote_parser(commands)
     add_relay_parser(commands)
     add_resident_parser(commands)
+    add_upgrade_parser(commands)
     storage_format_parser = commands.add_parser(
         "storage-format", help="manage the home stored-format gate"
     )
@@ -1192,6 +1194,8 @@ def _main(argv: list[str] | None = None) -> int:
         return args.relay_handler(args)
     if args.command == "resident":
         return args.resident_handler(args)
+    if args.command == "upgrade":
+        return args.upgrade_handler(args)
     if args.command == "__remote_bridge":
         from ..remote.bridge import run as run_remote_bridge
 

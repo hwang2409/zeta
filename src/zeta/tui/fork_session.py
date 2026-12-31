@@ -288,6 +288,10 @@ class ForkStackController:
     def visible(self) -> ForkHost:
         return self._stack[-1]
 
+    @property
+    def main(self) -> ForkHost:
+        return self._stack[0]
+
     def is_visible(self, runtime: ForkHost) -> bool:
         return self.visible is runtime
 

@@ -61,7 +61,7 @@ _RAW_PUBLICATION = {
     # Verified backup publication in the sibling repository, under both fences.
     ("_upgrade_backup.py", "_publish_backup", "os.rename"),
     # Private upgrade receipts under run/upgrade, fsynced and renamed in one directory fd.
-    ("upgrade/_receipt.py", "publish", "os.rename"),
+    ("upgrade/_receipt.py", "_write", "os.rename"),
     ("session_incarnation/__init__.py", "_create", "os.replace"),
     ("storage_format.py", "_publish_manifest", "os.replace"),
     ("project_registry.py", "_rename_without_replacement", "os.rename"),
@@ -127,7 +127,9 @@ _RAW_PUBLICATION = {
 _RAW_DELETION = {
     ("session_incarnation/__init__.py", "_create", "unlink"),
     # the temporary file of a failed upgrade receipt publication
-    ("upgrade/_receipt.py", "publish", "unlink"),
+    ("upgrade/_receipt.py", "_write", "unlink"),
+    # a host's presence record when it closes, and a finished attempt's request
+    ("upgrade/_receipt.py", "remove", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
     ("worktrees/__init__.py", "remove", "unlink"),
@@ -250,6 +252,8 @@ _APPEND_PUBLICATION = {
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "append"),
     ("core/store/_log.py", "_write_bytes", "append"),
     ("tui/stderr_capture.py", "_open_capture", "append"),
+    # the detached upgrade coordinator's own output, under run/upgrade (outside backups)
+    ("upgrade/coordinator.py", "spawn_apply", "append"),
 }
 
 # p07 owns remote project publication. It is authoritative, not a derived or

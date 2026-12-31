@@ -83,7 +83,7 @@ from .session_controllers import (
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
-from .upgrade_host import reopen_root
+from .upgrade_host import reopen_root, watch_upgrades
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +260,7 @@ class ZetaServer:
         self._prebound_socket = prebound_socket
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
+        self._upgrade_watch: asyncio.Task[None] | None = None
         self._close_task: CloseOnce | None = None
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
@@ -471,7 +472,8 @@ class ZetaServer:
         )
         if (await self.refresh_home_settings())["settings_malformed"]:
             raise SessionError("settings.toml is malformed")
-        await serve_startup(self.home, lambda session_id: reopen_root(self, session_id))
+        if not self._borrowed:  # a TUI's observer: the TUI host owns this process's upgrade part
+            await serve_startup(self.home, lambda session_id: reopen_root(self, session_id))
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(
@@ -501,6 +503,8 @@ class ZetaServer:
                 await self.close()
                 raise
         self._idle_drain = asyncio.create_task(_drain_released_leases())
+        if not self._borrowed:
+            self._upgrade_watch = await watch_upgrades(self)
         if self._foreground_event_publisher is not None:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
             self._foreground_task = asyncio.create_task(self._publish_foreground_events())
@@ -557,10 +561,11 @@ class ZetaServer:
         await attempt(self._close_foreground_events())
         if self._retention_owner is not None:
             await attempt(self._retention_owner.stop())
-        if self._idle_drain is not None:
-            self._idle_drain.cancel()
-            await asyncio.gather(self._idle_drain, return_exceptions=True)
-            self._idle_drain = None
+        for task in (self._idle_drain, self._upgrade_watch):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self._idle_drain = self._upgrade_watch = None
 
         async def drain(tasks: tuple[asyncio.Task[None], ...]) -> None:
             await asyncio.gather(*tasks, return_exceptions=True)

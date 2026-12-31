@@ -1,0 +1,127 @@
+"""Host side of a local upgrade: presence for the coordinator, and request intake.
+
+Each TUI and serve host publishes one presence record (its process identity,
+pinned build, resident roots, and whether it is idle now) and polls for an
+upgrade request off the loop. A request for this home and build starts the
+host's own finish-only drain; a host that cannot drain says so at once with a
+`declined` record, so the coordinator need not wait out its deadline.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Protocol
+
+from . import _receipt, drain, lifecycle
+
+POLL_SECONDS = 1.0
+HOSTS = "hosts"
+REQUEST = ".request.json"
+
+
+class WatchedFence(drain.HostFence, Protocol):
+    def session_ids(self) -> tuple[str, ...]:
+        """The roots this host has open now, on the loop."""
+
+
+@dataclass(frozen=True, slots=True)
+class Request:
+    attempt: lifecycle.Attempt
+    drain_deadline: float  # time.monotonic() in this process
+    park_deadline: float
+
+
+def request_name(attempt_id: str) -> str:
+    return f"{attempt_id}{REQUEST}"
+
+
+def declined_name(attempt_id: str, pid: int) -> str:
+    return f"{attempt_id}.{pid}.declined.json"
+
+
+def _presence(home: Path, surface: lifecycle.Surface, roots: tuple[str, ...], idle: bool) -> None:
+    pid, birth = lifecycle.process_identity()
+    build = lifecycle._actual_build()
+    record = {"pid": pid, "birth": birth, "surface": surface, "build": None if build is None else asdict(build),
+              "roots": list(roots), "idle": idle}
+    with (_receipt.home_dir(home) as (fd, _), _receipt.records(fd, create=True) as records,
+          _receipt.directory(records, HOSTS, create=True) as hosts):
+        _receipt.replace(hosts, f"{pid}.json", record)
+
+
+def _withdraw(home: Path) -> None:
+    with suppress(*lifecycle._INVALID), _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records, \
+            _receipt.directory(records, HOSTS) as hosts:
+        _receipt.remove(hosts, f"{os.getpid()}.json")
+
+
+def _requests(home: Path, seen: set[str]) -> Request | None:
+    with _receipt.home_dir(home) as (fd, identity), _receipt.records(fd) as records:
+        for name in sorted(os.listdir(records)):
+            attempt_id = name.removesuffix(REQUEST)
+            if not name.endswith(REQUEST) or attempt_id in seen:
+                continue
+            seen.add(attempt_id)
+            raw = _receipt.read(records, name)
+            attempt = lifecycle._decode_attempt(raw["attempt"])
+            if attempt.attempt_id != attempt_id or attempt.home != identity:
+                continue
+            now, wall = time.monotonic(), time.time()
+            if raw["drain_until"] <= wall:
+                continue  # an old attempt, for example the one this relaunch came from
+            return Request(attempt, now + raw["drain_until"] - wall, now + raw["park_until"] - wall)
+    return None
+
+
+def _decline(home: Path, attempt_id: str) -> None:
+    pid, birth = lifecycle.process_identity()
+    with _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
+        _receipt.publish(records, declined_name(attempt_id, pid), {"pid": pid, "birth": birth})
+
+
+Presence = tuple[tuple[str, ...], bool]
+
+
+async def announce(home: Path, surface: lifecycle.Surface, fence: WatchedFence,
+                   published: Presence | None = None) -> Presence | None:
+    """Publish presence when it changed. A host awaits the first one before it serves, so its
+    home writes happen at startup and on real state changes, never during a read-only request."""
+    await fence.refresh()
+    state = (fence.session_ids(), fence.inventory() is not None)
+    if state != published:
+        await asyncio.to_thread(_presence, home, surface, *state)
+    return state
+
+
+async def watch(
+    *, home: Path, surface: lifecycle.Surface, fence: WatchedFence,
+    drain_host: Callable[[Request], Awaitable[bool]], published: Presence | None = None,
+) -> None:
+    """Run on the host loop from after startup until close.
+
+    Returns when a drain succeeded: the host's ordinary close is under way.
+    """
+    seen: set[str] = set()
+    try:
+        while True:
+            try:
+                published = await announce(home, surface, fence, published)
+                request = await asyncio.to_thread(_requests, home, seen)
+            except lifecycle._INVALID:
+                request = None  # no records yet, or one this build cannot read
+            if request is not None:
+                if await drain_host(request):
+                    return
+                with suppress(*lifecycle._INVALID):
+                    await asyncio.to_thread(_decline, home, request.attempt.attempt_id)
+                published = None  # republish: the drain changed nothing, but say so again
+            await asyncio.sleep(POLL_SECONDS)
+    finally:
+        # Off the loop (unlink + directory fsync); a second cancel still lets the thread finish.
+        await asyncio.shield(asyncio.to_thread(_withdraw, home))

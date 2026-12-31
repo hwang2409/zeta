@@ -627,6 +627,9 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
+| `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
+| `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
+| `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -4676,6 +4679,31 @@ I/O and the Git check run off the event loop.
 
 `items` is empty when no live proxy reports a save; otherwise it contains the nearest deadline, with PID and start nonce breaking ties. clients can read on connect and poll no more than once per second. there is no push, session status, history, or replay. this method cannot stop a proxy. clients without `process_status_v1` can ignore it.
 
+### local upgrade (`upgrade_v1` feature)
+
+The same coordinator as `zeta upgrade` and `/upgrade`, for this server's home and
+its editable install. `upgrade_plan` takes `{}`, fetches `origin/main`, and
+returns what an upgrade would do now: `from_sha`/`to_sha`, `from_epoch`/`to_epoch`,
+whether dependencies change, each live TUI or serve `hosts` entry with its roots
+and whether it is `idle`, the backup size against `free_bytes` and the 20 GiB
+`free_floor_bytes`, and `blockers` (non-empty means `upgrade_apply` refuses).
+`upgrade_status` takes `{}` and returns the current or last attempt with its
+`state` (`none`, `draining`, `committing`, `done`, `aborted`,
+`recovery_required`, or `interrupted`), `running`, and recovery `steps`. The
+attempt names its `backup`, the `parked` host PIDs that closed for it and the
+`reopened` ones that came back, and the detached coordinator's `log` file.
+
+`upgrade_apply` takes `{"target": "<40-hex sha>"}`, the `to_sha` of a plan the
+user reviewed. It replies `{"state":"started"}` once a detached coordinator
+runs, or `{"state":"refused","reason":"..."}` when the target moved, the plan
+has blockers, or the install is up to date. The coordinator then drains this
+server like every other host: requests that could start work wait, every
+resident root must finish its work by itself, and the server closes with
+`server_closing` and relaunches with the same command on the outcome's build,
+reopening the same roots before its listener starts. Clients reconnect
+normally. Plan and status are reads (observers may call them); apply needs a
+controller. All three run their Git, disk, and record reads off the event loop.
+
 ### idle-time compaction (`session_compact_v1` feature)
 
 A root session can compact its context between turns, with no model call.
@@ -5749,6 +5777,7 @@ The shared slash registry has this order and surface availability:
 | command | serve | description |
 | --- | --- | --- |
 | `status` | yes | show session status |
+| `upgrade` | yes | upgrade this home and install to origin/main, reopening every session; /upgrade status |
 | `keys` | no | show keyboard shortcuts |
 | `mcp` | yes | show MCP server status |
 | `model` | yes | pick a model or switch to one: `/model [name]` |
@@ -5946,6 +5975,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

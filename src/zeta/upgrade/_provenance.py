@@ -31,13 +31,18 @@ class Build:
 
 
 def process_identity() -> tuple[int, str]:
+    pid = os.getpid()
+    return pid, birth_of(pid)
+
+
+def birth_of(pid: int) -> str:
+    """Start identity of `pid`; it survives exec, so a parked host keeps it."""
     from zeta.subscription_proxy.status import _start_identity
 
-    pid = os.getpid()
     birth = _start_identity(pid).decode("ascii")
     if sys.platform == "linux":
         birth = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip() + ":" + birth
-    return pid, birth
+    return birth
 
 
 def _executable() -> str:
@@ -77,6 +82,9 @@ def _verify_tree(checkout: Path, package: Path, sha: str) -> None:
     for base, dirs, files in package.walk():
         if any((base / name).is_symlink() for name in dirs):
             raise ValueError("linked package directory")
+        # Bytecode caches are derived: the interpreter checks each against its
+        # verified source's size and mtime, so they are not part of the build.
+        dirs[:] = [name for name in dirs if name != "__pycache__"]
         for name in files:
             path = base / name
             expected = tree.pop(path, None)
@@ -95,12 +103,12 @@ def _verify_tree(checkout: Path, package: Path, sha: str) -> None:
 def verify_build() -> Build:
     """For the trusted entry seam, before host imports, under the install fence.
 
-    The launcher must start the interpreter without bytecode writes or a redirected
-    cache and hold the source stable through host import. No caller supplies a SHA.
-    Launcher admission, import-environment isolation and exec are not done here.
+    The launcher must not redirect the bytecode cache, and must hold the source
+    stable through host import. No caller supplies a SHA. Launcher admission,
+    import-environment isolation and exec are not done here.
     """
-    if not sys.dont_write_bytecode or sys.pycache_prefix is not None:
-        raise ValueError("launch must use an uncached package")
+    if sys.pycache_prefix is not None:
+        raise ValueError("launch must not redirect the bytecode cache")
     init = Path(zeta.__file__)
     package = init.parent
     if init != init.resolve(strict=True) or list(zeta.__path__) != [str(package)]:

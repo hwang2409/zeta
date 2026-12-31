@@ -764,8 +764,11 @@ class CaptureServer:
                     self._attempts.pop(key, None)
 
     def _serve_retire(self, conn: socket.socket, packet: bytes) -> None:
-        """Exit for a newer producer only when owned (idle-exit), stale, and idle; decided under the lock."""
-        body = fields(decode_json_payload(packet), "capture_protocol")
+        """Exit for a newer producer, or for a local upgrade, only when owned (idle-exit)
+        and idle; decided under the lock."""
+        body = decode_json_payload(packet)
+        upgrade = isinstance(body, dict) and body.get("reason") == "upgrade"
+        body = fields(body, "capture_protocol", *(("reason",) if upgrade else ()))
         protocol = integer(body["capture_protocol"], 1 << 31)
         with self._lock:
             # This connection is not capture work; a capture connection whose first frame
@@ -773,7 +776,7 @@ class CaptureServer:
             self._retire_handlers.add(threading.current_thread())
             if self._retire is None:
                 raise ControlRefused("not_owned")
-            if protocol <= CAPTURE_PROTOCOL:
+            if protocol <= CAPTURE_PROTOCOL and not upgrade:
                 raise ControlRefused("not_stale")
             if (
                 len(self._connections) > len(self._retire_handlers)

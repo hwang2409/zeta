@@ -285,7 +285,7 @@ def make_builds(tmp_path):
     for name in ("__init__.py", "_unix_permissions.py", "session_incarnation/__init__.py",
                  "subscription_proxy/status.py", "upgrade/__init__.py", "upgrade/_receipt.py",
                  "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py", "upgrade/hooks.py",
-                 "upgrade/host.py", "upgrade/drain.py", "upgrade/reopen.py", "cli/__init__.py",
+                 "upgrade/host.py", "upgrade/drain.py", "upgrade/reopen.py", "upgrade/_launch.py", "cli/__init__.py",
                  "cli/process_name.py"):
         destination = package / name
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -544,6 +544,9 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
         def reopen_admission(self):
             self.closed = False
 
+        async def refresh(self):
+            pass
+
         def inventory(self):
             assert self.closed
             if kind == "unknown-ingress":
@@ -625,3 +628,15 @@ async def test_ordered_reopen_does_not_acknowledge_replaced_root(upgrade_home, o
     assert tuple(claim.root for claim in fixture.pending()) == (fixture.second,)
     assert fixture.resolve(fixture.second) is None
     assert (fixture.resolve() is not None) == (outcome == "done")
+
+
+@pytest.mark.asyncio
+async def test_a_host_with_no_roots_proves_parks_and_reopens_nothing(upgrade_home):
+    fixture = upgrade_home("serve")
+    proof = await fixture.prove()
+    assert proof is not None and proof.roots == (), "a serve host with nothing resident must be provable"
+    life.publish_finish(home=fixture.home, proof=proof)
+    fixture.park()
+    fixture.publish("aborted")
+    fixture.launch(fixture.old, fixture.handoff)
+    assert fixture.pending() == ()

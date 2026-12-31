@@ -28,7 +28,21 @@ class HostFence(Protocol):
 
     def reopen_admission(self) -> None: ...
 
-    def inventory(self) -> tuple[lifecycle.RootDrain, ...] | None: ...
+    async def refresh(self) -> None:
+        """Read the file-backed facts `inventory` needs (root owners) off the loop."""
+
+    def inventory(self) -> tuple[lifecycle.RootDrain, ...] | None:
+        """On the loop, no I/O. An empty tuple is a positive snapshot of a host with no roots."""
+
+
+def incarnations(home: Path, session_ids: tuple[str, ...]) -> dict[str, str | None]:
+    """For `HostFence.refresh`: each root's current owner incarnation (file reads)."""
+    from ..session_incarnation import current_owner
+
+    return {
+        session_id: None if (owner := current_owner(home, session_id)) is None else owner.source_incarnation_id
+        for session_id in session_ids
+    }
 
 
 @dataclass(slots=True)
@@ -71,14 +85,14 @@ async def finish_host(
         pin = open_writer(home, expected_identity=attempt.home[1:])
     except StorageFormatError:
         return None  # no held lease: this is not a live writer host
-    # Set only while a receipt write may have started; that generation never reopens.
-    keep_closed = False
+    published = False
     fence.close_admission()
     try:
         handoff = lifecycle.Handoff(attempt.attempt_id, surface, *lifecycle.process_identity(), uuid4().hex)
         while (remaining := deadline - time.monotonic()) > 0:
+            await fence.refresh()
             roots = fence.inventory()
-            if roots and all(root.is_quiet() for root in roots):
+            if roots is not None and all(root.is_quiet() for root in roots):
                 proof = await lifecycle.prove_finish(home=home, attempt=attempt, handoff=handoff,
                                                     roots=roots, deadline=deadline, recoverable=recoverable)
                 if proof is None:  # a declined/failed adapter is not a timed retry
@@ -87,16 +101,18 @@ async def finish_host(
                     return None
                 if time.monotonic() >= deadline:
                     return None
-                keep_closed = True
                 try:
                     await asyncio.to_thread(lifecycle.publish_finish, home=home, proof=proof)
                 except lifecycle.StaleProof:
-                    keep_closed = False  # refused before any write
                     return None
+                # Any other failure or a cancel also reopens: a finish record that may
+                # exist is inert, since only this host's waiter can add the parked
+                # acknowledgment the coordinator needs, and this host never parks.
+                published = True
                 return FinishedHost(proof, home, pin)
             await asyncio.sleep(min(remaining, 0.05))
     finally:
-        if not keep_closed:
+        if not published:
             try:
                 fence.reopen_admission()
             finally:
