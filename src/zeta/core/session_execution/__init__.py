@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Literal
 
 from ...locking import execution_lock
-from ...storage_format import RegistryLock, WriterLease, drain_releases
+from ...locking._lease_release import RegistryLock, drain_releases
+from ...storage_format import WriterLease
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
 from ..session_files import SessionInUseError, open_session_file

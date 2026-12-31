@@ -15,12 +15,14 @@ from tests.support.owner_counts import dropped_for_gc
 from zeta.core import session_execution
 from zeta.core.checkpoints.workspace import WorkspaceSnapshotStore
 from zeta.core.session import SessionManager
-from zeta.storage_format import (
-    WRITER_EPOCH,
+from zeta.locking._lease_release import (
     RegistryLock,
     drain_releases,
-    open_writer,
     release_later,
+)
+from zeta.storage_format import (
+    WRITER_EPOCH,
+    open_writer,
 )
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "zeta"
@@ -66,7 +68,7 @@ def test_finalizers_only_close_fds_or_defer_lease_release() -> None:
     violations = _finalizer_violations()
     assert not violations, (
         "a finalizer can run inside a held registry lock; route lease release "
-        "through zeta.storage_format.release_later (fd-only finalizers may use "
+        "through zeta.locking._lease_release.release_later (fd-only finalizers may use "
         "os.close):\n" + "\n".join(violations)
     )
 

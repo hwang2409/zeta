@@ -22,10 +22,10 @@ from ..locking import (
     open_created,
     shape_lock,
 )
+from ..locking._lease_release import drain_releases
 from ..storage_format import (
     StorageFeature,
     WriterLease,
-    drain_releases,
     feature_enabled,
 )
 

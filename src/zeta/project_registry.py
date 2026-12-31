@@ -33,6 +33,7 @@ from .core.session_files import (
     write_session_file_if_absent,
 )
 from .locking import format_lock
+from .locking._lease_release import release_later
 from .memory.transaction import MemoryTransactions
 from .project_context.projection import (
     ProjectContextProjectionMixin,
@@ -62,7 +63,6 @@ from .storage_format import (
     mapping_mutations,
     open_writer,
     reject_unknown_keys,
-    release_later,
     require_closed_variant,
 )
 

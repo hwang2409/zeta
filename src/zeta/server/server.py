@@ -18,6 +18,10 @@ from ..accounts.home import keep_request_admission
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError, env_home
+from ..locking._lease_release import (
+    drain_releases,
+    pending_releases,
+)
 from ..runtime.cleanup import CloseOnce
 from ..runtime.foreground_events import (
     ForegroundEventPublisher,
@@ -27,9 +31,7 @@ from ..runtime.foreground_events import (
 from ..session_retention.activation import make_retention_owner
 from ..storage_format import (
     StorageFeature,
-    drain_releases,
     feature_enabled,
-    pending_releases,
 )
 from ..telemetry import Telemetry, TelemetryError
 from ..upgrade.hooks import serve_request_admission, serve_startup

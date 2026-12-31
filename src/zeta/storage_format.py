@@ -22,13 +22,7 @@ from typing import Any, Final, Self
 
 from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
-from .locking._lease_release import (  # noqa: F401 - shared storage lease interface
-    RegistryLock,
-    drain_releases,
-    pending_releases,
-    release_later,
-    release_now,
-)
+from .locking._lease_release import RegistryLock, drain_releases
 from .session_incarnation import migrate_incarnations
 
 WRITER_EPOCH: Final = 30
