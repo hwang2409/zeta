@@ -118,6 +118,7 @@ from ..offload import JoinedLifetime
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
     ObservedCompletion,
+    ProviderRecoveryMixin,
     _error_info,
     account_generation,
     account_safe_message,
@@ -143,6 +144,7 @@ from .empty_turn import (
     read_turn_metadata,
     toolless_transition,
 )
+from .fleet_delivery import FleetDeliveryMixin
 from .idle_compaction import IdleCompaction
 from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
@@ -181,6 +183,8 @@ class AgentLoop(
     AgentNotificationMixin,
     ProjectInboxNotificationMixin,
     RelayMixin,
+    FleetDeliveryMixin,
+    ProviderRecoveryMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
     SessionStartupMixin,
@@ -582,6 +586,7 @@ class AgentLoop(
         lifetime = JoinedLifetime()
         if self._runtime_watches is not None:
             await lifetime.step("runtime watches close", self._runtime_watches.close())
+        await lifetime.step("fleet close", self._close_fleet())
         await lifetime.step("idle compaction close", self.idle_compaction.close())
         if self._role_opened is not None:
             await self._close_role_producers(lifetime, background_task_cause)
@@ -747,19 +752,6 @@ class AgentLoop(
         return self._finalize_tool_results([tool_call], [None])[0]
     def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None:
         return self.store.tool_result(tool_call_id)
-    @staticmethod
-    def _can_recover_provider(owner, budget: CompletionRetryBudget | None) -> bool:
-        return (
-            owner is not None and owner.provider_recovery_enabled and budget is not None
-            and budget.exhausted and budget.first_failure_retryable and not budget.committed
-        )
-
-    @staticmethod
-    async def _suspend_for_provider(owner, budget: CompletionRetryBudget, *, reset: bool) -> AsyncIterator[StreamEvent]:
-        if reset:
-            yield StreamEvent(StreamEventType.ASSISTANT_RESET)
-        await owner.provider_suspend(budget.first_failure_code, budget.failure_elapsed)
-
     async def _run_turn_impl(
         self,
         user_text: str,
@@ -778,6 +770,7 @@ class AgentLoop(
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
+        fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         runtime_admission(self, notification_turn=notification_turn)
         await self.prepare_session_tree_budget()
@@ -950,7 +943,7 @@ class AgentLoop(
                                 host_instruction,
                                 turn_number == 1 and not notification_turn and system_message is None
                                 and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
-                                retrying_context, overflow_context_tokens,
+                                retrying_context, overflow_context_tokens, fleet_only=fleet_only,
                             ), watch_scope,
                         )) as preparation:
                             async for result in preparation:

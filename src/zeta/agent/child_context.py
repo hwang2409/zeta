@@ -554,9 +554,7 @@ async def _build_child_loop(
             child_registry.account_context = child_account_context
         elif preset.harness is not None:
             child_registry.account_context = None
-        loop._background_owner.leases(child_store).callback(
-            child_registry.background_tasks.release_directory
-        )
+        loop._background_owner.track_task_directory(child_store, child_registry.background_tasks)
         if follow_up_loop and preset.harness is None:
             register_ask_parent(
                 child_registry,

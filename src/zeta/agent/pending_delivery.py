@@ -14,10 +14,12 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, field, replace
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.checkpoints import ConversationEntry
+from ..core.child_notice import board_only
 from ..core.child_questions import answer_question_id
 from ..core.child_runs import read_agent_status
 from ..core.delivery_tool_policy import (
@@ -248,15 +250,28 @@ class StepDeliveryFlow:
                 result = await self.store.commit_delivery_input(
                     retry, return_committed_on_cancel=return_committed_on_cancel
                 )
+            if (
+                isinstance(item, NotificationInput) and item.kind == "child_completion"
+                and result.affected and any(board_only(entry.data) for entry in result.entries)
+            ):
+                # Explicit waits observe receipts independently of frontend wake debt.
+                self._wake_waiters("notification")
             if isinstance(item, PromptInput) and self.store.pending_prompt_queue.explicit_finish_report_snapshot() is not None:
                 # The send committed before finish, but its continuation lost
                 # the race. Its receipt is still valid; do not re-arm a wake.
                 return result
-            if result.changed and not (
+            changed = (
+                bool(result.affected) if isinstance(item, NotificationInput) and item.kind == "child_completion"
+                else result.changed
+            )
+            if changed and not (
                 isinstance(item, NotificationInput)
                 and (
                     item.kind in _MUTATION_ONLY_KINDS
-                    or not any(is_waking_notification(entry.data) for entry in result.entries)
+                    or not any(
+                        is_waking_notification(entry.data) and not board_only(entry.data)
+                        for entry in result.entries
+                    )
                 )
             ):
                 # a claim that staged this input in between holds it: no edge,
@@ -328,20 +343,21 @@ class StepDeliveryFlow:
     def undelivered_notifications(
         self, match: NotificationMatch
     ) -> tuple[ConversationEntry, ...]:
-        """Return committed model-visible notifications ``match`` selects, oldest first.
+        """Return matching pending notifications and board-only completion receipts.
 
-        A read only: nothing is acknowledged, so the model still gets each body
-        exactly once through normal delivery.
+        A read only: nothing is acknowledged. Only admitted events go to the model.
         """
 
-        return tuple(sorted(
-            (
-                entry
-                for entry in self.store.delivery_fold.active_notifications.values()
-                if is_waking_notification(entry.data) and match(entry)
-            ),
-            key=lambda entry: entry.seq,
-        ))
+        fold = self.store.delivery_fold
+        visible = (
+            entry for entry in fold.active_notifications.values()
+            if is_waking_notification(entry.data) and match(entry)
+        )
+        receipts = (
+            entry for entry in fold.completions_by_child.values()
+            if board_only(entry.data) and match(entry)
+        )
+        return tuple(sorted((*visible, *receipts), key=lambda entry: entry.seq))
 
     async def wait_for_notification(
         self, match: NotificationMatch, timeout: float
@@ -421,6 +437,7 @@ class StepDeliveryFlow:
         foreground: DeliveryPolicyBinding | None = None,
         prefer_question_answer: bool = False,
         include_update_digest: bool = False,
+        fleet_only: bool = False,
     ) -> DeliveryClaim:
         """Persist exact membership and publish authority in root causal order."""
         self._require_owner_loop()
@@ -428,7 +445,7 @@ class StepDeliveryFlow:
             return self._claim
         try:
             await self.initialize()
-            if cause != "retry" and self._active_steering is None and self._prompt_priority is None:
+            if not fleet_only and cause != "retry" and self._active_steering is None and self._prompt_priority is None:
                 self._active_steering = self.store.claim_client_steering()
             self._edges.clear()
             assembler = self._context_assembler
@@ -437,8 +454,8 @@ class StepDeliveryFlow:
             staged = await self.store.stage_delivery_request(
                 None if assembler is None else assembler.delivery_notification_budget,
                 None if assembler is None else assembler.estimate_messages,
-                _select_notification_delivery,
-                ignore_prompts=self.question_settlement,
+                partial(_select_notification_delivery, fleet_only=True) if fleet_only else _select_notification_delivery,
+                ignore_prompts=self.question_settlement or fleet_only,
                 prefer_question_answer=prefer_question_answer,
                 include_update_digest=include_update_digest and self._active_steering is None,
             )

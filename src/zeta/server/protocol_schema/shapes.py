@@ -381,6 +381,16 @@ NOTICES: dict[str, dict[str, object]] = {
         {"origin": {"const": "notification"}, "notification_id": STRING, "tui_presented": BOOLEAN},
         closed=True,
     )},
+    "fleet_message": _notice("fleet_message", {
+        "event_id": {"type": "string", "pattern": "^fleet:[0-9a-f]{32}$"},
+        "operation_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "fleet": _object({
+            "origin": {"const": "fleet"}, "author": {"const": "external"},
+            "authority": {"const": "information"}, "from": _enum("fleet_controller", "local_tui"),
+            "text": {"type": "string", "minLength": 1, "maxLength": 8192},
+        }, {"on_behalf_of": _object({"label": {"type": "string", "minLength": 1, "maxLength": 192}}, closed=True)},
+            closed=True),
+    }),
     "project_inbox_notification": _notice("project_inbox", {
         "status": {"const": "new"}, "project_id": _TEXT, "message_ids": {"type": "array", "items": _TEXT, "minItems": 1},
         "text": _TEXT,
@@ -677,7 +687,7 @@ HELLO_PARAMS = _object(
     {
         "client_version": STRING,
         "features": STRINGS,
-        "role": _enum("controller", "observer"),
+        "role": _enum("controller", "observer", "fleet_controller"),
         "session_id": STRING,
         "mcp_bindings": {"type": "array", "items": OBJECT},
         "token": STRING,

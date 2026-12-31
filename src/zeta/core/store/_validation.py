@@ -21,12 +21,15 @@ from ...protocol.types import (
 )
 from ...storage_format import ACCEPTED_KEY_SETS, reject_unknown_keys
 from ...watch.ledger import encode_watch_result, encode_watch_scope
+from ..child_notice import validate_child_notice
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
     public_notification_fields,
     read_policy_bounds,
 )
 from .eviction_view import MAX_VIEW_ZLIB_BYTES
+
+FLEET_NOTIFICATION_KIND = "fleet_message"
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
 _MAX_ORPHANED_FROM_LENGTH = 512
@@ -360,7 +363,15 @@ def validate_watch_result_data(data: Mapping[str, Any]) -> None:
     encode_watch_result(data["result"])
 
 
+def _validate_fleet_notification(data: Mapping[str, Any]) -> None:
+    # Fleet also uses session publication helpers; defer that import until decode.
+    from ...fleet.provenance import validate_fleet_notification
+
+    validate_fleet_notification(data)
+
+
 NOTIFICATION_VALIDATORS = {
+    FLEET_NOTIFICATION_KIND: _validate_fleet_notification,
     "child_recovered": validate_child_recovered,
     "child_suspended": validate_child_recovered,
     AGENT_COMPLETION_NOTIFICATION_KIND: validate_agent_notification_data,
@@ -389,11 +400,16 @@ def validate_notification_data(data: Mapping[str, Any]) -> None:
         validator = NOTIFICATION_VALIDATORS[kind]
     except (KeyError, TypeError):
         raise ValueError("unknown notification kind") from None
+    if kind == FLEET_NOTIFICATION_KIND:
+        validate_child_notice(data)
+        validator(data)
+        return
     if DELIVERY_POLICY_BOUNDS in data:
         read_policy_bounds(data)
         data = public_notification_fields(data)
     if "origin" not in data:
         data = {**data, "origin": "notification"}
+    validate_child_notice(data)
     validator(data)
 
 

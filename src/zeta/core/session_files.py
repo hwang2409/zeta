@@ -22,6 +22,7 @@ from ..locking import (
     open_created,
     shape_lock,
 )
+from ..locking.poll import LockPollBackoff
 from ..storage_format import (
     StorageFeature,
     WriterLease,
@@ -345,7 +346,7 @@ def session_metadata_lock(
     if blocking:
         require_off_loop_lock("session metadata", loop_error)
     if timeout is not None:
-        deadline = time.monotonic() + timeout
+        poll = LockPollBackoff(timeout, clock=time.monotonic)
         while True:
             with session_metadata_lock(
                 sessions_dir,
@@ -359,10 +360,10 @@ def session_metadata_lock(
                 if directory_fd is not None:
                     yield directory_fd
                     return
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            delay = poll.next_delay()
+            if delay is None:
                 raise SessionError("session metadata lock acquisition timed out")
-            time.sleep(min(0.05, remaining))
+            time.sleep(delay)
     with (
         authority or nullcontext(),
         session_root(sessions_dir) as root_fd,

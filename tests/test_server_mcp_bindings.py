@@ -1672,18 +1672,24 @@ async def test_session_mcp_binding_disconnect_closes_authenticated_stream(
         mcp.send_tool_change.set()
         await asyncio.wait_for(mcp.tool_change_sent.wait(), TIMEOUT)
         assert not mcp.notification_closed.is_set()
+        mount = loop._mcp_mount
+        assert mount is not None
+        page_client = next(
+            client for client in mount.clients if client.config.name == "page"
+        )
+        assert isinstance(page_client, StreamableHTTPMCPClient)
+        notification_task = page_client._notification_task
+        assert notification_task is not None and not notification_task.done()
 
         mcp.detached = True
         writer.close()
         await writer.wait_closed()
         await _wait_for_controller_release(server)
-        mount = loop._mcp_mount
-        assert mount is not None
         assert all(client.config.name != "page" for client in mount.clients), (
             "credential-bearing MCP client remained mounted"
         )
         try:
-            await asyncio.wait_for(mcp.notification_closed.wait(), 10)
+            await asyncio.wait_for(mcp.notification_closed.wait(), TIMEOUT)
             stream_closed = True
         except TimeoutError:
             stream_closed = False
@@ -1692,10 +1698,28 @@ async def test_session_mcp_binding_disconnect_closes_authenticated_stream(
         request_count = len(mcp.headers)
         mcp.send_tool_change.set()
         mcp.drop_notification.set()
+        request_wait = asyncio.create_task(
+            asyncio.wait_for(mcp.request_after_detach.wait(), TIMEOUT)
+        )
         try:
-            await asyncio.wait_for(mcp.request_after_detach.wait(), 10)
-        except TimeoutError:
-            pass
+            done, _ = await asyncio.wait_for(
+                asyncio.wait(
+                    (notification_task, request_wait),
+                    return_when=asyncio.FIRST_COMPLETED,
+                ),
+                TIMEOUT,
+            )
+            assert request_wait not in done, "MCP client sent a request after detach"
+        finally:
+            request_wait.cancel()
+            await await_or_fail(
+                asyncio.gather(request_wait, return_exceptions=True),
+                what="cancelled request-after-detach waiter",
+            )
+        await asyncio.wait_for(mount.wait_for_tool_refreshes(), TIMEOUT)
+        assert notification_task.done()
+        assert page_client._notification_task is None
+        assert page_client._session_recovery_task is None
         assert not mcp.request_after_detach.is_set()
         assert len(mcp.headers) == request_count
     finally:

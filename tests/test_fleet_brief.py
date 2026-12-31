@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -44,7 +44,7 @@ from zeta.tui.app import TUIApp
 
 def _child_store(
     parent_dir: Path, handle: str, index: int, finished: bool,
-    *, result: str = "done\nsecond result line", keep: bool = False,
+    *, result: str = "done\nsecond result line", keep: bool = False, state: str = "completed",
 ) -> ConversationStore | None:
     child = ConversationStore(parent_dir / "agents", session_id=handle.rsplit(":", 1)[1])
     try:
@@ -55,7 +55,7 @@ def _child_store(
         )
         if finished:
             child.finish_agent_lifecycle(
-                "completed", final_result=result, turns_used=1,
+                state, final_result=result, turns_used=1,
                 finished_at="2026-11-08T00:01:00+00:00",
             )
         else:
@@ -323,9 +323,11 @@ async def test_serve_brief_runs_while_busy_without_a_provider_call(
 
 
 def test_brief_lists_live_children_first_and_bounds_finished_ones() -> None:
+    from zeta.fleet_board import BoardStatus
     from zeta.fleet_brief import (
         FINISHED_SHOWN,
         LINE_MAX,
+        _child_brief,
         project_fleet_brief,
         render_brief,
     )
@@ -340,7 +342,7 @@ def test_brief_lists_live_children_first_and_bounds_finished_ones() -> None:
 
     children = [child(index, "completed") for index in range(1, FINISHED_SHOWN + 3)]
     children.append(child(99, "idle"))
-    brief = project_fleet_brief(children, None)
+    brief = project_fleet_brief((_child_brief(row, None, 1) for row in children), None, board=BoardStatus.CURRENT)
     assert (brief.total, brief.finished_omitted, brief.live_omitted) == (FINISHED_SHOWN + 3, 2, 0)
     assert dict(brief.state_counts) == {"completed": FINISHED_SHOWN + 2, "idle": 1}
     assert all(len(child.description) <= LINE_MAX for child in brief.children)
@@ -579,3 +581,336 @@ def test_attention_count_does_not_cache_disappeared_stamped_record(
         assert open_attention_counts(home, sid) == (1, 2, 0, 0)
     finally:
         opened.store.close()
+
+
+_HEAD = "a" * 40
+_UNTIL = "2026-12-30T13:00:00+00:00"
+
+
+def _patch_lifecycle(session_dir: Path, **fields: object) -> None:
+    path = session_dir / "agent_lifecycle.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **fields}), encoding="utf-8")
+
+
+def _notify(store: ConversationStore, data: dict[str, object]) -> None:
+    with store._append_lock():
+        store._append_row_unlocked("notification", {"origin": "notification", **data})
+
+
+async def _seed_board(store: ConversationStore, home: Path) -> tuple[ConversationStore, str, str, str]:
+    """A live lead with a held grandchild that asks a question, and a failed child with a red PR.
+
+    The caller closes the returned lead store.
+    """
+    from zeta.fleet_board import CiCheck, CiCheckState, CiScope, publish_ci, reserve_ci
+
+    rid = store.session_id
+    lead, grandchild, failed = f"{rid}:1", f"{rid}:1:1", f"{rid}:2"
+    _register(store, lead, 1)
+    lead_store = await asyncio.to_thread(_child_store, store.session_dir, lead, 1, False, keep=True)
+    try:
+        _register(lead_store, grandchild, 2)
+        await asyncio.to_thread(_child_store, lead_store.session_dir, grandchild, 2, False)
+        await asyncio.to_thread(_patch_lifecycle, lead_store.session_dir / "agents" / "1", account_status={"held": True})
+        path = str(lead_store.session_dir / "agents" / "1")
+        _notify(lead_store, {
+            "kind": "child_hold", "status": "held", "child_instance_id": grandchild, "child_session_path": path,
+            "description": grandchild, "until": _UNTIL, "provider": "test", "reason": "rate_limit",
+            "child_category": "recovering_hold", "retry_after": 120, "text": "held",
+        })
+        _notify(lead_store, {
+            "kind": "child_question", "status": "pending", "child_instance_id": grandchild, "question_id": "q1",
+            "question": "which base?", "description": grandchild, "text": "which base?",
+        })
+        _register(store, failed, 3)
+        await asyncio.to_thread(_child_store, store.session_dir, failed, 3, True, state="failed", result="tests failed")
+        scope = CiScope(rid, failed, "owner/repo", 7, _HEAD)
+        await asyncio.to_thread(lambda: publish_ci(home, reserve_ci(home, scope), observed_head=_HEAD, checks=(
+            CiCheck("check:build", 11, CiCheckState.FAILED), CiCheck("check:lint", 12, CiCheckState.PASSED),
+        )))
+    except BaseException:
+        await asyncio.to_thread(lead_store.close)
+        raise
+    return lead_store, lead, grandchild, failed
+
+
+def _assert_board_brief(text: str, rid: str, lead: str, grandchild: str, failed: str) -> None:
+    assert f"brief · session {rid[:8]} · 3 children (1 nested):" in text, text
+    assert "board ·" not in text, "a current board shows no incomplete marker"
+    rows = [row.strip() for row in text.splitlines()]
+    nested = rows.index(next(row for row in rows if row.startswith(f"{grandchild}  running")))
+    assert rows.index(next(row for row in rows if row.startswith(f"{lead}  "))) < nested, "a run follows its lead"
+    assert rows[nested + 1] == "owner: none; recovery state unknown (last written state shown)"
+    assert rows[nested + 3:nested + 5] == [
+        "question: 1 pending", f"hold: rate_limit until {_UNTIL}; recovers automatically",
+    ], text
+    failed_row = rows.index(next(row for row in rows if row.startswith(f"{failed}  failed")))
+    assert rows[failed_row + 1:failed_row + 3] == [
+        "result: tests failed", f"ci: owner/repo#7 {_HEAD[:12]} failed (1 failed, 1 passed)",
+    ], text
+
+
+@pytest.mark.asyncio
+async def test_tui_brief_shows_nested_runs_board_facts_and_a_partial_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.fleet_board import _projection
+
+    home = tmp_path / "home"
+    store = await asyncio.to_thread(
+        lambda: SessionManager(home).create(
+            provider="codex", model="fake", cwd=tmp_path, project_id=None, auto_project=False,
+        ).store
+    )
+    lead_store, lead, grandchild, failed = await _seed_board(store, home)
+    backend = FakeBackend([])
+    output = StringIO()
+    app = TUIApp(
+        AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()),
+        provider="codex", model="fake", zeta_home=home,
+        console=Console(file=output, force_terminal=False, width=400),
+    )
+    # test-contract: seam placeholder task models the lead's live watcher
+    watcher = asyncio.create_task(asyncio.Event().wait())
+    app.loop._background_owner.register(lead, watcher.cancel, watcher, parent_store=store)
+    try:
+        async with owned_app(app):
+            app._input_loop_active = True
+            await app._handle_prompt_value("/brief")
+            await _drain_submission_consumer(app)
+            current = output.getvalue()
+            # The board lags a new commit and this read may not advance it.
+            # test-contract: seam observe a commit the board has not reached yet
+            monkeypatch.setattr(_projection, "ADVANCE_PASSES", 0)
+            store.append_child_run_started(f"{store.session_id}:3", None, "general", "late", "2026-11-08T00:00:09+00:00")
+            output.truncate(0)
+            output.seek(0)
+            await app._handle_prompt_value("/brief")
+            await _drain_submission_consumer(app)
+            partial = output.getvalue()
+    finally:
+        watcher.cancel()
+        await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="placeholder watcher")
+        await asyncio.to_thread(lead_store.close)
+    _assert_board_brief(current, store.session_id, lead, grandchild, failed)
+    assert "board · partial (incomplete): questions, holds, issues, CI and nested runs may be missing" in partial
+    assert f"  {lead}  running" in partial and grandchild not in partial, "a partial board never looks complete"
+    assert backend.calls == []
+
+
+@pytest.mark.asyncio
+async def test_serve_brief_shows_nested_runs_and_board_facts(tmp_path: Path) -> None:
+    await asyncio.to_thread(
+        subprocess.run, ["git", "init", "--quiet", str(tmp_path)], check=True, capture_output=True,
+    )
+    backends: list[FakeBackend] = []
+
+    def factory(*_args):
+        backends.append(FakeBackend([]))
+        return backends[-1], "offline"
+
+    server = ZetaServer(home=tmp_path, cwd=tmp_path, port=0, provider="codex", backend_factory=factory)
+
+    async def journey() -> None:
+        reader, writer, sid = await _ready_extensions(server)
+        lead_store = None
+        try:
+            store = server.controllers.attached().runtime.loop.store
+            lead_store, lead, grandchild, failed = await _seed_board(store, tmp_path)
+            reply = (await _request(reader, writer, "brief", "slash_run", {"session_id": sid, "text": "/brief"}))[-1]
+            text = reply["result"]["text"]
+            _assert_board_brief(text, sid, lead, grandchild, failed)
+            assert backends and all(backend.calls == [] for backend in backends)
+        finally:
+            if lead_store is not None:
+                await asyncio.to_thread(lead_store.close)
+            await close_serve(server, writer)
+
+    await await_or_fail(journey(), timeout=120, what="/brief board serve journey")
+
+
+_PARTICIPANT = ["multi_controller", "session_replay_seq", "shared_session_interaction", "fleet_read_v1"]
+
+
+@pytest.mark.asyncio
+async def test_fleet_brief_over_the_socket_pages_board_data_without_a_model_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.support.serve_contract import ServeClient
+    from tests.test_server_session_read import Harness, out_of_scope
+
+    requests: list[int] = []
+    real_complete = FakeBackend.complete
+
+    def recorded(self, *args, **kwargs):
+        requests.append(1)
+        return real_complete(self, *args, **kwargs)
+
+    # test-contract: seam count every provider request serve makes during the reads
+    monkeypatch.setattr(FakeBackend, "complete", recorded)
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    home = harness.server.home
+    sid = await asyncio.to_thread(harness.session, harness.project)
+    other = await asyncio.to_thread(harness.session, harness.other_project)
+    lead_store = None
+
+    async def client(features: list[str], **hello: object) -> ServeClient:
+        reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
+        harness.writers.append(writer)
+        connection = ServeClient(reader, writer)
+        reply = await connection.request("hello", "hello", {"protocol_version": "1.2", "features": features, **hello})
+        assert "fleet.brief" in reply["result"]["capabilities"]["requests"], reply
+        return connection
+
+    try:
+        await harness.server.controllers.attached().runtime.resume_session(sid)
+        await harness.server.start()
+        store = harness.server.controllers.attached().runtime.loop.store
+        lead_store, lead, grandchild, failed = await _seed_board(store, home)
+        fleet = await client(["fleet_read_v1"], role="fleet_controller")
+        listed = (await fleet.request("list", "fleet.list", {}))["result"]
+        address = next(item["address"] for item in listed["items"] if item["session_id"] == sid)
+
+        pages, cursor = [], None
+        for number in range(4):
+            reply = await fleet.request(f"page-{number}", "fleet.brief", {"root": address, "limit": 1, "cursor": cursor})
+            pages.append(reply["result"])
+            cursor = reply["result"]["next_cursor"]
+            if cursor is None:
+                break
+        assert [page["board_status"] for page in pages] == ["current"] * 3 and cursor is None
+        assert not any(page["incomplete"] for page in pages)
+        assert pages[0]["root"] == address and pages[0]["machine_id"] == address["machine_id"]
+        runs = {child["child_instance_id"]: child for page in pages for child in page["children"]}
+        assert list(runs) == [lead, grandchild, failed]
+        assert [runs[run]["depth"] for run in runs] == [1, 2, 1]
+        nested = runs[grandchild]
+        assert nested["questions"] == [{"question_id": "q1", "pending": True}]
+        assert nested["hold"] == {"kind": "rate_limit", "active": True, "until": _UNTIL, "automatic_recovery": True}
+        assert nested["recovery_unknown"] is True
+        assert runs[failed]["state"] == "failed" and runs[failed]["ci"] == {
+            "repository": "owner/repo", "pr_number": 7, "expected_head": _HEAD, "observed_head": _HEAD,
+            "state": "failed", "checks": {"failed": 1, "passed": 1},
+        }
+
+        # A cursor names one board snapshot: after a new commit it reads as partial, never stale data.
+        first = (await fleet.request("again", "fleet.brief", {"root": address, "limit": 1}))["result"]
+        store.append_child_run_started(f"{sid}:9", None, "general", "late", "2026-11-08T00:00:09+00:00")
+        moved = (await fleet.request("moved", "fleet.brief", {"root": address, "cursor": first["next_cursor"]}))["result"]
+        assert (moved["board_status"], moved["incomplete"], moved["children"]) == ("partial", True, [])
+
+        foreign = await fleet.request("foreign", "fleet.brief", {"root": {**address, "machine_id": "f" * 32}})
+        assert foreign["error"]["code"] == -32602 and foreign["error"]["data"]["code"] == "fleet_remote_root"
+        other_root = {**address, "session_id": other}
+        assert "result" in await fleet.request("home-wide", "fleet.brief", {"root": other_root})
+
+        observer = await client(["serve_observers", "fleet_read_v1"], role="observer")
+        seen = (await observer.request("obs", "fleet.brief", {"root": address}))["result"]
+        assert [child["child_instance_id"] for child in seen["children"]] == [lead, grandchild, failed, f"{sid}:9"]
+        assert (await observer.request("obs-out", "fleet.brief", {"root": other_root}))["error"] == out_of_scope(
+            other, harness.project,
+        )
+        owner = await client(_PARTICIPANT)
+        shared = (await owner.request("new", "new_session", {}))["result"]["session"]["session_id"]
+        participant = await client(_PARTICIPANT)
+        joined = await participant.request("join", "session_interaction_join", {"session_id": shared})
+        assert joined["result"]["interaction"]["role"] == "participant", joined
+        assert (await participant.request("p-out", "fleet.brief", {"root": other_root}))["error"] == out_of_scope(
+            other, harness.project,
+        )
+        assert requests == []
+    finally:
+        if lead_store is not None:
+            await asyncio.to_thread(lead_store.close)
+        await close_serve(harness.server, *harness.writers)
+
+
+def test_brief_board_reads_share_one_deadline_and_read_partial_when_it_runs_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta import fleet_brief
+    from zeta.fleet_board import BoardPage, BoardStatus
+
+    now = [100.0]
+    budgets: list[dict[str, float]] = []
+
+    def contended_read(root_path: Path, *, cursor=None, limit=32, **budget: float) -> BoardPage:
+        budgets.append(budget)
+        now[0] += 1.25  # one contended read: a lock wait and an advance step
+        return BoardPage(root_path.name, BoardStatus.PARTIAL, None, None)
+
+    # test-contract: seam an injected clock that each contended board read advances.
+    monkeypatch.setattr(fleet_brief, "monotonic", lambda: now[0], raising=False)
+    # test-contract: seam every board read is contended and reads partial.
+    monkeypatch.setattr(fleet_brief, "read_board", contended_read)
+    status, entries, truncated = fleet_brief._board_entries(tmp_path / "root", "root")
+    assert (status, entries, truncated) == (BoardStatus.PARTIAL, [], False)
+    assert len(budgets) == 3, f"{len(budgets)} board reads; the 3 s brief budget allows 3 reads of 1.25 s"
+    assert budgets[-1] == {"lock_wait": 0.5, "advance_seconds": 0.5}, "the last read gets only the budget left"
+
+
+@asynccontextmanager
+async def _fleet_socket(tmp_path: Path):
+    """A serve with one live root, one stopped root, and a sessionless fleet_controller connection."""
+    from tests.support.serve_contract import ServeClient
+    from tests.test_server_session_read import Harness
+
+    harness = await asyncio.to_thread(Harness, tmp_path, launch_project=True)
+    try:
+        sid = await asyncio.to_thread(harness.session, harness.project)
+        other = await asyncio.to_thread(harness.session, harness.other_project)
+        await harness.server.controllers.attached().runtime.resume_session(sid)
+        await harness.server.start()
+        reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path), limit=2 * 1024 * 1024)
+        harness.writers.append(writer)
+        fleet = ServeClient(reader, writer)
+        hello = {"protocol_version": "1.2", "features": ["fleet_read_v1"], "role": "fleet_controller"}
+        assert "result" in await fleet.request("hello", "hello", hello)
+        listed = (await fleet.request("list", "fleet.list", {}))["result"]
+        address = next(item["address"] for item in listed["items"] if item["session_id"] == sid)
+        yield SimpleNamespace(harness=harness, fleet=fleet, address=address, other=other)
+    finally:
+        await close_serve(harness.server, *harness.writers)
+
+
+@pytest.mark.asyncio
+async def test_fleet_brief_reads_partial_at_once_when_another_reader_holds_the_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.fleet_board import _projection, _read
+
+    real_lock = _projection.board_lock
+    waits: list[float] = []
+
+    def recorded_lock(root_path: Path, *, create: bool = True, wait: float = _projection.LOCK_SECONDS):
+        waits.append(wait)
+        return real_lock(root_path, create=create, wait=wait)
+
+    # test-contract: seam record how long the serve read waits for the board lock.
+    monkeypatch.setattr(_read, "board_lock", recorded_lock)
+    async with _fleet_socket(tmp_path) as serve:
+        root = serve.harness.server.home / "sessions" / serve.address["session_id"]
+        with ExitStack() as other_reader:
+            assert await asyncio.to_thread(other_reader.enter_context, real_lock(root))
+            try:
+                page = (await serve.fleet.request("held", "fleet.brief", {"root": serve.address}))["result"]
+            finally:
+                await asyncio.to_thread(other_reader.close)
+        assert (page["board_status"], page["incomplete"], page["children"]) == ("partial", True, [])
+        assert waits and max(waits) <= 0.2, f"fleet.brief held a shared read worker waiting {waits} s for the board"
+
+
+@pytest.mark.asyncio
+async def test_fleet_brief_reports_the_live_activation_and_a_stale_address(tmp_path: Path) -> None:
+    async with _fleet_socket(tmp_path) as serve:
+        address, fleet = serve.address, serve.fleet
+        live = (await fleet.request("live", "fleet.brief", {"root": address}))["result"]
+        assert (live.get("current_address"), live.get("stale_address")) == (address, False)
+        for name, field in (("activation", "activation_id"), ("epoch", "execution_epoch")):
+            old = {**address, field: "0" * 32}
+            page = (await fleet.request(name, "fleet.brief", {"root": old}))["result"]
+            assert page["root"] == old, "root echoes the requested address"
+            assert (page.get("current_address"), page.get("stale_address")) == (address, True), field
+        stopped = {**address, "session_id": serve.other}
+        page = (await fleet.request("stopped", "fleet.brief", {"root": stopped}))["result"]
+        assert (page.get("current_address"), page.get("stale_address")) == (None, True), "a stopped root is stale"

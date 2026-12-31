@@ -284,7 +284,7 @@ class CodexBackend(CompletionBackend):
         probe: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         stream_context: Any = None
-        entered = False
+        response: httpx.Response | None = None
         completed = False
         observation: AttemptOutput | None = None
         primary_exception: BaseException | None = None
@@ -333,7 +333,6 @@ class CodexBackend(CompletionBackend):
                 observe_attempt=bind_observation,
             )
             response = await stream_context.__aenter__()
-            entered = True
             try:
                 if response.status_code >= 400:
                     account = getattr(self.token_store, "account", None)
@@ -390,7 +389,7 @@ class CodexBackend(CompletionBackend):
             try:
                 primary_exception = await cleanup_transport(
                     stream_context=stream_context,
-                    entered=entered,
+                    response=response,
                     client=client,
                     owns_client=False,
                     primary_exception=primary_exception,
