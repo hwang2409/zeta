@@ -208,7 +208,8 @@ DEFS: dict[str, dict[str, object]] = {
             "elapsed_seconds": {"type": "number"},
         },
         {"account_status": OBJECT, "terminal_error": True, "final_result": STRING, "latest_update": STRING,
-         "delivery_tool_policy": _ref("DeliveryToolPolicySummary"), "worktree": _ref("ChildRunWorktree")},
+         "delivery_tool_policy": _ref("DeliveryToolPolicySummary"), "worktree": _ref("ChildRunWorktree"),
+         "child_count": INTEGER},
     ),
     "McpServer": _object({
         "name": STRING, "scope": _MCP_SCOPE, "enabled": BOOLEAN, "trusted": BOOLEAN, "status": STRING,
@@ -768,7 +769,8 @@ _SESSION = {
         {"allOf": [_ref("HistoryJoin")], **_object({"child": _ref("ChildRun"), "revision": INTEGER})},
     ),
     "child_run_list": (
-        _object(_SESSION_ID, {"offset": _NONNEGATIVE, "limit": _LIMIT}), _object({"runs": _array(_ref("ChildRun"))}),
+        _object(_SESSION_ID, {"parent_run_id": STRING, "offset": _NONNEGATIVE, "limit": _LIMIT}),
+        _object({"runs": _array(_ref("ChildRun"))}, {"next_offset": _NONNEGATIVE}),
     ),
     "watch": (
         _object({"action": {"enum": ["register", "list", "cancel", "retry"]}}, {

@@ -65,9 +65,10 @@ class PromptOutput:
         return PromptReply(self.display_text(), suffix.decode(), self._truncated)
 
     def partial_report(self) -> str:
-        # If the prefix ended mid-line, omit that line before redaction. Never
-        # copy a partly retained secret-bearing line into the owner's receipt.
-        prefix = self._prefix.rpartition(b"\n")[0] if self._truncated else self._prefix
+        # Only a failed prompt reports partial work, and its last line may be cut
+        # (by truncation, a wire failure, or a timeout). Omit it before redaction:
+        # a cut secret can be too short to match, so never copy it to the receipt.
+        prefix = self._prefix.rpartition(b"\n")[0]
         safe = redact_secrets(redact_oauth_callbacks(prefix.decode()))
         # A failed prompt or the prefix boundary can cut off a multiline key
         # before its closing marker, so omit any remaining PEM block.

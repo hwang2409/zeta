@@ -27,6 +27,7 @@ ChildRunSink = Callable[[str, str, dict[str, object], int, object | None], None]
 _sinks: list[ChildRunSink] = []
 # process-local lifecycle freshness; never persisted or compared across processes
 _revision = 0
+_live_revision = 0
 
 
 def register_child_run_sink(sink: ChildRunSink) -> Callable[[], None]:
@@ -104,11 +105,12 @@ def publish_child_ended(run_id: str, receipt_sequence: int, lifecycle: object) -
 def publish_live_agent_lifecycle(path: Path, lifecycle: dict[str, Any]) -> None:
     """Publish a detached lifecycle snapshot without touching disk."""
 
-    global _lifecycles
+    global _lifecycles, _live_revision
     key = os.path.abspath(path)
     snapshot = copy.deepcopy(lifecycle)
     with _lock:
         _lifecycles = {**_lifecycles, key: snapshot}
+        _live_revision += 1
 
 
 def live_agent_lifecycle(path: str | Path) -> dict[str, Any] | None:
@@ -152,13 +154,24 @@ def read_agent_lifecycle(path: str | Path) -> object:
 def remove_live_agent_lifecycle(path: str | Path) -> None:
     """Stop publishing a child after its terminal transition is durable."""
 
-    global _lifecycles
+    global _lifecycles, _live_revision
     key = os.path.abspath(path)
     with _lock:
         if key in _lifecycles:
             remaining = _lifecycles.copy()
             del remaining[key]
             _lifecycles = remaining
+            _live_revision += 1
+
+
+def live_agent_lifecycle_revision(agents_dir: str | Path) -> int:
+    """Monotonic revision when any live snapshot lives under ``agents_dir``, else 0."""
+
+    prefix = os.path.abspath(agents_dir) + os.sep
+    with _lock:
+        if any(key.startswith(prefix) for key in _lifecycles):
+            return _live_revision
+        return 0
 
 
 def live_subtree_progress(session_dir: str | Path) -> list[object]:

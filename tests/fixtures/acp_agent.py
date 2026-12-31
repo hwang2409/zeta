@@ -303,6 +303,14 @@ def run():
         while receive() is not None:
             pass
         return
+    if SCENARIO == "partial-cut-failure":
+        # The wire fails after a chunk cut a credential short of its redaction pattern.
+        update(text="Checked the workspace.\n")
+        update(text="Authorization: Bearer cutfragcanary")
+        raw(b"x" * (1 << 20) + b"\n")
+        while receive() is not None:
+            pass
+        return
     if SCENARIO == "text-stream":
         wait_release("release-text")
         update(text="live ")
@@ -411,6 +419,12 @@ def run():
                 send(id=frame["id"], result={"stopReason": "end_turn"})
                 index += 1
             frame = receive()
+        return
+    if SCENARIO == "agent-error-callback":
+        send(id=prompt["id"], error={"code": -32603, "message": "Login failed", "data":
+                                     "http://localhost:1455/auth/callback?code=oauthcodecanary9876&state=s"})
+        while receive() is not None:
+            pass
         return
     if SCENARIO == "agent-error":
         # The first prompt fails as agy reports a turn error; a retry in the same session answers.

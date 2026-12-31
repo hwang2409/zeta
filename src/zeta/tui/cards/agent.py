@@ -727,7 +727,8 @@ class AgentCard:
         if isinstance(sandbox := structured.get("sandbox"), dict) and isinstance(sandbox.get("state"), str):
             reason = sandbox.get("reason")
             sandbox_line = strip_terminal_controls(
-                f"child sandbox: {describe_sandbox(sandbox['state'], reason if isinstance(reason, str) else None)}"
+                "child sandbox: "
+                + describe_sandbox(sandbox["state"], reason if isinstance(reason, str) else None, sandbox.get("denials"))
             )
             worktree_line = f"{worktree_line}\n{sandbox_line}" if worktree_line else sandbox_line
         if structured_status == "running":

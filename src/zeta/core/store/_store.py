@@ -32,7 +32,7 @@ from ...storage_format import (
     release_later,
 )
 from .. import session_execution
-from ..agent_state import AgentStateMixin, _parse_agent_state
+from ..agent_state import AgentStateMixin
 from ..checkpoints import (
     CheckpointForkMixin,
     ConversationEntry,
@@ -55,7 +55,7 @@ from ..session_files import (
     session_root,
 )
 from ..session_tree_budget import WINDOW_EVENT_ROW
-from ..todo import TodoItem, parse_todo_items
+from ..todo import TodoItem
 from ..transcript_recovery import (
     RepairResult,
     RepairTarget,
@@ -97,7 +97,11 @@ from ._rows import (
     _message_identity_digest,
     sent_message_receipts,
 )
-from ._session_state import ChildMarkers, SessionStatePersistenceMixin
+from ._session_state import (
+    ChildMarkers,
+    SessionStatePersistenceMixin,
+    parse_session_state,
+)
 from ._step_delivery import StepDeliveryStoreMixin
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
@@ -366,38 +370,6 @@ class ConversationStore(
             raise ValueError("bash cwd must be a nonempty string")
         self._update_session_state(bash_cwd=resolved)
 
-    def refresh_todo_state(self) -> None:
-        """Reload durable TODO state without reparsing the conversation log."""
-        if self._closed:
-            raise ConversationIntegrityError("conversation store is closed")
-        try:
-            value = load_session_json(
-                read_session_file(self.directory_fd, "session_state.json")
-            )
-            if not isinstance(value, dict):
-                raise TypeError
-            bash_cwd = value.get("bash_cwd")
-            todo_items = parse_todo_items(value.get("todo_items", []))
-            todo_dismissed = value.get("todo_dismissed", False)
-            if (
-                type(bash_cwd) is not str
-                or not bash_cwd
-                or type(todo_dismissed) is not bool
-            ):
-                raise ValueError
-            agent_state = _parse_agent_state(value, self.state_path)
-        except (FileNotFoundError, TypeError, ValueError) as exc:
-            raise ConversationIntegrityError(
-                f"session state is invalid: {self.state_path}"
-            ) from exc
-        self.bash_cwd = bash_cwd
-        self._todo_items = todo_items
-        self._todo_dismissed = todo_dismissed
-        self._agent_counter = agent_state["agent_counter"]
-        self._child_markers.reconcile_stored(agent_state["agent_children"])
-        self._agent_parent = agent_state["agent_parent"]
-        self._agent_canceled = agent_state["agent_canceled"]
-
     def todo_items(self) -> list[TodoItem]:
         """Return a detached snapshot of the current session todo list."""
         return [dict(item) for item in self._todo_items]
@@ -416,29 +388,12 @@ class ConversationStore(
     ) -> tuple[str, list[TodoItem], bool, dict[str, Any]]:
         """Validate a parsed session state; markers equal to cached ones skip validation."""
 
-        bash_cwd = value.get("bash_cwd") if isinstance(value, dict) else None
-        if type(bash_cwd) is not str or not bash_cwd:
-            raise ConversationIntegrityError(
-                f"session state bash cwd is invalid: {self.state_path}"
-            )
-        try:
-            todo_items = parse_todo_items(value.get("todo_items", []))
-        except ValueError as exc:
-            raise ConversationIntegrityError(
-                f"session state todo list is invalid: {self.state_path}"
-            ) from exc
         cached = self._session_state_cache
-        agent_state = _parse_agent_state(
+        return parse_session_state(
             value,
             self.state_path,
             None if cached is None else cached[1][3]["agent_children"],
         )
-        todo_dismissed = value.get("todo_dismissed", False)
-        if type(todo_dismissed) is not bool:
-            raise ConversationIntegrityError(
-                f"session state todo dismissal is invalid: {self.state_path}"
-            )
-        return bash_cwd, todo_items, todo_dismissed, agent_state
 
     def _load_session_state(self) -> None:
         self._load_session_state_file()
