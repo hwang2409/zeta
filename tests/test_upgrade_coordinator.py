@@ -540,8 +540,9 @@ async def test_status_counts_only_hosts_that_closed(world, monkeypatch):
     slow = coordinator.Timing(drain=hang_guard(60), outcome=hang_guard(60), reopen=0.2, settle=0.2)
     _, journal = await run_with_host(host, lambda: coordinator.apply(
         home, install=FixtureInstall(repo.root), target=repo.target, timing=slow))
-    assert journal.state == "aborted" and journal.parked == []
+    assert journal.state == "aborted"
     assert coordinator.status(home)["steps"] == [], "a host that never closed still runs; nothing to resume"
+    assert journal.parked == []
 
 
 def test_spawned_apply_writes_its_output_to_the_upgrade_log(world):
