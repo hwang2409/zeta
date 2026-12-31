@@ -71,6 +71,7 @@
         <form id="inbox-compose" hidden aria-labelledby="inbox-compose-title" novalidate>
           <h3 id="inbox-compose-title">Send project message</h3>
           <p id="inbox-write-sender" class="meta"></p>
+          <div id="inbox-question" class="inbox-question" hidden></div>
           <div id="inbox-message-fields">
             <label for="inbox-kind">Message kind</label>
             <select id="inbox-kind">
@@ -83,7 +84,7 @@
           </div>
           <label for="inbox-body">Message body</label>
           <textarea id="inbox-body" rows="3" maxlength="16000"></textarea>
-          <p id="inbox-correlation" class="help" hidden>Reply and close uses the TUI decision workflow. Send correlated message sends a project message without waiting for the item to close.</p>
+          <p id="inbox-correlation" class="help" hidden>Reply and close records your decision and closes this item (needs an idle session with no running background work). Send correlated message sends a project message and closes this item when delivered, even while busy.</p>
           <p id="inbox-write-help" class="help"></p>
           <div class="actions">
             <button type="submit" id="inbox-message">Send message</button>
@@ -118,7 +119,7 @@
           <button type="button" id="reload-history" hidden>Reload transcript</button>
         </div>
       </div>
-      <section id="approval-panel" aria-labelledby="approval-title" hidden>
+      <section id="approval-panel" aria-labelledby="approval-title" tabindex="-1" hidden>
         <h3 id="approval-title">Pending approvals</h3>
         <p id="approval-help" class="help"></p>
         <ul id="approval-cards" aria-label="Pending requests"></ul>
@@ -137,6 +138,7 @@
         <p id="session-status" role="status"></p>
         <p id="approval-status" role="status"></p>
         <p id="delivery-status" role="status"></p>
+        <a href="#approval-panel" id="approval-jump" class="approval-jump" hidden>Jump to pending approval</a>
       </div>
       <form id="composer" hidden>
         <label for="draft">Message</label>
