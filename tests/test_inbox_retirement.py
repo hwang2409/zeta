@@ -275,8 +275,11 @@ def test_apply_refuses_below_the_retirement_epoch(
     inbox = ProjectInbox(registry, sessions_root=home / "sessions")
     stranded = _send(inbox, alpha, beta, to_session=GONE)
     token = _preview("beta")[stranded]["token"]
-    inbox.observed_epoch = registry.observed_storage_epoch - 1
     from zeta.project_inbox_retirement.maintenance import apply
+    from zeta.storage_format import FEATURE_EPOCHS, StorageFeature
+
+    # one below the feature's own epoch: the writer epoch can be newer than it
+    inbox.observed_epoch = FEATURE_EPOCHS[StorageFeature.INBOX_RETIREMENT] - 1
 
     with pytest.raises(InboxError, match="stored-format epoch"):
         apply(
