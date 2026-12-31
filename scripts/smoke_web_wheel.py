@@ -63,7 +63,12 @@ def offline_model():
                 latest = next((row for row in reversed(msgs) if row.get("role") == "tool" or
                                "Fixture approval" in (row.get("content") or "")), {})
                 if latest.get("role") == "user":
-                    call = {"function": {"name": "bash", "arguments": {"command": "printf '%s' '<b>literal approval</b>'"}}}
+                    content = latest.get("content") or ""
+                    if "long" in content:
+                        cmd = "printf '%s' '" + ("x" * 3000) + '\n\tsecond "quoted" line\''
+                        call = {"function": {"name": "bash", "arguments": {"command": cmd, "timeout": 15}}}
+                    else:
+                        call = {"function": {"name": "bash", "arguments": {"command": "printf '%s' '<b>literal approval</b>'"}}}
                     self.wfile.write(json.dumps({"message": {"tool_calls": [call]}, "done": True, "done_reason": "tool_calls"}).encode() + b"\n")
                     return
                 if "TOOLCALL" in utext and last.get("role") != "tool":
@@ -664,7 +669,7 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
         expect(cards).to_have_count(1, timeout=15000)
         expect(approve_btn).to_be_disabled()
         expect(page.locator("#approval-help")).not_to_contain_text("Read-only")
-        expect(page.locator("#approval-status")).to_have_text("")
+        expect(page.locator("#approval-status")).not_to_contain_text("Recording decision")
         before = len(approves)
         approve_btn.evaluate("button => button.onclick()")
         assert len(approves) == before
@@ -672,11 +677,16 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
         while state["held_delivery_status"] is None and time.monotonic() < deadline:
             page.wait_for_timeout(50)
         assert state["held_delivery_status"] is not None
+        expect(cards).to_have_count(1, timeout=15000)
+        expect(approve_btn).to_be_disabled()
+        expect(page.locator("#approval-help")).not_to_contain_text("Read-only")
+        expect(page.locator("#approval-status")).to_have_text("Decision not confirmed.")
         held_client, held_raw = state["held_delivery_status"]
         state["held_delivery_status"] = None
         held_client.send(held_raw)
         expect(approve_btn).to_be_enabled(timeout=15000)
-        expect(page.locator("#approval-status")).to_have_text("")
+        expect(page.locator("#approval-status")).to_have_text("Decision not confirmed.")
+        assert len(approves) == before
         expect(page.locator("#delivery-status")).to_have_text("Steer accepted.", timeout=15000)
 
         # Scenario B: a failed Reload transcript rejoin must not leave a stale

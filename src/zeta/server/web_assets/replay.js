@@ -3,6 +3,16 @@ const entryLimit = 256;
 const textLimit = 12000;
 const clipped = (text) => text.length > textLimit ? `${text.slice(0, textLimit)}\n… preview truncated` : text;
 const plain = (value) => clipped(typeof value === "string" ? value : JSON.stringify(value ?? "", null, 2));
+export function formatArguments(args) {
+  if (typeof args === "string") return args;
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return JSON.stringify(args ?? "", null, 2);
+  const pairs = Object.entries(args);
+  if (!pairs.length) return "{}";
+  return pairs.map(([key, value]) => {
+    if (typeof value === "string") return value.includes("\n") ? `${key}:\n${value}` : `${key}: ${value}`;
+    return `${key}: ${JSON.stringify(value, null, 2)}`;
+  }).join("\n");
+}
 const contentText = (content) => {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -12,6 +22,11 @@ const contentText = (content) => {
     if (block?.type === "image") return "[Image attachment]";
     return "";
   }).filter(Boolean).join("\n");
+};
+const isDenied = (result) => {
+  if (!result?.is_error) return false;
+  const text = typeof result.content === "string" ? result.content : contentText(result.content);
+  return text.startsWith("tool execution denied");
 };
 
 export function projection() {
@@ -48,16 +63,16 @@ export function projection() {
     const key = `tool:${id}`;
     const previous = entries.get(key);
     if (result) settledWithoutResult.delete(id);
-    if (result || forcedState === "Running" || forcedState === "Stopped") clearPendingApprovalForTool(id);
-    const state = result ? (result.is_canceled ? "Stopped" : result.is_error ? "Error" : "Done") :
-      forcedState ? (forcedState === "Waiting for approval" && previous && ["Done", "Error", "Stopped"].includes(previous.state) ?
+    if (result || forcedState === "Running" || forcedState === "Stopped" || forcedState === "Denied") clearPendingApprovalForTool(id);
+    const state = result ? (result.is_canceled ? "Stopped" : isDenied(result) ? "Denied" : result.is_error ? "Error" : "Done") :
+      forcedState ? (forcedState === "Waiting for approval" && previous && ["Done", "Error", "Stopped", "Denied"].includes(previous.state) ?
         previous.state : forcedState) :
       previous?.state ?? "Running";
     const cursor = previous?.cursor !== undefined ? previous.cursor : meta?.cursor;
     const rowId = previous?.rowId !== undefined ? previous.rowId : meta?.rowId;
     put(key, {
       kind: "tool", toolId: id, name: call?.name ?? previous?.name ?? "Tool",
-      args: call?.arguments === undefined ? previous?.args : plain(call.arguments),
+      args: call?.arguments === undefined ? previous?.args : clipped(formatArguments(call.arguments)),
       state,
       text: result ? plain(result.content) : clipped(((previous?.text ?? "") + (output ?? "")).slice(-textLimit)),
       ...(cursor !== undefined ? {cursor} : {}),
@@ -180,6 +195,7 @@ export function projection() {
           const decision = frame.data?.decision;
           const reason = frame.reason ?? frame.data?.reason;
           if (decision === "approve" || decision === "allow") tool(frame.tool_call ?? {id}, null, null, "Running");
+          else if (decision === "deny") tool(frame.tool_call ?? {id}, null, null, "Denied");
           else if (reason === "turn_canceled" || reason === "abort" || reason === "canceled" || decision === "abort") {
             tool(frame.tool_call ?? {id}, null, null, "Stopped");
             settledWithoutResult.add(id);
@@ -216,11 +232,24 @@ export function replay(session, invalidate, updated) {
   let overflow = false;
   let pendingBytes = 0;
   const approvals = new Map();
+  const resolutions = session.approvalResolutions ??= new Map();
+  function recordResolution(row) {
+    const id = row?.request_id;
+    const decision = row?.data?.decision;
+    if (typeof id !== "string" || !id || typeof decision !== "string") return;
+    resolutions.delete(id);
+    resolutions.set(id, decision);
+    while (resolutions.size > 64) resolutions.delete(resolutions.keys().next().value);
+  }
   function approval(row) {
     const id = row.request_id;
     if (typeof id !== "string" || !id) return;
-    if (row.event === "approval_end") approvals.delete(id);
-    else if ((row.event === undefined || row.event === "approval_request") && (approvals.has(id) || approvals.size < 64)) approvals.set(id, row);
+    if (row.event === "approval_end") {
+      approvals.delete(id);
+      recordResolution(row);
+    } else if ((row.event === undefined || row.event === "approval_request") && (approvals.has(id) || approvals.size < 64)) {
+      approvals.set(id, row);
+    }
   }
   function receive(frame) {
     if (frame?.session_id !== sessionId || typeof frame.stream_id !== "string") return;
@@ -242,7 +271,10 @@ export function replay(session, invalidate, updated) {
       return;
     }
     seq = frame.seq;
-    if (frame.event === "approval_request" || frame.event === "approval_end") approval(frame);
+    if (frame.event === "approval_request" || frame.event === "approval_end") {
+      approval(frame);
+      if (typeof frame.request_id === "string" && frame.request_id) session.lastApprovalId = frame.request_id;
+    }
     session.transcript.event(frame);
     updated(frame, approvals.size);
   }
@@ -255,6 +287,9 @@ export function replay(session, invalidate, updated) {
       }
       stream = page.replay.stream_id;
       seq = page.replay.history_seq;
+      for (const row of page.messages) {
+        if (row?.event === "approval_end") recordResolution(row);
+      }
       for (const request of page.status.pending_approvals ?? []) approval(request);
       for (const request of approvals.values()) {
         if (!request.agent_instance_id && !request.delegated && request.tool_call) {

@@ -174,10 +174,13 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 #project-inbox > summary, #approval-panel summary { cursor: pointer; font-size: .875rem; font-weight: 650; }
 #approval-cards, #inbox-rows { margin: 0; padding: 0; list-style: none; }
 #approval-cards > li, #inbox-rows > li, #inbox-detail, #inbox-compose { padding-block: .5rem; border-top: 1px solid var(--line); }
+#approval-cards .actions { margin-top: .35rem; }
 #approval-cards details { margin-block: .35rem; }
-#approval-panel pre, #project-inbox pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; font: .8125rem/1.5 var(--mono); margin: .25rem 0; }
+#approval-panel pre, #project-inbox pre { white-space: pre-wrap; overflow-wrap: anywhere; font: .8125rem/1.5 var(--mono); margin: .25rem 0; }
+#project-inbox pre { max-height: 14rem; overflow: auto; }
 #project-inbox .help:not(:empty) { margin-block: .4rem; }
-.inbox-controls, #inbox-compose:not([hidden]) { display: grid; gap: .35rem; margin-block: .5rem; min-width: 0; }
+.inbox-controls, #inbox-compose:not([hidden]), #inbox-message-fields:not([hidden]) { display: grid; gap: .35rem; min-width: 0; }
+.inbox-controls, #inbox-compose:not([hidden]) { margin-block: .5rem; }
 #inbox-body { width: 100%; resize: vertical; border: 1px solid var(--muted); border-radius: 3px; color: var(--ink); background: var(--surface); font: 1rem/1.4 var(--mono); padding: .35rem .55rem; }
 #inbox-rows button { margin-top: .25rem; }
 @media (max-width: 44rem) {

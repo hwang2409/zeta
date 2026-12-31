@@ -71,14 +71,16 @@
         <form id="inbox-compose" hidden aria-labelledby="inbox-compose-title" novalidate>
           <h3 id="inbox-compose-title">Send project message</h3>
           <p id="inbox-write-sender" class="meta"></p>
-          <label for="inbox-kind">Message kind</label>
-          <select id="inbox-kind">
-            <option value="info">Info</option><option value="question">Question</option>
-            <option value="bug_report">Bug report</option><option value="change_request">Change request</option>
-            <option value="reply">Reply</option>
-          </select>
-          <label for="inbox-title">Message title</label>
-          <input id="inbox-title" maxlength="4096" required>
+          <div id="inbox-message-fields">
+            <label for="inbox-kind">Message kind</label>
+            <select id="inbox-kind">
+              <option value="info">Info</option><option value="question">Question</option>
+              <option value="bug_report">Bug report</option><option value="change_request">Change request</option>
+              <option value="reply">Reply</option>
+            </select>
+            <label for="inbox-title">Message title</label>
+            <input id="inbox-title" maxlength="4096" required>
+          </div>
           <label for="inbox-body">Message body</label>
           <textarea id="inbox-body" rows="3" maxlength="16000"></textarea>
           <p id="inbox-correlation" class="help" hidden>Reply and close uses the TUI decision workflow. Send correlated message sends a project message without waiting for the item to close.</p>
@@ -119,7 +121,6 @@
       <section id="approval-panel" aria-labelledby="approval-title" hidden>
         <h3 id="approval-title">Pending approvals</h3>
         <p id="approval-help" class="help"></p>
-        <p id="approval-status" class="help" role="status"></p>
         <ul id="approval-cards" aria-label="Pending requests"></ul>
       </section>
       <div class="transcript-scroll" id="transcript-scroll" role="region" aria-label="Transcript history" tabindex="0">
@@ -134,6 +135,7 @@
       </div>
       <div class="work-status">
         <p id="session-status" role="status"></p>
+        <p id="approval-status" role="status"></p>
         <p id="delivery-status" role="status"></p>
       </div>
       <form id="composer" hidden>

@@ -28,6 +28,7 @@ export function inboxView() {
       if (row && !owner.link.features.includes("inbox_reply_to_v1")) return "Serve did not negotiate reply correlation.";
       return "";
     }
+    if (!row) return "No attention item selected.";
     if (!has(owner.link, "slash_run")) return "Serve did not negotiate decisions commands.";
     if (owner.project !== row.project_id && row.requires_action !== true) return "Open an owner session in this project to act on this FYI.";
     if (!owner.idle) return "Wait for this session to become idle to use a decisions command.";
@@ -40,8 +41,9 @@ export function inboxView() {
     if (!current) return;
     for (const operation of Object.keys(methods)) {
       const button = $(`inbox-${operation}`);
-      button.hidden = operation !== "message" && (!current.row || (operation === "dismiss" && current.row.kind === "decision"));
-      button.disabled = current.sending || Boolean(availability(operation, current.row)) || Boolean(current.uncertain && operation !== "message");
+      const hidden = operation !== "message" && (!current.row || (operation === "dismiss" && current.row.kind === "decision"));
+      button.hidden = hidden;
+      button.disabled = hidden || current.sending || Boolean(availability(operation, current.row)) || Boolean(current.uncertain && operation !== "message");
     }
     const reasons = [availability("message", current.row), current.row && availability("reply", current.row)];
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = current.sending || Boolean(current.uncertain);
@@ -52,14 +54,20 @@ export function inboxView() {
   function clearDraft() {
     draft = undefined;
     form.hidden = true;
+    for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = false;
+    $("inbox-write-status").textContent = "";
+    $("inbox-write-help").textContent = "";
   }
 
   function compose(row) {
     draft = {project: projects.value, row, sender: owner?.link, sending: false};
     form.reset();
+    for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = false;
     $("inbox-feedback").textContent = "";
+    $("inbox-message-fields").hidden = Boolean(row);
+    $("inbox-title").required = !row;
     $("inbox-kind").value = row ? "reply" : "info";
-    $("inbox-title").value = row ? `Re: ${row.title}` : "";
+    $("inbox-title").value = row ? (row.title?.trim() ? `Re: ${row.title}` : "Re: attention item") : "";
     $("inbox-compose-title").textContent = row ? `Reply to ${row.title}` : "Send project message";
     $("inbox-message").textContent = row ? "Send correlated message" : "Send message";
     $("inbox-write-status").textContent = "";

@@ -136,8 +136,19 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged) {
     const actionable = write && !s?.stopping;
     accessChanged?.(actionable && s.authority === "owner" ? {id: s.session_id, project: s.project_id,
       link, idle: s.turn === "idle"} : null);
-    approvals({root: s, link, writable: actionable, readOnly: Boolean(s?.live && !s.authority),
-      pending: s?.live ? s.pendingApprovals : null, truncated: s?.live && s.approvalsTruncated});
+    const showPending = Boolean(s?.live || s?.interrupted);
+    approvals({
+      root: s,
+      link,
+      live: Boolean(s?.live),
+      writable: actionable,
+      readOnly: Boolean(s?.live && !s.authority),
+      disconnected: Boolean(s?.interrupted && !s?.live),
+      pending: showPending ? s.pendingApprovals : null,
+      truncated: showPending && s.approvalsTruncated,
+      resolutions: s?.approvalResolutions,
+      lastApprovalId: s?.lastApprovalId,
+    });
     if (!s) return;
     const next = action(s);
     const value = s.session_id && (controller() || s.draft) ? (s.draft ??= delivery.draft(s.session_id)) : null;
