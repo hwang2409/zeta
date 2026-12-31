@@ -203,8 +203,12 @@ def check_route_history(browser, base: str, tokens: dict) -> None:
     assert not failures, "route history:\n" + "\n".join(failures)
 
 
-def check_nav_and_m1(browser, base: str, tokens: dict, release) -> None:
-    """M6 Back/Forward + hash deep link, M1 non-live approvals note, and m8 observer stop parity."""
+def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -> None:
+    """M6 Back/Forward + hash deep link, M1 non-live approvals note, and m8 observer stop parity.
+
+    live_sid is an idle resident session whose tab closed; m8 takes it explicitly instead of starting
+    a new resident session (closed tabs keep sessions resident for the reconnect grace, near the cap).
+    """
     from playwright.sync_api import expect
 
     page_errors: list[str] = []
@@ -288,9 +292,15 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release) -> None:
         observer.on("pageerror", lambda err: page_errors.append(str(err)))
 
         _connect(owner, base, tokens["controller_token"])
-        owner.get_by_role("button", name="New session").click()
+        # A fresh context never owned this resident session: it reads, then takes it explicitly.
+        owner.locator(f'.session-select[data-session="{live_sid}"]').click()
+        acquire = owner.locator("#acquire")
+        expect(acquire).to_have_text("Join live work", timeout=15000)
+        acquire.click()
+        expect(acquire).to_have_text("Reclaim session", timeout=15000)
+        acquire.click()
         expect(owner.locator("#access")).to_have_text("Live · owner", timeout=15000)
-        live_sid = owner.locator("#session-meta").inner_text().split(" · ")[0]
+        expect(owner.locator("#session-meta")).to_contain_text(live_sid, timeout=15000)
 
         _connect(observer, f"{base}#session={live_sid}", tokens["observer_token"], role="observer")
         expect(observer.locator("#access")).to_have_text("Live · read-only", timeout=15000)

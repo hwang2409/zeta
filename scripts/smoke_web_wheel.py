@@ -2836,6 +2836,8 @@ def check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
             ], f"M-1 replay.js projection mismatch (fidelity={fidelity}): {replay_check!r}"
         assert not page_errors
     print("M-1 smoke: aborted multi-chunk reply coalesces and keeps Stopped marker across stored/reopen/reload")
+    # The root is idle and its tab is closed: later checks reuse it instead of a new resident session.
+    return root
 
 
 def _seed_sessions(zeta_home: Path, user_home: Path) -> None:
@@ -2989,9 +2991,11 @@ def check_browser(
         check_diffs(browser, base, tokens, home, release, artifacts)
         steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
         steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
-        check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
+        # Each closed tab keeps its session resident for the 90 s reconnect grace, near serve's
+        # resident cap: nav-inbox reuses the M-1 root rather than starting another session.
+        aborted_root = check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
         nav_inbox = runpy.run_path(str(Path(__file__).with_name("smoke_web_nav_inbox.py")))
-        nav_inbox["check_nav_and_m1"](browser, base, tokens, release)
+        nav_inbox["check_nav_and_m1"](browser, base, tokens, release, live_sid=aborted_root)
 
 
 def main(artifacts: Path) -> None:
