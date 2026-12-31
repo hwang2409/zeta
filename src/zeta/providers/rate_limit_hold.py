@@ -100,7 +100,7 @@ def foreground_hold_text(data: Mapping[str, Any]) -> str:
     kind = "subscription limit" if data.get("limit") == "subscription" else "rate limit"
     return (
         f"foreground child not run: {who} is held by a {kind} until {stamp}. "
-        "Start it in the background to wait the hold out, or switch account or log in."
+        "Start it in the background to wait the hold out, or log in."
     )
 
 
@@ -113,7 +113,8 @@ def rate_limit_hold_text(data: Mapping[str, Any], *, pinned: bool = False) -> st
     if data.get("provider") == "agy":
         return f"agy quota exhausted; waiting for the agy quota reset at {stamp}"
     if data.get("limit") == "subscription":
-        recovery = "log in on the pinned account to retry sooner" if pinned else "switch account or log in to resume"
+        # failover already moves an unpinned session when another account has room
+        recovery = "log in on the pinned account to retry sooner" if pinned else "log in to resume"
         if data.get("reset_known") is False:
             return f"subscription limit with no reset time from the provider; checking again at {stamp}; {recovery}"
         return f"subscription limit until {stamp}; {recovery}"

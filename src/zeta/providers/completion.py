@@ -366,7 +366,7 @@ class CompletionControl:
     account_generation: Callable[[], object] | None = None
     # the account pool's wake stamp; a change hands the hold back to Deciding (never a bare retry)
     pool_wake: Callable[[], object] | None = None
-    # records a subscription limit and returns the user's recovery suggestion, if any
+    # records a subscription limit and returns its ``account_limit`` event data
     account_limit: Callable[[object], Awaitable[dict[str, object] | None]] | None = None
     session_tree_turn: TurnLease | None = None
 
@@ -933,10 +933,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._pending.append(notice)
         self._reset_emitted_output()
         if plan.subscription_limit is not None and self._control.account_limit is not None:
-            # a suggestion only: the runtime never switches accounts by itself
-            suggestion = await self._control.account_limit(error)
-            if suggestion is not None:
-                self._pending.append(StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=suggestion))
+            # the spent account and its reset; failover acts on the hold notice that precedes it
+            limit = await self._control.account_limit(error)
+            if limit is not None:
+                self._pending.append(StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=limit))
         self._pending_retry = plan
         self._rate_limit_hold = plan.is_rate_limit_hold
         if plan.is_rate_limit_hold:
@@ -1122,7 +1122,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
             data["text"] = (
                 f"{self._adapter.provider} {rate_limit_hold_text(data)} "
-                f"(log in again{'' if pinned else ' or switch account'} to resume sooner)"
+                "(log in again to resume sooner)"
             )
             return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
         if plan.is_account_lock:

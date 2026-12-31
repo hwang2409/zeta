@@ -5,8 +5,10 @@ child with failover first runs Deciding for a limit, a refused login, or an
 unavailable model; a commit redispatches through the new backend. With no
 target, a background child wakes its parent once and waits (Waiting): it decides
 again when the pool wakes or the earliest pool mark ends, and never retries the
-refused account before Deciding. Otherwise a retryable failure suspends the child
-for provider recovery, as before.
+refused account before Deciding. A root session with failover (``root``) runs the
+same Deciding on its own account context; with no target a logged-out user turn waits for
+the pool the same way. Otherwise a retryable failure suspends the child for
+provider recovery, as before.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
     from ...providers.completion import CompletionRetryBudget
     from ..conversation_channel import HoldWake
     from . import ChildFailover, SwitchOutcome
+    from .root import RootFailover
 
 # the Waiting notice's hold ``limit`` per cause (a usage limit holds in the provider instead)
 _WAIT_LIMITS = {"account_limit": "subscription", "login_required": "login", "model_unavailable": "model"}
@@ -49,8 +52,12 @@ def failover_cause(error: ErrorInfo, source: object) -> Cause | None:
 
 
 async def provider_recovery(
-    owner: Any, budget: CompletionRetryBudget | None, error: ErrorInfo, source: object,
+    loop: Any, budget: CompletionRetryBudget | None, error: ErrorInfo, source: object,
 ) -> Recovery | None:
+    owner = getattr(loop, "_child_run_owner", None)
+    root: RootFailover | None = getattr(loop, "root_failover", None)
+    if root is not None and owner is None and (cause := failover_cause(error, source)) is not None:
+        return await _root_recovery(root, budget, cause)
     hold_wake: HoldWake | None = getattr(owner, "hold_wake", None)
     failover = hold_wake.failover if hold_wake is not None else None
     cause = failover_cause(error, source) if failover is not None else None
@@ -70,6 +77,50 @@ async def provider_recovery(
         assert budget is not None
         return Recovery(partial(_suspend, owner, budget), "provider")
     return None
+
+
+async def _root_recovery(root: RootFailover, budget: CompletionRetryBudget | None, cause: Cause) -> Recovery | None:
+    """A root's refusal: Deciding commits a target, or a logged-out user turn (one that holds) waits for the pool."""
+    stamp = root.wake_stamp()
+    outcome = await root.attempt(cause)
+    if outcome is not None and outcome.state in ("moved", "switched"):
+        return Recovery(partial(_announce, outcome.event), "account")
+    # only a login can bring a refused account back: other refusals keep their error path (serve's model fallback)
+    if (
+        outcome is not None and outcome.state == "exhausted" and cause == "login_required"
+        and budget is not None and budget.hold_rate_limit and root.can_wait()
+    ):
+        return Recovery(partial(_root_wait, root, cause, stamp), "account")
+    return None
+
+
+async def _announce(event: StreamEvent | None, *, reset: bool) -> AsyncIterator[StreamEvent]:
+    async for reset_event in _reset_only(reset=reset):
+        yield reset_event
+    if event is not None:
+        yield event
+
+
+async def _root_wait(root: RootFailover, cause: Cause, stamp: object, *, reset: bool) -> AsyncIterator[StreamEvent]:
+    """Waiting at a root: a held notice, then Deciding again on each pool wake or reset until a target runs."""
+    from . import CAUSE_TEXT
+
+    async for event in _reset_only(reset=reset):
+        yield event
+    while True:
+        deadline, _known = await root.wait_bound()
+        yield StreamEvent(StreamEventType.RETRY, data={
+            "kind": "account_wait", "reason": cause, "until": deadline,
+            "text": f"waiting for an account ({CAUSE_TEXT[cause]}); log in to resume",
+        })
+        await root.wait_for_pool(deadline, stamp)
+        stamp = root.wake_stamp()
+        # the refused account may serve again once the pool says so (a login, a mark clear, a reset)
+        retried = await root.attempt(cause, exclude_held=False)
+        if retried is not None and retried.continues:
+            if retried.event is not None:
+                yield retried.event
+            return
 
 
 def _recovers(owner: Any, budget: CompletionRetryBudget | None) -> bool:

@@ -126,6 +126,8 @@ _TOP_KEYS = frozenset(
         "voice",
         "subscription_proxy",
         "model_classes",
+        # the root session's model class (global only; profiles name their own)
+        "model_class",
     }
 )
 _PROJECT_SAFE_KEYS = frozenset(
@@ -339,6 +341,7 @@ class Settings:
     redacted_keys: tuple[str, ...] = ()
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
     model_classes: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAPPING)
+    model_class: str | None = None
 
 
 DEFAULT_MEMORY_MODEL = "gpt-5.6-luna"
@@ -390,6 +393,8 @@ class ResolvedConfig:
     model_explicit: bool = False
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
     model_classes: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAPPING)
+    # a root session fails over through this class; None moves accounts on its own model only
+    model_class: str | None = None
     # idle-time compaction size for root sessions; 0 is off
     idle_compaction_tokens: int = 0
 
@@ -646,6 +651,7 @@ def resolve(
         model_explicit=cli_model is not None,
         openai_endpoints=settings.openai_endpoints,
         model_classes=settings.model_classes,
+        model_class=settings.model_class,
         idle_compaction_tokens=settings.idle_compaction_tokens or 0,
     )
 
@@ -951,6 +957,10 @@ def _validate(
     allow, deny, ask = _validated_approval(data, notices, warnings)
     keybindings = _validated_keybindings(data, notices)
     model_classes = _validated_model_classes(data, notices)
+    model_class = _validated_string(data, "model_class", notices)
+    if model_class is not None and not is_valid_model_class_name(model_class):
+        notices.append("settings · ignored key 'model_class': invalid class name")
+        model_class = None
     return Settings(
         codex_proxy=_validated_codex_proxy(data),
         provider=provider,
@@ -997,6 +1007,7 @@ def _validate(
         voice_model=voice_model,
         openai_endpoints=_openai_endpoints(data.get("openai", {})),
         model_classes=model_classes,
+        model_class=model_class,
     )
 
 

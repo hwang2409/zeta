@@ -510,26 +510,6 @@ class SlashHandlerMixin(DevicesPanelMixin):
         self._show_accounts_picker(snapshot)
         return ""
 
-    def _handle_account_limit(self, event: StreamEvent) -> asyncio.Task[None]:
-        context = self.loop.account_context
-
-        async def show() -> None:
-            snapshot = await self._accounts_snapshot(context)
-            alternative = event.data.get("alternative")
-            if event.data.get("action") == "switch" and isinstance(alternative, str):
-                snapshot = AccountListSnapshot(
-                    tuple(
-                        item
-                        for item in snapshot.displays
-                        if str(item.account) == alternative
-                    ),
-                    snapshot.selected,
-                    snapshot.defaults,
-                )
-            self._show_accounts_picker(snapshot)
-
-        return asyncio.create_task(show())
-
     @property
     def accounts_picker_active(self) -> bool:
         return self._accounts_picker is not None

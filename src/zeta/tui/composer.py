@@ -23,6 +23,7 @@ from ..core.abort import AbortSignal
 from ..core.slash import compaction_row_text
 from ..input_redaction import redact_oauth_callbacks
 from ..media.image_policy import image_policy_for_provider
+from ..models.catalog import provider_for_model
 from ..protocol.types import (
     FAILED_TURN_ERROR,
     FAILED_TURN_MARKER,
@@ -372,8 +373,9 @@ class TurnConsumerMixin:
                                 )
                             else:
                                 self._print_event_row(event, rendered, blank_before=None)
-                    if event.type is StreamEventType.ACCOUNT_LIMIT:
-                        self._handle_account_limit(event)
+                    if event.type is StreamEventType.ACCOUNT_FAILOVER and "agent_instance_id" not in event.data:
+                        # this session's own failover: the header follows the model it now runs on
+                        self._follow_root_failover(event.data)
                     if event.type is StreamEventType.TOOL_EXECUTION_UPDATE:
                         self._invalidate_tool_output_prompt()
                         continue
@@ -413,6 +415,12 @@ class TurnConsumerMixin:
             self._cancel_tool_invalidation()
             self._finish_stream_invalidation()
         return notification_failure
+
+    def _follow_root_failover(self, data: Mapping[str, Any]) -> None:
+        model = data.get("to_model")
+        if isinstance(model, str) and model != self.model:
+            self.model = model
+            self.provider = provider_for_model(model)
 
     async def _present_agent_notification(
         self, event: StreamEvent, *, blank_before: bool

@@ -555,15 +555,18 @@ def _compact_notification_text(value: str, limit: int) -> str:
 
 
 def _account_failover_row(data: Mapping[str, Any], identity_index: AgentIdentityIndex | None) -> Text:
-    """One compact line: ``worker switched anthropic:work -> codex:work2 (usage limit) · gpt-6.2-sol``."""
+    """One compact line: ``worker switched anthropic:work -> codex:work2 (usage limit) · gpt-6.2-sol``.
+
+    A root session's own switch names no child: ``session switched ...``.
+    """
     handle, target = data.get("agent_instance_id"), data.get("to_account")
-    if not isinstance(handle, str) or not isinstance(target, str):
+    if (handle is not None and not isinstance(handle, str)) or not isinstance(target, str):
         return Text("account switch unavailable", style=theme.ERROR)
-    identity = (identity_index or AgentIdentityIndex()).resolve(handle)
+    label = "session" if handle is None else (identity_index or AgentIdentityIndex()).resolve(handle).label
     source = data.get("from_account") if isinstance(data.get("from_account"), str) else "its account"
     cause = str(data.get("cause", "")).replace("_", " ")
     model = data.get("to_model") if data.get("to_model") != data.get("from_model") else None
-    line = f"{identity.label} switched {source} -> {target} ({cause})" + (f" · {model}" if model else "")
+    line = f"{label} switched {source} -> {target} ({cause})" + (f" · {model}" if model else "")
     return Text(_strip_terminal_controls(line), style=theme.NOTICE, overflow="ellipsis", no_wrap=True)
 
 
@@ -1051,9 +1054,7 @@ def render_event(
             reset = "no reset time from the provider" + (f" · {detail}" if detail else "")
         else:
             reset = f"resets {event.data.get('reset_local', event.data.get('resets_at', 'unknown'))}"
-        action = event.data.get("action")
-        suffix = " · enter switches account" if action == "switch" else " · opening /accounts"
-        return Text(f"account limit · {account} · {reset}{suffix}", style=theme.WARNING)
+        return Text(f"account limit · {account} · {reset}", style=theme.WARNING)
     if event.type is StreamEventType.ACCOUNT_STATE_UNKNOWN:
         return Text(
             "account state unknown · rechecking before provider call · use /accounts if it fails",

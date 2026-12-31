@@ -931,7 +931,7 @@ class AgentLoop(
             provider_retry_usage: dict[str, Any] | None = None
             incomplete_tool_name: str | None = None
             provider_started = False
-            observed = ObservedCompletion()
+            observed = ObservedCompletion(self)
             # the one owner of this call's inference span: leaving the block ends it once
             with self._observe_inference() as inference:
                 try:
@@ -1226,7 +1226,7 @@ class AgentLoop(
                     await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
                     wake_acknowledged = True
                 if provider_error.code != "harness_error" and (recovery := await provider_recovery(
-                        owner, provider_retry_budget, provider_error, source)) is not None:
+                        self, provider_retry_budget, provider_error, source)) is not None:
                     delivery_published |= provider_started and has_active_delivery
                     async for recovery_event in recovery.events(
                         reset=bool(partial_blocks or assistant_message is not None),

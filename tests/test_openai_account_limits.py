@@ -3,8 +3,8 @@
 Rows, each through its public seam:
 - 429/503 with a long Retry-After holds the endpoint's account, per account: a root
   notification turn ends at once and a user send still runs (serve).
-- 402 insufficient credits is the no-reset subscription limit with fixed detail and
-  ``action: "accounts"`` (serve and TUI).
+- 402 insufficient credits is the no-reset subscription limit with fixed detail
+  (serve and TUI).
 - an OpenAI child never moves account or switches provider (child failover).
 - the recovery probe owner is per account (recovery probe).
 """
@@ -209,8 +209,6 @@ async def test_402_is_a_no_reset_limit_with_fixed_detail_and_no_suggestion_on_se
         limit, error = frames["account_limit"], frames["error"]
         data = limit["data"]
         assert (data["account"], data["reset_known"]) == ("openai:work", False)
-        # another openai account exists (another endpoint): still no move suggestion
-        assert (data["action"], data["alternative"]) == ("accounts", None)
         assert data["detail"] == _credits_detail()
         assert error["error"]["code"] == "subscription_limit"
         assert error["error"]["message"].startswith("openai:work reached its subscription limit; ")
@@ -241,7 +239,8 @@ async def test_402_renders_the_limit_in_the_tui(tmp_path: Path, monkeypatch: pyt
         await await_or_fail(app._active_task, what="OpenAI TUI turn")
         visible = " ".join(Text.from_ansi(line).plain.strip() for line in app._transcript.lines(400))
     assert "account limit · openai:work · no reset time from the provider · " in visible, visible
-    assert f"account limit · openai:work · no reset time from the provider · {_credits_detail()} · opening /accounts" in visible
+    assert f"account limit · openai:work · no reset time from the provider · {_credits_detail()}" in visible
+    assert "opening /accounts" not in visible
     assert KEYS["work"] not in visible and BODY not in visible
 
 
