@@ -51,6 +51,7 @@ async def test_relaunch_gate_refuses_input_and_holds_new_work_until_reopen():
     assert hooks.tui_input_admission(None, settles=False)
     hooks._close_for_reopen()  # as a relaunch does until its proven roots are back
     assert not hooks.tui_input_admission(None, settles=False)
+    assert not hooks.tui_input_admission(None, settles=True), "only a drain lets a read pass"
     await hooks.serve_request_admission(None, settles=True)
     request = asyncio.create_task(hooks.serve_request_admission(None, settles=False))
     turn = asyncio.create_task(hooks.runtime_admission(None, notification_turn=True))
