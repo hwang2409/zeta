@@ -246,4 +246,44 @@ def test_search_highlight_path_still_paints_matches() -> None:
     transcript.end_search()
 
     assert "bg:" not in style_at(transcript._parsed_lines(72)[match_line], column)
-    assert transcript._parsed_lines(72) == transcript._assembled_lines(72)
+    assert transcript._parsed_lines(72) == transcript._assembled_projection(72)[0]
+
+
+def test_live_card_tail_formats_only_visible_changed_units(monkeypatch) -> None:
+    transcript = TranscriptWidget()
+    transcript.append(Text("old history"))
+    for i in range(20):
+        transcript.append(Text(f"history {i}"))
+    transcript.append(Text("unchanged visible row"))
+    call = ToolCall("worker", "agent", {"description": "worker"})
+    start = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=call)
+    transcript.start_tool(call.id, call, render_event(start), start)
+    assert transcript.has_active_agent
+
+    printed = []
+    print_fitting = transcript._print_fitting
+
+    def record(console, output, renderable):
+        printed.append(renderable)
+        return print_fitting(console, output, renderable)
+
+    # test-contract: complexity observe actual formatting, not cache internals
+    monkeypatch.setattr(transcript, "_print_fitting", record)
+
+    def viewport():
+        frame = transcript.create_content(80, 8)
+        return "\n".join(
+            "".join(text for _, text in frame.get_line(i)) for i in range(frame.line_count)
+        )
+
+    assert "unchanged visible row" in viewport()
+    assert not any(getattr(row, "plain", "") == "old history" for row in printed)
+    printed.clear()
+    transcript.update_tool(call.id, Text("running a new step"))
+    assert "running a new step" in viewport()
+    assert len(printed) == 1
+
+    transcript.scroll_to_top()
+    assert "old history" in viewport()
+    transcript.scroll_to_bottom()
+    assert "running a new step" in viewport()
