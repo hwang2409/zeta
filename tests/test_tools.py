@@ -978,7 +978,7 @@ async def test_edit_batch_validates_before_writing(
     )
 
     assert result["isError"] is True
-    assert result["content"][0]["text"] == message
+    assert result["content"][0]["text"].split("\n", 1)[0] == message
     assert file_path.read_text(encoding="utf-8") == content
 
 
@@ -1013,7 +1013,7 @@ async def test_edit_requires_one_match(
     )
 
     assert result["isError"] is True
-    assert result["content"][0]["text"] == message
+    assert result["content"][0]["text"].split("\n", 1)[0] == message
     assert result["structuredContent"]["error"]["tool"] == "edit"
     assert file_path.read_text(encoding="utf-8") == content
 

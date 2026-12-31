@@ -442,12 +442,17 @@ def format_closed_decisions(items: tuple[ProjectAttentionItem, ...]) -> str:
     )
 
 
-def format_open_decisions(items: tuple[DecisionItem, ...], *, fyi: bool | None) -> str:
+def format_open_decisions(
+    items: tuple[DecisionItem, ...], *, fyi: bool | None, forms: tuple[dict, ...] = (),
+) -> str:
     if fyi is not None:
         items = tuple(item for item in items if item.is_fyi == fyi)
-    if not items:
+    if not items and not forms:
         return "no open FYI items" if fyi else "no open attention items"
     lines = ["open FYI items:" if fyi else "open attention items:"]
+    for form in forms:
+        expiry = datetime.fromtimestamp(form["expires_at"], UTC).isoformat(timespec="seconds")
+        lines.append(f"  {form['id']} [server form] {form['server']} · {form['tool']} (expires {expiry})")
     for index, item in enumerate(items):
         if item.other_project and not (index and items[index - 1].other_project):
             lines.append("open decisions in other projects:")

@@ -15,8 +15,10 @@ from tests.support.replay_transport import (
     replay_server,
 )
 from tests.test_server_replay_table import _backend_factory
+from zeta.core.abort import AbortSignal
+from zeta.mcp.forms import FormConnection, FormOperation
 from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
-from zeta.server.protocol import EventDescriptor
+from zeta.server.protocol import Access, EventDescriptor
 from zeta.storage_format import advance
 
 
@@ -28,6 +30,7 @@ from zeta.storage_format import advance
     ("unix", "parked"), ("unix", "replay-terminal"), ("unix", "legacy-precommit"),
     ("unix", "notification-context"), ("websocket", "notification-context"),
     ("unix", "budget-config"), ("websocket", "budget-config"),
+    ("unix", "attention-forms"), ("websocket", "attention-forms"),
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -36,6 +39,10 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
         "session": 53, "connection": 2, "global": 2,
     }
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
+    assert EventDescriptor.ATTENTION_FORMS_CHANGED.destination == "session"
+    assert EventDescriptor.ATTENTION_FORMS_CHANGED.features == {"attention_form_v1"}
+    assert EventDescriptor.ATTENTION_FORMS_CHANGED.access is Access.CONTROLLER_READ
+    assert EventDescriptor.ATTENTION_FORMS_CHANGED.legacy_observers is False
     if case == "notification-context":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
     elif case == "budget-config":
@@ -89,7 +96,91 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
                 ]
                 assert received == [(name, session_id, {"items": [expected_item]})]
             return
-        if case == "budget-config":
+        if case == "attention-forms":
+            other_controller = await connect_replay(server, transport)
+            legacy_observer = await connect_replay(server, transport)
+            clients.extend((other_controller, legacy_observer))
+            feature = "attention_form_v1"
+            descriptor = EventDescriptor.ATTENTION_FORMS_CHANGED
+            for client, observer, replay, extra in (
+                (first, False, True, ("multi_controller", feature)),
+                (second, True, True, (feature,)),
+                (other_controller, False, True, ("multi_controller", feature)),
+                (legacy_observer, True, False, (feature,)),
+            ):
+                hello = await negotiate(client, replay=replay, observer=observer, extra=extra, protocol_version="1.2")
+                assert "result" in hello, hello
+                assert feature in hello["result"]["capabilities"]["features"]
+                assert ("attention_form" in hello["result"]["capabilities"]["requests"]) == (not observer)
+            created = await first.request(2, "new_session", {})
+            session_id = created["result"]["session"]["session_id"]
+            assert "result" in await other_controller.request(2, "new_session", {})
+            for client in (first, second):
+                joined = await client.request(3, "session_history_and_subscribe", {"session_id": session_id})
+                assert "result" in joined, joined
+            first_record = server.controllers.resident(session_id)
+            assert first_record is not None and first_record.runtime.loop is not None
+            forms = first_record.runtime.loop.tool_registry.mcp_forms
+            canary = "form-routing-prompt-canary"
+            operation = FormOperation(
+                forms, "fixture", "ask", "call-1", lambda: True, AbortSignal(),
+                deadline=asyncio.get_running_loop().time() + 30,
+            )
+            peer = FormConnection(True)
+            replies: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+            try:
+                peer.sent(1, operation)
+                assert peer.dispatch(
+                    {
+                        "jsonrpc": "2.0", "id": "peer-1", "method": "elicitation/create",
+                        "params": {
+                            "message": canary,
+                            "requestedSchema": {"type": "object", "properties": {"label": {"type": "string"}}},
+                        },
+                    },
+                    replies.put,
+                    parent=1,
+                )
+                [row] = forms.list()  # A rejected peer form cannot emit an event.
+                published = await first.event(descriptor.value)
+                assert published["session_id"] == session_id
+                assert published["data"] == {"count": 1}
+                assert canary not in str(published)
+                observer_denied = await second.request(
+                    4, "attention_form", {"session_id": session_id, "id": row["id"], "operation": "detail"},
+                )
+                assert observer_denied["error"]["data"]["code"] == "observer_read_only"
+                assert canary not in str(observer_denied)
+                other_denied = await other_controller.request(
+                    4, "attention_form", {"session_id": session_id, "id": row["id"], "operation": "detail"},
+                )
+                assert "error" in other_denied and canary not in str(other_denied)
+                rejoined = await second.request(
+                    5, "session_history_and_subscribe", {"session_id": session_id},
+                )
+                assert "result" in rejoined, rejoined
+                assert canary not in str(rejoined)
+                assert not any(
+                    entry.get("event") == descriptor.value
+                    for entry in rejoined["result"].get("history", ())
+                )
+            finally:
+                peer.close()
+            cleared = await first.event(descriptor.value)
+            assert cleared["session_id"] == session_id
+            assert cleared["data"] == {"count": 0}
+            assert canary not in str(cleared)
+            for index, client in enumerate(clients):
+                await client.request(98, "status", {})
+                assert canary not in str(client.wire_received)
+                assert not any(
+                    frame.get("params", {}).get("event") == "replay_stream_ended"
+                    for frame in client.wire_received
+                    if not (index == 1 and frame.get("params", {}).get("reason") == "rejoined")
+                ), f"attention_forms_changed evicted replay stream on client {index}"
+            name = descriptor.value
+            expected = [[session_id, session_id], [], [], []]
+        elif case == "budget-config":
             legacy = await connect_replay(server, transport)
             clients.append(legacy)
             budget = ("session_tree_budget_v1",)

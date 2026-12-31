@@ -778,6 +778,23 @@ _SESSION = {
         _object(_SESSION_ID, {"include_unavailable": BOOLEAN}),
         _object({"commands": _array(_object({"name": STRING, "description": STRING, "kind": STRING})), "notices": STRINGS}),
     ),
+    "attention_form": (
+        {"oneOf": [
+            _params({**_SESSION_ID, "operation": {"const": "detail"}, "id": STRING}),
+            _params({**_SESSION_ID, "operation": {"const": "submit"}, "id": STRING,
+                     "action": {"const": "accept"}, "content": OBJECT}),
+            _params({**_SESSION_ID, "operation": {"const": "submit"}, "id": STRING,
+                     "action": {"enum": ["decline", "cancel"]}}),
+        ]},
+        {"oneOf": [
+            _params({"state": {"const": "claimed"}}),
+            _params({"form": _object({
+                "id": STRING, "kind": {"const": "server_form"}, "server": STRING,
+                "tool": STRING, "tool_call_id": STRING, "expires_at": {"type": "number"},
+                "message": STRING, "requested_schema": OBJECT, "warning": STRING,
+            }, {"code_parent_id": STRING})}),
+        ]},
+    ),
     "slash_run": (_object({**_SESSION_ID, "text": STRING}), _object({"kind": STRING})),
     # the resource variant (account_list_idle_v1) needs no session and wraps the rows
     "account_list": (
