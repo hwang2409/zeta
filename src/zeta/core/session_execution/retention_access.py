@@ -13,11 +13,6 @@ from pathlib import Path
 from ...locking import RETENTION_HOME_ID, domain_lock_name
 from ...storage_format import StorageFeature, feature_enabled, verify
 
-
-class RetentionYieldError(RuntimeError):
-    """Retention did not release the requested resource in time."""
-
-
 _WAIT_DEADLINE = 2.0
 
 
@@ -145,9 +140,9 @@ def acquire_after_retention_yield(
             try:
                 fcntl.flock(active_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as still_active:
-                raise RetentionYieldError(
-                    "retention did not yield to user open"
-                ) from still_active
+                # a pass that did not yield in time is the caller's typed
+                # refusal too, so every existing in-use handler covers it.
+                raise blocked(second) from still_active
             raise blocked(second) from second
     finally:
         fcntl.flock(request_fd, fcntl.LOCK_UN)

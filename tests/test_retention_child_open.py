@@ -33,10 +33,13 @@ class _SweepHolder:
     with a planner in another process.
     """
 
-    def __init__(self, home: Path, directory: Path, *, full: bool = False) -> None:
+    def __init__(
+        self, home: Path, directory: Path, *, full: bool = False, yields: bool = True
+    ) -> None:
         self._home = home
         self._directory = directory
         self._full = full
+        self._yields = yields
         self.held = threading.Event()
         self.saw_request = False
         self.error: BaseException | None = None
@@ -58,7 +61,7 @@ class _SweepHolder:
                         fds.append(os.open(self._directory / name, os.O_RDONLY))
                         fcntl.flock(fds[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.held.set()
-                while not planner_request_pending(self._home):
+                while not (self._yields and planner_request_pending(self._home)):
                     # test-contract: latency a pass polls its yield check; the opener waits <= 2 s for it
                     if self._stop.wait(0.001):
                         return
@@ -99,10 +102,10 @@ def _home_with_child(tmp_path: Path):
     return home, lease, root, agents
 
 
-def _open_child(agents: Path, lease, *, read_only: bool) -> str:
+def _open_child(agents: Path, lease, *, read_only: bool, session_id: str = "1") -> str:
     try:
         store = ConversationStore(
-            agents, session_id="1", _storage_lease=lease,
+            agents, session_id=session_id, _storage_lease=lease,
             _read_only=read_only, _must_exist=True,
         )
     except SessionInUseError as exc:
@@ -136,6 +139,48 @@ def test_writable_child_open_waits_out_the_full_sweep_lock_set(tmp_path: Path) -
         assert _open_child(agents, lease, read_only=False) == "opened"
         holder.release()
         assert holder.saw_request, "the child open never asked retention to yield"
+    finally:
+        if holder is not None:
+            holder.release()
+        root.close()
+        lease.close()
+
+
+@pytest.mark.platform
+def test_grandchild_open_waits_for_retention_yield(tmp_path: Path) -> None:
+    home, lease, root, agents = _home_with_child(tmp_path)
+    holder = None
+    try:
+        grandchildren = agents / "1" / "agents"
+        grandchildren.mkdir()
+        ConversationStore(grandchildren, session_id="g", _storage_lease=lease).close()
+        holder = _SweepHolder(home, grandchildren / "g")
+        assert _open_child(grandchildren, lease, read_only=True, session_id="g") == "opened"
+        holder.release()
+        assert holder.saw_request, "the grandchild open never asked retention to yield"
+    finally:
+        if holder is not None:
+            holder.release()
+        root.close()
+        lease.close()
+
+
+@pytest.mark.platform
+def test_child_open_when_retention_never_yields_is_session_in_use(tmp_path: Path) -> None:
+    home, lease, root, agents = _home_with_child(tmp_path)
+    holder = None
+    try:
+        holder = _SweepHolder(home, agents / "1", yields=False)
+        outcome = "opened"
+        try:
+            # waits out the 2 s product deadline, then refuses
+            with session_directory(agents, "1", lifetime=True):
+                pass
+        except SessionInUseError:
+            outcome = "refused"
+        except RuntimeError as exc:
+            outcome = f"runtime error: {exc}"
+        assert outcome == "refused", outcome
     finally:
         if holder is not None:
             holder.release()

@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from zeta.core.session_execution.retention_access import (
-    RetentionYieldError,
     acquire_after_retention_yield,
     retention_home,
 )
@@ -140,15 +139,15 @@ def test_timeout_then_retry_can_safely_succeed(tmp_path: Path) -> None:
         holder.release()
 
 
-def test_timeout_with_active_planner_is_a_retention_yield_error(tmp_path: Path) -> None:
+def test_timeout_with_active_planner_is_the_typed_refusal(tmp_path: Path) -> None:
     _prepare(tmp_path)
     holder = _start_holder(tmp_path)
     target = _target(tmp_path)
     now = [3.0]
     try:
-        with pytest.raises(RetentionYieldError, match="did not yield"):
+        with pytest.raises(ValueError, match="typed refusal"):
             acquire_after_retention_yield(
-                tmp_path, _blocked(target), lambda exc: exc,
+                tmp_path, _blocked(target), lambda exc: ValueError("typed refusal"),
                 clock=lambda: now[0], wait=lambda _: now.__setitem__(0, 6.0),
             )
     finally:
