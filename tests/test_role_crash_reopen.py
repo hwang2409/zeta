@@ -99,7 +99,10 @@ async def role_home(tmp_path, monkeypatch):
         with claim_role(registry, project, role_id) as claim:
             claim.switch(expected=None, switch_id="b" * 32, new_root=root, refs=(), permit=host.host_permit)
         record = read_roles(registry, project)[role_id]
-        commit_lane(registry, project, record, lane_id, CreateLane(_lane(lane_id, role_id)), retries=0)
+        commit_lane(
+            registry, project, record, lane_id, CreateLane(_lane(lane_id, role_id)),
+            sessions_dir=manager.sessions_dir, retries=0,
+        )
 
     root = await create()
     await asyncio.to_thread(adopt, ROLE, root, "e" * 32)

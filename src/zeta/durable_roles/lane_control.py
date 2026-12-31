@@ -175,6 +175,7 @@ def spawned_run(sessions_dir: Path, epoch: int, reservation: Reservation) -> str
     from ..core.child_spawn_operation import (
         ChildSpawnOperation,
         ChildSpawnOperationError,
+        ChildSpawnOperationGenerationError,
         ChildSpawnOperationIdentity,
         ParentGeneration,
     )
@@ -185,6 +186,11 @@ def spawned_run(sessions_dir: Path, epoch: int, reservation: Reservation) -> str
         generation = ParentGeneration.from_directory(
             sessions_dir, reservation.source_root, observed_storage_epoch=epoch,
         )
+    except ChildSpawnOperationGenerationError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return None  # the source root is gone: no parent, no run
+        raise unsettled from None
+    try:
         operation = ChildSpawnOperation.acquire(generation, digest)
     except ChildSpawnOperationError:  # busy: the spawn is running now
         raise unsettled from None
@@ -294,18 +300,26 @@ def _still_valid(lane: LaneState | None, command: LaneCommand) -> bool:
     return False
 
 
-def _revalidated(registry: ProjectRegistry, project_id: str, role_id: str, lane_id: str, command: LaneCommand) -> RoleRecord:
-    """The fresh role a lost targeted command retries against, or the conflict again."""
+def _revalidated(
+    registry: ProjectRegistry, sessions_dir: Path, project_id: str, role_id: str, lane_id: str, command: LaneCommand,
+) -> RoleRecord:
+    """The fresh role a lost targeted command retries against, or the conflict again.
+
+    The same reservation can have been released, spawned and held again since the
+    command was checked: retry and skip check again that its lead has stopped.
+    """
     fresh = read_roles(registry, project_id).get(role_id)
     lane = None if fresh is None else next((item for item in fresh.lanes if item.lane_id == lane_id), None)
     if fresh is None or isinstance(command, (EditQueue, CreateLane)) or not _still_valid(lane, command):
         raise RoleConflict("role CAS conflict")
+    assert lane is not None
+    _require_stopped(sessions_dir, registry._storage_lease.observed_epoch, lane, command)
     return fresh
 
 
 def commit_lane(
     registry: ProjectRegistry, project_id: str, record: RoleRecord, lane_id: str, command: LaneCommand,
-    *, retries: int,
+    *, sessions_dir: Path, retries: int,
 ) -> RoleRecord:
     """Commit `command` at `record`'s revision; on a lost CAS revalidate and retry. Returns the role after."""
     for attempt in range(retries + 1):
@@ -319,7 +333,7 @@ def commit_lane(
             if attempt == retries:
                 raise
             try:
-                record = _revalidated(registry, project_id, record.role_id, lane_id, command)
+                record = _revalidated(registry, sessions_dir, project_id, record.role_id, lane_id, command)
             except RoleConflict:
                 raise conflict from None
     after = read_roles(registry, project_id).get(record.role_id)
@@ -360,7 +374,7 @@ def run_lane_command(
             _require_stopped(sessions_dir, registry._storage_lease.observed_epoch, lane, command)
     except (TypeError, ValueError) as exc:
         raise LaneCommandError(str(exc)) from None
-    after = commit_lane(registry, project_id, record, lane_id, command, retries=1)
+    after = commit_lane(registry, project_id, record, lane_id, command, sessions_dir=sessions_dir, retries=1)
     committed = next((item for item in after.lanes if item.lane_id == lane_id), None)
     if committed is None:
         raise RoleConflict("lane changed")

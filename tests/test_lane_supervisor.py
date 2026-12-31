@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import subprocess
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -31,9 +32,15 @@ from zeta.core.child_spawn_operation import (
 )
 from zeta.core.session import SessionManager
 from zeta.durable_roles import LaneConflict, RoleConflict, claim_role, host, read_roles
-from zeta.durable_roles.lane_commands import EditQueue, ReserveLead, SkipTicket
+from zeta.durable_roles.lane_commands import (
+    EditQueue,
+    ReserveLead,
+    RetryLead,
+    SkipTicket,
+)
 from zeta.durable_roles.lane_control import (
     LaneCommandError,
+    LeadSpawnUnsettled,
     commit_lane,
     run_lane_command,
 )
@@ -350,19 +357,22 @@ async def test_skip_revalidates_its_ticket_and_queue_edits_never_retry(lanes):
         args={"tickets": ["ZETA-1", "ZETA-2", "ZETA-3"]},
     )
     after = await asyncio.to_thread(
-        commit_lane, env.registry, env.project, stale, lane.lane_id, SkipTicket("ZETA-1", None), retries=1,
+        commit_lane, env.registry, env.project, stale, lane.lane_id, SkipTicket("ZETA-1", None),
+        sessions_dir=env.sessions, retries=1,
     )
     [committed] = after.lanes
     assert committed.queue == ("ZETA-2", "ZETA-3")
     with pytest.raises(LaneConflict) as conflict:
         await asyncio.to_thread(
-            commit_lane, env.registry, env.project, stale, lane.lane_id, EditQueue(("ZETA-9",)), retries=1,
+            commit_lane, env.registry, env.project, stale, lane.lane_id, EditQueue(("ZETA-9",)),
+            sessions_dir=env.sessions, retries=1,
         )
     assert conflict.value.queue == ("ZETA-2", "ZETA-3")
     # A skip whose ticket is no longer the head is refused, not applied to the new head.
     with pytest.raises(RoleConflict) as stale_skip:
         await asyncio.to_thread(
-            commit_lane, env.registry, env.project, stale, lane.lane_id, SkipTicket("ZETA-1", None), retries=1,
+            commit_lane, env.registry, env.project, stale, lane.lane_id, SkipTicket("ZETA-1", None),
+            sessions_dir=env.sessions, retries=1,
         )
     assert type(stale_skip.value) is RoleConflict
     _, lane = await asyncio.to_thread(_lane, env)
@@ -434,12 +444,47 @@ def _hold_spawn(env, reservation):
     return ChildSpawnOperation.acquire(generation, digest)
 
 
-@pytest.mark.parametrize("spawn", ["unstarted", "in-flight"])
+@pytest.mark.parametrize("action", ["retry", "skip"])
+async def test_a_lost_cas_retry_or_skip_checks_again_that_the_lead_stopped(lanes, action):
+    """Checked while held and unspawned; then released, spawned and held again before the commit lands."""
+    env = lanes
+    await asyncio.to_thread(_create, env, ["ZETA-1", "ZETA-2"])
+    record, lane = await asyncio.to_thread(_lane, env)
+    await asyncio.to_thread(
+        commit_lane, env.registry, env.project, record, lane.lane_id, ReserveLead(), sessions_dir=env.sessions, retries=0,
+    )
+
+    def lane_action(name):
+        return run_lane_command(env.registry, env.sessions, env.project, action=name, lane_id=lane.lane_id)
+
+    await asyncio.to_thread(lane_action, "hold")
+    stale, lane = await asyncio.to_thread(_lane, env)
+    reservation = lane.lead.reservation
+    command = RetryLead(reservation) if action == "retry" else SkipTicket("ZETA-1", reservation)
+    await asyncio.to_thread(lane_action, "release")
+    spawning = await asyncio.to_thread(_hold_spawn, env, reservation)
+    try:
+        await asyncio.to_thread(lane_action, "hold")
+        with pytest.raises(LeadSpawnUnsettled, match="has not settled"):
+            await asyncio.to_thread(
+                commit_lane, env.registry, env.project, stale, lane.lane_id, command,
+                sessions_dir=env.sessions, retries=1,
+            )
+    finally:
+        await asyncio.to_thread(spawning.close)
+    _, lane = await asyncio.to_thread(_lane, env)
+    # The spawn may still start the lead: the reservation stands, so never a second lead.
+    assert (lane.queue, lane.lead.reservation, lane.last_attempt) == (("ZETA-1", "ZETA-2"), reservation, 1)
+
+
+@pytest.mark.parametrize("spawn", ["unstarted", "in-flight", "root-removed"])
 async def test_an_unbound_reservation_of_an_earlier_root_is_settled_by_its_spawn_record(lanes, spawn):
     env = lanes
     await asyncio.to_thread(_create, env, ["ZETA-1"])
     record, lane = await asyncio.to_thread(_lane, env)
-    await asyncio.to_thread(commit_lane, env.registry, env.project, record, lane.lane_id, ReserveLead(), retries=0)
+    await asyncio.to_thread(
+        commit_lane, env.registry, env.project, record, lane.lane_id, ReserveLead(), sessions_dir=env.sessions, retries=0,
+    )
     _, lane = await asyncio.to_thread(_lane, env)
     earlier = lane.lead.reservation
     opened = await asyncio.to_thread(
@@ -453,6 +498,9 @@ async def test_an_unbound_reservation_of_an_earlier_root_is_settled_by_its_spawn
             claim.switch(expected=claim.read(), switch_id="c" * 32, new_root=successor, refs=(), permit=host.host_permit)
 
     await asyncio.to_thread(switch)
+    if spawn == "root-removed":
+        # No parent session, no run: the reservation is proven unstarted.
+        await asyncio.to_thread(shutil.rmtree, env.sessions / earlier.source_root)
     held = await asyncio.to_thread(_hold_spawn, env, earlier) if spawn == "in-flight" else None
     loop = _RootLoop(env)
     loop.store.session_id = successor
