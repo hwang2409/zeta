@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from ...resource_protocol import Access, ResourceMethod
+from ..resource_protocol import Access, ResourceMethod
 
 FEATURE = "watch_v1"
 
 
 async def watch(client, request_id, params, controller):
-    from ....core.store._child_runs import parse_child_run_id
-    from ....runtime.role_resume import RoleOpenedSession
-    from ....watch.authority import WatchAccessRefused
-    from ....watch.polling import RateLimited
-    from ....watch.reader import list_watches
-    from ...protocol import ErrorDescriptor, ProtocolError
-    from ...session_visibility import read_watch_references
-    from ..registry import _require_attached_session
+    from ...core.store._child_runs import parse_child_run_id
+    from ...runtime.role_resume import RoleOpenedSession
+    from ...watch.authority import WatchAccessRefused
+    from ...watch.polling import RateLimited
+    from ...watch.reader import list_watches
+    from ..protocol import ErrorDescriptor, ProtocolError
+    from ..session_visibility import read_watch_references
+    from .registry import _require_attached_session
 
     runtime = controller.runtime
     _require_attached_session(runtime, params)

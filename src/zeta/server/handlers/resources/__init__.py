@@ -1,6 +1,7 @@
 """Serve resource families, each with a local feature flag and method list."""
 
-from .. import roles
+from ... import attention_forms
+from .. import roles, watch
 from . import (
     account_list,
     agent_catalog,
@@ -24,10 +25,10 @@ from . import (
     session_read,
     session_tree_budget,
     telemetry_evidence,
-    watch,
 )
 
 FAMILIES = (
+    attention_forms,
     home_settings,
     agent_catalog,
     child_control,

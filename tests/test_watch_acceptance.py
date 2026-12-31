@@ -205,7 +205,7 @@ async def test_watch_singleton_real_request_and_capacity_retry(tmp_path, monkeyp
 
     from tests.support.fake_backend import FakeBackend, ScriptedTurn
     from zeta.protocol.types import StreamEventType, TextContent
-    from zeta.server.handlers.resources.watch import watch as serve_watch
+    from zeta.server.handlers.watch import watch as serve_watch
     from zeta.tui.cards.agent import AgentRunCommandMixin
 
     home = tmp_path / "home"
@@ -467,7 +467,7 @@ async def test_collector_settles_terminal_unicode_evidence_once(tmp_path, monkey
     from tests.test_watch_authority import ATTEMPT, RUN_GRANT, Provider
     from zeta.core.store._validation import validate_watch_result_data
     from zeta.protocol.types import StreamEventType, TextContent
-    from zeta.server.handlers.resources.watch import watch as serve_watch
+    from zeta.server.handlers.watch import watch as serve_watch
     from zeta.watch import collector as collector_module
     from zeta.watch.collector import WatchCollector
     from zeta.watch.effects import WatchEffects

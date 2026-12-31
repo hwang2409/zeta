@@ -41,7 +41,7 @@ from ..storage_format import (
 from ..transcript_search.index import TranscriptIndexError, remove_indexed_sessions
 from ..watch.references import has_watch_references
 from . import CoordinatorToken
-from ._format import (
+from .record_format import (
     validate_retention_arm,
     validate_retention_manifest,
     validate_retention_reservation,

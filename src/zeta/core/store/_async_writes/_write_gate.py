@@ -1,7 +1,11 @@
-"""The write-start gate shared by a caller and its durable mutation worker."""
+"""Admission and write-start coordination for durable store mutations."""
 
 import asyncio
 import threading
+
+
+class ConversationStoreClosedError(ValueError):
+    """The store closed admission before the mutation could be submitted."""
 
 
 class _MutationCancellation:

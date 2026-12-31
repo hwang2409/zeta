@@ -75,6 +75,8 @@ def project_policy(client: Any, loop: Any, row: dict[str, Any]) -> dict[str, Any
 
 
 async def send(params: dict[str, Any], controller) -> dict[str, object]:
+    from ...input_redaction import redact_oauth_callbacks
+
     runtime = controller.runtime
     store = validation.active(runtime, params)
     run_id = params.get("run_id")
@@ -93,7 +95,7 @@ async def send(params: dict[str, Any], controller) -> dict[str, object]:
     sent = await send_to_run(
         store,
         run_id,
-        text,
+        redact_oauth_callbacks(text),
         owner=loop._background_owner,
         channel=loop._background_owner.conversation_channel,
         origin=MessageOrigin.USER,

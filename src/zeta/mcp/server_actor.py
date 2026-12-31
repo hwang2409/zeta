@@ -16,6 +16,7 @@ from ..tools.registry import ToolRegistry
 from ..protocol.types import StructuredToolResult
 from ..telemetry import Telemetry
 from .abandoned_closes import AbandonedCloses, live_abandoned_closes
+from .forms import FORM_OPERATION, FormOperation
 from .call_deadline import MCPCallDeadline, finish_call_cleanup
 from .client import (
     MCPAuthRequiredError,
@@ -328,6 +329,7 @@ class MCPServerActor(MCPDefinitionPublisher):
         abort_signal: AbortSignal,
         *,
         generation: int,
+        form_operation: FormOperation | None = None,
     ) -> StructuredToolResult:
         telemetry = self._telemetry
         with telemetry.mcp_span("tools/call", server=self.name, target=tool_name) as span:
@@ -344,6 +346,7 @@ class MCPServerActor(MCPDefinitionPublisher):
                 future,
                 telemetry.current_trace_context(),
                 span,
+                form_operation=form_operation,
             )
             if self.is_terminal:
                 return _unavailable_result(self.name)
@@ -930,13 +933,16 @@ class MCPServerActor(MCPDefinitionPublisher):
         call_deadline = MCPCallDeadline.start(
             self._call_deadline_seconds, clock=self._deadline_clock
         )
-        call = asyncio.create_task(
-            client.call_tool(
-                request.tool_name,
-                request.arguments,
-                request.abort_signal,
+        operation = request.form_operation
+        if operation is not None:
+            operation.deadline = min(call_deadline.expires_at, operation.code_deadline or call_deadline.expires_at)
+        token = FORM_OPERATION.set(operation)
+        try:
+            call = asyncio.create_task(
+                client.call_tool(request.tool_name, request.arguments, request.abort_signal)
             )
-        )
+        finally:
+            FORM_OPERATION.reset(token)
         self._children.add(call)
         call.add_done_callback(self._queue_child_finished)
         deadline = asyncio.create_task(call_deadline.wait())

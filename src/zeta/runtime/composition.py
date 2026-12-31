@@ -18,7 +18,7 @@ from ..agent.source_recovery import SourceRecovery
 from ..config.settings import ResolvedConfig
 from ..config.tool_policy import ToolPolicy
 from ..core.approval import ApprovalDecision, ApprovalPolicy
-from ..core.hooks import load_hooks_for_provider
+from ..core.hooks import load_hooks
 from ..core.project_context import (
     ProjectContext,
     ProjectDiscovery,
@@ -308,7 +308,14 @@ def compose_runtime(
         loop_kwargs: dict[str, Any] = {
             "configured_model": config.configured_model,
             "hooks": (
-                load_hooks_for_provider(home, provider)
+                load_hooks(
+                    home,
+                    project_root=(
+                        project_discovery.repo_root
+                        if project_discovery is not None and project_discovery.eligible
+                        else None
+                    ),
+                )
                 if config.allow_hooks or not hooks_restricted
                 else None
             ),

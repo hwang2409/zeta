@@ -574,10 +574,11 @@ def _notification_row(notification_id: str, stored: Mapping[str, Any]) -> dict[s
     data = project_notification_data(stored)
     kind = data.get("kind", "agent_completion")
     if kind == "task_exited":
-        text = (
-            f"background task {data.get('task_id', '?')} exited "
-            f"({data.get('exit_code')}); {data.get('headline', '')}"
-        )
+        code = data.get("exit_code")
+        timeout = data.get("background_phase") == "task_timeout"
+        status = "timed out" if timeout else "exited"
+        outcome = f"{status} ({code})" if code is not None or not timeout else status
+        text = f"background task {data.get('task_id', '?')} {outcome}; {data.get('headline', '')}"
         note = data.get("note")
         if isinstance(note, str) and note:
             text += f"; {note}"

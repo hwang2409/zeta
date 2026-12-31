@@ -53,7 +53,7 @@ from . import (
 from . import (
     RetentionPlannerError as PlannerError,
 )
-from ._format import validate_retention_reservation
+from .record_format import validate_retention_reservation
 
 _descend = descend_directory
 _TRANSCRIPT_NAME = "conversation.jsonl"

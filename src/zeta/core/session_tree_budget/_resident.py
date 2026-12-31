@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -10,7 +9,8 @@ from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
-from ...relay.message import address_project
+from ...protocol.terminal_error import ProviderCause, read_provider_cause
+from ...relay.message import address_project, resident_reply_id
 
 if TYPE_CHECKING:
     from . import _WindowLedger
@@ -48,6 +48,8 @@ _REPLY_INTENT_BASE_KEYS = frozenset({
     "to", "in_reply_to", "kind", "title", "body_code", "window_id",
 })
 _RELAY_ACCEPTED_BASE_KEYS = _REPLY_INTENT_BASE_KEYS | {"relay_accepted_at"}
+# Only provider failures carry a typed cause; budget refusals never do.
+_CAUSE_REASONS = frozenset({"provider_unavailable", "outcome_unknown"})
 _PROVENANCE_KEY_SETS = (
     frozenset(),
     frozenset({"reserved_at"}),
@@ -58,13 +60,6 @@ _PROVENANCE_KEY_SETS = (
 def canonical_record_bytes(record: Mapping[str, Any]) -> bytes:
     """Return canonical ASCII JSON bytes for one reconciliation record."""
     return json.dumps(record, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("ascii")
-
-
-def resident_reply_id(assignment_id: str) -> str:
-    """Return the deterministic 32-hex relay reply ID for one assignment ID."""
-    if type(assignment_id) is not str or _UUID.fullmatch(assignment_id) is None:
-        raise ValueError("invalid resident assignment id")
-    return hashlib.sha256(f"zeta-resident-reply-v1:{assignment_id}".encode("ascii")).hexdigest()[:32]
 
 
 def _valid_relay_address(value: object) -> bool:
@@ -180,6 +175,7 @@ class RelayEnvelope:
     in_reply_to: str
     title: str
     kind: Literal["reply"] = "reply"
+    cause: ProviderCause | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -187,6 +183,7 @@ class RelayEnvelope:
             or type(self.in_reply_to) is not str or _UUID.fullmatch(self.in_reply_to) is None
             or self.kind != "reply"
             or not _valid_title(self.title)
+            or (self.cause is not None and not isinstance(self.cause, ProviderCause))
         ):
             raise ValueError("invalid resident relay reply envelope")
 
@@ -206,6 +203,7 @@ class ReplyIntent:
     body: str
     reply_intent_at: str
     relay_accepted_at: str | None = None
+    cause: ProviderCause | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +223,7 @@ class ResidentReconciliation:
     title: str | None = None
     body_code: ResidentReplyReason | None = None
     window_id: str | None = None
+    cause: ProviderCause | None = None
 
     def to_stored(self) -> dict[str, Any]:
         row: dict[str, Any] = {"assignment_id": self.assignment_id, "state": self.state}
@@ -256,6 +255,8 @@ class ResidentReconciliation:
             if self.state == "relay_accepted":
                 assert self.relay_accepted_at is not None
                 row["relay_accepted_at"] = self.relay_accepted_at
+            if self.cause is not None:
+                row["cause"] = self.cause.to_wire()
         return row
 
     def reply_intent(self) -> ReplyIntent | None:
@@ -283,6 +284,7 @@ class ResidentReconciliation:
             body=render_resident_reply_body(self.body_code, self.window_id),
             reply_intent_at=self.reply_intent_at,
             relay_accepted_at=self.relay_accepted_at,
+            cause=self.cause,
         )
 
     @classmethod
@@ -301,6 +303,7 @@ class ResidentReconciliation:
             title=value.get("title"),
             body_code=value.get("body_code"),
             window_id=value.get("window_id"),
+            cause=read_provider_cause(value.get("cause")),
         )
 
 
@@ -342,7 +345,7 @@ def validate_reconciliation_record(
             raise ValueError("invalid started reconciliation timestamps")
     else:
         base_keys = _REPLY_INTENT_BASE_KEYS if state == "reply_intent" else _RELAY_ACCEPTED_BASE_KEYS
-        if not base_keys <= keys or (keys - base_keys) not in _PROVENANCE_KEY_SETS:
+        if not base_keys <= keys or (keys - base_keys - {"cause"}) not in _PROVENANCE_KEY_SETS:
             raise ValueError("invalid reply reconciliation keys")
         reply_intent_at = record["reply_intent_at"]
         if not is_timestamp(reply_intent_at) or reply_intent_at[:10] > current_window_id:
@@ -375,6 +378,10 @@ def validate_reconciliation_record(
             or record["window_id"] > current_window_id
         ):
             raise ValueError("invalid reply reconciliation fields")
+        if "cause" in keys:
+            cause = read_provider_cause(record["cause"])
+            if cause is None or cause.to_wire() != record["cause"] or record["body_code"] not in _CAUSE_REASONS:
+                raise ValueError("invalid reply reconciliation cause")
 
     if len(canonical_record_bytes(record)) > _MAX_RESIDENT_RECORD_BYTES:
         raise ValueError("resident reconciliation record exceeds 768-byte bound")
@@ -609,6 +616,8 @@ def _build_reply_intent_row(
         "body_code": reason,
         "window_id": window_id,
     }
+    if envelope.cause is not None and reason in _CAUSE_REASONS:
+        row["cause"] = envelope.cause.to_wire()
     if reserved_at is not None:
         row["reserved_at"] = reserved_at
     if started_at is not None:

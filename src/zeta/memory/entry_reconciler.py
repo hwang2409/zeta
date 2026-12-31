@@ -186,6 +186,16 @@ def _source_rank(rows: Sequence[Mapping[str, Any]]) -> tuple[int, bool]:
     return 6, False
 
 
+def _model_cannot_change_state(rows: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether every model proposal over `rows` is rejected by construction.
+
+    Rank 6 means no row is user-, expansion-, or agent-authored. Every subset
+    of such rows is rank 6 too, and `_sources` limits citations to these rows,
+    so every parsed operation has rank 6 and `_semantic_error` rejects it.
+    """
+    return _source_rank(rows)[0] >= 6
+
+
 def _observed_at(rows: Sequence[Mapping[str, Any]], fallback: str) -> str:
     values: list[str] = []
     for row in rows:
@@ -798,27 +808,30 @@ async def reconcile_entry_range(
         return EntryReconciliationResult(
             (), (), usage, selected_start, selected_end, key
         )
-    raw, first_usage, first_truncated = await _invoke(
-        invoke, request.prompt, budget
-    )
-    usage = _sum_usage(usage, first_usage)
-    try:
-        if first_truncated:
-            raise _ProposalError(("response exceeds 32768 bytes",))
-        parsed = _parse(raw, snapshot.state, request.transcript, now)
-    except _ProposalError as first_error:
+    parsed: tuple[_ParsedOperation, ...] = ()
+    # Only the deterministic expiries below can change state for such rows.
+    if not _model_cannot_change_state(request.transcript.rows):
+        raw, first_usage, first_truncated = await _invoke(
+            invoke, request.prompt, budget
+        )
+        usage = _sum_usage(usage, first_usage)
         try:
-            repaired, repair_usage, repair_truncated = await _invoke(
-                invoke, _repair_prompt(request, first_error, raw), budget
-            )
-            usage = _sum_usage(usage, repair_usage)
-            if repair_truncated:
+            if first_truncated:
                 raise _ProposalError(("response exceeds 32768 bytes",))
-            parsed = _parse(repaired, snapshot.state, request.transcript, now)
-        except (ProviderLoginRequiredError, RequestTooLargeError):
-            raise
-        except Exception as exc:
-            raise EntryReconciliationFailure(str(exc), usage) from exc
+            parsed = _parse(raw, snapshot.state, request.transcript, now)
+        except _ProposalError as first_error:
+            try:
+                repaired, repair_usage, repair_truncated = await _invoke(
+                    invoke, _repair_prompt(request, first_error, raw), budget
+                )
+                usage = _sum_usage(usage, repair_usage)
+                if repair_truncated:
+                    raise _ProposalError(("response exceeds 32768 bytes",))
+                parsed = _parse(repaired, snapshot.state, request.transcript, now)
+            except (ProviderLoginRequiredError, RequestTooLargeError):
+                raise
+            except Exception as exc:
+                raise EntryReconciliationFailure(str(exc), usage) from exc
     operations, targets, rejected = _select_groups(
         parsed, snapshot.state, key, now, request.visible_entry_ids
     )

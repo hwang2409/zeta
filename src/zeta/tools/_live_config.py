@@ -1,8 +1,9 @@
-"""Tool-registry operations used by live catalog refresh."""
+"""Tool-registry operations used by live catalog refresh and MCP tool ownership."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -17,6 +18,48 @@ class _LiveConfigRegistryMixin:
 
     def definition_reference(self, name: str) -> ToolDefinition | None:
         return self._tools.get(name)
+
+    def is_mcp_tool(self, name: str) -> bool:
+        """Return whether ``name`` is a mounted MCP tool."""
+        return name in self._mcp_owned
+
+    def is_mcp_owned(self, name: str, owner: object, generation: int) -> bool:
+        """Return whether an MCP definition has this exact owner and generation."""
+        return self._mcp_owned.get(name) == (owner, generation)
+
+    def mcp_owned_names(self, owner: object) -> set[str]:
+        """Return every registered name currently owned by ``owner``."""
+        return {
+            name
+            for name, (current_owner, _generation) in self._mcp_owned.items()
+            if current_owner is owner
+        }
+
+    def unregister_mcp_owner(self, owner: object) -> None:
+        """Remove only definitions currently owned by ``owner``."""
+        for name, (current_owner, _generation) in tuple(self._mcp_owned.items()):
+            if current_owner is owner:
+                self._tools.pop(name, None)
+                self._mcp_owned.pop(name, None)
+                self._mcp_hidden.discard(name)
+
+    def hide_mcp_owner(self, owner: object) -> None:
+        for name, (current_owner, _generation) in self._mcp_owned.items():
+            if current_owner is owner:
+                self._mcp_hidden.add(name)
+
+    def mcp_form_binding(self, name: str, definition: ToolDefinition) -> Callable[[], bool]:
+        store = self._session_store
+        branch = store.active_branch_head_id() if store is not None else None
+
+        def form_binding_live() -> bool:
+            return (not self._closed and self._session_store is store
+                    and (store is None or not store.closed and (branch is None or any(
+                        ref.id == branch for ref in reversed(store.branch_refs())
+                    )))
+                    and self.definition_reference(name) is definition
+                    and name not in self._mcp_hidden and self.tool_is_allowed(name))
+        return form_binding_live
 
     def approval_definition_identity(self, name: str) -> tuple[str, str | None]:
         if name not in self._tools:
