@@ -71,7 +71,41 @@ os.write(ready_fd, b'1')
 # Run nothing until zeta has recorded this process; if zeta died first, EOF ends the launcher here.
 if os.read(ready_fd, 1) != b'1':
     os._exit(1)
-executable, *argv = json.loads(sys.argv[4])
+(executable, *argv), landlock = json.loads(sys.argv[4])
+if landlock is not None:
+    # The child write sandbox (Linux): grant each root, then restrict this process and every
+    # descendant. A root that vanished since the scope was built is skipped (fewer writes).
+    import ctypes, stat, struct
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    def checked(result):
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return result
+    try:
+        rights, file_rights, grants = landlock
+        checked(libc.prctl(ctypes.c_int(38), ctypes.c_ulong(1), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)))
+        attr = struct.pack('=Q', rights)
+        ruleset = checked(libc.syscall(ctypes.c_long(444), attr, ctypes.c_long(len(attr)), ctypes.c_long(0)))
+        for grant in grants:
+            try:
+                fd = os.open(grant, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                mode = os.fstat(fd).st_mode
+                if stat.S_ISDIR(mode) or stat.S_ISREG(mode):
+                    rule = struct.pack('=Qi', rights if stat.S_ISDIR(mode) else file_rights, fd)
+                    checked(libc.syscall(ctypes.c_long(445), ctypes.c_long(ruleset), ctypes.c_long(1), rule, ctypes.c_long(0)))
+            finally:
+                os.close(fd)
+        checked(libc.syscall(ctypes.c_long(446), ctypes.c_long(ruleset), ctypes.c_long(0)))
+        os.close(ruleset)
+    except OSError as error:
+        # Fail closed: a child whose scope reads "on" never runs unrestricted.
+        os.write(2, f'zeta sandbox: landlock failed: {error}\\n'.encode())
+        os._exit(126)
 if not report_exec_error:
     os.close(ready_fd)
     os.execvpe(executable, argv, os.environ)
@@ -317,10 +351,13 @@ async def create_tool_subprocess_shell(
     sandbox: OsSandbox | None = None,
 ) -> ToolProcess:
     """Start a shell; ``on_spawn`` gets the pid before it may run; ``sandbox`` bounds its writes."""
-    argv = ("/bin/sh", "sh", "-c", command)
+    argv: tuple[str, ...] = ("/bin/sh", "sh", "-c", command)
+    landlock = None
+    if sandbox is not None:
+        argv, landlock = sandbox.launch(argv)
     return await _create_tool_subprocess(
-        argv if sandbox is None else sandbox.wrap(argv), cwd=cwd, cwd_fd=cwd_fd, stdin=stdin,
-        stdout=stdout, stderr=stderr, pass_fds=pass_fds, env=env, niceness=niceness, on_spawn=on_spawn,
+        argv, cwd=cwd, cwd_fd=cwd_fd, stdin=stdin, stdout=stdout, stderr=stderr, pass_fds=pass_fds,
+        env=env, niceness=niceness, on_spawn=on_spawn, landlock=landlock,
     )
 
 
@@ -348,12 +385,15 @@ async def create_tool_subprocess_argv(
     sandbox: OsSandbox | None = None,
 ) -> ToolProcess:
     """Start owned argv in a bound cwd; raise ToolExecError on OS exec failure; ``sandbox`` bounds writes."""
-    command = (argv[0], *argv)
+    command: tuple[str, ...] = (argv[0], *argv)
+    landlock = None
+    if sandbox is not None:
+        command, landlock = sandbox.launch(command)
     return await _create_tool_subprocess(
-        command if sandbox is None else sandbox.wrap(command), cwd=None, cwd_fd=cwd_fd, env=env,
+        command, cwd=None, cwd_fd=cwd_fd, env=env,
         pass_fds=pass_fds,
         stdin=asyncio.subprocess.DEVNULL, niceness=niceness, on_spawn=on_spawn,
-        report_exec_error=True,
+        report_exec_error=True, landlock=landlock,
     )
 
 
@@ -364,6 +404,7 @@ async def _create_tool_subprocess(
     niceness: int = 0, on_spawn: Callable[[int], None] | None = None,
     prepare: Callable[[int], Awaitable[None]] | None = None, limit: int = asyncio.streams._DEFAULT_LIMIT,
     report_exec_error: bool = False,
+    landlock: list[object] | None = None,
 ) -> ToolProcess:
     if env is None:
         env = await asyncio.to_thread(subprocess_env)
@@ -391,7 +432,7 @@ async def _create_tool_subprocess(
             transport = _ToolSubprocessTransport(
                 loop,
                 protocol,
-                (sys.executable, "-c", _LAUNCHER, str(niceness), json.dumps(argv)),
+                (sys.executable, "-c", _LAUNCHER, str(niceness), json.dumps([argv, landlock])),
                 False,
                 stdin,
                 stdout,
