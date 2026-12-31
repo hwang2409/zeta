@@ -578,3 +578,247 @@ async def test_workspace_tools_reach_live_tui_from_agent_loop(tmp_path, monkeypa
     assert target.read_text() == f"first\nother\n{new}\nneedle extra\n"
     assert "needle old" in screen and "match cap" in screen
     assert "+edited line" in screen and "current excerpt" in screen
+
+
+def _main_read_oracle(
+    data: bytes,
+    path: Path,
+    *,
+    offset: int = 0,
+    limit: int | None = None,
+    ranges: list[list[int]] | None = None,
+    numbered: bool = False,
+    batch_mode: bool = False,
+    max_output_chars: int = 65536,
+) -> dict[str, object]:
+    """Reference implementation matching main's pre-optimization _read_handle."""
+    import codecs
+    import hashlib
+    from collections import deque
+
+    from zeta.tools.registry import _BoundedText
+
+    output = _BoundedText(max_output_chars)
+    if batch_mode:
+        output.begin_line()
+        output.append(f"==> {path} <==")
+    pending = deque(sorted(ranges or []))
+    line_count = 0
+    last_byte: int | None = None
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    digest = hashlib.sha256()
+    line_index = 0
+    selected_count = 0
+    line_has_data = False
+    line_started = False
+    pending_cr = False
+
+    def selected() -> bool:
+        if ranges is None:
+            return line_index >= offset and (limit is None or selected_count < limit)
+        while pending and pending[0][1] <= line_index:
+            pending.popleft()
+        return bool(pending and pending[0][0] <= line_index + 1)
+
+    def begin_line() -> None:
+        output.begin_line()
+        if numbered:
+            output.append(f"{line_index + 1}\t")
+
+    def append_newline() -> None:
+        nonlocal line_has_data, line_index, line_started, selected_count
+        if selected():
+            if not line_started:
+                begin_line()
+            selected_count += 1
+        line_index += 1
+        line_has_data = False
+        line_started = False
+
+    def append_chunk(text: str) -> None:
+        nonlocal line_has_data, line_started, pending_cr
+        if not text:
+            return
+        if pending_cr:
+            pending_cr = False
+            append_newline()
+            text = text.removeprefix("\n")
+        if text.endswith("\r"):
+            pending_cr = True
+            text = text[:-1]
+        parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for index, part in enumerate(parts):
+            if part:
+                line_has_data = True
+                if selected():
+                    if not line_started:
+                        begin_line()
+                        line_started = True
+                    output.append(part)
+            if index + 1 < len(parts):
+                append_newline()
+
+    for pos in range(0, len(data), 64 * 1024):
+        chunk = data[pos : pos + 64 * 1024]
+        digest.update(chunk)
+        line_count += chunk.count(b"\n")
+        last_byte = chunk[-1]
+        append_chunk(decoder.decode(chunk, final=False))
+    append_chunk(decoder.decode(b"", final=True))
+    if pending_cr:
+        pending_cr = False
+        append_newline()
+    if line_has_data and selected() and not line_started:
+        begin_line()
+    if batch_mode:
+        line_count = line_index + int(line_has_data)
+    elif last_byte is not None and last_byte != ord("\n"):
+        line_count += 1
+    receipt = {
+        "path": str(path),
+        "sha256": digest.hexdigest(),
+        "line_count": line_count,
+    }
+    return {
+        "content": [output.render()],
+        "structuredContent": {"files": [receipt]} if batch_mode else receipt,
+    }
+
+
+@pytest.mark.asyncio
+async def test_batch_read_ranges_succeeds_over_32_mib_and_enforces_whole_file_budget(tmp_path):
+    import hashlib
+
+    big = tmp_path / "big.log"
+    digest = hashlib.sha256()
+    line_template = b"2026-12-31T12:00:00Z INFO worker-01 handled request id=%06d status=200 ok!\n"
+    # 500,000 lines * 75 bytes = 37,500,000 bytes (~35.8 MiB > 32 MiB)
+    with big.open("wb") as handle:
+        for batch_start in range(0, 500_000, 10_000):
+            block = b"".join(line_template % i for i in range(batch_start + 1, batch_start + 10_001))
+            handle.write(block)
+            digest.update(block)
+    expected_sha = digest.hexdigest()
+    small = tmp_path / "small.txt"
+    small.write_text("alpha\nbeta\n")
+
+    async with registry_at(tmp_path) as registry:
+        ranged = await registry.execute(
+            ToolCall(
+                "big-range",
+                "read",
+                {
+                    "files": [
+                        {"path": "big.log", "ranges": [[400_000, 400_040]]},
+                        {"path": "small.txt"},
+                    ]
+                },
+            )
+        )
+        whole = await registry.execute(
+            ToolCall("big-whole", "read", {"files": [{"path": "big.log"}]})
+        )
+
+    assert not ranged["isError"], ranged
+    text = ranged["content"][0]["text"]
+    assert "400000\t2026-12-31T12:00:00Z INFO worker-01 handled request id=400000 status=200 ok!" in text
+    assert "400040\t2026-12-31T12:00:00Z INFO worker-01 handled request id=400040 status=200 ok!" in text
+    assert "399999\t" not in text
+    assert "400041\t" not in text
+    assert "1\talpha\n2\tbeta" in text
+    big_receipt = ranged["structuredContent"]["files"][0]
+    assert big_receipt == {
+        "path": str(big.resolve()),
+        "sha256": expected_sha,
+        "line_count": 500_000,
+    }
+    assert whole["isError"]
+    assert "32 MiB input budget" in whole["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_read_fast_paths_match_main_oracle_across_chunk_edges(tmp_path):
+    chunk = 64 * 1024
+    snowman = "☃".encode()
+    cases: dict[str, bytes] = {
+        "empty": b"",
+        "single_lf": b"\n",
+        "single_cr": b"\r",
+        "single_crlf": b"\r\n",
+        "double_crlf": b"\r\n\r\n",
+        "no_trailing": b"alpha\r\nbeta\rgamma\ndelta",
+        "crlf_at_chunk_edge": (
+            b"a" * (chunk - 1) + b"\r\n"
+            + b"second\r" + b"b" * (chunk - 8) + b"\r\n"
+            + b"fourth\r" + b"fifth"
+        ),
+        "cr_then_cr_at_chunk_edge": (
+            b"x" * (chunk - 1) + b"\r"
+            + b"\r\n" + b"y" * (chunk - 3) + b"\r"
+            + b"\n"
+        ),
+        "split_utf8_and_mixed_eols": (
+            b"p" * (chunk - 1) + snowman + b"\r\n"
+            + b"mid1\r" + b"q" * (chunk - 9) + snowman + b"\r"
+            + b"\nmid2\n" + b"r" * (chunk - 8) + snowman + b"\n"
+            + b"tail\r"
+        ),
+        "many_lines_across_chunks": (
+            b"".join(
+                (
+                    f"line-{i:04d}-".encode()
+                    + (snowman if i % 7 == 0 else b"x") * 40
+                    + (b"\r\n" if i % 3 == 0 else b"\r" if i % 3 == 1 else b"\n")
+                )
+                for i in range(1, 2200)
+            )
+            + b"last-unterminated"
+        ),
+    }
+
+    async with registry_at(tmp_path, max_output_chars=65536) as registry:
+        for name, data in cases.items():
+            target = tmp_path / f"{name}.txt"
+            target.write_bytes(data)
+            resolved = target.resolve()
+
+            for ranges in (None, [[1, 1]], [[2, 3]], [[1, 2], [4, 5]], [[1500, 1510]], [[99999, 100005]]):
+                file_spec: dict[str, object] = {"path": target.name}
+                if ranges is not None:
+                    file_spec["ranges"] = ranges
+                result = await registry.execute(
+                    ToolCall(f"b-{name}", "read", {"files": [file_spec], "numbered": True})
+                )
+                expected = _main_read_oracle(
+                    data, resolved, ranges=ranges, numbered=True, batch_mode=True, max_output_chars=65536,
+                )
+                assert not result["isError"], (name, ranges, result)
+                assert result["structuredContent"] == expected["structuredContent"], (name, ranges)
+                assert result["content"] == expected["content"], (name, ranges)
+
+            for offset, limit in ((0, None), (0, 2), (2, 3), (1500, 5), (99999, 5)):
+                args: dict[str, object] = {"path": target.name, "offset": offset}
+                if limit is not None:
+                    args["limit"] = limit
+                result = await registry.execute(ToolCall(f"s-{name}", "read", args))
+                expected = _main_read_oracle(
+                    data, resolved, offset=offset, limit=limit, batch_mode=False, max_output_chars=65536,
+                )
+                assert not result["isError"], (name, offset, limit, result)
+                assert result["structuredContent"] == expected["structuredContent"], (name, offset, limit)
+                assert result["content"] == expected["content"], (name, offset, limit)
+
+    # Also exercise fast_truncated with a tiny max_output_chars across chunk edges.
+    async with registry_at(tmp_path, max_output_chars=32) as small_registry:
+        for name, data in cases.items():
+            target = tmp_path / f"{name}.txt"
+            resolved = target.resolve()
+            result = await small_registry.execute(
+                ToolCall(f"t-{name}", "read", {"path": target.name})
+            )
+            expected = _main_read_oracle(
+                data, resolved, offset=0, limit=None, batch_mode=False, max_output_chars=32,
+            )
+            assert not result["isError"], (name, result)
+            assert result["structuredContent"] == expected["structuredContent"], name
+            assert result["content"] == expected["content"], name

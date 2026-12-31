@@ -11,6 +11,7 @@ from ...project_errors import ProjectRegistryBusyError
 from ...project_inbox import (
     KINDS,
     InboxBusyError,
+    InboxDeliveryRetiredError,
     InboxError,
     ProjectInbox,
 )
@@ -21,6 +22,9 @@ from ...project_schema import PROJECT_ID_PATTERN
 from ...protocol.types import StructuredToolResult, ToolCall
 from .._results import _success_result, text_block
 from ..registry import ToolAction, ToolRegistry
+
+LIST_PAGE_DEFAULT_LIMIT = 50
+LIST_PAGE_LIMIT = 100
 
 _ACTIONS = {
     "send": ToolAction(
@@ -34,7 +38,7 @@ _ACTIONS = {
     ),
     "list": ToolAction(
         required_fields=frozenset(),
-        allowed_fields=frozenset({"action", "status"}),
+        allowed_fields=frozenset({"action", "status", "offset", "limit"}),
         requires_approval=False,
         capability_class="read",
     ),
@@ -153,11 +157,13 @@ def _result(
     )
 
 
-def _error(message: str, *, kind: str = "project_inbox") -> StructuredToolResult:
+def _error(
+    message: str, *, kind: str = "project_inbox", detail: Mapping[str, object] | None = None,
+) -> StructuredToolResult:
     return {
         "content": [text_block(message)],
         "isError": True,
-        "structuredContent": {"error": {"kind": kind, "message": message}},
+        "structuredContent": {"error": {"kind": kind, "message": message, **(detail or {})}},
     }
 
 
@@ -273,16 +279,25 @@ def _run_inbox(
         return _send(inbox, project_id, session_id, arguments)
     if action == "list":
         status = arguments.get("status", "new")
+        offset = arguments.get("offset", 0)
+        limit = arguments.get("limit", LIST_PAGE_DEFAULT_LIMIT)
         listed = inbox.list(project_id, session_id=session_id)
-        messages = listed[status]
-        invalid = [
-            item for item in listed["invalid"] if item["status"] == status
-        ]
-        return _result(
-            "list",
-            project_id,
-            {"status": status, "messages": messages, "invalid": invalid},
-        )
+        # Output bounding after visibility filtering; the store still scans the
+        # whole status directory, and offsets over a live inbox are not a snapshot.
+        records = listed[status]
+        page_messages = records[offset : offset + limit]
+        end = offset + len(page_messages)
+        next_offset = end if end < len(records) else None
+        page = {
+            "status": status,
+            "messages": page_messages,
+            "invalid": [item for item in listed["invalid"] if item["status"] == status],
+            "offset": offset,
+            "limit": limit,
+            "next_offset": next_offset,
+            "total": len(records),
+        }
+        return _result("list", project_id, page)
     if action == "sent":
         page = inbox.sent(
             project_id,
@@ -306,6 +321,13 @@ async def _inbox(
         return await asyncio.to_thread(_run_inbox, registry, arguments)
     except (InboxBusyError, ProjectRegistryBusyError) as exc:
         return _error(str(exc), kind="inbox_busy")
+    except InboxDeliveryRetiredError as exc:
+        # The operator retired this message id; a resend under it is never delivered.
+        return _error(
+            f"{exc}. The message {exc.message_id} was not delivered and will not be.",
+            kind="delivery_retired",
+            detail={"id": exc.message_id, "disposition": exc.disposition},
+        )
     except (
         ProjectRegistryError,
         OSError,
@@ -363,11 +385,30 @@ def register(registry: ToolRegistry) -> None:
                     ),
                 },
                 "id": {"type": "string"},
-                "status": {"type": "string", "enum": ["new", "claimed", "done"]},
+                "status": {
+                    "type": "string",
+                    "enum": ["new", "claimed", "done"],
+                    "description": "Inbox status to list (action=list only; default: new).",
+                },
                 "outcome": {"type": "string"},
                 "reply": {"type": "string"},
-                "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": (
+                        "Zero-based item offset for list or sent pagination "
+                        "(output bounding over live inbox state, not a snapshot)."
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": LIST_PAGE_LIMIT,
+                    "description": (
+                        "Maximum messages returned per page for list or sent "
+                        f"(default {LIST_PAGE_DEFAULT_LIMIT}, max {LIST_PAGE_LIMIT})."
+                    ),
+                },
             },
             "required": ["action"],
             "additionalProperties": False,

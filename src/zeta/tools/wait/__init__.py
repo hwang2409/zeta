@@ -129,8 +129,10 @@ def register(registry: ToolRegistry) -> None:
             "Wait for the next event of these background tasks or direct children: "
             "task_exit, child_completion, child_idle, child_question, child_hold, or child_stall. "
             "Returns event metadata and a cursor; pass it as `after` to wait again. "
-            "Read details with task_output or agent_output; the model still gets each "
-            "notification after the code call."
+            "Read details with task_output or agent_output. In the root session, ordinary "
+            "idle updates, notes, and recovering holds go only to the child board and are "
+            "not returned; a completed or canceled child is returned here but is not sent "
+            "to the model again. Every other event also reaches the model after the code call."
         ),
         parameters={
             "type": "object",
