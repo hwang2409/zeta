@@ -8,15 +8,17 @@ import sys
 from pathlib import Path
 from typing import IO
 
+from .. import storage_format
 from ..core.session import env_home
-from ..project_inbox import InboxError, ProjectInbox
-from ..project_registry import ProjectRegistryError
-from ..runtime.project_registry_state import project_registry
+from ..project_inbox import ProjectInbox
+from ..project_registry import ProjectRegistry
 
 
 def add_subcommand(commands: argparse._SubParsersAction) -> None:
     parser = commands.add_parser("inbox", help="list a project's inbox")
     parser.add_argument("--project", help="project name or ID (default: current directory)")
+    # Inspection writes nothing, so it must not publish the macOS process alias.
+    parser.set_defaults(names_process=False)
 
 
 def run(
@@ -28,23 +30,20 @@ def run(
     out = stdout or sys.stdout
     err = stderr or sys.stderr
     home = env_home()
-    registry = project_registry(home / "projects")
     try:
-        if args.project:
-            try:
-                project = registry.show_project(args.project)
-            except ProjectRegistryError:
-                project = registry.show_project(name=args.project)
-        else:
-            project = registry.find_for_directory(Path.cwd())
-            if project is None:
-                raise ProjectRegistryError(
-                    "current directory is not associated with a project; use --project"
-                )
-        state = ProjectInbox(
-            registry, sessions_root=home / "sessions"
-        ).list(project.project_id)
-    except (InboxError, ProjectRegistryError, OSError, UnicodeError) as exc:
+        # A reader: validate the existing home without a writer lease, and select
+        # and read without creating any lock, directory, or file.
+        with storage_format.open_reader(home) as epoch:
+            registry = ProjectRegistry.for_state_read(home / "projects", epoch)
+            project = registry.select_project_read_only(
+                args.project or None, directory=Path.cwd()
+            )
+            state = ProjectInbox(registry, sessions_root=home / "sessions").snapshot(
+                project.project_id
+            )
+    except storage_format.StorageFormatError:
+        raise  # The console reports an absent or unsupported home.
+    except (ValueError, OSError) as exc:
         print(f"zeta: {exc}", file=err)
         return 1
     print(

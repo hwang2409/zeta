@@ -74,6 +74,7 @@ _MAX_INVALID_REASON_BYTES = 512
 _MAX_INVALID_REPORTS_PER_STATUS = 100
 _MAX_LOGGED_INVALID = 1_000
 _WAKE_CLAIM_SECONDS = 10
+_SNAPSHOT_ATTEMPTS = 3
 _LOG = logging.getLogger(__name__)
 _LOGGED_INVALID: OrderedDict[
     tuple[str, int, int, str, str, str, int, int, int], None
@@ -343,7 +344,9 @@ class ProjectInbox:
         else:
             parts = shlex.split(args)
         if not parts:
-            return json.dumps(self.list(project), indent=2, sort_keys=True)
+            with _storage_errors():
+                project_id = self.registry.select_project_read_only(project).project_id
+            return json.dumps(self.snapshot(project_id), indent=2, sort_keys=True)
         if parts[0] == "send":
             in_reply_to = None
             if parts[1:2] == ["--in-reply-to"] and len(parts) > 2:
@@ -706,35 +709,60 @@ class ProjectInbox:
     def _receipts_for_session(self, session_id: str) -> tuple[tuple[str, str], ...]:
         return self.receipts
 
-    def read(self, project: str) -> dict[str, list[dict[str, Any]]]:
-        """Read inbox state without creating storage or recovering claims."""
-        target = self._resolve_project(project)
+    def snapshot(
+        self, project_id: str, *, session_id: str | None = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Read ``list()``'s view of one canonical project without creating storage.
 
-        def read(project_fd: int) -> dict[str, list[dict[str, Any]]]:
+        No lock, inbox directory, or session metadata lock is created, and no claim
+        is recovered. The read retries while the inbox changes, like the serve state
+        readers, and reports busy instead of a torn view.
+        """
+        if session_id is not None:
+            session_id = _id(session_id, "session id")
+        with _storage_errors():
+            for _ in range(_SNAPSHOT_ATTEMPTS):
+                before = self.state_generation(project_id)
+                try:
+                    result = self._snapshot_once(project_id)
+                except (InboxError, OSError):
+                    if self.state_generation(project_id) == before:
+                        raise
+                    continue
+                if self.state_generation(project_id) == before:
+                    break
+            else:
+                raise InboxBusyError("inbox changed during read; retry")
+        if session_id is not None:
+            for status in ("new", "claimed", "done"):
+                result[status] = [
+                    record for record in result[status]
+                    if record.get("to_session") in {None, session_id}
+                ]
+        return result
+
+    def _snapshot_once(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
+        invalid: list[dict[str, str]] = []
+        with self.registry.state_project_fd(project_id) as project_fd:
             try:
-                with self._directory_handles(
-                    project_fd, create=False
-                ) as dirs:
-                    invalid: list[dict[str, str]] = []
+                with self._directory_handles(project_fd, create=False) as dirs:
                     result = {
-                        "new": self._read_directory(
-                            dirs[0], dirs[3], status="new", invalid=invalid
-                        ),
-                        "claimed": self._read_directory(
-                            dirs[1], dirs[3], status="claimed", invalid=invalid
-                        ),
-                        "done": self._read_directory(
-                            dirs[2], dirs[3], status="done", invalid=invalid
-                        ),
-                        "invalid": invalid,
+                        status: self._read_directory(
+                            dirs[index], dirs[3], status=status, invalid=invalid
+                        )
+                        for index, status in enumerate(("new", "claimed", "done"))
                     }
             except _InboxNotFound:
                 return {"new": [], "claimed": [], "done": [], "invalid": []}
-            result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
-            return result
-
-        with _storage_errors(), self._lock(target.project_id, exclusive=False) as project_fd:
-            return read(project_fd)
+        result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
+        delegations = self._delegations(project_id)
+        for status in ("new", "claimed", "done"):
+            result[status] = [
+                decorate(self.registry, project_id, item, delegations, self.sessions_root, snapshot=True)
+                for item in result[status]
+            ]
+        result["invalid"] = invalid
+        return result
 
     def state_generation(self, project_id: str) -> object:
         from .state_snapshot import stamps
@@ -774,7 +802,9 @@ class ProjectInbox:
                         if record["to_project"] != project_id:
                             raise InboxError("inbox recipient does not match project")
                         body = record["body"]
-                        decorated = decorate(self.registry, project_id, record, delegations, self.sessions_root)
+                        decorated = decorate(
+                            self.registry, project_id, record, delegations, self.sessions_root, snapshot=True
+                        )
                         row = {
                             "message_id": record["id"], "project_id": project_id,
                             "kind": record["kind"], "status": state,
@@ -1232,7 +1262,8 @@ class ProjectInbox:
                     for name in ("new", "claimed", "done", "bodies", "wake")
                 )
             except FileNotFoundError as exc:
-                if create or set(os.listdir(inbox_fd)) != {".lock"}:
+                # A lock or delegations written before the first message hold no rows.
+                if create or not set(os.listdir(inbox_fd)) <= {".lock", "delegations.json"}:
                     raise
                 raise _InboxNotFound from exc
             yield (*fds, inbox_fd)  # type: ignore[misc]

@@ -400,13 +400,13 @@ def test_resend_below_delegation_epoch_is_idempotent(tmp_path: Path) -> None:
     assert [path.name for path in new_dir.iterdir()] == [f"{first}.json"]
 
 
-def test_read_missing_inbox_is_empty_without_creating_storage(tmp_path: Path) -> None:
+def test_snapshot_missing_inbox_is_empty_without_creating_storage(tmp_path: Path) -> None:
     home, registry, _project_a, project_b = _projects(tmp_path)
     inbox = ProjectInbox(registry, sessions_root=home / "sessions")
     inbox_path = registry.root / project_b.project_id / "inbox"
 
     assert {path.name for path in inbox_path.iterdir()} == {".lock"}
-    assert inbox.read(project_b.project_id) == {
+    assert inbox.snapshot(project_b.project_id) == {
         "new": [],
         "claimed": [],
         "done": [],
@@ -415,7 +415,7 @@ def test_read_missing_inbox_is_empty_without_creating_storage(tmp_path: Path) ->
     assert {path.name for path in inbox_path.iterdir()} == {".lock"}
 
 
-def test_read_rejects_missing_required_inbox_directory(tmp_path: Path) -> None:
+def test_snapshot_rejects_missing_required_inbox_directory(tmp_path: Path) -> None:
     home, registry, project_a, project_b = _projects(tmp_path)
     inbox = ProjectInbox(registry, sessions_root=home / "sessions")
     inbox.send_user(
@@ -429,7 +429,7 @@ def test_read_rejects_missing_required_inbox_directory(tmp_path: Path) -> None:
     (registry.root / project_b.project_id / "inbox" / "done").rmdir()
 
     with pytest.raises(InboxError, match="inbox storage is unsafe or unavailable"):
-        inbox.read(project_b.project_id)
+        inbox.snapshot(project_b.project_id)
 
 
 def test_two_sessions_race_to_claim_and_dead_claim_returns_to_new(
@@ -1553,6 +1553,76 @@ def test_inbox_cli_lists_a_named_project(
     assert value["new"][0]["title"] == "CLI"
 
 
+def _home_tree(home: Path) -> dict[str, tuple[int, int, int, bytes | None]]:
+    tree = {}
+    for path in sorted(home.rglob("*")):
+        info = path.lstat()
+        content = path.read_bytes() if path.is_file() and not path.is_symlink() else None
+        tree[str(path.relative_to(home))] = (info.st_ino, info.st_mode, info.st_mtime_ns, content)
+    return tree
+
+
+def test_inbox_cli_inspection_creates_and_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, registry, project_a, project_b = _projects(tmp_path)
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    message_id = inbox.send_user(
+        from_project=project_a.project_id,
+        from_session="a" * 32,
+        to_project=project_b.project_id,
+        kind="question",
+        title="stale claim",
+        body="visible",
+    )
+    # A claim by a session that is gone: a writer's list() would recover it.
+    inbox.claim(project_b.project_id, message_id, "d" * 32)
+    registry._storage_lease.close()
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    before = _home_tree(home)
+
+    # alpha has never received a message, so it has no inbox buckets yet.
+    for reference in ("alpha", project_a.project_id, "beta"):
+        output = io.StringIO()
+        assert run_inbox_cli(argparse.Namespace(project=reference), stdout=output) == 0
+        value = json.loads(output.getvalue())
+        assert _home_tree(home) == before, f"inspecting {reference} changed the home"
+    assert [row["id"] for row in value["claimed"]] == [message_id]
+    assert value["claimed"][0]["authority"] == "trusted_assignment"
+
+
+def test_snapshot_reads_while_a_writer_holds_the_inbox(tmp_path: Path) -> None:
+    home, registry, project_a, project_b = _projects(tmp_path)
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    message_id = inbox.send_user(
+        from_project=project_a.project_id,
+        from_session="a" * 32,
+        to_project=project_b.project_id,
+        kind="info",
+        title="held",
+        body="body",
+    )
+    with inbox._lock(project_b.project_id, exclusive=True):
+        assert [row["id"] for row in inbox.snapshot(project_b.project_id)["new"]] == [message_id]
+
+
+def test_installed_cli_names_the_process_only_on_a_writing_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zeta.cli import decisions
+    from zeta.cli.main import main as cli_main
+
+    home, registry, _project_a, _project_b = _projects(tmp_path)
+    registry._storage_lease.close()
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    named: list[str] = []
+    assert cli_main(["inbox", "--project", "beta"], name_process=lambda: named.append("inbox")) == 0
+    assert named == []
+    monkeypatch.setattr(decisions, "run", lambda _args: 0)
+    assert cli_main(["decisions", "--question", "{}"], name_process=lambda: named.append("decisions")) == 0
+    assert named == ["decisions"]
+
+
 def test_unknown_optional_fields_survive_claim_and_done(tmp_path: Path) -> None:
     home, registry, project_a, project_b = _projects(tmp_path)
     inbox = ProjectInbox(registry, sessions_root=home / "sessions")
@@ -1911,8 +1981,8 @@ async def test_claim_injects_note_on_senders_next_turn_without_waking(
         assert backend.calls[0][0][-1] is notes[0]
         assert notes[0].role is MessageRole.SYSTEM
         assert notes[0].content[0].text.startswith("[zeta] inbox status:")
-        claimed = await asyncio.wait_for(
-            asyncio.to_thread(inbox.read, project_b.project_id), 10
+        claimed = await await_or_fail(
+            asyncio.to_thread(inbox.snapshot, project_b.project_id), what="inbox snapshot"
         )
         assert (
             'inbox: your message "Can you review this?" to beta was claimed '

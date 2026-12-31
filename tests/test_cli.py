@@ -917,7 +917,7 @@ def test_cli_account_error_exit_is_unchanged(
 ) -> None:
     from zeta.accounts import AccountError
 
-    def raise_account_error(_: list[str] | None) -> int:
+    def raise_account_error(_: list[str] | None, **_kwargs: object) -> int:
         raise AccountError("account failed")
 
     # test-contract: seam patch the console entry point to verify AccountError identity.
