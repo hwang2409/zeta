@@ -585,6 +585,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_series` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_agent_tree` | `1.0` | `telemetry_read_v1` | `read` | no |
 | `telemetry_session_detail` | `1.0` | `telemetry_read_v1` | `read` | no |
+| `attention_form` | `1.1` | `attention_form_v1` | `session_mutation` | yes |
 | `home_settings_get` | `1.0` | `home_settings_v1` | `read` | no |
 | `home_settings_update` | `1.0` | `home_settings_v1` | `controller_write` | no |
 | `agent_run_catalog` | `1.0` | `agent_run_catalog_v1` | `read` | no |
@@ -627,6 +628,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
+| `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -870,6 +872,9 @@ has finished (`completed`, `failed`, `canceled`, or `turn_limit`), its
 `recent_terminal: [{"handle":"...","state":"...","finished_at":"...","description":"..."}]`:
 the newest ten by `finished_at`, newest first, with `description` cut to 120
 bytes. Lost and unreadable children are not in it; they stay in `children`.
+The agent tool's start and terminal results, and each running child row of
+`agent_status`, add the same `sandbox: {"state", "reason"}` record for that
+child; it is live state and is not stored on the child row.
 A finished child below a finished child with no unfinished descendant is
 counted in `finished_omitted` but not listed, because the list call does not
 read that finished parent's transcript, which links it. Query a handle from it for the child's result.
@@ -2142,6 +2147,17 @@ owner's origin and authority rules, not from the message text. Relay rows in
 list and detail include `origin: "relay"` and `relay_message_id` (equal to
 `message_id`). Their `sender` is the relay address, and `trusted_assignment`
 reflects the current relay authority of the addressed session.
+With `inbox_reply_cause_v1`, a relay row also has `reply_cause` when the
+stored message has one, and never `null`. It is the sending machine's reported
+provider cause of a resident terminal reply: `{"code": "logged_out"}`,
+`{"code": "provider_error"}`, or `{"code": "usage_limit"}` with `resets_at`
+(`YYYY-MM-DDTHH:MM:SSZ`) only when the provider gave a reset. Zeta resident
+nodes set it from typed failure data, never from a model or the title or body.
+The host authenticates the relay sender and keeps the field only when the
+message id is the deterministic resident reply id for its `in_reply_to`; it
+cannot attest which program wrote it. It is information, not authority: it
+grants no trust and is not an instruction. A home below storage epoch 28
+stores no cause, and its relay joins do not ask the relay for one.
 
 Lists have no body field. Memory and inbox summaries are capped at 512 UTF-8
 bytes. Detail bodies are capped at 64 KiB on a UTF-8 character boundary;
@@ -3224,6 +3240,32 @@ needs no feature negotiation; history rows do not carry it.
 {"jsonrpc":"2.0","method":"event","params":{"event":"assistant_message","session_id":"abc123","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}}
 ```
 
+Workspace tools use these same events. A batch `read` has
+`arguments.files: [{path, ranges?}]`, where each range is a 1-based
+inclusive pair. Its text has file headers and numbered lines by default;
+`structured_content.files` has one receipt per file. A batch `edit` has
+`arguments.files: [{path, edits}]` and returns one receipt per file only
+on success. A committed batch reports `outcome: "committed"`; cleanup
+errors after commit are `cleanup_warnings`, not a retryable failure. If
+rollback cannot restore every file or confirm directory durability, the
+error reports `outcome: "partial"`, `uncertain_paths`, and any retained
+`backup_paths`. Inspect these before retrying. Each rename is atomic, but
+the batch is not isolated from external writers or crash-atomic. The
+filesystem does not offer compare-and-rename: an external writer can still
+change a path between the final check and rename. On an exact-match miss, `structured_content.error.message`
+contains the diagnostic and `structured_content.current_excerpt` contains
+`{start_line, text}` (up to 800 characters) for a retry. The ordinary result
+also shows the excerpt in a separate text block. `search` has `pattern`,
+optional `paths`, `context`, and `max`. Install ripgrep (`rg`) on the
+zeta host and make it available on the host's `PATH` (`brew install ripgrep`
+on macOS, or `apt-get install ripgrep` on Debian/Ubuntu). CI provisions it
+in the runner dependency step when absent. A search opens all roots before
+scanning, pins approved root identities, and refuses recursive roots that
+may overlap restrictive search or read rules. Name narrower roots to avoid
+those paths. Its structured result gives `match_count` (matching lines, not context
+lines) and `stopped` (null if no limit stopped it). No new event types are
+required. Single-path read and edit rows keep their existing shapes.
+
 `tool_start` and `tool_end` carry `tool_call` (`id`, `name`, `arguments`) and
 `data`. Clients that negotiate `tool_approval_origin` also receive
 `approval_origin: "automatic" | "user"` on `tool_start` calls and history
@@ -3437,6 +3479,16 @@ The same optional object is written alongside `final_result` in the child's
 Completed and canceled children omit it; older lifecycle files and completion
 rows may omit it even when failed.
 
+For Codex HTTP 400 or 404 with a nested `model_not_found` error code, the
+receipt `text` and lifecycle `final_result` carry the locally generated model
+selection diagnostic at all storage epochs. For this code only, the object is
+written at home epoch 27 (`model_catalog_terminal_error`) or newer. Its optional
+`reason` has one allowed value, `"model_not_in_accessible_catalog"`; other
+provider subreasons are discarded. At older epochs this failure is text-only.
+The Codex error reader examines at most 8192 bytes. If that bound leaves an
+unparseable HTTP 400 or 404 error, zeta reports a generic `http_error` without
+retaining or echoing the prefix; it does not guess a code from partial JSON.
+
 Relay status changes use the existing `sub_agent_receipt` event. Their `data`
 has `kind: "harness_notice"`, `notification_id` (the transcript entry ID),
 and `text`. History shows the same notice as a harness-authored system
@@ -3463,6 +3515,14 @@ for the new session or resumed session. Its `data` has `notification_id`,
 `kind` (`project_registry_busy`), and `text`; the notification is not persisted
 or replayed. It uses the existing `sub_agent_receipt` event envelope, so this is
 additive and older clients can ignore the unknown `kind` and continue normally.
+
+A command hook can return feedback that zeta does not use: output with the
+expected keys but a wrong shape, output over the stdout limit, or a second stop
+block after the turn's one stop retry. For each, the server sends one live
+`hook_notice` notification for that session. Its `data` has `notification_id`,
+`kind` (`hook_notice`), and `text`. It is not persisted, replayed, or sent to the
+model, and it uses the same `sub_agent_receipt` envelope, so older clients can
+ignore it. Accepted feedback is a persisted `harness_notice` instead.
 
 `child_hold` is sent once per hold when a
 background child waits more than 15 minutes on a provider rate limit or a
@@ -3496,8 +3556,10 @@ not in a provider hold, and neither it nor any live descendant made progress
 `status` (`stalled`), `last_progress_at` (ISO 8601, the newest progress in the
 child's subtree), `stalled_seconds` (integer), and `current_step` (string or
 null). The child stays running; progress re-arms the notice.
-`task_exit_notification.data.note` contains the task kill cause when
-the server stopped the task. `child_message_delivered` is emitted for the parent
+`task_exit_notification.data.note` contains the stop cause when the server
+stopped the task. `data.background_phase: "task_timeout"` identifies a deadline
+expiry even if the process handles TERM and exits with code `0`. The same fields
+remain in the legacy `sub_agent_receipt` envelope. `child_message_delivered` is emitted for the parent
 session after a running child starts answering a staged `agent_send`; its data
 contains the child label and the bounded one-line message preview.
 
@@ -4034,6 +4096,38 @@ but can still delete the shared credential and fence an earlier login.
 Disconnect cancels that connection's pending attempts; shutdown closes all
 attempts. A successful login stores credentials for the whole serve home,
 not for one connection or session.
+
+### Live server forms (`attention_form_v1` feature)
+
+`/decisions` lists open MCP server forms for the mounted session. The list has
+an opaque local ID, the configured server and tool, and a deadline. It does not
+contain the server message, schema, or answer. Clients that negotiate
+`attention_form_v1` receive `attention_forms_changed` (a count, not form data)
+and can use these control-lane requests while a turn is running:
+
+```json
+{"operation":"detail","session_id":"<mounted-session>","id":"<local-form-id>"}
+{"operation":"submit","session_id":"<mounted-session>","id":"<local-form-id>","action":"accept","content":{"label":"Example"}}
+```
+
+The direct detail result is `{form: {id, kind, server, tool, tool_call_id,
+expires_at, message, requested_schema, warning, code_parent_id?}}`.
+`kind` is `server_form`; `expires_at` is Unix time in seconds. Render server
+text literally, without links or markup, and warn the operator not to enter
+secrets. An explicit accept sends the typed values. `decline` and `cancel`
+omit `content`. A valid submission returns `{state: "claimed"}`; this closes
+the local item but is not a receipt from the MCP server. An invalid answer
+leaves the form pending. A stale, unknown, or already claimed form fails
+without exposing form data. Observers cannot use this method, and changing
+sessions does not transfer a form or its draft. Clear drafts if a form goes
+away, or on view exit or disconnect.
+
+Only the direct method carries details or answers; do not log or persist either.
+This does not grant tool approval, send a message to the agent, create an inbox
+record, or carry an answer into resume or replay. The remote server can keep
+what it receives. zeta uses the pinned MCP 2025-06-18 form wire shape, not URL
+elicitation. Legacy clients cannot act on a form and do not by themselves
+cause a connection to advertise elicitation.
 
 ### Remote MCP authorization (`mcp_auth_complete_v1` feature)
 
@@ -4594,20 +4688,30 @@ recipient's running sessions get the existing `project_inbox` notification.
 `pending: true` means the recipient could not be reached now, but the message
 is saved and the attached session delivers it on a later inbox poll; do not
 resend it (a resend with the same `delivery_id` is still one message).
+If a reply was delivered but its inbox auto-close did not finish, the result
+has `pending: false` and `close_status: "pending"` (automatic retry) or
+`close_status: "failed"` (no automatic retry). Do not resend the reply.
 
 With the `inbox_reply_to_v1` feature (it requires `project_writes_v1`),
-`mutation` also accepts `in_reply_to`: the 32-hex id of the attention item the
-message answers (the `attention_id` of a `state_attention` row). It is stored
+`mutation` also accepts `in_reply_to`: the 32-hex id of the attention item or
+project inbox message the reply answers. It is stored
 on the message and is part of the payload, so a retry that changes it returns
 `-32602` with `data.reason` `delivery_id_reused`. Without the feature,
 `in_reply_to` is an unknown field and returns `-32602`. `/decisions reply` and
 `/decisions batch` send one user message per item, each with `in_reply_to`
-set to that item's id. serve does not address the message for you: set
+set to that item's id. For attention replies, serve does not address the message
+for you: set
 `to_session` to the row's `session_id` only when you know that session is
 running, so only it wakes; otherwise omit `to_session`, so any session of the
 project can take the reply when the owner session is gone. `/inbox send
 --in-reply-to <attention-id>` in the TUI and in `slash_run` does this check
 itself: it addresses the owner only while the owner session is live.
+For a local project inbox reply, omitting `to_session` leaves delivery
+project-wide, even when `in_reply_to` identifies an original sender. A local
+reply with persisted user origin can auto-close the eligible original only
+once delivery to its sender's project is durable. An explicit `to_session`
+routes the reply as requested, but permits closure only when it matches the
+original sender's recorded session.
 
 Inbox claim and done are not exposed: they are agent actions taken by the
 session that does the work, and the TUI has no user transition.
@@ -4676,6 +4780,43 @@ I/O and the Git check run off the event loop.
 
 `items` is empty when no live proxy reports a save; otherwise it contains the nearest deadline, with PID and start nonce breaking ties. clients can read on connect and poll no more than once per second. there is no push, session status, history, or replay. this method cannot stop a proxy. clients without `process_status_v1` can ignore it.
 
+### resume candidates (`resume_candidates_v1` feature)
+
+`resume_candidates` takes `{}` and returns up to three sessions the TUI first screen
+offers to resume, newest first. It reads only compact state (session metadata, the
+runtime owner hint, child markers, child lifecycles, and cancel markers), never a
+transcript:
+
+```json
+{"sessions":[{"session_id":"0123456789abcdef0123456789abcdef","name":"orchestrator","updated_at":"2026-12-30T08:00:00+00:00","unfinished_children":2,"latest_child":"model-registry lead"}],"complete":true}
+```
+
+- **Visibility:** a row is emitted only when the [session visibility](#session-visibility)
+  rule lets this connection read the session (the `in_scope` rule, one registry
+  snapshot). A project-less launch also keeps only sessions stored at serve's launch
+  directory. When the launch scope or the registry cannot be read, the request fails
+  with `-32005 state_unavailable`; it never falls back to stored ids.
+- **Rows:** no live process owns the session, and restart recovery would take up at
+  least one of its children: a background child with a resume descriptor that was not
+  canceled and has not finished or started its finish, at any depth. Recovery's subtree
+  rule applies: when any node under an immediate child is owned by another process or
+  has an unreadable lifecycle or state, recovery leaves that whole subtree, and none of
+  it counts. `unfinished_children` is a count from compact state: a completion notice
+  or an accepted finish report lives only in transcripts, so recovery may still settle
+  a counted child. `latest_child` is the description of the most recently started one
+  (a child not started yet comes first).
+- **Bounds:** one scan has one work budget: 8192 units, one per session directory
+  listed and one per child node, and 64 MiB read across every metadata, lifecycle,
+  and state file, 4 MiB per file. `complete: false` means the budget ran out: the
+  rows returned are whole, and the sessions not checked are listed by `zeta --resume`.
+  It can come with no rows. An unreadable child subtree is skipped as recovery skips
+  it and does not make the result incomplete.
+- **Execution:** concurrent calls share one scan on its own thread, not a serve read
+  worker. A call ends when its connection's peer is lost; when no call waits any
+  longer, the scan stops at its next file read.
+- A row is a hint, not a reservation: `resume` takes the execution lease, and another
+  process may claim the session first.
+
 ### idle-time compaction (`session_compact_v1` feature)
 
 A root session can compact its context between turns, with no model call.
@@ -4734,6 +4875,44 @@ session_compact -------------------------^ (no wait, no repeat gate)   if it rea
 - `/status` shows `idle_compaction:` as `off`, `off: above hard trigger`,
   `running`, or `at T, to T/2`, with `; floor above target (N)` after a run
   that wrote nothing; N is the smallest whole request that run could reach.
+
+### operator notifications (`operator_notification_v1` feature)
+
+A client that negotiates `operator_notification_v1` gets one
+`operator_notification` event when a root session needs the operator:
+
+| `data.kind` | when |
+|---|---|
+| `completion` | a root turn ended normally |
+| `error` | a root turn ended with an error or raised a failure (never also `completion`) |
+| `approval` | a new approval request in the root's tree starts waiting |
+
+- `data` is exactly `{"kind"}`; it carries no tool, provider, or user text.
+  A client shows its own fixed text for each kind (the TUI rings the terminal
+  with OSC 9 and BEL).
+- It is a best-effort **sideband**, not part of the event stream. The frame is
+  `{"method": "event", "params": {"event": "operator_notification",
+  "session_id", "data": {"kind"}}}` and never has `stream_id` or `seq`, even on
+  a peer with a joined replay stream. It takes no replay seq, so the stream's
+  seq order and acknowledgements are unchanged. A replay client must not treat
+  its missing `seq` as a gap. Every other event on a joined stream still
+  carries `stream_id` and `seq`.
+- Only the session's owner and peers already joined to that root (not still
+  joining) get it. Each peer holds at most one unsent notice; a newer one
+  replaces it. It is written only when the peer has no queued event, so it
+  never delays or displaces a required frame. It is dropped, not queued, when
+  the peer's output is backed up, overflowing, released, or closed.
+- It is live only. It has no history row: `session_history`, a join, and a
+  replay never send it. An approval recovered after a restart and a turn the
+  operator interrupted send none, and neither does a wake deferred before
+  its model step ran. Child sessions send none; their approvals notify
+  through the root.
+- It can arrive before or after the turn's `agent_end`, so it is not turn
+  state.
+- A TUI's observer endpoint sends it too, to observers that negotiate the
+  feature. The stock `/remote` view does not negotiate it.
+- The same moment runs the `notification` hook (`hooks.toml`,
+  `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
 
 ## errors
 
@@ -4919,6 +5098,7 @@ Event routing is:
 | `retry` | none | `read` | session | no | none | none |
 | `assistant_reset` | `assistant_reset` | `read` | session | no | none | none |
 | `approval_request` | none | `read` | session | no | none | none |
+| `attention_forms_changed` | `attention_form_v1` | `controller_read` | session | no | none | none |
 | `approval_end` | none | `read` | session | no | none | none |
 | `tool_start` | none | `read` | session | no | `started_at` needs `tool_timing_v1` | none |
 | `tool_output` | none | `read` | session | no | none | none |
@@ -4947,6 +5127,7 @@ Event routing is:
 | `session_tree_budget_changed` | `session_tree_budget_v1` | `read` | session | no | none | none |
 | `session_tree_budget_config_changed` | `session_tree_budget_set_v1` | `read` | session | no | `session_tree_budget_window` needs `session_tree_budget_windows_v1` | none |
 | `error` | none | `read` | session | no | none | none |
+| `operator_notification` | `operator_notification_v1` | `read` | session | no | none | none |
 | `delivery_status` | `delivery_id`, `session_history_fidelity` | `read` | session | no | none | none |
 | `memory_updated` | `memory_updated` | `read` | session | no | none | none |
 | `turn_aborted` | none | `read` | session | no | none | none |
@@ -5411,6 +5592,9 @@ error code and message. Provider status and origin remain internal.
   it is `false` only when both bash flags are explicitly false and the wire cuts
   nothing; otherwise it is `null`. Bash structured content includes `exit_code`,
   `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated`, and `cwd_after`.
+  A child agent's bash result adds `sandbox: {"state", "reason"}`: its OS write
+  sandbox, `state` one of `on`, `inherited`, `unavailable`, or `off`, and
+  `reason` a short string or `null`. Root sessions never send it.
   Edit structured content includes `path`, `bytes_before`, `bytes_after`, and
   `sha256_after`; a single `old_string` edit also includes `start_line`, the
   1-based file line where `new_string` starts. These fields describe retained output; spill paths and spill bytes are never
@@ -5775,6 +5959,7 @@ The shared slash registry has this order and surface availability:
 | `resident-health` | yes | inspect resident session health: `/resident-health <full-session-id>` |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
+| `brief` | yes | show this session's children, their progress, and open attention; no model call |
 | `theme` | no | list themes or switch the active theme |
 | `runs` | no | list live agent runs |
 | `tasks` | no | inspect background processes |
@@ -5790,6 +5975,23 @@ The shared slash registry has this order and surface availability:
 | `accounts` | yes | list, switch, or label accounts |
 | `restart` | no | restart this session from the local checkout (reinstall after `pyproject` changes) |
 | `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions revoke <grant>`; `/permissions clear` |
+
+`/brief` is a read-only view of the attached session. It never calls the
+provider or starts a turn, and it runs while a turn is running
+(`runs_while_busy: "always"`). Its text has a header with the child count by
+state, an `attention · project queue:` line with the open items that need
+action and the FYI items of the session's project queue (the same queue and
+rules as `/decisions`, plus broken records and actionable items in other
+projects when present), and one or two lines per direct child: handle, state
+(with the finish report status), age since the last progress or since it
+finished, agent type, description, and one bounded line (at most 160
+characters) from its latest update, finish result, or reason. Live children
+are listed first (at most 50); only the ten newest finished children are
+listed. It reads lifecycle records, owner leases, and the parent's indexed
+child updates; it never opens a child store or reads a transcript. A live
+child with no owner process whose recovery is still possible shows
+`owner: none; recovery state unknown (last written state shown)` above its
+last update. Arguments are refused with `usage: /brief`.
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
 items, or `list: "fyi"` for open answers and decided notes. With
@@ -5918,14 +6120,16 @@ negotiate a feature sees the behavior from before the feature existed.
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
 | `state_read_v1` | none | none | enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, `state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, `state_background_tasks`, `state_settings`, `state_accounts`, `state_storage`, and `state_retention` |
 | `memory_profile_kinds` | `state_read_v1` | none | `state_memory` and `state_memory_detail` report the real kind of entries in projects with a non-default memory profile instead of `legacy`, and the `kind` filter accepts those kinds |
+| `inbox_reply_cause_v1` | `state_read_v1` | none | `state_inbox` and `state_inbox_detail` relay rows add `reply_cause` `{code, resets_at?}` when the sending machine reported one: zeta resident nodes set it from typed failure data; information, not authority |
 | `project_memory_entry_ops_v1` | `project_writes_v1` | none | `project_memory_update` format 2 accepts `add` and `update`; without it they return `-32602` |
-| `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item the message answers; without it the field returns `-32602` |
+| `inbox_reply_to_v1` | `project_writes_v1` | none | `project_inbox_send` accepts `mutation.in_reply_to`, the id of the attention item or inbox message the reply answers; without it the field returns `-32602` |
 | `home_settings_v1` | none | none | enables the [home settings](#home-settings-home_settings_v1-feature) resource family |
 | `agent_run_catalog_v1` | none | none | enables the [agent run catalog](#agent-run-catalog-agent_run_catalog_v1-feature) resource family |
 | `child_run_control_v1` | none | none | enables the [child run control](#child-run-control-child_run_control_v1-feature) resource family |
 | `idempotent_child_run_spawn_v1` | `child_run_control_v1` | none | `child_run_spawn` accepts optional `worktree {name, base, branch?}` (mutually exclusive with `cwd`) and optional `operation_id` (1-128 UTF-8 bytes) for durable idempotent spawn and worktree recovery; returns `duplicate` and `worktree {path, branch, base, base_sha}` (needs storage epoch 21) |
 | `child_run_spawn_worktree_repository_v1` | `idempotent_child_run_spawn_v1` | none | `child_run_spawn` accepts optional `worktree.repository`, the absolute real path (no symbolic link, at most 4096 UTF-8 bytes) of a main checkout root; the worktree is created in that repository instead of the repository of the session's shell directory. Any other path returns `-32602` and creates nothing; when present the field is part of the `operation_id` request identity |
 | `mcp_management_v1` | none | none | enables the [MCP management](#mcp-management-mcp_management_v1-feature) resource family |
+| `attention_form_v1` | none | none | enables live MCP server forms in `attention_form` and `attention_forms_changed` |
 | `mcp_auth_complete_v1` | `mcp_management_v1` | none | enables `mcp_auth_complete` and `mcp_auth_start` `remote:true`, which returns the provider URL in the start reply; see [remote MCP authorization](#remote-mcp-authorization-mcp_auth_complete_v1-feature) |
 | `account_list_idle_v1` | none | none | enables controller-only idle `account_list` and named `login_start`, including OpenRouter OAuth; adds public failed-account identity to live auth errors for controllers and observers |
 | `openai_account_import_v1` | none | none | enables the [OpenAI key import](#openai-key-import-openai_account_import_v1-feature) resource family |
@@ -5946,6 +6150,8 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resident_budget_ceiling_v1` | `resident_health_v1`, `session_tree_budget_set_v1`, `session_tree_budget_windows_v1` | none | protocol 1.2 (needs an advanced storage epoch): a resident root may choose no assignment and/or no token ceiling; `null` means no ceiling in resident create bodies, `session_tree_budget_set` resident bodies (`window.assignment_limit`), `assignments`, `resident_health`, and config-changed events, and `resident_health` adds `deferred_assignments` |
 | `refuse_secrets_v1` | none | none | `skill_write`, `agent_profile_write`, and `home_instruction_write` accept optional `refuse_secrets: true` to refuse secret-looking documents with `-32602` `secret_detected` before any file mutation |
 | `session_compact_v1` | none | none | protocol 1.2: adds `session_compact` (one owner-requested deterministic compaction of the attached root) and `cause`/`outcome` on `compaction_start`/`compaction_end`; see [idle-time compaction](#idle-time-compaction-session_compact_v1-feature) |
+| `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
+| `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

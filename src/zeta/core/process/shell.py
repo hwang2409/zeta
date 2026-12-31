@@ -20,6 +20,7 @@ from typing import IO, Any
 
 from ..process_env import subprocess_env
 from .child_exit import observe_child_exit
+from .os_sandbox import OsSandbox
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,7 @@ _KILLED_GROUP_POLL_SECONDS = 0.005
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
 
 _LAUNCHER = """
-import json, os, signal, sys
+import errno, json, os, signal, sys
 try:
     os.setsid()
 except PermissionError:
@@ -46,6 +47,10 @@ except (AttributeError, OSError):
     pass
 os.fchdir(cwd_fd)
 os.close(cwd_fd)
+report_exec_error = sys.argv[-1] == "report-exec-error"
+if report_exec_error:
+    sys.argv.pop()
+    os.set_inheritable(ready_fd, False)
 inherited_targets = {ready_fd}
 for inherited_fd in sys.argv[5:]:
     source, target = map(int, inherited_fd.split(':'))
@@ -66,10 +71,25 @@ os.write(ready_fd, b'1')
 # Run nothing until zeta has recorded this process; if zeta died first, EOF ends the launcher here.
 if os.read(ready_fd, 1) != b'1':
     os._exit(1)
-os.close(ready_fd)
 executable, *argv = json.loads(sys.argv[4])
-os.execvpe(executable, argv, os.environ)
+if not report_exec_error:
+    os.close(ready_fd)
+    os.execvpe(executable, argv, os.environ)
+try:
+    os.execvpe(executable, argv, os.environ)
+except OSError as exc:
+    status = 127 if exc.errno in (errno.ENOENT, errno.ENOTDIR) else 126
+    os.write(ready_fd, bytes((status,)))
+    os._exit(status)
 """
+
+
+class ToolExecError(OSError):
+    """The launcher reached exec, but the requested executable could not run."""
+
+    def __init__(self, exit_code: int) -> None:
+        self.exit_code = exit_code
+        super().__init__("executable not found" if exit_code == 127 else "executable could not run")
 
 
 class _SpawnedProcess:
@@ -90,6 +110,7 @@ class _SpawnedProcess:
         self.returncode: int | None = None
 
         self.group_ready = False
+        self.report_exec_error = False
         self._force: asyncio.TimerHandle | None = None
         self.prepare: Callable[[int], Awaitable[None]] | None = None
         self._killed = False
@@ -293,22 +314,46 @@ async def create_tool_subprocess_shell(
     env: Mapping[str, str] | None = None,
     niceness: int = 0,
     on_spawn: Callable[[int], None] | None = None,
+    sandbox: OsSandbox | None = None,
 ) -> ToolProcess:
-    """Start a shell; ``on_spawn`` gets the pid before it may run."""
+    """Start a shell; ``on_spawn`` gets the pid before it may run; ``sandbox`` bounds its writes."""
+    argv = ("/bin/sh", "sh", "-c", command)
     return await _create_tool_subprocess(
-        ("/bin/sh", "sh", "-c", command), cwd=cwd, cwd_fd=cwd_fd, stdin=stdin,
+        argv if sandbox is None else sandbox.wrap(argv), cwd=cwd, cwd_fd=cwd_fd, stdin=stdin,
         stdout=stdout, stderr=stderr, pass_fds=pass_fds, env=env, niceness=niceness, on_spawn=on_spawn,
     )
 
 
 async def create_tool_subprocess_exec(
-    argv: Sequence[str], *, cwd: str, env: Mapping[str, str], pass_fds: Sequence[int],
-    prepare: Callable[[int], Awaitable[None]], limit: int,
+    argv: Sequence[str], *, cwd: str | None = None, cwd_fd: int | None = None,
+    env: Mapping[str, str], pass_fds: Sequence[int] = (),
+    prepare: Callable[[int], Awaitable[None]] | None = None, limit: int,
+    stdin: int = asyncio.subprocess.PIPE,
 ) -> ToolProcess:
     """Commit ownership before exec; caller must explicitly stop the owned group."""
     return await _create_tool_subprocess(
-        (argv[0], *argv), cwd=cwd, env=env, pass_fds=pass_fds,
-        stdin=asyncio.subprocess.PIPE, prepare=prepare, limit=limit,
+        (argv[0], *argv), cwd=cwd, cwd_fd=cwd_fd, env=env, pass_fds=pass_fds,
+        stdin=stdin, prepare=prepare, limit=limit,
+    )
+
+
+async def create_tool_subprocess_argv(
+    argv: Sequence[str],
+    *,
+    cwd_fd: int,
+    pass_fds: Sequence[int],
+    env: Mapping[str, str],
+    niceness: int,
+    on_spawn: Callable[[int], None] | None,
+    sandbox: OsSandbox | None = None,
+) -> ToolProcess:
+    """Start owned argv in a bound cwd; raise ToolExecError on OS exec failure; ``sandbox`` bounds writes."""
+    command = (argv[0], *argv)
+    return await _create_tool_subprocess(
+        command if sandbox is None else sandbox.wrap(command), cwd=None, cwd_fd=cwd_fd, env=env,
+        pass_fds=pass_fds,
+        stdin=asyncio.subprocess.DEVNULL, niceness=niceness, on_spawn=on_spawn,
+        report_exec_error=True,
     )
 
 
@@ -318,6 +363,7 @@ async def _create_tool_subprocess(
     stdout: int = asyncio.subprocess.PIPE, stderr: int = asyncio.subprocess.PIPE,
     niceness: int = 0, on_spawn: Callable[[int], None] | None = None,
     prepare: Callable[[int], Awaitable[None]] | None = None, limit: int = asyncio.streams._DEFAULT_LIMIT,
+    report_exec_error: bool = False,
 ) -> ToolProcess:
     if env is None:
         env = await asyncio.to_thread(subprocess_env)
@@ -354,10 +400,12 @@ async def _create_tool_subprocess(
                 waiter=waiter,
                 cwd_fd=cwd_fd,
                 pass_fds=tuple(pass_fds),
+                report_exec_error=report_exec_error,
                 env=dict(env),
             )
             proc = transport.owner
             proc.prepare = prepare
+            proc.report_exec_error = report_exec_error
             proc.watch(transport)
         except BaseException:
             child.set_result(None)
@@ -382,22 +430,31 @@ async def _create_tool_subprocess(
             os.close(owned_cwd_fd)
 
 
-async def _wait_for_launcher(*, process: _SpawnedProcess) -> None:
+async def _read_launcher_byte(fd: int) -> bytes:
     loop = asyncio.get_running_loop()
     ready = loop.create_future()
-    fd = process.ready.fileno()
 
-    def consume_ready_byte() -> None:
-        if ready.done():
-            return
+    def consume_byte() -> None:
         loop.remove_reader(fd)
-        ready.set_result(os.read(fd, 1))
+        if not ready.done():
+            try:
+                ready.set_result(os.read(fd, 1))
+            except OSError as exc:
+                ready.set_exception(exc)
 
-    loop.add_reader(fd, consume_ready_byte)
+    loop.add_reader(fd, consume_byte)
+    try:
+        async with asyncio.timeout(_LAUNCHER_START_TIMEOUT_SECONDS):
+            return await ready
+    finally:
+        loop.remove_reader(fd)
+
+
+async def _wait_for_launcher(*, process: _SpawnedProcess) -> None:
+    fd = process.ready.fileno()
     try:
         try:
-            async with asyncio.timeout(_LAUNCHER_START_TIMEOUT_SECONDS):
-                ready_byte = await ready
+            ready_byte = await _read_launcher_byte(fd)
         except TimeoutError:
             raise RuntimeError("tool subprocess launcher failed to start") from None
         if ready_byte != b"1":
@@ -412,8 +469,18 @@ async def _wait_for_launcher(*, process: _SpawnedProcess) -> None:
         with contextlib.suppress(OSError):
             # A launcher that already died reports through its exit status.
             os.write(fd, b"1")
+        if process.report_exec_error:
+            # After go, the same socket carries only a bounded exec error. At
+            # successful exec the kernel closes the launcher end; Bash never sees it.
+            try:
+                failure = await _read_launcher_byte(fd)
+            except TimeoutError:
+                raise RuntimeError("tool subprocess launcher did not finish exec") from None
+            if failure:
+                if failure[0] not in (126, 127):
+                    raise RuntimeError("invalid tool subprocess exec status")
+                raise ToolExecError(failure[0])
     finally:
-        loop.remove_reader(fd)
         process.ready.close()
 
 
@@ -434,7 +501,7 @@ class _PipeOwner:
             self.parent_stdin = os.fdopen(parent_stdin, "wb", buffering=0)
             self.opened.remove(parent_stdin)
         else:
-            child_stdin = os.open(os.devnull, os.O_RDONLY)
+            child_stdin = os.dup(stdin) if stdin >= 0 else os.open(os.devnull, os.O_RDONLY)
             self.opened.add(child_stdin)
         self.child_stdin = child_stdin
 
@@ -509,9 +576,10 @@ def _posix_spawn(
     cwd_fd: int,
     pass_fds: Sequence[int],
     env: Mapping[str, str],
+    report_exec_error: bool,
 ) -> _SpawnedProcess:
-    if stdin not in (subprocess.PIPE, subprocess.DEVNULL):
-        raise ValueError("tool subprocess stdin must be PIPE or DEVNULL")
+    if stdin < 0 and stdin not in (subprocess.PIPE, subprocess.DEVNULL):
+        raise ValueError("tool subprocess stdin must be a descriptor, PIPE or DEVNULL")
     if stdout not in (subprocess.PIPE, subprocess.DEVNULL):
         raise ValueError("tool subprocess stdout must be PIPE or DEVNULL")
     if stderr not in (subprocess.PIPE, subprocess.STDOUT):
@@ -536,6 +604,7 @@ def _posix_spawn(
                 f"{source}:{target}"
                 for source, target in zip(child_fds[2:], pass_fds, strict=True)
             ),
+            *(("report-exec-error",) if report_exec_error else ()),
         )
         spawn_kwargs = {
             "file_actions": _file_actions(owner, inherited, child_fds),

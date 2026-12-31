@@ -5,9 +5,14 @@ import errno
 import os
 import sys
 
+from ...core.process.os_sandbox import process_is_sandboxed
+
 
 def restrict() -> None:
     if sys.platform == 'darwin':
+        if process_is_sandboxed():
+            # Seatbelt profiles do not nest: a zeta child agent's write sandbox blocks this one.
+            raise RuntimeError('capture sandbox setup failed: nested Seatbelt (run outside a sandboxed child)')
         lib = c.CDLL('/usr/lib/libsandbox.1.dylib', use_errno=True)
         lib.sandbox_init.argtypes = [c.c_char_p, c.c_uint64, c.c_void_p]
         # The broker grants reads by transferring preopened descriptors. No

@@ -55,6 +55,7 @@ from ...core.child_lifecycle import (
     valid_child_model,
 )
 from ...core.child_runs import progress_age, provider_switch_field, read_child_lifecycle
+from ...core.process.os_sandbox import describe_sandbox
 from ...core.store import ConversationStore
 from ...core.transcript_recovery.stream import TranscriptObservation
 from ...protocol.terminal_error import TerminalError, read_terminal_error
@@ -614,6 +615,15 @@ def _provider_switch_text(record: object) -> str:
     return f"; provider_switch: {record.get('state')}" + (f" from {source}" if source else "")
 
 
+def _sandbox_text(record: object) -> str:
+    """The child's live write-sandbox state (``sandbox: on``), absent for finished children."""
+
+    if type(record) is not dict:
+        return ""
+    reason = record.get("reason")
+    return f"; sandbox: {describe_sandbox(str(record.get('state')), reason if isinstance(reason, str) else None)}"
+
+
 def _follow_ups_text(record: object) -> str:
     if type(record) is not dict:
         return ""
@@ -666,6 +676,7 @@ def _status_response(
             status := project_account_status(child.get("account_status"))
         ) is not None else "")
         + (f"; model: {child['model']}" if child.get("model") else "")
+        + _sandbox_text(child.get("sandbox"))
         + _provider_switch_text(child.get("provider_switch"))
         + _follow_ups_text(child.get("follow_ups"))
         + (f"; latest update: {child['latest_update']}" if "latest_update" in child else "")
@@ -917,6 +928,12 @@ async def _agent_status(
         return _agent_error("limit must be a positive integer", max_bytes)
     owner = registry._agent_owner
     running_handles = owner.active_instance_ids if owner is not None else None
+    sandbox_states = {
+        handle: scope.wire()
+        for handle in running_handles or ()
+        if (child := owner.loop_for_run(handle)) is not None
+        and (scope := child.tool_registry.write_scope) is not None
+    }
     from .subtree import read_status_result
 
     try:
@@ -932,6 +949,7 @@ async def _agent_status(
             max_bytes=max_bytes,
             running_handles=running_handles,
             account_context=registry.account_context,
+            sandbox_states=sandbox_states,
         )
     except (TypeError, ValueError) as exc:
         return _agent_error(str(exc), max_bytes)
@@ -1004,6 +1022,7 @@ def agent_result(
     notice_items: Sequence[str] | None = None,
     terminal_error: TerminalError | None = None,
     max_bytes: int = MAX_AGENT_RESULT_BYTES,
+    sandbox: dict[str, str | None] | None = None,
 ) -> dict[str, object]:
     structured_content: dict[str, object] = {
         "turns_used": turns_used,
@@ -1020,6 +1039,8 @@ def agent_result(
     # Keep depth-one result payloads byte-compatible with the pre-nesting shape.
     if depth is not None and depth != 1:
         structured_content["depth"] = depth
+    if sandbox is not None:  # the child's live write-sandbox state, inside the byte bound
+        structured_content["sandbox"] = sandbox
     if status == "running":
         return build_agent_progress(
             text,
