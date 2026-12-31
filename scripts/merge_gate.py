@@ -32,8 +32,10 @@ it, not held by red main macOS. A member that needs a hand merge exits 4; a
 second WRITER_EPOCH bumper stays queued. The captain waits for the required
 checks and `merge resolution` on the train, re-reads every member,
 merges the train PR, comments on each source PR and closes it. Members wait
-for their own admission record and exit like the captain (0, 5, or 6). Any
-failure before the merge fails closed: the train PR is closed, a member whose
+for their own admission record and exit like the captain (0, 5, or 6); a
+member's caller that died or re-ran with the same --head keeps its place in the
+train. Any failure before the merge, and a refused merge call that the train PR
+shows did not land, fails closed: the train PR is closed, a member whose
 head moved exits 1, every other member exits 3 with its queue place kept, and a
 red train marks them all solo. No bisect yet.
 
