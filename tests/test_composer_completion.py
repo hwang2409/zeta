@@ -136,7 +136,9 @@ def test_composer_completer_bounds_regex_search_to_cursor_line(
     completer = ComposerCompleter(registry, tmp_path)
     path_spy = _RecordingRegex(path_completion._PATH_TOKEN_RE)
     dollar_spy = _RecordingRegex(invocation._COMPLETION_TOKEN_RE)
+    # test-contract: complexity bounded per-key scan of the cursor line; no public interface exposes the scan start
     monkeypatch.setattr(path_completion, "_PATH_TOKEN_RE", path_spy)
+    # test-contract: complexity bounded per-key scan of the cursor line; no public interface exposes the scan start
     monkeypatch.setattr(invocation, "_COMPLETION_TOKEN_RE", dollar_spy)
 
     prefix = ("x" * 80 + "\n") * 500
