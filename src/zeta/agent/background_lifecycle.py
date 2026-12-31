@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.agent_progress import live_agent_lifecycle, publish_child_ended
 from ..core.checkpoints.mutation import AppendConversationRows, ConversationRow
-from ..core.child_runs import marker_supports_recovery
+from ..core.child_runs import marker_resumes
 from ..core.context_parts.code_audit import nested_call_data
 from ..core.delivery_tool_policy import DELIVERY_POLICY_BOUNDS, PolicyRevision
 from ..core.store import ConversationEntry, ConversationStore
@@ -202,16 +202,16 @@ def _settle_recovered_child_from_receipt(
 def _recoverable_marker(
     marker: dict[str, Any], child_store: ConversationStore | None, parent: ConversationStore,
 ) -> bool:
-    if not (parent.child_recovery_enabled and marker_supports_recovery(marker)):
+    if not parent.child_recovery_enabled:
         return False
     if child_store is None:
-        return True
-    run_id = marker.get("child_instance_id")
-    if run_id in parent.agent_completion_notifications_by_child() or child_store.agent_canceled():
+        return marker_resumes(marker, None, canceled=False)
+    if marker.get("child_instance_id") in parent.agent_completion_notifications_by_child():
         return False
-    lifecycle = child_store.agent_lifecycle()
+    if not marker_resumes(marker, child_store.agent_lifecycle(), canceled=bool(child_store.agent_canceled())):
+        return False
     owner = ChildRunTransitionOwner(child_store, ToolCall.from_dict(marker["tool_call"]).id)
-    return not (lifecycle and lifecycle.get("finished_at")) and owner.recovered_report() is None
+    return owner.recovered_report() is None
 
 
 def _canceled_child_result(marker: dict[str, Any], child_instance_id: str) -> ToolResult:

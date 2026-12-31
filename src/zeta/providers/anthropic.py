@@ -44,12 +44,15 @@ from .anthropic_errors import (
 from .completion import (
     MAX_STALL_RETRIES,
     TRANSPORT_IDLE_SECONDS,
-    AuthIteratorProviderAttempt,
     CompletionControl,
     CompletionRun,
-    ProviderAttempt,
     complete as own_completion,
     is_completion_sentinel,
+)
+from .stream_attempt import (
+    AuthIteratorProviderAttempt,
+    ProviderAttempt,
+    report_attempt_usage,
     report_provider_record,
 )
 from .must_complete_close import task_is_cancelling
@@ -848,7 +851,9 @@ async def _decode_response(
         return with_message_facts(translated)
 
     def with_message_facts(event: StreamEvent) -> StreamEvent:
-        data = {**event.data, "usage": normalize_usage(usage), "stop_reason": stop_reason}
+        normalized_usage = normalize_usage(usage)
+        report_attempt_usage(normalized_usage, terminal=not event.data.get("truncated"))
+        data = {**event.data, "usage": normalized_usage, "stop_reason": stop_reason}
         if has_stop_sequence:
             data["has_stop_sequence"] = True
         return StreamEvent(event.type, message=event.message, data=data)
@@ -1029,6 +1034,7 @@ def _translate_event(
                 pass
             elif isinstance(initial_usage, Mapping):
                 usage.update(initial_usage)
+                report_attempt_usage(normalize_usage(usage))
             else:
                 raise AnthropicStreamError("Anthropic message usage is invalid")
             if messages_events:
@@ -1206,6 +1212,7 @@ def _translate_event(
             pass
         elif isinstance(message_usage, Mapping):
             usage.update(message_usage)
+            report_attempt_usage(normalize_usage(usage))
         else:
             raise AnthropicStreamError("Anthropic message usage is invalid")
         return None

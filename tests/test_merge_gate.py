@@ -493,6 +493,7 @@ def test_ready_prs_queued_behind_a_merge_ride_one_gate_train(gate: Harness) -> N
     assert train_parents(gate) == [[git(gate.repo.origin, "rev-parse", "train/gate-1^1"), heads[13]],
                                    [gate.repo.main, heads[12]]]
     assert (git(gate.repo.work, "status", "--porcelain"), git(gate.repo.work, "rev-parse", "HEAD")) == checkout
+    assert not (gate.repo.work / ".git" / "FETCH_HEAD").exists()
     keys = gate.call_keys()
     assert {"PATCH pulls/12", "PATCH pulls/13", "POST issues/12/comments", "POST issues/13/comments"} <= set(keys)
     receipt = gate.receipt(merge_sha(TRAIN))
@@ -1106,6 +1107,8 @@ COVERED_SKIP = runs_reply(("pytest (macos-latest, shard ${{ matrix.shard }}/2)",
     ("covered past a covered skip", True),
     ("main merge touches a PR file", False),
     ("main merge touches an environment file", False),
+    ("main merge touches the shared pytest action", False),
+    ("main merge touches only main or fallback workflows", True),
     ("main merge touches tests/support", False),
     ("no green ancestor", False),
     ("green ancestor red later", False),
@@ -1128,9 +1131,13 @@ def test_macos_cover_skips_only_a_green_head_plus_main_merges_that_touch_nothing
         tip = gate.repo.pull(12, {"d.txt": "d"}, base=mac)
         gate.set(f"GET commits/{tip}/check-runs", runs_reply((MAC, "completed", "cancelled")))
     (gate.repo.work / "tests/support").mkdir(parents=True, exist_ok=True)
+    (gate.repo.work / ".github/workflows/pytest").mkdir(parents=True, exist_ok=True)
     gate.repo.advance_main({
         "main merge touches a PR file": {"a.txt": "1\n2\n3\n4\nmain\n"},
         "main merge touches an environment file": {"pyproject.toml": "x"},
+        "main merge touches the shared pytest action": {".github/workflows/pytest/action.yml": "x"},
+        "main merge touches only main or fallback workflows": {
+            ".github/workflows/ci-macos-main.yml": "x", ".github/workflows/ci-macos-fallback.yml": "x"},
         "main merge touches tests/support": {"tests/support/owned.py": "x"},
     }.get(case, {"e.txt": "e"}))
     final = gate.repo.merge_main_into(12, tip)
@@ -1652,8 +1659,11 @@ def test_red_main_ends_in_a_red_receipt_naming_the_failed_checks(gate: Harness, 
     calls = len(gate.calls())
     code, output = gate.run("verify", main)
     assert code == 6 and "already red" in output, output
-    # one read to see that no newer attempt exists, and no polling loop
-    assert gate.call_keys()[calls:] == [f"GET commits/{main}/check-runs"]
+    # one read to see that no newer attempt exists (plus the event of its macOS run: a dispatch is not main's), and
+    # no polling loop
+    reads = gate.call_keys()[calls:]
+    assert reads[0] == f"GET commits/{main}/check-runs" and all(key.startswith("GET actions/runs/") for key in reads[1:])
+    assert len(reads) <= 2, reads
 
 
 RED_MAC = runs_reply(*[(name, "completed", "success") for name in REQUIRED],
@@ -2199,6 +2209,29 @@ def test_red_main_macos_holds_prs_that_change_its_failing_tests(
         assert len(gate.merges()) == 1, output
 
 
+@pytest.mark.parametrize("push", ["success", None])
+def test_a_red_dispatch_run_on_a_main_sha_holds_nothing(gate: Harness, push: str | None) -> None:
+    """A manual dispatch of ci-macos-main.yml (a self-hosted proof run) on main's sha reports under main's macOS
+    check names; only the push run is main macOS, so its red never holds a PR (ZETA-639)."""
+    commits = main_macos(gate, ["success", None, None, push, None], USED)
+    reply = ci(push)
+    reply["body"]["check_runs"] += [
+        {"id": 90 + index, "name": name, "status": "completed", "conclusion": "failure",
+         "details_url": "https://github.com/o/r/actions/runs/888/job/988"}
+        for index, name in enumerate([MAC, "pytest (macos-latest, shard 2/2)"])]
+    gate.set(f"GET commits/{commits[3]}/check-runs", reply)
+    gate.set("GET actions/runs/888", {"body": {**FRESH, "event": "workflow_dispatch"}})
+    gate.set("GET actions/runs/888/jobs", {"body": {"jobs": [
+        {"id": 988, "name": "pytest (macos-latest, shard 2/2)", "conclusion": "failure"}]}})
+    gate.set("LOG actions/jobs/988/logs", {"text": FAILED_LOG})
+    (gate.repo.work / "tests").mkdir(exist_ok=True)
+    head = gate.repo.pull(30, {"tests/test_x.py": "fix"})
+    gate.set("GET pulls/30", pr_reply(head))
+    got, output = gate.run("run", "30", "--lane", "a")
+    assert got == 0 and "main macOS red" not in output, output
+    assert len(gate.merges()) == 1, output
+
+
 def red_main(gate: Harness, red: str) -> str:
     """Main with tests/test_x.py importing zeta.foo, then #21..#25; red is "macos" (macOS red on c4, as in
     main_macos), "required" (pytest (ubuntu-latest, py3.14) red on c5 with FAILED tests/test_x.py), or "green".
@@ -2371,3 +2404,19 @@ def test_parked_red_main_fix_loses_priority_when_main_turns_green(gate: Harness)
     receipt = gate.receipt(merge_sha(30))
     assert "priority" not in receipt and receipt["priority_dropped"] == reason, receipt
     assert receipt["solo"] == "resuming after fresh macOS", receipt
+
+
+def test_gate_fetch_writes_no_fetch_head(gate: Harness) -> None:
+    mac = gate.repo.pull(12, {"a.txt": "pr\n2\n3\n4\n5\n"})
+    gate.repo.advance_main({"c.txt": "c"})
+    final = gate.repo.merge_main_into(12, mac)
+    gate.set(f"GET commits/{mac}/check-runs", runs_reply(*MAC_GREEN))
+    gate.set(f"GET commits/{final}/check-runs", runs_reply((MAC, "queued", None)))
+    git(gate.repo.work, "update-ref", "-d", "refs/remotes/origin/main")
+    fetch_head = gate.repo.work / ".git" / "FETCH_HEAD"
+    assert not fetch_head.exists()
+    code, output = gate.run("macos-cover", "12", final)
+    assert code == 0 and f"macOS covered by {mac} + main merge {final}" in output, output
+    assert not fetch_head.exists()
+    assert git(gate.repo.work, "rev-parse", "origin/main") == gate.repo.main
+    assert git(gate.repo.work, "rev-parse", "--verify", f"{final}^{{commit}}") == final
