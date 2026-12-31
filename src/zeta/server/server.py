@@ -1073,7 +1073,7 @@ class _Client:
         """A legacy hello binds the server's one session; in multi mode the controller role or a subscription is a claim."""
         return (
             self.server.controllers.controller_mode != "multi"
-            or self.role == "controller"
+            or self.role in {"controller", "fleet_controller"}
             or self.connections.replay.scope_for(self) is not None
         )
 
@@ -1261,6 +1261,11 @@ class _Client:
                             self._claim_hello_role(hello)
                         with controller.control.hold_wake_start():
                             await self._setup_controller_hello(params, deadline, controller, setup)
+                elif role == "fleet_controller" and ("session_id" in params or "mcp_bindings" in params):
+                    raise ProtocolError(
+                        ErrorDescriptor.INVALID_PARAMS,
+                        "fleet_controller does not accept session_id or mcp_bindings",
+                    )
                 elif "mcp_bindings" in params:
                     raise ProtocolError(
                         ErrorDescriptor.INVALID_PARAMS,

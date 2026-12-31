@@ -974,7 +974,9 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             assert "result" in sent
             await read_until(reader, _is_turn_end(session_id), what="digest turn_end")
             (request,) = backend.request_bytes
-            assert b"Ordinary child updates" in request
+            # A root idle notice is board-only: it reaches clients and history, never the model.
+            assert b"Ordinary child updates" not in request
+            assert b"child is idle" not in request
             assert notice_id not in root_loop.store.delivery_fold.active_notifications
             after = (await _request(
                 reader, writer, 5, "session_history", {"session_id": session_id},
