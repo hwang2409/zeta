@@ -150,6 +150,20 @@ children = true           # false turns the sandbox off for every child
 write = ["~/data"]        # extra writable roots; never /, $HOME, or live ~/.zeta state
 ```
 
+This sandbox guards against accidental writes by cooperative agents, not a
+hostile process. Known residuals:
+
+| Residual | Effect |
+|---|---|
+| Network and unix sockets | Outbound network and `connect` stay open; a child can call `zeta serve` or drive an existing tmux server with `tmux -S <socket>`. |
+| Gitfile and `commondir` indirection | A worktree's `.git` file and `<gitdir>/commondir` stay writable for normal git, so `<common>/config` protection stops direct edits only. |
+| Refs and `objects/info/alternates` | `<common>/refs` and `<common>/objects` stay writable for commits, fetches, and pushes; a child can move branch refs or add alternates. |
+| Sibling worktrees | Linked-worktree children share `.worktrees/`, `<common>/worktrees`, receipts, and `merge-gate` (a running zeta worktree's files stay protected, though its gitdir under `<common>/worktrees` is writable). |
+| Scripts in `~/.zeta/scratch` | Scratch stays writable for lane files, test records, and leases, so a child can edit helper scripts stored there that unsandboxed processes run later. |
+| `launchd` and `open` | Programs started via `launchd`, `open -a`, or `osascript` run outside the sandbox. |
+| Keychain writes | Mach access to `securityd` stays open for `gh` and git credentials, so keychain writes are allowed. |
+| `scripts/worktree.py prepare` upstream | Cannot write branch upstream config inside a child because `<common>/config` is protected (`git push -u origin <branch>` still pushes with a harmless config error; zeta sets upstream on the parent side for worktrees it creates). |
+
 ## Host execution and extensions
 
 Command hooks in `~/.zeta/hooks.toml` execute host shell commands. They are

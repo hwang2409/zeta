@@ -130,6 +130,32 @@ def test_zeta_running_from_a_linked_worktree(layout: Layout) -> None:
     assert str(layout.checkout) not in {entry.path for entry in plain.entries if not entry.allow}
 
 
+def test_transient_git_failure_is_reported_and_not_cached(
+    layout: Layout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient git failure in `_zeta_checkout` is reported in reason and retried on the next scope."""
+    from zeta import worktrees
+
+    real_git = worktrees.git
+    calls = 0
+
+    def flaky_git(cwd: Path, *args: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise worktrees.Refused("git rev-parse timed out after 120s")
+        return real_git(cwd, *args)
+
+    monkeypatch.setattr(worktrees, "git", flaky_git)
+    first = scope(layout, layout.checkout)
+    assert first.allows_write(layout.checkout / "x")
+    assert "zeta checkout not found: git rev-parse timed out after 120s" in (first.reason or "")
+
+    second = scope(layout, layout.checkout)
+    assert not second.allows_write(layout.checkout / "x")
+    assert "zeta checkout not found" not in (second.reason or "")
+
+
 @pytest.mark.parametrize(
     ("platform", "children", "expected"),
     [

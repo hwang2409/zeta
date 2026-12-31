@@ -22,7 +22,6 @@ import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -807,26 +806,37 @@ def production_temp_roots() -> tuple[str, ...]:
     return ("/tmp", "/var/tmp", "/dev/shm")
 
 
-@cache
-def _zeta_checkout(zeta_file: str) -> tuple[str | None, str | None, str | None]:
-    """(main checkout, running linked worktree, reason) for the zeta that runs; cached per file."""
+_ZETA_CHECKOUT_CACHE: dict[str, tuple[str, str | None, None]] = {}
 
-    from ...worktrees import Refused, Repo, git
+
+def _zeta_checkout(zeta_file: str) -> tuple[str | None, str | None, str | None]:
+    """(main checkout, running linked worktree, reason) for the zeta that runs; cached on success."""
+
+    if (cached := _ZETA_CHECKOUT_CACHE.get(zeta_file)) is not None:
+        return cached
+    from ...worktrees import Refused, git
 
     directory = Path(zeta_file).parent
     try:
-        main = str(Repo(directory).root)
-    except Refused:
-        try:
-            top = git(directory, "rev-parse", "--show-toplevel").strip()
-        except (Refused, OSError):
+        output = git(
+            directory, "rev-parse", "--path-format=absolute",
+            "--git-common-dir", "--show-toplevel",
+        ).splitlines()
+    except (Refused, OSError) as exc:
+        detail = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
+        if "not a git repository" in detail.lower():
             return None, None, None  # an installed wheel: no checkout to protect
+        return None, None, f"zeta checkout not found: {detail}"
+    if len(output) != 2:
+        return None, None, "zeta checkout not found: unexpected git rev-parse output"
+    common = Path(output[0]).resolve()
+    top = os.path.realpath(output[1])
+    if common.name != ".git":
         return None, None, f"zeta checkout {top} not protected: its git dir is not named .git"
-    try:
-        top = os.path.realpath(git(directory, "rev-parse", "--show-toplevel").strip())
-    except (Refused, OSError):
-        top = main
-    return main, (top if top != main else None), None
+    main = str(common.parent)
+    result = (main, (top if top != main else None), None)
+    _ZETA_CHECKOUT_CACHE[zeta_file] = result
+    return result
 
 
 def _git_layout(cwd: str) -> tuple[str, str, str] | None:

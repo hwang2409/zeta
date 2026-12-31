@@ -8,10 +8,13 @@ Seatbelt cannot nest: the rows assert the ``inherited`` state instead (CI is not
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -21,11 +24,15 @@ from tests.support.owned import hang_guard
 from zeta.config.settings import Settings
 from zeta.core.process.os_sandbox import SANDBOX_EXEC, process_is_sandboxed
 from zeta.core.process_env import subprocess_env
+from zeta.core.store import ConversationStore
+from zeta.protocol.types import ToolCall
+from zeta.skills import SkillCatalog
 from zeta.tools._shared.sandbox import (
     ChildWriteScope,
     child_write_scope,
     production_temp_roots,
 )
+from zeta.tools.registry import ToolRegistry
 
 pytestmark = [
     pytest.mark.platform,
@@ -250,7 +257,10 @@ def test_each_child_gets_a_short_private_tmux_dir(layout: Layout) -> None:
     work = layout.t / "fake" / "work"
     work.mkdir()
     settings = Settings()
-    key = "0123456789abcdef0123456789abcdef"
+    token = uuid.uuid4().hex
+    first_key = token
+    second_key = hashlib.sha256(f"{token}:sibling".encode()).hexdigest()[:32]
+    assert len(first_key) == 32 and len(second_key) == 32
 
     def build(child_key: str) -> ChildWriteScope:
         return child_write_scope(
@@ -258,16 +268,23 @@ def test_each_child_gets_a_short_private_tmux_dir(layout: Layout) -> None:
             production_temp_roots(), child_key,
         )
 
-    first = enforced(build(key))
-    second = build("f" * 32)
+    first = enforced(build(first_key))
+    second: ChildWriteScope | None = None
     base = f"/private/tmp/zt-{os.getuid()}"
-    assert first.tmux_dir is not None and os.path.dirname(first.tmux_dir) == base
-    for directory in (base, first.tmux_dir):
-        info = os.lstat(directory)
-        assert info.st_uid == os.getuid() and info.st_mode & 0o777 == 0o700
-    labels = [f"zeta-uxtest-{os.getpid()}", "zeta-" + "x" * 35]
+    labels = [
+        f"zeta-uxtest-{os.getpid()}-{token[:6]}",
+        (f"zeta-{os.getpid()}-{token[:8]}-" + "x" * 35)[:40],
+    ]
     assert len(labels[1]) == 40
+    probe_child: str | None = None
+    probe_base = f"{base}/probe-{token[:8]}"
     try:
+        second = build(second_key)
+        assert first.tmux_dir is not None and os.path.dirname(first.tmux_dir) == base
+        probe_child = f"{first.tmux_dir}/probe-{token[:8]}"
+        for directory in (base, first.tmux_dir):
+            info = os.lstat(directory)
+            assert info.st_uid == os.getuid() and info.st_mode & 0o777 == 0o700
         started = run(
             layout, first, work,
             *(
@@ -282,7 +299,7 @@ def test_each_child_gets_a_short_private_tmux_dir(layout: Layout) -> None:
         assert os.path.isdir(first.tmux_dir), "a live server keeps its dir after the child closes"
         sibling = run(
             layout, second, work,
-            f"touch {first.tmux_dir}/x", f"touch {base}/x", f"tmux -S {paths[0]} ls",
+            f"touch {probe_child}", f"touch {probe_base}", f"tmux -S {paths[0]} ls",
         )
         for denied in sibling[:2]:
             assert code(denied) != 0 and EPERM in stderr(denied)
@@ -296,10 +313,17 @@ def test_each_child_gets_a_short_private_tmux_dir(layout: Layout) -> None:
             assert code(result) == 0, stderr(result)
         assert not os.path.exists(first.tmux_dir)
     finally:
-        for label in labels:
-            subprocess.run(["tmux", "-L", label, "kill-server"], env={**os.environ, "TMUX_TMPDIR": first.tmux_dir},
-                           capture_output=True, timeout=hang_guard(30), check=False)
+        if first.tmux_dir is not None:
+            for label in labels:
+                subprocess.run(["tmux", "-L", label, "kill-server"], env={**os.environ, "TMUX_TMPDIR": first.tmux_dir},
+                               capture_output=True, timeout=hang_guard(30), check=False)
+        for probe in (probe_child, probe_base):
+            if probe is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(probe)
         first.release()
+        if second is not None:
+            second.release()
 
 
 def test_a_tmux_base_another_user_could_reach_is_not_used(layout: Layout) -> None:
@@ -460,3 +484,35 @@ def test_a_test_process_under_sandbox_exec_reports_inherited(layout: Layout) -> 
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "inherited zeta scope not applied None"
+
+
+def test_child_run_background_enforces_the_write_sandbox(layout: Layout) -> None:
+    """Background tasks started via `run_background` in a child registry enforce the write scope."""
+    work = layout.t / "fake" / "work"
+    work.mkdir()
+    scope = enforced(layout.scope(work))
+
+    async def start_and_wait() -> dict:
+        store = ConversationStore(
+            layout.t / "sessions", session_id=uuid.uuid4().hex, cwd=str(work), bash_cwd=str(work),
+        )
+        root = ToolRegistry(work, skill_catalog=SkillCatalog.empty())
+        child = root.clone_for_session(store, cwd=work, write_scope=scope)
+        try:
+            started = await child.execute(
+                ToolCall("call-bg", "run_background", {"command": f"touch {layout.checkout}/x; touch ./ok"})
+            )
+            assert started["isError"] is False, started
+            task_id = started["structuredContent"]["task_id"]
+            await asyncio.wait_for(child.background_tasks.wait(task_id), hang_guard(30))
+            return await child.background_tasks.output(task_id)
+        finally:
+            await child.close()
+            await root.close()
+            store.close()
+
+    result = asyncio.run(start_and_wait())
+    assert result["exit_code"] == 0, result
+    assert EPERM in result["output"]
+    assert not (layout.checkout / "x").exists()
+    assert (work / "ok").exists()
