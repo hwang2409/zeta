@@ -165,3 +165,17 @@ def test_the_picker_reads_only_the_newest_metadata_at_two_thousand_roots(
     reads.clear()
     assert manager.find_most_recent(cwd=CWDS[0]).updated_at == (START + timedelta(minutes=1998)).isoformat()
     assert len(reads) <= 3, f"--continue decoded {len(reads)} metadata files"
+
+
+def test_a_full_list_stays_sorted_when_the_bound_breaks_after_earlier_rows(tmp_path: Path) -> None:
+    template = _template(tmp_path / "other")
+    manager = SessionManager(tmp_path / "home")
+    sessions = manager.sessions_dir
+    sessions.mkdir(parents=True, exist_ok=True)
+    base = START.timestamp()
+    # v is the newest by updated_at, but its mtime is the oldest, so the scan reads it last,
+    # after a and b were already yielded as newest
+    a = _write(sessions, template, updated=START + timedelta(seconds=100), mtime=base + 100, cwd=CWDS[0])
+    b = _write(sessions, template, updated=START + timedelta(seconds=90), mtime=base + 90, cwd=CWDS[0])
+    v = _write(sessions, template, updated=START + timedelta(seconds=200), mtime=base + 50, cwd=CWDS[0])
+    assert [m.session_id for m in list_session_metadata_read_only(sessions)] == [v, a, b]

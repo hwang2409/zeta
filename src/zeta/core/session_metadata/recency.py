@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import heapq
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -47,6 +47,11 @@ class _Newest:
         if mine.updated_at != theirs.updated_at:
             return mine.updated_at > theirs.updated_at
         return mine.session_id < theirs.session_id
+
+
+def sorted_newest_first(metas: Iterable[SessionMetadata]) -> list[SessionMetadata]:
+    """Sort metadata in the same order ``newest_roots`` yields."""
+    return sorted(metas, key=lambda metadata: _Newest(metadata, None))
 
 
 def updated_ns(text: str) -> int | None:

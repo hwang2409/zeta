@@ -99,7 +99,7 @@ from .session_metadata import (
     META_VERSION, OpenedSession, SessionMetadata, legacy_relay_authority_warning, prepare_metadata_publication,
     warn_legacy_relay_authority,
 )
-from .session_metadata.recency import newest_roots
+from .session_metadata.recency import newest_roots, sorted_newest_first
 from .session_links import (
     _PROJECT_ROLES,
     associate_project as associate_project_link,
@@ -217,8 +217,12 @@ def read_session_metadata_locked(sessions_dir: Path, session_id: str, *, timeout
 
 
 def list_session_metadata_read_only(sessions_dir: Path) -> list[SessionMetadata]:
-    """List valid sessions from metadata without opening conversation stores."""
-    return list(iter_session_metadata_read_only(sessions_dir))
+    """List valid sessions from metadata without opening conversation stores.
+
+    A full list reads every root anyway, so it sorts the result outright: a root
+    whose mtime bound is broken mid-scan still lands in its place.
+    """
+    return sorted_newest_first(iter_session_metadata_read_only(sessions_dir))
 
 
 def iter_session_metadata_read_only(sessions_dir: Path) -> Iterator[SessionMetadata]:
