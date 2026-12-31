@@ -36,6 +36,7 @@ from prompt_toolkit.output import Output
 from ..input_redaction import redact_oauth_callbacks
 from . import hyperlinks, scroll_diff
 from .errors import TerminalRenderError
+from .runtime.key_redraw import InputFirstKeyProcessor
 from .word_wrap import WordWrapWindow
 
 # --- keybinding remap layer ------------------------------------------------
@@ -305,6 +306,7 @@ class FullScreenPromptSession(PromptSession[str]):
         )
         _report_modified_keys_with_paste(application.output)
         _guard_redraw(application)
+        application.key_processor.__class__ = InputFirstKeyProcessor
         return application
 
     def restore_terminal(self) -> None:
