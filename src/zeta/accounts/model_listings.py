@@ -224,7 +224,9 @@ def sync_current_logins(store: AccountStore) -> dict[AccountId, tuple[CatalogRou
     try:
         with store._read_home() as home_fd:
             home = store._catalog_home(home_fd)
-            current = dict(store._read_registry(home_fd)["catalog_login_ids"])
+            registry = store._read_registry(home_fd)
+            current = dict(registry["catalog_login_ids"])
+            registered = set(registry["accounts"])
     except FileNotFoundError:
         return {}
     except (AccountError, OSError, StorageFormatError) as exc:
@@ -234,7 +236,7 @@ def sync_current_logins(store: AccountStore) -> dict[AccountId, tuple[CatalogRou
     routes: dict[AccountId, tuple[CatalogRoute, CachedListing | None]] = {}
     for key, login_id in current.items():
         provider, _, name = key.partition(":")
-        if provider not in {"anthropic", "codex"}:
+        if provider not in {"anthropic", "codex"} or key not in registered:
             continue
         try:
             account = AccountId(provider, name)
