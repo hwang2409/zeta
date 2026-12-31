@@ -1146,7 +1146,8 @@ def check_children(
         owner.get_by_role("button", name="Parent transcript").click()
         cards = owner.locator("#approval-cards > li")
         expect(cards).to_have_count(1, timeout=15000)
-        expect(cards.locator(".meta")).to_contain_text("Delegated · ")
+        # The card shows no request time (serve sends none); delegated cards say so.
+        expect(cards.locator(".meta")).to_have_text("Delegated")
         # Code review 4(a): root transcript #entries must not show the child's delegated bash tool card.
         expect(owner.locator("#entries details.tool summary strong", has_text="bash")).to_have_count(0)
         cards.get_by_role("button", name="Approve once").click()
