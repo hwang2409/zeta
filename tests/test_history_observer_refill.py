@@ -1,5 +1,6 @@
 """Index-only observer reads refill a missing or stale history index of a closed session."""
 
+import asyncio
 import fcntl
 import json
 import os
@@ -8,12 +9,20 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from tests.support.owned import hang_guard
+from zeta.attention_decisions import owner_state
+from zeta.core import session_execution
+from zeta.core.session_execution import (
+    OwnerHint,
+    SessionExecutionLease,
+    SessionOwnedError,
+)
 from zeta.core.store import ConversationStore, _history_rebuild
 from zeta.core.store._history_index import HistoryIndex
 from zeta.protocol.types import (
@@ -140,6 +149,7 @@ _OPEN_PROBE = """
 import sys
 from zeta.core.session_execution import SessionOwnedError
 from zeta.core.store import ConversationStore
+print("ready", flush=True)
 try:
     store = ConversationStore(sys.argv[1], session_id=sys.argv[2], _must_exist=True)
 except SessionOwnedError as exc:
@@ -158,10 +168,10 @@ def _open_in_another_process(root: Path) -> str:
         capture_output=True, text=True, timeout=hang_guard(60), check=False,
     )
     assert result.returncode == 0, result.stderr
-    return result.stdout.strip()
+    return result.stdout.strip().removeprefix("ready").strip()
 
 
-def test_writable_open_from_another_process_meets_a_normal_owner(
+def test_writable_open_from_another_process_waits_out_the_refill(
     closed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     index = closed / _SID / _INDEX
@@ -188,9 +198,24 @@ def test_writable_open_from_another_process_meets_a_normal_owner(
     try:
         refiller.start()
         assert parked.wait(hang_guard(10)), "refill never reached the writer rebuild"
-        # Another process meets the refill exactly as it meets any owner.
-        assert _open_in_another_process(closed) == "owned serve"
-        release.set()
+        # Another process opens the closed session mid-refill: it waits the
+        # refill out and opens, instead of reporting an active owner.
+        probe = subprocess.Popen(
+            [sys.executable, "-c", _OPEN_PROBE, str(closed), _SID],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert probe.stdout.readline().strip() == "ready"
+            # test-contract: latency the refill outlasts the probe's first try
+            time.sleep(0.5)
+            release.set()
+            out, err = probe.communicate(timeout=hang_guard(60))
+        finally:
+            if probe.poll() is None:
+                probe.kill()
+                probe.communicate()
+        assert probe.returncode == 0, err
+        assert out.strip() == "open True 36"
         refiller.join(hang_guard(30))
         assert not refiller.is_alive()
         assert results["refilled"] is True
@@ -321,3 +346,98 @@ def test_plain_observer_open_writes_nothing(closed: Path) -> None:
         finally:
             observer.close()
     assert sorted(os.listdir(directory)) == before
+
+
+def _hold_lease(directory: Path, record: dict[str, object] | None) -> int:
+    """Hold runtime.lease from another open file description, as another process would."""
+    fd = os.open(directory / "runtime.lease", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if record is not None:
+        os.write(fd, json.dumps(record).encode())
+    return fd
+
+
+def _release_lease(fd: int) -> None:
+    # As SessionExecutionLease.close: truncate the record, then unlock.
+    os.ftruncate(fd, 0)
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+
+
+def _record(*, refill: bool) -> dict[str, object]:
+    record: dict[str, object] = {
+        "execution_epoch": "e" * 32, "pid": os.getpid(), "process_start": None, "surface": "serve",
+    }
+    if refill:
+        record["refill"] = True
+    return record
+
+
+def _acquire(directory: Path, owner: OwnerHint | None = None) -> SessionExecutionLease:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return SessionExecutionLease.acquire(
+            fd, session_id=_SID, owner=owner or OwnerHint("tui")
+        )
+    finally:
+        os.close(fd)
+
+
+def test_off_loop_open_waits_for_a_refill_owner(
+    closed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = closed / _SID
+    holder = _hold_lease(directory, _record(refill=True))
+    waits: list[str | None] = []
+    original = session_execution._wait_for_refill
+
+    def refill_ends_while_waiting(fd: int, epoch: str | None, deadline: float) -> None:
+        waits.append(epoch)
+        if len(waits) == 1:
+            _release_lease(holder)
+        original(fd, epoch, deadline)
+
+    # test-contract: seam end the refill while the opener waits
+    monkeypatch.setattr(session_execution, "_wait_for_refill", refill_ends_while_waiting)
+    lease = _acquire(directory)
+    lease.close()
+    assert waits == ["e" * 32]
+
+
+@pytest.mark.parametrize("case", ["on-loop", "normal-owner", "refill-opener"])
+def test_other_refusals_stay_immediate(
+    closed: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = closed / _SID
+    holder = _hold_lease(directory, _record(refill=case != "normal-owner"))
+
+    def never_waits(*args: object) -> None:
+        raise AssertionError("this refusal must not wait")
+
+    # test-contract: seam any wait for the owner fails the test
+    monkeypatch.setattr(session_execution, "_wait_for_refill", never_waits)
+    try:
+        with pytest.raises(SessionOwnedError) as refused:
+            if case == "on-loop":
+                async def on_loop() -> None:
+                    _acquire(directory)
+
+                asyncio.run(on_loop())
+            elif case == "refill-opener":
+                _acquire(directory, OwnerHint("serve", refill=True))
+            else:
+                _acquire(directory)
+        assert refused.value.owner_surface == "serve"
+    finally:
+        _release_lease(holder)
+
+
+def test_attention_owner_probe_sees_a_refill_as_not_live(tmp_path: Path) -> None:
+    directory = tmp_path / "sessions" / _SID
+    directory.mkdir(parents=True)
+    for refill, expected in ((True, None), (False, "external")):
+        holder = _hold_lease(directory, _record(refill=refill))
+        try:
+            assert owner_state(tmp_path, _SID) == expected
+        finally:
+            _release_lease(holder)

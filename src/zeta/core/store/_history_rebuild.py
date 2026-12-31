@@ -139,7 +139,9 @@ def refill_observer_index(store: ConversationStore) -> bool:
     reads itself, exactly like every other owner open. It runs only when the
     observer's snapshot is the whole current log, so a stale snapshot or a
     torn tail never sends it to a writer. A refused lease or a failed open
-    leaves the read retryable. Plain observer opens never call this.
+    leaves the read retryable. Its owner record is marked ``refill``: an
+    off-loop opener of the closed session waits it out instead of refusing,
+    and it never makes a retention planner yield. Plain observer opens never call this.
     """
     try:
         if not store._facts_describe_resident_log(store._history_index_facts()):
@@ -147,7 +149,7 @@ def refill_observer_index(store: ConversationStore) -> bool:
         lease = SessionExecutionLease.acquire(
             store.directory_fd,
             session_id=store.session_id,
-            owner=OwnerHint("serve"),
+            owner=OwnerHint("serve", refill=True),
             require_unowned=True,
             home=store._storage_lease.home,
         )
