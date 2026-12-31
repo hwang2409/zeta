@@ -20399,6 +20399,7 @@ async def test_tui_wakes_for_child_decision_only(tmp_path: Path) -> None:
         assert "urgent decision marker" in repr(messages)
         assert "urgent decision marker" in output.getvalue()
         assert "board marker only" not in repr(messages)
-        assert "board marker only" not in output.getvalue()
+        # The board-only note never reaches the model, but its card shows once.
+        assert output.getvalue().count("board marker only") == 1
     finally:
         await close_owned_app(app)

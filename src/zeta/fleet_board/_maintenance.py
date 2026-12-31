@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections.abc import Callable
@@ -14,6 +15,8 @@ _LOGGER = logging.getLogger(__name__)
 # Bounded exponential backoff for temporary closed-index lock contention only.
 _RETRY_INITIAL_DELAY = 0.05
 _RETRY_MAX_DELAY = 2.0
+# Close waits this long for the running batch, so no board write follows it.
+_CLOSE_JOIN_TIMEOUT = 10.0
 # Process-local: the root's board and every open descendant store meet here,
 # whatever order a resume opens them in.
 _REGISTRY_LOCK = threading.Lock()
@@ -31,6 +34,8 @@ class BoardMaintenance:
         self._identity = identity
         self._history_ready = history_ready
         self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
+        self._worker: threading.Thread | None = None
         self._running = self._pending = self._closed = False
         self._catch_up: set[str] = set()
         self._retry_timer: threading.Timer | None = None
@@ -51,11 +56,17 @@ class BoardMaintenance:
         if self._running:
             return
         self._running = True
+        self._worker = threading.Thread(target=self._run, name='zeta-fleet-board', daemon=True)
         try:
-            threading.Thread(target=self._run, name='zeta-fleet-board', daemon=True).start()
+            self._worker.start()
         except RuntimeError:
-            self._running = False
+            self._stopped_locked()
             _LOGGER.warning('could not start fleet board maintenance', exc_info=True)
+
+    def _stopped_locked(self) -> None:
+        self._running = False
+        self._worker = None
+        self._idle.notify_all()
 
     def _schedule_retry_locked(self) -> None:
         if self._closed or self._retry_timer is not None:
@@ -115,12 +126,12 @@ class BoardMaintenance:
         while True:
             with self._lock:
                 if self._closed:
-                    self._running = False
+                    self._stopped_locked()
                     return
                 if not (self._pending or more):
                     if retry:
                         self._schedule_retry_locked()
-                    self._running = False
+                    self._stopped_locked()
                     return
                 catch_up, self._catch_up = self._catch_up, set()
                 self._pending = False
@@ -141,14 +152,27 @@ class BoardMaintenance:
                 more = False
 
     def close(self) -> None:
-        # Stop between batches without joining SQLite work on the loop. The
-        # running batch pins its own directory and cannot use a closed fd.
+        # Stop between batches. Off the loop, wait for the running batch too, so
+        # no board write follows the store's close. The loop never joins SQLite
+        # work; there the running batch pins its own directory and cannot use a
+        # closed fd.
         with self._lock:
             self._closed = True
             self._cancel_retry_locked()
+            joinable = self._worker is not threading.current_thread() and not _on_loop()
+            if joinable and not self._idle.wait_for(lambda: not self._running, _CLOSE_JOIN_TIMEOUT):
+                _LOGGER.warning('fleet board maintenance still running after close')
         with _REGISTRY_LOCK:
             if _BOARDS.get(self._path) is self:
                 del _BOARDS[self._path]
+
+
+def _on_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 class BoardSource:

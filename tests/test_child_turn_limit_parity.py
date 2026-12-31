@@ -342,7 +342,7 @@ async def test_child_without_max_turns_preserves_baseline_with_model_identity(
                 "turns_used": 6,
             },
         },
-        "serve_sha256": "2f23529f40cd4acb3016728e860035310940b82fd463cd7ba93696961deb4c8f",
+        "serve_sha256": "2d7af9d9da4755bfdaf6dea312fc119e0823ec9f529338c902941145685552b3",
         "status": {
             "agent_type": "unset",
             "current_step": "turn 6: thinking",
