@@ -4789,7 +4789,8 @@ the close always runs to completion, approval publishers included, and only the
 runtime close releases the lease. A finished close returns `{"released": true}`; a
 close still running returns `role_busy` with `holder: "serve pid N"` and
 `retry_after_ms`, and the requester retries its claim once after that delay. A root
-this serve does not host returns `{"released": true}`.
+this serve does not host returns `{"released": true}` once any close of that root
+still in flight has finished.
 
 ### idle-time compaction (`session_compact_v1` feature)
 

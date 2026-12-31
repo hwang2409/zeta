@@ -137,7 +137,8 @@ def unhosted_role_notices(manager: SessionManager, project_id: str | None, own_r
         if not feature_enabled(registry._storage_lease.observed_epoch, StorageFeature.PROJECT_LOCKS):
             return ()
         roles = read_roles(registry, project_id)
-    except (RoleError, OSError):
+    except (RoleError, OSError, ProjectRegistryError):
+        # A best-effort notice: a missing project or an unavailable registry shows none.
         return ()
     return tuple(
         f"role {record.role_id} has live lanes and no host: zeta --role {record.role_id}"
