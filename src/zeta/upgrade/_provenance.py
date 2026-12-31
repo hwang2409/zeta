@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import os
 import re
-import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -61,43 +59,52 @@ def _executable() -> str:
     return str(Path(path).resolve(strict=True))
 
 
+# Git must compare file contents itself: no fsmonitor, untracked cache, or stat shortcut.
+_EXACT = ("-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.ignoreStat=false",
+          "-c", "core.checkStat=default", "-c", "core.trustctime=true")
+
+
 def _git(checkout: Path, *args: str) -> bytes:
     return subprocess.check_output(
-        ["/usr/bin/git", "--no-replace-objects", "-C", str(checkout), *args],
+        ["/usr/bin/git", "--no-replace-objects", "--no-optional-locks", *_EXACT, "-C", str(checkout), *args],
         env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
         stderr=subprocess.DEVNULL, timeout=5,
     )
 
 
-def _verify_tree(checkout: Path, package: Path, sha: str) -> None:
-    tree = {}
-    for row in _git(checkout, "ls-tree", "-rz", sha, "--", "src/zeta").split(b"\0")[:-1]:
+def _verify_tree(checkout: Path) -> str:
+    """The HEAD commit whose `src/zeta` the checkout holds exactly.
+
+    A clean `git status` is the same proof as hashing every file: Git compares
+    the content of each file whose stat changed, so this reads no source itself.
+    The index entries must be plain files that Git checks (no assume-unchanged or
+    skip-worktree bit), and nothing untracked or ignored may sit in the package.
+    """
+    tracked = False
+    for row in _git(checkout, "ls-files", "-z", "--stage", "-v", "--", "src/zeta").split(b"\0")[:-1]:
         meta, name = row.split(b"\t", 1)
-        mode, kind, digest = meta.split()
-        if mode not in {b"100644", b"100755"} or kind != b"blob":
-            raise ValueError("unsupported package entry")
-        tree[checkout / os.fsdecode(name)] = digest
-    if package / "__init__.py" not in tree:
+        tag, mode, _digest, stage = meta.split()
+        if (tag != b"H" or mode not in {b"100644", b"100755"} or stage != b"0"
+                or name.endswith((b".pyc", b".so", b".pyd"))):
+            raise ValueError("unverified package entry")
+        tracked = tracked or name == b"src/zeta/__init__.py"
+    if not tracked:
         raise ValueError("package is not tracked")
-    for base, dirs, files in package.walk():
-        if any((base / name).is_symlink() for name in dirs):
-            raise ValueError("linked package directory")
+    sha = None
+    status = _git(checkout, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all",
+                  "--ignored=matching", "--", "src/zeta")
+    for row in status.split(b"\0")[:-1]:
+        if row.startswith(b"# branch.oid "):
+            sha = row.removeprefix(b"# branch.oid ").decode("ascii")
+        elif row.startswith(b"# "):
+            continue
         # Bytecode caches are derived: the interpreter checks each against its
         # verified source's size and mtime, so they are not part of the build.
-        dirs[:] = [name for name in dirs if name != "__pycache__"]
-        for name in files:
-            path = base / name
-            expected = tree.pop(path, None)
-            info = path.lstat()
-            if (expected is None or not stat.S_ISREG(info.st_mode)
-                    or path.suffix in {".pyc", ".so", ".pyd"}):
-                raise ValueError("unverified package entry")
-            data = path.read_bytes()
-            digest = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest().encode()
-            if digest != expected:
-                raise ValueError("dirty package source")
-    if tree:
-        raise ValueError("incomplete package source")
+        elif not (row.startswith(b"! ") and row.endswith(b"/__pycache__/")):
+            raise ValueError("dirty package source")
+    if sha is None:
+        raise ValueError("no HEAD commit")
+    return sha
 
 
 def verify_build() -> Build:
@@ -135,7 +142,4 @@ def verify_build() -> Build:
             raise ValueError("preloaded package overlay")
         if spec.submodule_search_locations is not None and list(module.__path__) != [str(source.parent)]:
             raise ValueError("package path overlay")
-    build = Build(_git(checkout, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip(), str(init),
-                  _executable())
-    _verify_tree(checkout, package, build.sha)
-    return build
+    return Build(_verify_tree(checkout), str(init), _executable())
