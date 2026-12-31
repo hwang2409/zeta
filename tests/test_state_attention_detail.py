@@ -39,6 +39,14 @@ def seed_detail(home):
         session_id=own_id, project_id=project_id, entry_id=None, entry_seq=None, title="Pick a cache",
         why=WHY, options=["redis", "memcached"], recommendation="redis",
     )
+    resolved = replace(
+        store.request(session_id=own_id, project_id=project_id, entry_id=None, entry_seq=None,
+                      title="Done choice", why="Old question"),
+        status="resolved", decision="Use redis.", resolved_at="2026-12-31T00:00:00Z",
+    )
+    (home / "sessions" / own_id / "attention" / f"{resolved.id}.json").write_bytes(
+        attention_records.encode_record(resolved)
+    )
     # New requests cap why at MAX_WHY_CHARS; a longer why exists only in a record an older writer stored.
     long = replace(store.request(session_id=own_id, project_id=project_id, entry_id=None, entry_seq=None,
                                  title="Long", why="Short until rewritten as an old-writer record."),
@@ -53,7 +61,7 @@ def seed_detail(home):
     bad_recommendation = "d" * 32
     bad_payload = {**decision.to_dict(), "id": bad_recommendation, "recommendation": 123}
     (home / "sessions" / own_id / "attention" / f"{bad_recommendation}.json").write_text(json.dumps(bad_payload))
-    return project_id, {"decision": decision.id, "long": long.id, "foreign": foreign.id,
+    return project_id, {"decision": decision.id, "resolved": resolved.id, "long": long.id, "foreign": foreign.id,
                         "foreign_project": ids["entries"], "broken": broken,
                         "bad_recommendation": bad_recommendation}
 
@@ -88,13 +96,16 @@ async def test_state_attention_detail(tmp_path, monkeypatch):
     try:
         async with _connect(server) as controller, _connect(server, observer=True) as observer:
             result = (await detail(controller, ids["decision"]))["result"]
-            assert set(result) == {"attention", "why", "options", "recommendation", "truncated"}
+            assert set(result) == {"attention", "why", "options", "recommendation", "decision", "truncated"}
             assert set(result["attention"]) == set(ATTENTION_KEYS.split())
             assert result["attention"]["attention_id"] == ids["decision"]
             assert result["attention"]["title"] == "Pick a cache"
-            assert (result["why"], result["options"], result["recommendation"], result["truncated"]) == (
-                WHY, ["redis", "memcached"], "redis", False,
+            assert (result["why"], result["options"], result["recommendation"], result["decision"], result["truncated"]) == (
+                WHY, ["redis", "memcached"], "redis", None, False,
             )
+
+            done = (await detail(controller, ids["resolved"]))["result"]
+            assert done["attention"]["status"] == "done" and done["decision"] == "Use redis." and done["truncated"] is False
 
             long = (await detail(controller, ids["long"]))["result"]
             assert long["truncated"] is True and long["options"] == [] and long["recommendation"] is None

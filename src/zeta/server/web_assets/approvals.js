@@ -1,4 +1,4 @@
-import {$, phoneMedia} from "./transcript.js";
+import {$} from "./transcript.js";
 import {formatArguments} from "./replay.js";
 
 const methods = ["approve", "deny"];
@@ -36,7 +36,7 @@ function outcomeText(method, decision, lostRace) {
   return "Decision not confirmed.";
 }
 
-export function approvalView(reconcile) {
+export function approvalView(reconcile, onPanelChange = null) {
   const cards = new Map();
   const list = $("approval-cards");
   const status = $("approval-status");
@@ -90,12 +90,17 @@ export function approvalView(reconcile) {
       .find((button) => !button.disabled && button.getAttribute("aria-disabled") !== "true");
   }
 
-  function closePanel(focusTarget = "trigger") {
+  const emptyTextFor = (pending) => pending == null ?
+    "Approvals for a session owned by another process are not visible here." :
+    "No pending approvals.";
+
+  function closePanel(focusTarget = "trigger", {fromHistory = false} = {}) {
     if (!panelOpen && layout?.dataset.panel !== "approvals") return;
     panelOpen = false;
     if (layout?.dataset.panel === "approvals") delete layout.dataset.panel;
     trigger?.setAttribute("aria-expanded", "false");
     if (panel) panel.hidden = !cards.size && !scope?.truncated;
+    if (!fromHistory) onPanelChange?.(null);
     if (focusTarget === "trigger" && trigger && trigger.offsetParent !== null) {
       trigger.focus();
     } else if (focusTarget === "draft") {
@@ -105,13 +110,18 @@ export function approvalView(reconcile) {
     }
   }
 
-  function openPanel() {
+  function openPanel({fromHistory = false} = {}) {
     if (!layout) return;
+    const wasOpen = panelOpen;
     panelOpen = true;
     layout.dataset.panel = "approvals";
     trigger?.setAttribute("aria-expanded", "true");
     if (panel) panel.hidden = false;
-    if (emptyNote) emptyNote.hidden = cards.size > 0 || Boolean(scope?.truncated);
+    if (emptyNote) {
+      emptyNote.textContent = emptyTextFor(scope?.pending);
+      emptyNote.hidden = cards.size > 0 || Boolean(scope?.truncated);
+    }
+    if (!fromHistory && !wasOpen) onPanelChange?.("approvals");
     (firstEnabledButton() ?? closeBtn ?? panel)?.focus();
   }
 
@@ -127,11 +137,6 @@ export function approvalView(reconcile) {
       if (event.key !== "Escape" || !panelOpen || event.defaultPrevented || event.isComposing) return;
       event.preventDefault();
       closePanel("trigger");
-    });
-  }
-  if (window.matchMedia) {
-    window.matchMedia(phoneMedia).addEventListener("change", (ev) => {
-      if (!ev.matches && panelOpen) closePanel(null);
     });
   }
 
@@ -268,7 +273,7 @@ export function approvalView(reconcile) {
     if (prev?.root !== next.root) {
       notice = null;
       pendingDecision = null;
-      closePanel(null);
+      closePanel(null, {fromHistory: true});
     } else if (prev?.link !== next.link) {
       if (notice?.kind === "pending") notice = null;
       if (!next.live && !next.disconnected) {
@@ -328,7 +333,10 @@ export function approvalView(reconcile) {
       trigger.dataset.pending = cards.size ? "true" : "false";
     }
     status.textContent = notice?.text ?? "";
-    if (emptyNote) emptyNote.hidden = cards.size > 0 || Boolean(next.truncated);
+    if (emptyNote) {
+      emptyNote.textContent = emptyTextFor(pending);
+      emptyNote.hidden = cards.size > 0 || Boolean(next.truncated);
+    }
     $("approval-panel").hidden = !cards.size && !next.truncated && !panelOpen;
     refreshPanelOnScreen();
     $("approval-help").textContent = [
@@ -340,6 +348,8 @@ export function approvalView(reconcile) {
       next.truncated ? "Serve limited this list. Reload the transcript to check for more requests." : "",
     ].filter(Boolean).join(" ");
   };
-  update.closePanel = (focusTarget = null) => closePanel(focusTarget);
+  update.openPanel = (opts) => openPanel(opts);
+  update.closePanel = (focusTarget = null, opts) => closePanel(focusTarget, opts);
+  update.isOpen = () => panelOpen;
   return update;
 }

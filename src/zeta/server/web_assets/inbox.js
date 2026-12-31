@@ -28,6 +28,8 @@ const kindLabels = {
   info: "Info", question: "Question", bug_report: "Bug report", change_request: "Change request", reply: "Reply",
 };
 const kindLabel = (kind) => kindLabels[kind] ?? String(kind ?? "");
+const isQuestionKind = (row) => row?.requires_action === true || row?.kind === "decision" || row?.kind === "deferred";
+const detailLabel = (row) => isQuestionKind(row) ? "Question" : "Details";
 const nsToDate = (ns) => {
   if (typeof ns !== "number" || !Number.isFinite(ns) || ns <= 0) return null;
   const date = new Date(ns / 1e6);
@@ -49,7 +51,7 @@ const timeNode = (ns, {full = false} = {}) => {
   return node;
 };
 
-export function inboxView() {
+export function inboxView(onPanelChange = null) {
   const panel = $("project-inbox");
   const layout = document.querySelector(".layout");
   const openBtn = $("open-inbox");
@@ -67,12 +69,14 @@ export function inboxView() {
   const projectNames = new Map();
   const sessionNames = new Map();
   const sessionProjectsLoaded = new Set();
-  let connection, owner, draft, detailRow, cursor, projectCursor;
+  let connection, owner, draft, detailRow, detailTrigger, cursor, projectCursor;
   let pagesLoaded = 1;
   let listEpoch = 0;
   let projectLoading = false;
-  let preferredProject = "";
+  let sessionProject = "";
+  let lastUsedProject = "";
   let canAutoSelect = false;
+  let expectedOpen = panel.open;
 
   function senderLabel(sender) {
     if (typeof sender !== "string" || !sender) return "";
@@ -123,6 +127,7 @@ export function inboxView() {
     detail.hidden = true;
     detail.replaceChildren();
     detailRow = undefined;
+    detailTrigger = undefined;
     if (detail.parentElement !== panel) rows.before(detail);
   }
 
@@ -155,18 +160,86 @@ export function inboxView() {
     const reasons = [availability("message", current.row), current.row && availability("reply", current.row)];
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = current.sending || Boolean(current.uncertain);
     $("inbox-write-help").textContent = [...new Set(reasons.filter(Boolean))].join(" ");
-    $("inbox-write-sender").textContent = owner ? `Sending as ${ownerLabel(owner)}` : "No owner session attached";
+    $("inbox-write-sender").textContent = owner ? `Sending as ${ownerLabel(owner)}` : "Open a session you control to reply or send.";
   }
 
   function clearDraft() {
     draft = undefined;
     form.hidden = true;
+    $("inbox-compose-meta").hidden = true;
+    $("inbox-compose-meta").replaceChildren();
     question.hidden = true;
     question.replaceChildren();
     if (form.parentElement !== panel) rows.before(form);
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = false;
     $("inbox-write-status").textContent = "";
     $("inbox-write-help").textContent = "";
+  }
+
+  function renderAttentionNodes(response, row) {
+    const label = detailLabel(row);
+    const nodes = [];
+    let noted = false;
+    if (typeof response.why === "string" && response.why.length) {
+      const whyLabel = text("p", label);
+      whyLabel.className = "entry-label";
+      const whyBody = text("pre", response.why);
+      whyBody.className = "question-why";
+      nodes.push(whyLabel, whyBody);
+      if (response.truncated === true && isCut(response.why)) {
+        nodes.push(cutNote(label));
+        noted = true;
+      }
+    }
+    if (Array.isArray(response.options) && response.options.length) {
+      const optLabel = text("p", "Options");
+      optLabel.className = "entry-label";
+      const list = document.createElement("ol");
+      list.className = "question-options";
+      for (const option of response.options) {
+        const textValue = String(option);
+        const li = text("li", textValue);
+        if (response.truncated === true && isCut(textValue)) {
+          li.append(cutNote("Option"));
+          noted = true;
+        }
+        list.append(li);
+      }
+      nodes.push(optLabel, list);
+    }
+    if (typeof response.recommendation === "string" && response.recommendation.length) {
+      const recLabel = text("p", "Recommendation");
+      recLabel.className = "entry-label";
+      const recBody = text("p", response.recommendation);
+      recBody.className = "question-recommendation";
+      nodes.push(recLabel, recBody);
+      if (response.truncated === true && isCut(response.recommendation)) {
+        nodes.push(cutNote("Recommendation"));
+        noted = true;
+      }
+    }
+    if (typeof response.decision === "string" && response.decision.length) {
+      const replyLabel = text("p", "Reply");
+      replyLabel.className = "entry-label";
+      const replyBody = text("pre", response.decision);
+      replyBody.className = "question-reply";
+      nodes.push(replyLabel, replyBody);
+      if (response.truncated === true && isCut(response.decision)) {
+        nodes.push(cutNote("Reply"));
+        noted = true;
+      }
+    } else if (row.resolved_by?.message_id) {
+      const closedNote = text("p", "Closed by message.");
+      closedNote.className = "help";
+      nodes.push(closedNote);
+    }
+    if (response.truncated === true && !noted) {
+      nodes.push(cutNote(label));
+    }
+    if (!nodes.length) {
+      nodes.push(text("p", isQuestionKind(row) ? "No question details stored." : "No details stored."));
+    }
+    return nodes;
   }
 
   async function loadQuestion(entry) {
@@ -182,56 +255,12 @@ export function inboxView() {
       question.replaceChildren(text("p", "Question details require controller access."));
       return;
     }
-    question.replaceChildren(text("p", "Loading question…"));
+    question.replaceChildren(text("p", isQuestionKind(row) ? "Loading question…" : "Loading details…"));
     try {
       const response = await link.rpc.call("state_attention_detail", {project_id: project, attention_id: row.attention_id});
       if (connection !== link || draft !== entry || project !== projects.value) return;
       if (response?.attention?.attention_id !== row.attention_id || response.attention.project_id !== project) throw new Error();
-      const nodes = [];
-      let noted = false;
-      if (typeof response.why === "string" && response.why.length) {
-        const whyLabel = text("p", "Question");
-        whyLabel.className = "entry-label";
-        const whyBody = text("pre", response.why);
-        whyBody.className = "question-why";
-        nodes.push(whyLabel, whyBody);
-        if (response.truncated === true && isCut(response.why)) {
-          nodes.push(cutNote("Question"));
-          noted = true;
-        }
-      }
-      if (Array.isArray(response.options) && response.options.length) {
-        const optLabel = text("p", "Options");
-        optLabel.className = "entry-label";
-        const list = document.createElement("ol");
-        list.className = "question-options";
-        for (const option of response.options) {
-          const textValue = String(option);
-          const li = text("li", textValue);
-          if (response.truncated === true && isCut(textValue)) {
-            li.append(cutNote("Option"));
-            noted = true;
-          }
-          list.append(li);
-        }
-        nodes.push(optLabel, list);
-      }
-      if (typeof response.recommendation === "string" && response.recommendation.length) {
-        const recLabel = text("p", "Recommendation");
-        recLabel.className = "entry-label";
-        const recBody = text("p", response.recommendation);
-        recBody.className = "question-recommendation";
-        nodes.push(recLabel, recBody);
-        if (response.truncated === true && isCut(response.recommendation)) {
-          nodes.push(cutNote("Recommendation"));
-          noted = true;
-        }
-      }
-      if (response.truncated === true && !noted) {
-        nodes.push(cutNote("Question"));
-      }
-      if (!nodes.length) nodes.push(text("p", "No question details stored."));
-      question.replaceChildren(...nodes);
+      question.replaceChildren(...renderAttentionNodes(response, row));
     } catch {
       if (connection === link && draft === entry) {
         question.replaceChildren(text("p", "Question details unavailable. Refresh the inbox and try again."));
@@ -259,7 +288,17 @@ export function inboxView() {
     $("inbox-title").required = !row;
     $("inbox-kind").value = row ? "reply" : "info";
     $("inbox-title").value = row ? (row.title?.trim() ? `Re: ${row.title}` : "Re: attention item") : "";
-    $("inbox-compose-title").textContent = row ? `Reply to ${row.title}` : "Send project message";
+    $("inbox-compose-title").textContent = row ? (row.title || "Attention item") : "Send project message";
+    const composeMeta = $("inbox-compose-meta");
+    composeMeta.replaceChildren();
+    if (row) {
+      const parts = [kindLabel(row.kind), row.status, sessionLabel(row.session_id)].filter(Boolean);
+      if (parts.length) composeMeta.append(parts.join(" · "));
+      appendStamp(composeMeta, parts.length > 0, timeNode(row.created_ns, {full: true}));
+      composeMeta.hidden = false;
+    } else {
+      composeMeta.hidden = true;
+    }
     $("inbox-message").textContent = row ? "Send correlated message" : "Send message";
     $("inbox-write-status").textContent = "";
     const correlation = $("inbox-correlation");
@@ -285,6 +324,7 @@ export function inboxView() {
     const project = projects.value;
     if (row.project_id !== project) return;
     detailRow = row;
+    detailTrigger = button;
     entry.append(detail);
     detail.hidden = false;
     detail.tabIndex = -1;
@@ -328,6 +368,52 @@ export function inboxView() {
     }
   }
 
+  async function readAttention(row, button, entry) {
+    const link = connection;
+    const project = projects.value;
+    if (row.project_id !== project) return;
+    detailRow = row;
+    detailTrigger = button;
+    entry.append(detail);
+    detail.hidden = false;
+    detail.tabIndex = -1;
+    if (!link?.features.includes("state_attention_detail_v1")) {
+      detail.replaceChildren(text("p", "This server cannot show item details; open it in the zeta TUI."));
+      detail.focus();
+      return;
+    }
+    if (!link.requests.includes("state_attention_detail")) {
+      detail.replaceChildren(text("p", "Item details require controller access."));
+      detail.focus();
+      return;
+    }
+    detail.replaceChildren(text("p", "Loading details…"));
+    detail.focus();
+    try {
+      const response = await link.rpc.call("state_attention_detail", {project_id: project, attention_id: row.attention_id});
+      if (connection !== link || project !== projects.value || detailRow !== row) return;
+      if (response?.attention?.attention_id !== row.attention_id || response.attention.project_id !== project) throw new Error();
+      const att = response.attention;
+      const heading = text("h4", att.title || row.title);
+      heading.tabIndex = -1;
+      const meta = document.createElement("p");
+      meta.className = "meta";
+      const metaParts = [kindLabel(att.kind ?? row.kind), att.status ?? row.status, sessionLabel(att.session_id ?? row.session_id)].filter(Boolean);
+      if (metaParts.length) meta.append(metaParts.join(" · "));
+      appendStamp(meta, metaParts.length > 0, timeNode(att.created_ns ?? row.created_ns, {full: true}));
+      const close = text("button", "Close");
+      close.type = "button";
+      close.onclick = () => { hideDetail(); button.focus(); };
+      detail.replaceChildren(heading, meta, ...renderAttentionNodes(response, att), close);
+      heading.focus();
+    } catch {
+      if (connection === link && detailRow === row) {
+        detail.replaceChildren(text("p", "Item details unavailable. Refresh the inbox and try again."));
+        detail.focus();
+      }
+    }
+  }
+
   function item(row, mode) {
     const entry = document.createElement("li");
     const isInbox = mode === "inbox";
@@ -345,11 +431,15 @@ export function inboxView() {
     appendStamp(meta, parts.length > 0, timeNode(row.created_ns));
     entry.append(text("strong", title), meta);
     if (row.resolved_by?.message_id) entry.append(text("p", "Closed by message"));
-    if ((isInbox && hexId(row.message_id)) || (!isInbox && row.status === "open" && hexId(row.attention_id))) {
-      const button = text("button", isInbox ? "Read message" : isReadOnly() ? "View" : "Review actions");
+    if ((isInbox && hexId(row.message_id)) || (!isInbox && hexId(row.attention_id))) {
+      const label = isInbox ? "Read message" :
+        (row.status !== "open" || isReadOnly()) ? "View" : "Review actions";
+      const button = text("button", label);
       button.type = "button";
-      button.setAttribute("aria-label", `${button.textContent}: ${title}`);
-      button.onclick = () => isInbox ? void readBody(row, button, entry) : compose(row, button, entry);
+      button.setAttribute("aria-label", `${label}: ${title}`);
+      button.onclick = () => isInbox ? void readBody(row, button, entry) :
+        row.status !== "open" ? void readAttention(row, button, entry) :
+        compose(row, button, entry);
       entry.append(button);
     }
     return entry;
@@ -573,25 +663,29 @@ export function inboxView() {
     (trigger?.isConnected ? trigger : $("inbox-compose-toggle")).focus();
   }
 
-  function closePanel(focusTrigger = false) {
+  function closePanel(focusTrigger = false, {fromHistory = false, closeDetails = false} = {}) {
     const wasPanel = layout?.dataset.panel === "inbox";
+    const wasOpen = wasPanel || (closeDetails && panel.open);
     if (wasPanel) delete layout.dataset.panel;
     openBtn?.setAttribute("aria-expanded", "false");
-    if (wasPanel && panel.open) {
+    if ((wasPanel || closeDetails) && panel.open) {
+      expectedOpen = false;
       panel.open = false;
       owner?.syncBackground?.(false);
     }
+    if (!fromHistory && wasOpen) onPanelChange?.(null);
     if (focusTrigger && openBtn && openBtn.offsetParent !== null) {
       openBtn.focus();
     }
   }
 
   function maybePreselectProject() {
-    if (!preferredProject || projects.value === preferredProject) return false;
+    const target = sessionProject || lastUsedProject;
+    if (!target || projects.value === target) return false;
     if (projects.value && !canAutoSelect) return false;
-    const exists = [...projects.options].some((option) => option.value === preferredProject);
+    const exists = [...projects.options].some((option) => option.value === target);
     if (!exists) return false;
-    projects.value = preferredProject;
+    projects.value = target;
     canAutoSelect = false;
     clearDraft();
     clearFeedback();
@@ -599,15 +693,23 @@ export function inboxView() {
     return true;
   }
 
-  function openPanel() {
+  function openPanel({fromHistory = false} = {}) {
     if (!layout || panel.hidden) return;
-    layout.dataset.panel = "inbox";
-    openBtn?.setAttribute("aria-expanded", "true");
-    if (!panel.open) panel.open = true;
+    const isPhone = Boolean(window.matchMedia?.(phoneMedia)?.matches);
+    const wasOpen = isPhone ? layout.dataset.panel === "inbox" : panel.open;
+    if (isPhone) {
+      layout.dataset.panel = "inbox";
+      openBtn?.setAttribute("aria-expanded", "true");
+    }
+    if (!panel.open) {
+      expectedOpen = true;
+      panel.open = true;
+    }
     if (projects.options.length === 1) void loadProjects();
     else maybePreselectProject();
     owner?.syncBackground?.(true);
-    (closeBtn ?? $("inbox-panel-title") ?? projects)?.focus();
+    if (!fromHistory && !wasOpen) onPanelChange?.("inbox");
+    if (isPhone) (closeBtn ?? $("inbox-panel-title") ?? projects)?.focus();
   }
 
   if (openBtn) {
@@ -617,9 +719,16 @@ export function inboxView() {
     };
   }
   if (closeBtn) closeBtn.onclick = () => closePanel(true);
+  detail.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || detail.hidden) return;
+    event.preventDefault();
+    const trigger = detailTrigger;
+    hideDetail();
+    if (trigger?.isConnected) trigger.focus();
+  });
   panel.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || layout?.dataset.panel !== "inbox") return;
-    if (!form.hidden) return;
+    if (!form.hidden || !detail.hidden) return;
     event.preventDefault();
     closePanel(true);
   });
@@ -633,11 +742,14 @@ export function inboxView() {
   }
 
   panel.ontoggle = () => {
+    const userToggle = panel.open !== expectedOpen;
+    expectedOpen = panel.open;
     if (panel.open) {
       if (projects.options.length === 1) void loadProjects();
       else maybePreselectProject();
     }
     owner?.syncBackground?.(panel.open);
+    if (userToggle) onPanelChange?.(panel.open ? "inbox" : null);
   };
   $("inbox-project-more").onclick = () => void loadProjects();
   $("inbox-refresh").onclick = () => { if (!projects.value) void loadProjects(); else void load(); };
@@ -645,6 +757,7 @@ export function inboxView() {
   $("inbox-compose-toggle").onclick = () => compose();
   projects.onchange = () => {
     canAutoSelect = false;
+    if (projects.value) lastUsedProject = projects.value;
     clearDraft(); clearFeedback(); void load();
   };
   filter.onchange = () => {
@@ -673,7 +786,7 @@ export function inboxView() {
       projectLoading = false;
       projectCursor = undefined;
       pagesLoaded = 1;
-      canAutoSelect = Boolean(preferredProject);
+      canAutoSelect = Boolean(sessionProject || lastUsedProject);
       clearDraft();
       clearFeedback();
       void load();
@@ -693,11 +806,13 @@ export function inboxView() {
     },
     setProject(projectId) {
       const next = typeof projectId === "string" ? projectId : "";
-      if (next !== preferredProject) {
-        preferredProject = next;
-        canAutoSelect = Boolean(next);
+      if (next !== sessionProject) {
+        sessionProject = next;
+        if (next) canAutoSelect = true;
+        if (panel.open && projects.options.length > 1) maybePreselectProject();
       }
     },
-    closePanel(focusTrigger = false) { closePanel(focusTrigger); },
+    openPanel(opts) { openPanel(opts); },
+    closePanel(focusTrigger = false, opts) { closePanel(focusTrigger, opts); },
   };
 }

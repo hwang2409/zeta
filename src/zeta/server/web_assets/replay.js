@@ -13,7 +13,7 @@ export function formatArguments(args) {
     return `${key}: ${JSON.stringify(value, null, 2)}`;
   }).join("\n");
 }
-const contentText = (content) => {
+export const contentText = (content) => {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content.map((block) => {

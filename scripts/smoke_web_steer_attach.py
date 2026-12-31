@@ -88,6 +88,10 @@ def check_m3_reload_steer(
         expect(draft).to_have_value("")
         copy_btn.click()
         expect(draft).to_have_value(steer_text, timeout=15000)
+        # Follow-up from #2738: copyToDraft appends with a blank line to a non-empty draft.
+        draft.fill("existing note")
+        copy_btn.click()
+        expect(draft).to_have_value(f"existing note\n\n{steer_text}", timeout=15000)
         expect(draft).to_be_focused(timeout=15000)
         return root
 

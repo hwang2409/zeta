@@ -2314,6 +2314,8 @@ def check_browser(
         check_followups(browser, base, tokens, home, release, artifacts)
         steer_attach = runpy.run_path(str(Path(__file__).with_name("smoke_web_steer_attach.py")))
         steer_attach["check_steer_attach"](browser, base, tokens, release, beta_release, gamma_release, artifacts)
+        nav_inbox = runpy.run_path(str(Path(__file__).with_name("smoke_web_nav_inbox.py")))
+        nav_inbox["check_nav_and_m1"](browser, base, tokens, release)
 
 
 def main(artifacts: Path) -> None:

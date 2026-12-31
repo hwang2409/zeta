@@ -769,10 +769,17 @@ def state_attention_detail(
         why, cut = clip(record.why, BODY_BYTES)
         options = [clip(option, BODY_BYTES) for option in record.options]
         recommendation = None if record.recommendation is None else clip(record.recommendation, BODY_BYTES)
+        decision = None if record.decision is None else clip(record.decision, BODY_BYTES)
         return {
             "attention": record.state_row(), "why": why, "options": [text for text, _ in options],
             "recommendation": None if recommendation is None else recommendation[0],
-            "truncated": cut or any(part for _, part in options) or bool(recommendation and recommendation[1]),
+            "decision": None if decision is None else decision[0],
+            "truncated": (
+                cut
+                or any(part for _, part in options)
+                or bool(recommendation and recommendation[1])
+                or bool(decision and decision[1])
+            ),
         }
     return None
 
