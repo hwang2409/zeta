@@ -558,9 +558,9 @@ class ResidentRows:
         cls,
         raw_rows: Sequence[tuple[object, ...]],
         payload_entries: Sequence[ConversationEntry],
-        *,
-        marker_facts_digest_checked: bool = False,
     ) -> ResidentRows:
+        # The only source is HistoryIndex.warm_snapshot, which projects compaction
+        # facts from payloads it checked against the log's prefix digest.
         rows = cls()
         for raw in raw_rows:
             seq, entry_id, parent_id, lane, entry_type, offset, length, facts = raw
@@ -574,7 +574,7 @@ class ResidentRows:
                     offset=int(offset),
                     length=int(length),
                     facts=decode_row_facts(facts),
-                    marker_facts_verified=marker_facts_digest_checked and entry_type == "compaction",
+                    marker_facts_verified=entry_type == "compaction",
                 )
             )
         # The snapshot carries every physical row (count and prefix digest

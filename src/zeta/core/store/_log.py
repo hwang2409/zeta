@@ -1063,9 +1063,7 @@ class ConversationLogMixin:
                         payloads = [
                             ConversationEntry.from_dict(row) for row in raw_payloads
                         ]
-                        resident = type(self._resident_rows).warm(
-                            raw_rows, payloads, marker_facts_digest_checked=True,
-                        )
+                        resident = type(self._resident_rows).warm(raw_rows, payloads)
                     except (ConversationIntegrityError, KeyError, TypeError, ValueError):
                         snapshot = None
                     simple_messages = snapshot is not None and all(
