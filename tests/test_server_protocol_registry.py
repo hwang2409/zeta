@@ -314,9 +314,9 @@ _OWNER_FAILURE_CASES = {
     ),
     "watch": ("zeta.watch.reader.list_watches", {"session_id": "test-session", "action": "list"}),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
-    "role_open": ("zeta.server.handlers.resources.roles._launch_project", {"role_id": "a" * 32}),
-    "state_roles": ("zeta.server.handlers.resources.roles._hosted_roots", {}),
-    "role_release": ("zeta.server.handlers.resources.roles._role_id", {"role_id": "a" * 32, "root_id": "b" * 32}),
+    "role_open": ("zeta.server.handlers.roles._launch_project", {"role_id": "a" * 32}),
+    "state_roles": ("zeta.server.handlers.roles._hosted_roots", {}),
+    "role_release": ("zeta.server.handlers.roles._role_id", {"role_id": "a" * 32, "root_id": "b" * 32}),
 }
 
 

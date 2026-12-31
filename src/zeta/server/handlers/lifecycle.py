@@ -631,7 +631,7 @@ class _ResumeTarget:
                 kwargs["force"] = True
             await runtime.resume_session(self.session_id, role_target=self.role, **kwargs)
         except RoleError as exc:
-            from .resources.roles import role_protocol_error
+            from .roles import role_protocol_error
 
             raise role_protocol_error(exc) from None
         except OrphanedToolProcessError as exc:

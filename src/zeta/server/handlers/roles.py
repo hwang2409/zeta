@@ -6,7 +6,7 @@ import asyncio
 import os
 import re
 
-from ...resource_protocol import Access, ResourceMethod, require_params
+from ..resource_protocol import Access, ResourceMethod, require_params
 
 FEATURE = "durable_roles_v1"
 _HEX = re.compile(r"[0-9a-f]{32}")
@@ -15,7 +15,7 @@ RELEASE_WAIT = 30.0
 
 
 def _role_id(params, name: str = "role_id") -> str:
-    from ...protocol import invalid_resource_params
+    from ..protocol import invalid_resource_params
 
     value = params.get(name)
     if type(value) is not str or _HEX.fullmatch(value) is None:
@@ -25,9 +25,9 @@ def _role_id(params, name: str = "role_id") -> str:
 
 def role_protocol_error(exc: Exception):
     """The typed serve error for a role refusal from `open_root`."""
-    from ....durable_roles import RoleConflict
-    from ....durable_roles.host import RoleHeld, RoleRootSuperseded
-    from ...protocol import ErrorDescriptor, ProtocolError
+    from ...durable_roles import RoleConflict
+    from ...durable_roles.host import RoleHeld, RoleRootSuperseded
+    from ..protocol import ErrorDescriptor, ProtocolError
 
     if isinstance(exc, RoleHeld):
         data: dict[str, object] = {"role_id": exc.role_id, "holder": exc.holder}
@@ -52,10 +52,10 @@ def _launch_project(client) -> str | None:
 
 async def role_open(client, request_id, params, controller):
     """Open a role's current root (or, with `new`, a fresh root that takes it over) on this connection."""
-    from ....durable_roles import RoleError
-    from ....durable_roles.host import role_target
-    from ...protocol import ErrorDescriptor, ProtocolError, invalid_resource_params
-    from .. import lifecycle
+    from ...durable_roles import RoleError
+    from ...durable_roles.host import role_target
+    from ..protocol import ErrorDescriptor, ProtocolError, invalid_resource_params
+    from . import lifecycle
 
     role_id = _role_id(params)
     new = params.get("new", False)
@@ -91,8 +91,8 @@ def _hosted_roots(server) -> frozenset[str]:
 
 async def state_roles(client, request_id, params, controller):
     """The launch project's roles: current root, generation, a bounded brief and who hosts it."""
-    from ....durable_roles import RoleError, brief, read_roles
-    from ....durable_roles.host import host_permit, role_holder
+    from ...durable_roles import RoleError, brief, read_roles
+    from ...durable_roles.host import host_permit, role_holder
 
     del request_id, controller
     require_params(params)
@@ -131,8 +131,8 @@ async def role_release(client, request_id, params, controller):
     settlement included); the reply waits at most `RELEASE_WAIT` without
     cancelling it, then says `role_busy` with `retry_after_ms`.
     """
-    from ....runtime.role_resume import RoleOpenedSession
-    from ...protocol import ErrorDescriptor, ProtocolError, invalid_resource_params
+    from ...runtime.role_resume import RoleOpenedSession
+    from ..protocol import ErrorDescriptor, ProtocolError, invalid_resource_params
 
     del request_id, controller
     role_id = _role_id(params)
