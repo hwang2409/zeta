@@ -134,7 +134,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged) {
     const s = selected;
     const write = Boolean(!busy && s?.live && s.authority && link && reclaimable(link));
     const actionable = write && !s?.stopping;
-    accessChanged(actionable && s.authority === "owner" ? {id: s.session_id, project: s.project_id,
+    accessChanged?.(actionable && s.authority === "owner" ? {id: s.session_id, project: s.project_id,
       link, idle: s.turn === "idle"} : null);
     approvals({root: s, link, writable: actionable, readOnly: Boolean(s?.live && !s.authority),
       pending: s?.live ? s.pendingApprovals : null, truncated: s?.live && s.approvalsTruncated});
@@ -166,7 +166,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged) {
     if (next) $("acquire").textContent = next[0];
     $("reload-history").hidden = !catalog || !s.session_id || s.interrupted;
     setActionDisabled($("reload-history"), busy);
-    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · approve in the zeta TUI` : ""}` : "");
+    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · review in Pending approvals above` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
     $("transcript-nav").hidden = !s.transcript;
@@ -858,6 +858,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged) {
         selected.name = row.name;
         if (row.provider !== undefined) selected.provider = row.provider;
         if (row.model !== undefined) selected.model = row.model;
+        if (row.project_id !== undefined) selected.project_id = row.project_id;
       };
       if (selected.authority && selected.live && fresh.resident === true) {
         applyRow(fresh);
@@ -881,6 +882,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged) {
         selected.name = row.name;
         if (row.provider !== undefined) selected.provider = row.provider;
         if (row.model !== undefined) selected.model = row.model;
+        if (row.project_id !== undefined) selected.project_id = row.project_id;
         view.show(selected);
         paint();
         $("session-title").focus();
