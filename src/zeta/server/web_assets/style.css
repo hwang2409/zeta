@@ -166,3 +166,24 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   .tool summary { min-height: 2.75rem; }
   .composer-actions p { flex-basis: 100%; }
 }
+
+/* Project queue and live approvals use the same compact rows as the catalog. */
+#project-inbox, #approval-panel { margin-block: .75rem; border: 1px solid var(--line); border-radius: 4px; background: var(--canvas); padding: .55rem .65rem; overflow-wrap: anywhere; }
+#approval-panel { margin: .5rem clamp(1rem, 3vw, 2.25rem); max-height: 34dvh; overflow: auto; flex-shrink: 0; }
+#approval-title { margin: 0 0 .3rem; font-size: .9rem; }
+#project-inbox > summary, #approval-panel summary { cursor: pointer; font-size: .875rem; font-weight: 650; }
+#approval-cards, #inbox-rows { margin: 0; padding: 0; list-style: none; }
+#approval-cards > li, #inbox-rows > li, #inbox-detail, #inbox-compose { padding-block: .5rem; border-top: 1px solid var(--line); }
+#approval-cards .actions { margin-top: .35rem; }
+#approval-cards details { margin-block: .35rem; }
+#approval-panel pre, #project-inbox pre { white-space: pre-wrap; overflow-wrap: anywhere; font: .8125rem/1.5 var(--mono); margin: .25rem 0; }
+#project-inbox pre { max-height: 14rem; overflow: auto; }
+#project-inbox .help:not(:empty) { margin-block: .4rem; }
+.inbox-controls, #inbox-compose:not([hidden]), #inbox-message-fields:not([hidden]) { display: grid; gap: .35rem; min-width: 0; }
+.inbox-controls, #inbox-compose:not([hidden]) { margin-block: .5rem; }
+#inbox-body { width: 100%; resize: vertical; border: 1px solid var(--muted); border-radius: 3px; color: var(--ink); background: var(--surface); font: 1rem/1.4 var(--mono); padding: .35rem .55rem; }
+#inbox-rows button { margin-top: .25rem; }
+@media (max-width: 44rem) {
+  #project-inbox > summary, #approval-panel summary { min-height: 2.75rem; align-content: center; }
+  #project-inbox :is(input, select) { font-size: 1rem; }
+}

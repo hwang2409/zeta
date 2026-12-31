@@ -1,6 +1,7 @@
 import {projection, replay} from "./replay.js";
 import {$, transcriptView} from "./transcript.js";
 import {deliveries} from "./delivery.js";
+import {approvalView} from "./approvals.js";
 
 export const workFeatures = ["session_replay_seq", "in_flight_replay", "session_history_read_v1",
   "shared_session_interaction", "assistant_reset", "approval_reconnect", "turn_reconnect", "approval_history",
@@ -34,7 +35,7 @@ const failed = (error) => {
   }[error.code] ?? "The operation could not be confirmed. Reload the transcript or refresh the session list.");
 };
 
-export function workspace(catalogChanged, sessionLinkChanged) {
+export function workspace(catalogChanged, sessionLinkChanged, accessChanged) {
   const view = transcriptView();
   const delivery = deliveries(paint);
   const readingPositions = new Map();
@@ -44,7 +45,9 @@ export function workspace(catalogChanged, sessionLinkChanged) {
   let link;
   let receiver;
   let busy = false;
+  let lockDone;
   let generation = 0;
+  let joinSeq = 0;
   let reclaimTimer;
   let participantTimer;
   const reclaimMaxTries = 6;
@@ -117,15 +120,38 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     if ((s.interrupted || (stored(s) && s.row.in_use === false)) && has(catalog, "resume")) return ["Resume session", "owner"];
     return null;
   }
+  const approvals = approvalView(async (root, source) => {
+    const seen = joinSeq;
+    while (busy && lockDone && selected === root && link === source) await lockDone;
+    if (selected !== root || link !== source || !root.authority) return;
+    if (joinSeq !== seen && root.live) return;
+    await lock(root, () => join(root, source, root.authority, true, {restore: false}));
+  });
   function paint(reset = false, anchor = null) {
     $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
     setActionDisabled($("new-session"), busy);
     notifyLink();
     const s = selected;
+    const write = Boolean(!busy && s?.live && s.authority && link && reclaimable(link));
+    const actionable = write && !s?.stopping;
+    accessChanged?.(actionable && s.authority === "owner" ? {id: s.session_id, project: s.project_id,
+      link, idle: s.turn === "idle"} : null);
+    const showPending = Boolean(s?.live || s?.interrupted);
+    approvals({
+      root: s,
+      link,
+      live: Boolean(s?.live),
+      writable: actionable,
+      readOnly: Boolean(s?.live && !s.authority),
+      disconnected: Boolean(s?.interrupted && !s?.live),
+      pending: showPending ? s.pendingApprovals : null,
+      truncated: showPending && s.approvalsTruncated,
+      resolutions: s?.approvalResolutions,
+      lastApprovalId: s?.lastApprovalId,
+    });
     if (!s) return;
     const next = action(s);
     const value = s.session_id && (controller() || s.draft) ? (s.draft ??= delivery.draft(s.session_id)) : null;
-    const write = Boolean(!busy && s.live && s.authority && link && reclaimable(link));
     const canDeliver = write && has(link, "send", "delivery_id", "delivery_session_guard");
     const running = ["running", "tool"].includes(s.turn);
     const blocked = Boolean(value?.pending && (s.authority === "owner" || value.pending.state !== "uncertain"));
@@ -151,7 +177,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     if (next) $("acquire").textContent = next[0];
     $("reload-history").hidden = !catalog || !s.session_id || s.interrupted;
     setActionDisabled($("reload-history"), busy);
-    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · approve in the zeta TUI` : ""}` : "");
+    $("session-status").textContent = s.note || (s.live ? `${running ? (s.turn === "tool" ? "Tool running" : "Turn running") : "Ready"}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting · review in Pending approvals above` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
     $("transcript-nav").hidden = !s.transcript;
@@ -184,19 +210,24 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     if (focus) $("session-title").focus();
     return selected;
   }
-  async function lock(s, work) {
-    if (busy || !active(s)) return;
+  function lock(s, work) {
+    if (busy || !active(s)) return Promise.resolve();
     busy = true;
     paint();
     const epoch = generation;
-    try { await work(); }
-    catch (error) { if (active(s) && epoch === generation) s.note = failed(error); }
-    finally {
-      if (epoch === generation) {
-        busy = false;
-        paint();
+    const run = (async () => {
+      try { await work(); }
+      catch (error) { if (active(s) && epoch === generation) s.note = failed(error); }
+      finally {
+        if (lockDone === run) lockDone = undefined;
+        if (epoch === generation) {
+          busy = false;
+          paint();
+        }
       }
-    }
+    })();
+    lockDone = run;
+    return run;
   }
   function setPage(s, response, mode, pageEnd = response?.history_validator?.end) {
     if (!Array.isArray(response?.messages)) throw new Error("Invalid history page");
@@ -374,11 +405,13 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     const id = s.session_id;
     let invalid;
     let installed = false;
+    s.live = false;
+    receiver = undefined;
     const feed = replay(s, (reason) => {
       invalid = reason ?? "gap";
       if (installed) invalidate(s, target, kind, invalid);
-    }, (frame, approvals) => {
-      s.approvals = approvals;
+    }, (frame) => {
+      if (s.pendingApprovals === feed.pendingApprovals) s.approvals = feed.pendingApprovals.size;
       s.eventRevision = (s.eventRevision ?? 0) + 1;
       if (!frame.agent_instance_id && !frame.delegated) {
         if (["agent_start", "turn_start"].includes(frame.event)) { s.turn = "running"; cancelParticipantCheck(); }
@@ -407,23 +440,34 @@ export function workspace(catalogChanged, sessionLinkChanged) {
     let page;
     try { page = await target.rpc.call(kind === "participant" ? sharedMethod : joinMethod, {session_id: id}); }
     catch (error) {
+      if (receiver === feed.receive) receiver = undefined;
       if (retry && error.code === -32009 && active(s) && link === target) return join(s, target, kind, false, {restore});
       throw error;
     }
-    if (!active(s) || link !== target) return;
-    if (kind === "participant" && (page.interaction?.role !== "participant" || page.interaction.session_id !== id)) throw new Error("Invalid interaction");
+    if (!active(s) || link !== target) {
+      if (receiver === feed.receive) receiver = undefined;
+      return;
+    }
+    if (kind === "participant" && (page.interaction?.role !== "participant" || page.interaction.session_id !== id)) {
+      if (receiver === feed.receive) receiver = undefined;
+      throw new Error("Invalid interaction");
+    }
     const livePage = setPage(s, page, "live");
     Object.assign(s, livePage, {turn: page.status.state, mode: "live", newest: livePage.next,
       older: null, cursors: [], note: "", interrupted: false, reclaiming: false,
       reclaimable: kind === "reader" ? Boolean(resident(s) && s.reclaimable) : false});
     feed.install(page);
     if (invalid) {
+      if (receiver === feed.receive) receiver = undefined;
       if (retry) return join(s, target, kind, false, {restore});
       throw new Error("Lost replay baseline");
     }
     installed = true;
     s.live = true;
-    s.approvals = feed.approvalCount;
+    joinSeq++;
+    s.pendingApprovals = feed.pendingApprovals;
+    s.approvals = s.pendingApprovals.size;
+    s.approvalsTruncated = page.status.pending_approvals_truncated === true;
     s.authority = kind === "reader" ? null : kind;
     if (!active(s) || link !== target) return;
     let anchor = null;
@@ -525,7 +569,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
           await connect(s, "owner", null, {id: s.session_id, instance}, {restore: false});
           s.reclaiming = false;
         } catch (error) {
-          close();
+          if (epoch === generation && active(s)) { close(); s.live = false; }
           if (error?.upgrade && attempt + 1 < reclaimMaxTries && epoch === generation && active(s) && catalog && s.interrupted) {
             s.note = "Reconnecting to the resident session…";
             scheduleReclaim(s, instance, attempt + 1);
@@ -568,7 +612,8 @@ export function workspace(catalogChanged, sessionLinkChanged) {
           $("draft").focus();
         }
       } catch (error) {
-        close();
+        if (active(s)) close();
+        s.live = false;
         if (kind === "participant" && error?.code === -32003 && error?.reason === "session_mismatch" && resident(s)) {
           s.reclaimable = true;
         } else if (reclaim) {
@@ -800,6 +845,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
       cancelReclaim();
       generation++;
       busy = false;
+      lockDone = undefined;
       close();
       if (selected) {
         selected.interrupted ||= selected.authority === "owner";
@@ -823,6 +869,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
         selected.name = row.name;
         if (row.provider !== undefined) selected.provider = row.provider;
         if (row.model !== undefined) selected.model = row.model;
+        if (row.project_id !== undefined) selected.project_id = row.project_id;
       };
       if (selected.authority && selected.live && fresh.resident === true) {
         applyRow(fresh);
@@ -846,6 +893,7 @@ export function workspace(catalogChanged, sessionLinkChanged) {
         selected.name = row.name;
         if (row.provider !== undefined) selected.provider = row.provider;
         if (row.model !== undefined) selected.model = row.model;
+        if (row.project_id !== undefined) selected.project_id = row.project_id;
         view.show(selected);
         paint();
         $("session-title").focus();

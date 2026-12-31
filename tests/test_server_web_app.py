@@ -70,6 +70,7 @@ async def test_web_assets_and_printed_locations(tmp_path: Path, capsys) -> None:
         assert all(token and token not in printed for token in secrets)
         for path, mime in (
             ("/", "text/html"), ("/web/style.css", "text/css"),
+            ("/web/approvals.js", "text/javascript"), ("/web/inbox.js", "text/javascript"),
             ("/web/app.js", "text/javascript"), ("/web/rpc.js", "text/javascript"),
         ):
             status, fields, body = await _fetch(port, path, headers=host)
