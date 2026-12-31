@@ -455,3 +455,98 @@ async def test_sealed_parent_completion_upgrades_the_root_mirror(
         assert tree.stores["root:1"].agent_notifications(pending_only=False) == []
     finally:
         tree.close()
+
+
+async def _finalize_mid(tree: _Tree) -> tuple[str, ...]:
+    """Mid ends: its open child markers move to root (the transfer), not yet adopted."""
+    mid = tree.stores["root:1"]
+    mid.mark_agent_parent("mid-call")
+    mid.start_agent_lifecycle(
+        model="offline", handle="root:1", started_at="2026-01-01T00:00:00+00:00",
+        depth=1, agent_type="worker", description="mid",
+    )
+    return await mid.finalize_background_agent(
+        parent_store=tree.root, terminal_state="completed", final_result="mid done",
+        turns_used=1, killed_task_ids=None, killed_task_count=None, killed_task_ids_truncated=False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adopt_before_finish", [True, False])
+async def test_parent_ending_during_root_mirror_leaves_no_open_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adopt_before_finish: bool,
+) -> None:
+    tree = _Tree(tmp_path)
+    mid = tree.stores["root:1"]
+    produce = StepDeliveryFlow.produce
+    transferred: list[str] = []
+
+    async def mid_ends_at_mirror(self, item, /):
+        if self.store is tree.root and item.data.get("display_only") and not transferred:
+            transferred.extend(await _finalize_mid(tree))
+            if adopt_before_finish:
+                for child_id in transferred:
+                    tree.owner.adopt(child_id, tree.root, None)
+        return await produce(self, item)
+
+    # test-contract: seam the parent ends (and its marker moves to root) while the child waits on the root mirror.
+    monkeypatch.setattr(StepDeliveryFlow, "produce", mid_ends_at_mirror)
+    try:
+        mid.register_agent_child(
+            ToolCall(id="child-call", name="agent", arguments={}),
+            child_session_path="/sessions/root:1:2", description="nested work",
+            background=True, child_instance_id="root:1:2",
+        )
+        await tree.owner.conversation_channel.publish_completion(
+            child_instance_id="root:1:2",
+            marker_key="root:1:2",
+            child_session_path="/sessions/root:1:2",
+            description="nested work",
+            status="completed",
+            text="nested work complete",
+            stats=None,
+            killed_task_ids=None,
+            killed_task_count=None,
+            killed_task_ids_truncated=False,
+        )
+        assert transferred == ["root:1:2"]
+        # adopted late: the child still named mid as its parent when it closed the marker
+        for child_id in transferred:
+            tree.owner.adopt(child_id, tree.root, None)
+        assert tree.root.agent_children() == {}
+        assert mid.agent_children() == {}
+        assert len(mid.agent_notifications(pending_only=False)) == 1
+        assert len(tree.root.agent_notifications(pending_only=False)) == 1
+    finally:
+        tree.close()
+
+
+@pytest.mark.asyncio
+async def test_marker_closed_after_the_transfer_snapshot_is_closed_in_the_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.core.store._async_writes import _RegisterAgentChildCommand
+
+    tree = _Tree(tmp_path)
+    mid = tree.stores["root:1"]
+    commit = tree.root._commit_storage_command
+
+    async def child_finishes_first(command):
+        if isinstance(command, _RegisterAgentChildCommand):
+            # the child closes its marker in mid after the transfer read mid's markers
+            mid.finish_agent_child("root:1:2")
+        return await commit(command)
+
+    # test-contract: seam the child's marker finish lands between the transfer snapshot and the ancestor copy.
+    monkeypatch.setattr(tree.root, "_commit_storage_command", child_finishes_first)
+    try:
+        mid.register_agent_child(
+            ToolCall(id="child-call", name="agent", arguments={}),
+            child_session_path="/sessions/root:1:2", description="nested work",
+            background=True, child_instance_id="root:1:2",
+        )
+        assert await _finalize_mid(tree) == ("root:1:2",)
+        assert tree.root.agent_children() == {}
+        assert mid.agent_children() == {}
+    finally:
+        tree.close()

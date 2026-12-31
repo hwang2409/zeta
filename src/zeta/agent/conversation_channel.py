@@ -962,17 +962,7 @@ class ConversationChannel:
         )
         if marker_left_open:
             await mirror()
-            # a parent that ended during the mirror wait moved the open marker to
-            # the ancestor that adopted this child; a released target has none left
-            for store in {final_store, self._live_parent(child_instance_id)[0]}:
-                target = next(
-                    (t for t in self._delivery_targets.values() if t.flow.store is store), None
-                )
-                if target is not None:
-                    await self._on_target_loop(
-                        target,
-                        store._commit_storage_command(_FinishAgentChildCommand(marker_key=marker_key)),
-                    )
+            await self._finish_marker_everywhere(marker_key)
         # child_ended fires once, for the receipt actually created in the store
         # that finally accepted the completion (the effective parent after any
         # re-resolution past a sealed store, which upgrades the root mirror),
@@ -995,6 +985,37 @@ class ConversationChannel:
                 announce(notification)
             self._show_new_rows(result)
         return notification
+
+    async def _finish_marker_everywhere(self, marker_key: str) -> None:
+        """Close a finished child's marker in every live store that holds it.
+
+        A parent that ends during the mirror wait moves the open marker to an
+        ancestor, possibly before this child's parent edge names that ancestor,
+        so the edge cannot say where the marker is. A move registers the marker
+        in the ancestor before it leaves the source (and closes it there when
+        the source lost it meanwhile), so reading deeper stores first and
+        repeating until one pass finds none leaves no copy behind.
+        """
+        for _ in range(len(self._delivery_targets) + 1):
+            # sorted copies the items in one C call, so a concurrent register is safe
+            deepest_first = sorted(
+                self._delivery_targets.items(),
+                key=lambda item: -1 if item[0] is None else item[0].count(":"),
+                reverse=True,
+            )
+            holders = [
+                target for _target_id, target in deepest_first
+                if marker_key in target.flow.store._child_markers
+            ]
+            if not holders:
+                return
+            for target in holders:
+                await self._on_target_loop(
+                    target,
+                    target.flow.store._commit_storage_command(
+                        _FinishAgentChildCommand(marker_key=marker_key)
+                    ),
+                )
 
     async def publish_question(
         self,
