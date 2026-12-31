@@ -334,6 +334,7 @@ class LaneDigest:
     lane_id: str
     name: str
     owner_role: str
+    owner_name: str | None
     queue_preview: tuple[str, ...]
     omitted_tickets: int
     current_ticket: str | None
@@ -355,7 +356,8 @@ class LaneDigest:
             f"- project: `{self.project_id}`",
             f"- lane: `{self.lane_id}`",
             f"- role revision: `{self.role_revision}`",
-            f"- owner: `{self.owner_role}`",
+            f"- owner: `{self.owner_name or self.owner_role[:8]}`",
+            f"- owner role: `{self.owner_role}`",
             f"- queue: {queue}",
             f"- current ticket: {self.current_ticket or '—'}",
             f"- head: {self.head or '—'}",
@@ -367,7 +369,7 @@ class LaneDigest:
 
 
 def project_digest(
-    lane: LaneState, *, project_id: str, role_revision: int, head: str | None
+    lane: LaneState, *, project_id: str, role_revision: int, head: str | None, owner_name: str | None = None,
 ) -> LaneDigest:
     """Project one committed snapshot with an optional verified worktree HEAD.
 
@@ -396,6 +398,7 @@ def project_digest(
         lane_id=lane.lane_id,
         name=lane.name,
         owner_role=lane.owner_role,
+        owner_name=owner_name,
         queue_preview=lane.queue[:DIGEST_TICKETS],
         omitted_tickets=max(0, len(lane.queue) - DIGEST_TICKETS),
         current_ticket=lane.queue[0] if lane.queue else None,

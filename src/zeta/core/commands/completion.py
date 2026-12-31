@@ -49,7 +49,7 @@ _zeta() {
         '(-h --help)'{-h,--help}'[show help]' \
         '(-c --continue --resume --role --no-session)'{-c,--continue}'[resume the most recent session]' \
         '(-c --continue --resume --role --no-session)--resume=[resume a session]:session id:' \
-        '(-c --continue --resume --role --no-session)--role=[host a durable role]:role id:' \
+        '(-c --continue --resume --role --no-session)--role=[host a durable role]:role name or id:' \
         '(-c --continue --resume --role --no-session)--no-session[run without persistence]' \
         '--new[with --role: start the role on a fresh root]' \
         '--provider=[completion provider]:provider:(claude codex ollama openai)' \

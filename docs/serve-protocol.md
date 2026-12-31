@@ -4907,7 +4907,11 @@ home epoch with named project locks.
 
 `role_open {role_id, new?, switch_id?}` opens the role's current root on this
 connection, as `resume` does for a session id, and returns the `resume` result plus
-`role_id` and `took_over`. With `new: true` it first stages a fresh root
+`role_id`, `name` and `took_over`. `role_id` is a role name (`[a-z][a-z0-9-]`, up to
+64 characters) or a 32-hex role id; a 32-hex string is always an id. A name always
+opens the same role: its id is `sha256("zeta-role\0" + name)[:32]`, keyed in the
+project's role document. A role created by name with `new` stores its name; the reply's
+`role_id` is the resolved id and `name` is the stored name or `null`. With `new: true` it first stages a fresh root
 (`sha256(project, role, switch_id)[:32]`; `switch_id` defaults to one derived from the
 role's generation) that takes the role over and inherits its references (children,
 attention, watches). An unknown role with `new` adopts the fresh root. `new` is not
@@ -4928,10 +4932,10 @@ its history stays readable with `zeta session export <id>` or `session_history_r
 `state_roles {}` lists the launch project's roles:
 
 ```json
-{"roles":[{"role_id":"0123456789abcdef0123456789abcdef","current_root":"fedcba9876543210fedcba9876543210","generation":3,"brief":"role ... · generation 3\n...","hosted_by":"this serve"}]}
+{"roles":[{"role_id":"0123456789abcdef0123456789abcdef","name":"orchestrator","current_root":"fedcba9876543210fedcba9876543210","generation":3,"brief":"role ... · generation 3\n...","hosted_by":"this serve"}]}
 ```
 
-`brief` is the bounded (4 KiB) role brief, or `null` when its references cannot be
+`name` is the role's stored name, or `null` for a role created by id. `brief` is the bounded (4 KiB) role brief, or `null` when its references cannot be
 read now. `hosted_by` is `"this serve"`, `"<surface> pid N"` for another process, or
 `null` when no process hosts it.
 
@@ -6148,7 +6152,7 @@ The shared slash registry has this order and surface availability:
 | `runs` | no | list live agent runs |
 | `tasks` | no | inspect background processes |
 | `watch` | no | register, list or cancel watches for this view |
-| `role` | no | list this project's roles, or take one over: /role [<role-id>] |
+| `role` | no | list this project's roles, or take one over: /role [<name>] |
 | `lane` | no | list or steer managed lanes: /lane [hold, release, retry, skip or queue <lane> ...] |
 | `pin` | yes | pin the attached root session |
 | `unpin` | yes | unpin the attached root session |

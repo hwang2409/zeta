@@ -1,16 +1,13 @@
 """`/role`: this project's durable roles, and a foreground takeover of one. `/lane`: its managed lanes.
 
-Reads and lane commands run in `asyncio.to_thread`. `/role <id>` opens the role through the same
-bootstrap as `zeta --role <id>` (a foreground open that may take it over), then
+Reads and lane commands run in `asyncio.to_thread`. `/role <name>` opens the role through the same
+bootstrap as `zeta --role <name>` (a foreground open that may take it over), then
 swaps this window to it the way a first-screen resume pick does.
 """
 
 from __future__ import annotations
 
 import asyncio
-import re
-
-_HEX = re.compile(r"[0-9a-f]{32}")
 
 
 def role_lines(registry, sessions, project_id: str | None, own_root: str | None) -> str:
@@ -25,17 +22,17 @@ def role_lines(registry, sessions, project_id: str | None, own_root: str | None)
     except (RoleError, OSError) as exc:
         return f"roles unavailable: {exc}"
     if not roles:
-        return "roles: none in this project · start one with zeta --role <id> --new"
+        return "roles: none in this project · start one with zeta --role <name> --new"
     lines = []
     for record in sorted(roles.values(), key=lambda item: item.role_id):
         root = record.current_root
         host = "this window" if root == own_root else (role_holder(sessions, root) or "no host")
         lanes = sum(lane.lead is not None or bool(lane.queue) for lane in record.lanes)
         lines.append(
-            f"role {record.role_id} · generation {record.generation} · root {root[:8]} · "
+            f"role {record.label} · generation {record.generation} · root {root[:8]} · "
             f"{lanes} live lanes · {host}"
         )
-    lines.append("take one over: /role <role-id>")
+    lines.append("take one over: /role <name>")
     return "\n".join(lines)
 
 
@@ -105,6 +102,8 @@ class RolePanelMixin:
         return reply
 
     async def slash_role(self, args: str) -> str:
+        from ...durable_roles import RoleError, resolve_role
+
         target = args.strip()
         loop = self.loop
         store = loop.store
@@ -112,8 +111,10 @@ class RolePanelMixin:
             return await asyncio.to_thread(
                 role_lines, loop.project_registry, store.session_dir.parent, loop.root_project_id, store.session_id,
             )
-        if _HEX.fullmatch(target) is None:
-            return "role unchanged: /role takes a 32-character role id"
+        try:
+            resolve_role(target)
+        except RoleError as exc:
+            return f"role unchanged: {exc}"
         if self.active or self.pending_approvals:
             return "role unchanged: cannot switch while a turn or approval is active"
         opener = self.resume_choices.role_opener

@@ -116,7 +116,9 @@ def refresh_lane_digest(
         if snapshot is not None:
             owner, lane = snapshot
             # The receipt pins a worktree identity, not its moving git HEAD.
-            digest = project_digest(lane, project_id=project_id, role_revision=owner.revision, head=None)
+            digest = project_digest(
+                lane, project_id=project_id, role_revision=owner.revision, head=None, owner_name=owner.name,
+            )
         name = f"{lane_id}.md"
         data = digest.markdown().encode("utf-8") if digest is not None else None
         with _directory(writer.directory_fd, project_id, create=data is not None) as directory:

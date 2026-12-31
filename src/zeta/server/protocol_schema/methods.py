@@ -317,6 +317,9 @@ _STATE = {
 
 _NS = _nullable({"type": "integer", "minimum": 0})
 _HEX_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+# A role to open: its name or its 32-hex id (`durable_roles.resolve_role`).
+_ROLE = {"type": "string", "pattern": "^([0-9a-f]{32}|[a-z][a-z0-9-]{0,63})$"}
+_ROLE_NAME = {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9-]{0,63}$"}
 _NULLABLE_STRING = {"type": ["string", "null"]}
 _LANE_ROW = _object({
     "lane_id": _HEX_ID, "name": STRING, "role_id": _HEX_ID, "revision": INTEGER, "queue": STRINGS,
@@ -1071,9 +1074,9 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
         ]},
     },
     "role_open": {
-        "params": _params({"role_id": _HEX_ID}, {"new": BOOLEAN, "switch_id": _HEX_ID}),
+        "params": _params({"role_id": _ROLE}, {"new": BOOLEAN, "switch_id": _HEX_ID}),
         "result": _object({
-            "session": _ref("SessionMetadata"), "role_id": _HEX_ID,
+            "session": _ref("SessionMetadata"), "role_id": _HEX_ID, "name": _ROLE_NAME,
             "took_over": {"oneOf": [{"type": "null"}, _object({"surface": STRING, "pid": INTEGER}, closed=True)]},
         }, {
             "attached": {"const": "live_turn"}, "session_tree_budget": _ref("SessionTreeBudget"),
@@ -1083,7 +1086,7 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     "state_roles": {
         "params": _params(),
         "result": _object({"roles": _array(_object({
-            "role_id": _HEX_ID, "current_root": _HEX_ID, "generation": INTEGER,
+            "role_id": _HEX_ID, "name": _ROLE_NAME, "current_root": _HEX_ID, "generation": INTEGER,
             "brief": {"type": ["string", "null"]}, "hosted_by": {"type": ["string", "null"]},
         }, closed=True))}, closed=True),
     },

@@ -57,7 +57,9 @@ async def role_open(client, request_id, params, controller):
     from ..protocol import ErrorDescriptor, ProtocolError, invalid_resource_params
     from . import lifecycle
 
-    role_id = _role_id(params)
+    role = params.get("role_id")
+    if type(role) is not str:
+        raise invalid_resource_params()
     new = params.get("new", False)
     if type(new) is not bool or not params.keys() <= {"role_id", "new", "switch_id"}:
         raise invalid_resource_params()
@@ -72,7 +74,7 @@ async def role_open(client, request_id, params, controller):
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "serve has no launch project")
         runtime = controller.runtime
         return role_target(
-            manager, project_id, role_id, new=new, cwd=str(runtime.cwd), switch_id=switch_id,
+            manager, project_id, role, new=new, cwd=str(runtime.cwd), switch_id=switch_id,
             launch=(runtime._server_provider, runtime._server_model),
         )
 
@@ -83,9 +85,11 @@ async def role_open(client, request_id, params, controller):
     result = await lifecycle.resume_role(client, target, controller)
     # In multi mode `controller` is the sessionless record; the role root has its own.
     record = client.server.controllers.resident(target.root_id)
-    took_over = None if record is None else getattr(record.runtime.opened, "took_over", None)
+    opened = None if record is None else record.runtime.opened
+    took_over = getattr(opened, "took_over", None)
+    role_record = getattr(opened, "record", None)
     return {
-        **result, "role_id": role_id,
+        **result, "role_id": target.role_id, "name": None if role_record is None else role_record.name,
         "took_over": None if took_over is None else {"surface": took_over.surface, "pid": took_over.pid},
     }
 
@@ -118,7 +122,7 @@ async def state_roles(client, request_id, params, controller):
                 text = None
             root = record.current_root
             rows.append({
-                "role_id": record.role_id, "current_root": root, "generation": record.generation,
+                "role_id": record.role_id, "name": record.name, "current_root": root, "generation": record.generation,
                 "brief": text,
                 "hosted_by": "this serve" if root in hosted else role_holder(server.manager.sessions_dir, root),
             })

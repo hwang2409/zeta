@@ -17307,7 +17307,7 @@
             "type": "boolean"
           },
           "role_id": {
-            "pattern": "^[0-9a-f]{32}$",
+            "pattern": "^([0-9a-f]{32}|[a-z][a-z0-9-]{0,63})$",
             "type": "string"
           },
           "switch_id": {
@@ -17324,6 +17324,13 @@
         "properties": {
           "attached": {
             "const": "live_turn"
+          },
+          "name": {
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "role_id": {
             "pattern": "^[0-9a-f]{32}$",
@@ -17363,6 +17370,7 @@
           }
         },
         "required": [
+          "name",
           "role_id",
           "session",
           "took_over"
@@ -19582,6 +19590,13 @@
                     "null"
                   ]
                 },
+                "name": {
+                  "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "role_id": {
                   "pattern": "^[0-9a-f]{32}$",
                   "type": "string"
@@ -19592,6 +19607,7 @@
                 "current_root",
                 "generation",
                 "hosted_by",
+                "name",
                 "role_id"
               ],
               "type": "object"
