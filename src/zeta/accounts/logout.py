@@ -6,6 +6,7 @@ import os
 import stat
 
 from ..core.session_files import child_directory
+from .registry import ACCOUNT_LOCK_FILES
 from .store import AccountError, AccountId, unreadable_account_directory
 
 
@@ -77,7 +78,7 @@ def remove_account_lock_directory(
             child_directory(locks_fd, account.provider) as provider_fd,
             child_directory(provider_fd, account.name) as account_fd,
         ):
-            allowed = {"lifecycle.lock", "usage.lock"}
+            allowed = set(ACCOUNT_LOCK_FILES)
             if remove:
                 _remove_directory_files(account_fd, allowed)
                 os.rmdir(account.name, dir_fd=provider_fd)

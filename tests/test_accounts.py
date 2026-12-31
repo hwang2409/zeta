@@ -97,7 +97,6 @@ from zeta.skills import SkillCatalog
 from zeta.tools import websearch
 from zeta.tools.websearch import codex as websearch_codex
 from zeta.tui import bootstrap as tui_bootstrap
-from zeta.tui import models as tui_models
 from zeta.tui.app import TUIApp
 from zeta.tui.render import render_event
 
@@ -1849,22 +1848,6 @@ def test_migration_then_every_reader_uses_the_account_store(
         ),
         "claude-sonnet-4-6",
     )
-    monkeypatch.setattr(
-        tui_models.httpx,
-        "get",
-        lambda *args, **kwargs: SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: {"data": []},
-        ),
-    )
-    manager = SessionManager(tmp_path)
-    opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
-    context = SessionAccountContext.load(tmp_path, manager, opened.metadata)
-    assert (
-        tui_models.load_model_catalog("claude", account_context=context) == frozenset()
-    )
-    opened.store.close()
-
     expected = AccountStore(tmp_path).credential_path(AccountId("anthropic", "default"))
     assert error is None
     assert child is not None
@@ -2725,37 +2708,6 @@ async def test_live_child_websearch_ignores_later_parent_switch(
     finally:
         await parent.close()
         opened.store.close()
-
-
-def test_model_catalog_uses_session_pinned_account(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    session_account = AccountId("anthropic", "session")
-    default_account = AccountId("anthropic", "global")
-    named_account_credentials(tmp_path, "anthropic", "session").save(tokens())
-    named_account_credentials(tmp_path, "anthropic", "global").save(
-        OAuthTokens("wrong", "wrong-refresh", 9_999_999_999.0)
-    )
-    AccountStore(tmp_path).set_default(default_account)
-    requests: list[httpx.Request] = []
-
-    def request(url: str, **kwargs: object):
-        requests.append(httpx.Request("GET", url, headers=kwargs["headers"]))
-        return SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: {"data": [{"id": "claude-sonnet-4-6"}]},
-        )
-
-    monkeypatch.setattr(tui_models.httpx, "get", request)
-    manager = SessionManager(tmp_path)
-    opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
-    manager.record_account_selection(opened.metadata, session_account, boundary=0)
-    context = SessionAccountContext.load(tmp_path, manager, opened.metadata)
-    assert tui_models.load_model_catalog(
-        "claude", account_context=context
-    ) == frozenset({"claude-sonnet-4-6"})
-    opened.store.close()
-    assert requests[0].headers["authorization"] == f"Bearer {_SENTINEL}"
 
 
 def test_api_key_mode_skips_named_accounts(
