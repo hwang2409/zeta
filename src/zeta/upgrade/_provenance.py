@@ -64,12 +64,24 @@ _EXACT = ("-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c",
           "-c", "core.checkStat=default", "-c", "core.trustctime=true")
 
 
-def _git(checkout: Path, *args: str) -> bytes:
-    return subprocess.check_output(
+def _git(checkout: Path, *args: str) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
         ["/usr/bin/git", "--no-replace-objects", "--no-optional-locks", *_EXACT, "-C", str(checkout), *args],
         env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
-        stderr=subprocess.DEVNULL, timeout=5,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
+
+
+def _output(git: subprocess.Popen[bytes]) -> bytes:
+    with git:
+        try:
+            out, _ = git.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            git.kill()
+            raise
+    if git.returncode:
+        raise subprocess.CalledProcessError(git.returncode, git.args)
+    return out
 
 
 def _verify_tree(checkout: Path) -> str:
@@ -80,8 +92,15 @@ def _verify_tree(checkout: Path) -> str:
     The index entries must be plain files that Git checks (no assume-unchanged or
     skip-worktree bit), and nothing untracked or ignored may sit in the package.
     """
+    # Both run at once: each Git start costs about as much as its work.
+    index = _git(checkout, "ls-files", "-z", "--stage", "-v", "--", "src/zeta")
+    try:
+        status = _output(_git(checkout, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all",
+                              "--ignored=matching", "--", "src/zeta"))
+    finally:
+        entries = _output(index)
     tracked = False
-    for row in _git(checkout, "ls-files", "-z", "--stage", "-v", "--", "src/zeta").split(b"\0")[:-1]:
+    for row in entries.split(b"\0")[:-1]:
         meta, name = row.split(b"\t", 1)
         tag, mode, _digest, stage = meta.split()
         if (tag != b"H" or mode not in {b"100644", b"100755"} or stage != b"0"
@@ -91,8 +110,6 @@ def _verify_tree(checkout: Path) -> str:
     if not tracked:
         raise ValueError("package is not tracked")
     sha = None
-    status = _git(checkout, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all",
-                  "--ignored=matching", "--", "src/zeta")
     for row in status.split(b"\0")[:-1]:
         if row.startswith(b"# branch.oid "):
             sha = row.removeprefix(b"# branch.oid ").decode("ascii")
