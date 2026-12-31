@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, TypedDict
 
@@ -58,13 +58,17 @@ def pick_child_account(
     now: datetime,
     *,
     default: AccountId | None = None,
+    eligible: Collection[AccountId] | None = None,
+    fallback: Sequence[AccountId] = (),
 ) -> AccountId | None:
     """The ``current.provider`` account with the most fresh cached headroom.
 
     Headroom is 100 minus the highest live window use. Accounts within
     ``CHILD_PICK_TIE_POINTS`` of the best tie; a tie keeps ``current``, then
     ``default``, then the lowest ``provider:name``. None when no account has
-    fresh usage, credentials, and room.
+    fresh usage, credentials, and room, unless ``fallback`` names one: its first
+    account is used then. Only accounts in ``eligible`` (when given) are ranked,
+    for example those whose model list does not omit the model.
     """
     headroom: dict[AccountId, float] = {}
     for item in displays:
@@ -76,11 +80,12 @@ def pick_child_account(
             or usage.freshness != "now"
             or usage.auth_failed
             or failover_target_blocked(displays, item.account, now)
+            or (eligible is not None and item.account not in eligible)
         ):
             continue
         headroom[item.account] = 100.0 - max(_live_windows(usage, now), default=0.0)
     if not headroom:
-        return None
+        return next(iter(fallback), None)
     best = max(headroom.values())
     tied = [account for account, room in headroom.items() if room >= best - CHILD_PICK_TIE_POINTS]
     for preferred in (current, default):
