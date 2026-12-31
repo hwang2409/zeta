@@ -39,10 +39,11 @@ hand merge exits 4; a second WRITER_EPOCH bumper stays queued. The driver waits 
 `merge resolution` on the train, re-reads every member, merges the train PR, comments on each source PR and
 closes it. Members wait for their own admission record and exit like a merged run (0, 5, or 6); a member's
 caller that died or re-ran with the same --head keeps its place in the train.
-A red train is split, inside the same lock hold: its failed jobs are rerun once (a flake; once per hold, and
-once more before a single PR is refused), then the first half by queue order is rebuilt on main and tested again,
-recursively; the cut half keeps its queue places and rides the next turn. A single red member exits 1 and leaves
-the queue. Each round gets a fresh --deadline-min hold bound, all rounds together at most HOLD_CAP_MIN. Any other
+A red train is split, inside the same lock hold: its failed jobs are rerun once (a flake; once per hold), then
+the first half by queue order is rebuilt on main and tested again, recursively; the cut half keeps its queue
+places and rides the next turn. A single red member exits 1 and leaves the queue. When a half merges, the members
+of the last red round that did not merge hold the red: they keep a `suspect` mark, and the next turn tests only
+their first half, with no rerun (a new head drops the mark). Each round gets a fresh --deadline-min hold bound, all rounds together at most HOLD_CAP_MIN. Any other
 failure before the merge, and a refused merge call that the train PR shows did not land, fails closed: the train
 PR is closed, a member whose head moved exits 1, and every other member exits 3 with its queue place kept.
 Each lock hold writes one turn record, receipts/turns/<lock time>-<pr>-<pid>.json: lock wait, the entries it
@@ -1369,11 +1370,12 @@ def readmit(gate: Gate) -> str | None:
     return kept
 
 
-def fifo_index(queue: list[dict], joined_at: float) -> int:
+def fifo_index(queue: list[dict], joined_at: float, first: bool = False) -> int:
     """Where an entry that joined at joined_at goes: FIFO by joined_at behind the red-main fixes and a hold's lock
-    handover (take_over_hold)."""
+    handover (take_over_hold); first: ahead of the entries that joined at the same time (a driver going back)."""
     return next((i for i, e in enumerate(queue) if "red_main_fix" not in e and "lock_handover" not in e
-                 and e.get("joined_at", 0) > joined_at), len(queue))
+                 and (e.get("joined_at", 0) >= joined_at if first else e.get("joined_at", 0) > joined_at)),
+                len(queue))
 
 
 def rides(entry: dict) -> bool:
@@ -1417,6 +1419,8 @@ def join_queue(gate: Gate, fix: dict | None = None, head: str | None = None) -> 
     entry["admission_key"] = gate.admission_key
     gate.waiting_since = time.monotonic()
     if gate.args.command == "run":
+        if entry.get("head") != gate.args.head:
+            entry.pop("suspect", None)  # a new reviewed head is no longer a suspect of a red train
         entry["head"] = gate.args.head
         prioritize(queue, entry, fix, "re-run without --red-main-fix")
     if gate.args.command == "hold":  # a hold never rides a train: drop the head an earlier run left on the entry
@@ -2014,8 +2018,30 @@ def requeue(gate: Gate) -> None:
         queue = gate.state.queue()
         if not any(e["pr"] == gate.pr for e in queue):
             gate.entry["seen_at"] = time.time()
-            queue.insert(fifo_index(queue, gate.entry.get("joined_at", time.time())), gate.entry)
+            queue.insert(fifo_index(queue, gate.entry.get("joined_at", time.time()), first=True), gate.entry)
             gate.state.write_queue(queue)
+
+
+def red_round_branch(rounds: list[dict]) -> str | None:
+    """The train of the first red round of this hold: the red its suspects are marked with."""
+    return next((r["train"] for r in rounds if r.get("result") == "red"), None)
+
+
+def mark_suspects(gate: Gate, tried: set[int], suspects: list[dict], red: str | None) -> None:
+    """At the end of a hold that split a red train: the members of its last red round that did not merge hold the
+    culprit, so they keep the suspect mark (red) and the next turn bisects only them, with no new rerun. Every other
+    entry this hold tried loses an old mark. The marks change no queue place."""
+    marked = {m["pr"] for m in suspects}
+    with gate.state.locked():
+        queue = gate.state.queue()
+        for entry in [*queue, gate.entry]:
+            if entry["pr"] in marked and red:
+                entry["suspect"] = red
+            elif entry["pr"] in tried:
+                entry.pop("suspect", None)
+        gate.state.write_queue(queue)
+    if marked:
+        say(f"{', '.join(f'#{pr}' for pr in sorted(marked))} hold the red of {red}: the next turn tests only them")
 
 
 def drive_turn(gate: Gate) -> tuple[str, dict | None]:
@@ -2030,7 +2056,12 @@ def drive_turn(gate: Gate) -> tuple[str, dict | None]:
         gate.merged = True
         return "hand", None
     members, reran, rounds = ready_batch(gate), False, gate.turn.setdefault("rounds", [])
-    found = bool(members)
+    found, tried, red_round = bool(members), {m["pr"] for m in members}, []
+    suspect = members[0].get("suspect") if members else None
+    if suspect:  # an earlier hold proved its red is in these: continue that bisect at their first half
+        red_round = [m for m in members if m.get("suspect") == suspect]
+        members, reran = red_round[:(len(red_round) + 1) // 2] if len(red_round) > 1 else red_round, True
+        gate.turn["suspects_of"] = suspect
     while members:
         gate.start_round(len(rounds) + 1)
         started = time.monotonic()
@@ -2041,11 +2072,12 @@ def drive_turn(gate: Gate) -> tuple[str, dict | None]:
         timing = {"train": branch, "members": [m["pr"] for m in members], "build_s": time.monotonic() - started}
         rounds.append(timing)
         try:
-            train = merge_train(gate, branch, head, members, not reran or len(members) == 1, timing)
+            train = merge_train(gate, branch, head, members, not reran, timing)
         except Red as red:
             timing.update(result="red", error=str(red))
-            reran = reran or red.reran
+            reran, red_round = reran or red.reran, members
             if len(members) == 1:
+                mark_suspects(gate, tried, [], branch)
                 drop_red(gate, members[0], branch, red)
                 break
             members, cut = members[:(len(members) + 1) // 2], members[(len(members) + 1) // 2:]
@@ -2055,6 +2087,7 @@ def drive_turn(gate: Gate) -> tuple[str, dict | None]:
                 "the next turn")
             continue
         timing["result"] = "merged"
+        mark_suspects(gate, tried, [m for m in red_round if m not in members], suspect or red_round_branch(rounds))
         if any(m is gate.entry for m in members):
             return "merged", train
         gate.merged = gate.merge_started = False  # the driver's own admission merged nothing

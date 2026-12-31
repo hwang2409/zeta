@@ -5,7 +5,9 @@ from __future__ import annotations
 import fcntl
 import importlib.util
 import inspect
+import itertools
 import json
+import math
 import os
 import queue
 import re
@@ -2791,3 +2793,301 @@ def test_a_kept_place_never_passes_the_lock_handover_of_a_hold(gates: QueueGates
     keep_place_file(gates, {"13": {"joined_at": now - 500, "kept_at": now}})
     gates.join(gates.gate("run", "13", "--head", "c" * 40))
     assert gates.queue() == [20, 13], "a kept place passed the queue head a hold handed the merge lock to"
+
+
+# ZETA-643 throughput: whole gate turns in process against a fake github and git (TrainHub) on the virtual clock.
+# A queued run is a test-held pr lock with its own admission; a run that takes its turn is module.run itself.
+
+HUB_REQUIRED = ["pytest", "ruff"]
+
+
+def hub_sha(kind: int, number: int) -> str:
+    return f"{kind:x}{number:039x}"
+
+
+class TrainHub:
+    """github and git for one gate: PR heads and their checks, trains built with merge-tree and commit-tree, CI that
+    takes ci_s on the clock, reruns, and merges that move main. A train is red while it holds a red PR; a flaky PR
+    makes only the first CI attempt of a train red."""
+
+    def __init__(self, module, state: Path, clock: GateClock, ci_s: float = 900) -> None:
+        self.module, self.state, self.clock, self.ci_s = module, state, clock, ci_s
+        self.main, self.base = hub_sha(1, 0), {}  # base: the main sha a commit was built on
+        self.prs: dict[int, dict] = {}  # number -> head, state, merged, checks (green/pending/red) or train facts
+        self.members: dict[str, set[int]] = {}  # commit -> source PRs it merges
+        self.branches: dict[str, str] = {}
+        self.merged: list[list[int]] = []  # members of each merge, in merge order
+        self.ci_rounds = 0
+        self.red, self.flaky = set(), set()
+        self.serial = itertools.count(1)
+        self.fds: dict[int, int] = {}
+        self.queued: dict[int, object] = {}  # pr -> the gate of its waiting run
+
+    def pull(self, pr: int, checks: str = "green") -> str:
+        head = hub_sha(2, pr)
+        self.prs[pr] = {"head": head, "state": "open", "checks": checks}
+        self.base[head], self.members[head] = self.main, {pr}
+        return head
+
+    def gate(self, *argv: str):
+        gate = self.module.Gate(self.module.parse_args(["--state-dir", str(self.state), *argv]))
+        gate.command = self.command
+        return gate
+
+    def queue_run(self, pr: int) -> None:
+        """pr's run joins and waits: a live pr lock and an admission."""
+        self.fds[pr] = self.module.try_flock(self.state / f"pr-{pr}.lock")
+        assert self.fds[pr] is not None
+        gate = self.queued[pr] = self.gate("run", str(pr), "--lane", f"l{pr}", "--head", self.prs[pr]["head"])
+        with gate.state.locked():
+            self.module.join_queue(gate, None, gate.args.head)
+
+    def turn(self, pr: int) -> int:
+        """pr's run (a re-run of its queued one, as its lane would) takes its turn: its exit code."""
+        os.close(self.fds.pop(pr))
+        self.queued.pop(pr, None)
+        try:
+            return self.module.run(self.gate("run", str(pr), "--lane", f"l{pr}", "--head", self.prs[pr]["head"]))
+        except self.module.GateExit as error:
+            return error.code
+
+    def close(self) -> None:
+        for fd in self.fds.values():
+            os.close(fd)
+
+    def checks(self, sha: str) -> list[dict]:
+        pr = next((n for n, p in self.prs.items() if p["head"] == sha), None)
+        facts = self.prs[pr]
+        names = [*HUB_REQUIRED, "merge resolution"]
+        if "checks" in facts:  # a source PR head
+            state = facts["checks"]
+            if state == "pending" and self.clock.now >= facts.get("green_at", math.inf):
+                state = facts.get("final", "green")
+            return [{"id": i, "name": n, "status": "in_progress" if state == "pending" else "completed",
+                     "conclusion": None if state == "pending" else "failure" if state == "red" and n == "pytest"
+                     else "success", "details_url": f"https://github.com/o/r/actions/runs/{70 + i}/job/1"}
+                    for i, n in enumerate(names)]
+        running = self.clock.now - facts["started"]
+        red = bool(self.members[sha] & self.red) or (facts["attempt"] == 1 and bool(self.members[sha] & self.flaky))
+        attempt = facts["attempt"]
+        return [{"id": attempt * 100000 + pr * 10 + i, "name": n,
+                 "status": "queued" if running < 60 else "in_progress" if running < self.ci_s else "completed",
+                 "conclusion": None if running < self.ci_s else "failure" if red and n == "pytest" else "success",
+                 "details_url": f"https://github.com/o/r/actions/runs/{pr}/job/{attempt}"} for i, n in enumerate(names)]
+
+    def reply(self, status: int, body: object) -> str:
+        return f"HTTP/2.0 {status} X\n\n{json.dumps(body)}"
+
+    def command(self, args: list[str]) -> subprocess.CompletedProcess:
+        out, code = "", 0
+        if args[0] == "git":
+            code, out = self.git(args[1:])
+        elif args[1:3] == ["pr", "merge"]:
+            code = self.merge(int(args[3]), args[6])
+        elif args[1:3] == ["run", "rerun"]:
+            train = self.prs[int(args[3])]
+            train.update(attempt=train["attempt"] + 1, started=self.clock.now)
+            self.ci_rounds += 1
+        else:
+            out = self.api(args[4], args[5].removeprefix("repos/{owner}/{repo}/"), args[6:][1::2])
+        return subprocess.CompletedProcess(args, code, out, "")
+
+    def git(self, args: list[str]) -> tuple[int, str]:
+        if args[0] == "rev-parse":
+            return 0, self.main
+        if args[:2] == ["merge-base", "--is-ancestor"]:
+            older, newer = (self.main if a == "origin/main" else a for a in args[2:4])
+            return (0 if older == newer or self.base.get(newer) == older else 1), ""
+        if args[0] == "merge-base":
+            return 0, self.base.get(args[1], self.main)
+        if args[0] == "merge-tree":
+            return 0, f"tree {args[2]} {args[3]}"
+        if args[0] == "commit-tree":
+            chain, head = args[3], args[5]
+            sha = hub_sha(3, next(self.serial))
+            self.base[sha] = self.base.get(chain, chain) if chain != self.main else self.main
+            self.members[sha] = self.members.get(chain, set()) | self.members[head]
+            return 0, sha
+        if args[0] == "push" and "--delete" not in args:
+            sha, branch = args[3].split(":refs/heads/")
+            self.branches[branch] = sha
+        if args[0] == "show":
+            return 128, ""
+        return 0, ""
+
+    def api(self, method: str, path: str, fields: list[str]) -> str:
+        form = dict(field.split("=", 1) for field in fields)
+        if path == "branches/main/protection/required_status_checks":
+            return self.reply(200, {"contexts": HUB_REQUIRED})
+        if match := re.fullmatch(r"commits/(\w+)/check-runs\?per_page=100", path):
+            return self.reply(200, {"check_runs": self.checks(match[1])})
+        if match := re.fullmatch(r"compare/main\.\.\.(\w+)", path):
+            return self.reply(200, {"behind_by": 0 if self.base.get(match[1]) == self.main else 1})
+        if path == "pulls" and method == "POST":
+            number = TRAIN + len([p for p in self.prs if p >= TRAIN])
+            head = self.branches[form["head"]]
+            self.prs[number] = {"head": head, "state": "open", "attempt": 1, "started": self.clock.now}
+            self.ci_rounds += 1
+            return self.reply(201, {"number": number})
+        if match := re.fullmatch(r"pulls/(\d+)/update-branch", path):  # a solo turn of a gate before ZETA-643
+            facts = self.prs[int(match[1])]
+            new = hub_sha(4, next(self.serial))
+            self.base[new], self.members[new] = self.main, self.members[facts["head"]]
+            facts.update(head=new, checks="pending", green_at=self.clock.now + self.ci_s,
+                         final="red" if self.members[new] & self.red else "green")
+            self.ci_rounds += 1
+            return self.reply(202, {})
+        if match := re.fullmatch(r"pulls/(\d+)", path):
+            facts = self.prs[int(match[1])]
+            if method == "PATCH":
+                facts["state"] = "closed"
+                return self.reply(200, {})
+            return self.reply(200, {"head": {"sha": facts["head"]}, "state": facts["state"], "draft": False,
+                                    "merged": "merge_sha" in facts, "merge_commit_sha": facts.get("merge_sha")})
+        if re.fullmatch(r"issues/\d+/comments", path):
+            return self.reply(201, {})
+        return self.reply(404, {"message": f"no fake for {method} {path}"})
+
+    def merge(self, number: int, head: str) -> int:
+        facts = self.prs[number]
+        if facts["head"] != head or self.base.get(head) != self.main:
+            return 1
+        self.main = facts["merge_sha"] = hub_sha(5, number)
+        facts["state"] = "closed"
+        self.merged.append(sorted(self.members[head]))
+        return 0
+
+    def settle_waiting(self) -> dict[int, int]:
+        """Each waiting run whose admission a train settled (merged, refused, or ended) takes its exit, as its own
+        wait_turn does; a run whose admission ended with exit 3 re-runs (its lane keeps its place)."""
+        exits = {}
+        for pr, gate in list(self.queued.items()):
+            with gate.state.locked():
+                record = gate.state.admission(gate.admission_key) or {}
+            if record.get("state") == "active" and not record.get("merge_sha"):
+                continue
+            os.close(self.fds.pop(pr))
+            del self.queued[pr]
+            try:
+                exits[pr] = self.module.wait_turn(gate, gate.args.head)
+            except self.module.GateExit as error:
+                exits[pr] = error.code
+            if exits[pr] == 3:
+                self.queue_run(pr)
+        return exits
+
+    def drain(self, limit: int = 40) -> dict[int, int]:
+        """Give the first waiting run in the queue its turn until no run waits: every PR's final exit."""
+        exits: dict[int, int] = {}
+        for _ in range(limit):
+            exits.update(self.settle_waiting())
+            queue = [e["pr"] for e in json.loads((self.state / "queue.json").read_text()) if e["pr"] in self.fds]
+            if not queue:
+                return exits
+            pr = queue[0]
+            exits[pr] = self.turn(pr)
+            if exits[pr] == 3:
+                self.queue_run(pr)
+        pytest.fail(f"queue not drained: {json.loads((self.state / 'queue.json').read_text())}")
+
+
+def no_verification(module) -> None:
+    """Main verification is out of scope here: the verifier lock is taken and the merge counts as green."""
+    module.macos_red_tests = lambda gate: None
+    module.macos_hold = lambda *args, **kwargs: None
+    module.handoff_verification = lambda gate, sha, fd, pr_fd=None: (os.close(fd), 0)[1]
+
+
+@pytest.fixture
+def hub(tmp_path: Path):
+    module = load_gate_module()
+    clock = module.time = GateClock(1_000_000.0)
+    no_verification(module)
+    (tmp_path / "state").mkdir()
+    hub = TrainHub(module, tmp_path / "state", clock)
+    try:
+        yield hub
+    finally:
+        hub.close()
+
+
+def turn_records(hub: TrainHub) -> list[dict]:
+    return [json.loads(p.read_text()) for p in sorted((hub.state / "receipts" / "turns").glob("*.json"))]
+
+
+def test_a_driver_that_is_not_ready_merges_up_to_8_ready_entries_behind_it(hub: TrainHub) -> None:
+    hub.pull(10, "pending")
+    hub.prs[10]["green_at"] = hub.clock.now + 3600
+    for pr in range(11, 20):
+        hub.pull(pr)
+    for pr in range(10, 20):
+        hub.queue_run(pr)
+    code = hub.turn(10)
+    assert hub.merged == [list(range(11, 19)), [19], [10]], "a not-ready driver blocked the ready entries behind it"
+    assert code == 0
+    first = turn_records(hub)[0]
+    assert (first["pr"], first["driver_ready"], first["merged"], first["result"]) == (10, False, list(range(11, 19)),
+                                                                                    "others")
+    assert hub.settle_waiting() == {pr: 0 for pr in range(11, 20)}
+
+
+def test_a_red_train_reruns_once_then_splits_and_the_red_member_alone_exits_1(hub: TrainHub) -> None:
+    for pr in (11, 12, 13, 14):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    hub.red.add(14)
+    joined = {e["pr"]: e["joined_at"] for e in json.loads((hub.state / "queue.json").read_text())}
+    code = hub.turn(11)
+    assert hub.merged == [[11, 12]], "the first half of a red train did not merge in the same lock hold"
+    assert code == 0
+    queue = json.loads((hub.state / "queue.json").read_text())
+    assert [(e["pr"], e["joined_at"]) for e in queue] == [(13, joined[13]), (14, joined[14])], "the cut half lost its place"
+    assert not [e for e in queue if "solo" in e] and not (hub.state / "places.json").exists()
+    [hold] = turn_records(hub)
+    assert [(r["members"], r["result"], r.get("rerun"), r.get("cut")) for r in hold["rounds"]] == [
+        ([11, 12, 13, 14], "red", ["pytest"], [13, 14]), ([11, 12], "merged", None, None)]
+    assert hold["merge_sha"] == hub_sha(5, TRAIN + 1) and hold["lock_wait_s"] >= 0 and hold["hold_s"] > 1800
+    assert all(r["ci_running_s"] >= r["ci_queued_s"] >= 0 and r["build_s"] >= 0 for r in hold["rounds"])
+    assert "merge_s" in hold["rounds"][1]
+    assert hub.drain() == {12: 0, 13: 0, 14: 1}
+    assert hub.merged == [[11, 12], [13]]
+    records = [json.loads(p.read_text()) for p in (hub.state / "receipts" / "admissions").glob("*.json")]
+    [red] = [r for r in records if r["pr"] == 14 and r["state"] == "abandoned" and r["exit_code"] != 3]
+    assert red["exit_code"] == 1 and "alone is red" in red["reason"] and "queue_removed" in red
+    assert json.loads((hub.state / "queue.json").read_text()) == []
+
+
+def test_a_flaky_train_that_passes_its_rerun_merges_every_member(hub: TrainHub) -> None:
+    for pr in (11, 12, 13):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    hub.flaky.add(12)
+    code = hub.turn(11)
+    assert hub.merged == [[11, 12, 13]], "a flake that passed its rerun did not merge the whole train"
+    assert code == 0
+    assert hub.ci_rounds == 2  # the train and its one rerun
+    assert hub.settle_waiting() == {12: 0, 13: 0}
+
+
+def test_a_run_whose_head_already_failed_a_required_check_never_joins(hub: TrainHub) -> None:
+    hub.pull(12, "red")
+    gate = hub.gate("run", "12", "--lane", "l12", "--head", hub.prs[12]["head"])
+    with pytest.raises(hub.module.GateExit) as exit_:
+        hub.module.run(gate)
+    assert exit_.value.code == 1
+    assert not (hub.state / "receipts" / "admissions").exists(), "a red head joined the queue"
+    assert "required check failed on head" in str(exit_.value) and "pytest" in str(exit_.value)
+
+
+def test_a_dead_entry_at_the_queue_head_does_not_block_the_lock(hub: TrainHub) -> None:
+    for pr in (12, 13):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    os.close(hub.fds.pop(12))  # #12's run is gone, inside its grace: it keeps its place
+    hub.queued.pop(12)
+    waiter = hub.queued[13]
+    with waiter.state.locked():
+        waiting = hub.module.turn_once(waiter)
+    assert waiting is None, f"a dead entry blocked the lock: {waiting}"
+    assert [e["pr"] for e in json.loads((hub.state / "queue.json").read_text())] == [12]
+    waiter.release()
