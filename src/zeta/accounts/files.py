@@ -9,9 +9,9 @@ from contextlib import contextmanager
 from ..core.session_files import read_session_file
 
 
-def read_optional_bytes(directory_fd: int, name: str) -> bytes | None:
+def read_optional_bytes(directory_fd: int, name: str, *, limit: int | None = None) -> bytes | None:
     try:
-        return read_session_file(directory_fd, name)
+        return read_session_file(directory_fd, name, limit=limit)
     except FileNotFoundError:
         return None
 

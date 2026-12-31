@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -47,6 +48,16 @@ def _fork(home, store, anchor):
         title="fixture choice", why="generated for provenance test",
     )
     return create_discussion_fork(home, store.session_id, record.id)
+
+
+def test_valid_home_without_sessions_directory_is_no_data_not_partial(tmp_path: Path):
+    home = tmp_path / "home"
+    with ConversationStore(home / "sessions", session_id="root") as root:
+        _completion(root)
+    shutil.rmtree(home / "sessions")
+    empty = query_usage(home, as_of=AS_OF)
+    assert not empty.coverage.partial and empty.coverage.directory_gaps == 0
+    assert empty.total.requests == 0 and empty.total.total_tokens is None and empty.rows == ()
 
 
 @pytest.mark.platform

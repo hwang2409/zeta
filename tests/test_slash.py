@@ -1415,9 +1415,10 @@ def test_status_renders_compaction_history_and_empty_state() -> None:
 
 
 def test_price_table_covers_current_provider_models() -> None:
+    # retired models keep their prices and windows, so old sessions still show a cost
     for provider, models in PROVIDER_MODELS.items():
-        assert models == MODEL_PRICES[provider].keys()
-        assert models == MODEL_CONTEXT_WINDOWS[provider].keys()
+        assert models <= MODEL_PRICES[provider].keys()
+        assert MODEL_PRICES[provider].keys() == MODEL_CONTEXT_WINDOWS[provider].keys()
         for model in models:
             pricing = MODEL_PRICES[provider][model]
             window = MODEL_CONTEXT_WINDOWS[provider][model]
