@@ -989,13 +989,16 @@ export function renderToolCard(details, row, opts = {}) {
     const active = expanded ? diff.buildFull() : {lines: diff.lines, capped: 0};
 
     const view = el("div", "diff-view");
+    let linesBox = null;
+    let scrollHint = null;
     if (active.lines.length) {
       const {annotated, hasNumbers} = annotateDiffLines(active.lines, {
         maxColumns: expanded ? null : MAX_CARD_COLUMNS,
       });
-      const linesBox = el("div", expanded ? "diff-lines diff-lines-full" : "diff-lines");
+      linesBox = el("div", expanded ? "diff-lines diff-lines-full" : "diff-lines");
       linesBox.setAttribute("role", "region");
       linesBox.setAttribute("aria-label", expanded ? "Full diff" : "Diff");
+      linesBox.tabIndex = 0;
       for (const item of annotated) {
         const rowEl = el("div", `diff-line diff-${item.kind}`);
         if (hasNumbers) {
@@ -1006,7 +1009,24 @@ export function renderToolCard(details, row, opts = {}) {
         rowEl.append(el("span", "diff-code", item.text));
         linesBox.append(rowEl);
       }
+      scrollHint = el("p", "diff-scroll-hint", "← Scroll sideways for long lines →");
+      scrollHint.hidden = true;
+      const syncOverflow = () => {
+        if (!linesBox.isConnected) return;
+        const maxLeft = linesBox.scrollWidth - linesBox.clientWidth;
+        const hasOverflow = maxLeft > 1;
+        scrollHint.hidden = !hasOverflow;
+        if (!hasOverflow) {
+          delete linesBox.dataset.overflowX;
+          return;
+        }
+        const atStart = linesBox.scrollLeft <= 1;
+        const atEnd = linesBox.scrollLeft >= maxLeft - 1;
+        linesBox.dataset.overflowX = atStart ? "right" : atEnd ? "left" : "both";
+      };
+      linesBox.addEventListener("scroll", syncOverflow, {passive: true});
       view.append(linesBox);
+      requestAnimationFrame(syncOverflow);
     }
 
     const actions = el("div", "diff-actions");
@@ -1029,6 +1049,7 @@ export function renderToolCard(details, row, opts = {}) {
       });
       actions.append(toggleBtn);
     }
+    if (scrollHint) actions.append(scrollHint);
     if (actions.childNodes.length) view.append(actions);
 
     if (diff.note) view.append(el("p", "diff-note", diff.note));

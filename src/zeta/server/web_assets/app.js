@@ -47,7 +47,7 @@ let routeSeq = 0;
 
 function pushNav(next, {replace = false} = {}) {
   const normalized = normalizeRoute(next);
-  if (suppressHistory) {
+  if (suppressHistory && !replace) {
     navState = normalized;
     return;
   }
@@ -58,6 +58,16 @@ function pushNav(next, {replace = false} = {}) {
   routeSeq++; // A user navigation supersedes a pending history route.
   const url = location.pathname + location.search + buildHash(normalized);
   history[replace ? "replaceState" : "pushState"]({zetaNav: true, ...normalized}, "", url);
+}
+
+const knownSessions = new Map();
+function rememberCatalogRows(rows) {
+  if (!Array.isArray(rows)) return;
+  for (const row of rows) {
+    if (row && typeof row.session_id === "string" && row.session_id) {
+      knownSessions.set(row.session_id, row);
+    }
+  }
 }
 
 const inbox = inboxView((panel) => {
@@ -73,8 +83,11 @@ const resume = resumeView(async (candidate) => {
   if (state !== current || !state.connected || work.busy) return;
   children.close(false, {fromHistory: true});
   work.resume(fresh ? {...candidate, ...fresh} : candidate);
-});
-const notify = notifyView((sessionId) => openSessionRoute(sessionId));
+}, (sessionId) => knownSessions.get(sessionId) ?? null);
+const notify = notifyView(
+  (sessionId) => openSessionRoute(sessionId),
+  (sessionId) => Boolean(work.viewingSession && work.id === sessionId && !children.isOpen()),
+);
 const work = workspace((reload, method) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
@@ -89,7 +102,14 @@ const work = workspace((reload, method) => {
 }, inbox.access, children.update, inbox.setProject, (route) => {
   pushNav(route);
 }, (frame, session) => {
-  notify.receive(frame, session);
+  const listed = knownSessions.get(frame?.session_id);
+  const merged = listed ? {
+    ...listed,
+    ...session,
+    name: session?.name || listed.name,
+    first_message_preview: session?.first_message_preview || listed.first_message_preview,
+  } : session;
+  notify.receive(frame, merged);
 });
 
 async function findSessionRow(state, sessionId) {
@@ -287,6 +307,7 @@ function offline(message = "", focus = false, keepRows = false) {
   const previous = current;
   current = undefined;
   previous?.rpc.close();
+  knownSessions.clear();
   inbox.attach(null);
   resume.attach(null);
   notify.attach(null);
@@ -366,6 +387,8 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
     state.next = page.next_offset;
     state.pageSessions = page.sessions;
     state.pageOffset = offset;
+    rememberCatalogRows(page.sessions);
+    resume.rerender();
     inbox.rememberSessions(page.sessions);
     delete $("rows").dataset.stale;
     state.loading = false;
