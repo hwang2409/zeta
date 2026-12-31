@@ -5,17 +5,21 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
+import zeta.accounts.logout as logout_module
 from tests.support.credentials import (
     FixtureAccountCredentials,
     named_account_credentials,
 )
 from tests.support.owned import hang_guard
-from zeta.accounts import AccountId, AccountStore
+from zeta.accounts import AccountId, AccountStore, model_listings
 from zeta.accounts.model_listings import (
     MAX_LISTING_BYTES,
     CachedListing,
@@ -207,6 +211,67 @@ def test_logout_removes_models_files(tmp_path: Path) -> None:
 
     assert not listing_file(tmp_path).parent.exists()
     assert not locks.exists()
+
+
+def test_logout_while_a_listing_write_is_in_flight_removes_the_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ZETA-648: a listing write that passed its registry check published into the
+    # account directory after logout emptied it, so rmdir failed (Directory not empty).
+    store, route = logged_in(tmp_path)
+    at_publish, writer_guarded, go = threading.Event(), threading.Event(), threading.Event()
+    real_publish = model_listings.atomic_publish
+    real_guard = AccountStore._registry_guard
+
+    def paused_publish(directory_fd: int, name: str, data: bytes) -> None:
+        at_publish.set()
+        assert go.wait(hang_guard()), "logout never reached its removal"
+        real_publish(directory_fd, name, data)
+
+    @contextmanager
+    def tracked_guard(self: AccountStore, home_fd: int) -> Iterator[None]:
+        if threading.current_thread() is writer:
+            with real_guard(self, home_fd):
+                writer_guarded.set()
+                yield
+            return
+        if writer_guarded.is_set():
+            go.set()  # logout waits for the writer here
+        with real_guard(self, home_fd):
+            yield
+
+    real_fsync = logout_module._fsync_directory
+    removing = []
+
+    def fsync_then_let_the_writer_publish(directory_fd: int) -> None:
+        real_fsync(directory_fd)
+        if not removing:  # the account files are unlinked; rmdir comes next
+            removing.append(True)
+            go.set()
+            writer.join(hang_guard())
+
+    written = []
+    writer = threading.Thread(target=lambda: written.append(write_cached_listing(store, cached(route, "gpt-a"))))
+    # test-contract: seam pause the publish where a concurrent logout can interleave
+    monkeypatch.setattr(model_listings, "atomic_publish", paused_publish)
+    # test-contract: seam observe which side holds the registry guard to order the two threads
+    monkeypatch.setattr(AccountStore, "_registry_guard", tracked_guard)
+    # test-contract: seam let the writer publish after logout emptied the directory, before rmdir
+    monkeypatch.setattr(logout_module, "_fsync_directory", fsync_then_let_the_writer_publish)
+    writer.start()
+    try:
+        assert at_publish.wait(hang_guard())
+        try:
+            outcome = store.logout(ACCOUNT, sessions_root=tmp_path / "sessions")
+        except OSError as exc:
+            outcome = repr(exc)
+    finally:
+        go.set()
+        writer.join(hang_guard())
+
+    assert outcome == "logged out codex:work1"
+    assert not listing_file(tmp_path).parent.exists()
+    assert written == [True]
 
 
 def test_hydrated_listing_decides_30s_until_a_sync_loads_its_window(tmp_path: Path) -> None:
