@@ -41,9 +41,8 @@ def test_reply_without_a_closing_report_block_is_plain_text(text):
 @pytest.mark.parametrize(("lines", "reason"), [
     (("status: finished", "summary: ok"), "status must be done, blocked, or failed"),
     (("summary: ok",), "status must be done, blocked, or failed"),
-    (("status: done",), "summary must be a nonempty string of at most 8000 characters"),
-    (("status: done", "summary:   "), "summary must be a nonempty string of at most 8000 characters"),
-    (("status: done", "summary: " + "x" * 8_001), "summary must be a nonempty string of at most 8000 characters"),
+    (("status: done",), "summary must be a nonempty string"),
+    (("status: done", "summary:   "), "summary must be a nonempty string"),
     (("status: done", "head_sha: ABC1234", "summary: ok"), "head_sha must be 7 to 64 lowercase hexadecimal characters"),
     (("status: done", "head_sha: abc12", "summary: ok"), "head_sha must be 7 to 64 lowercase hexadecimal characters"),
     (("status: done", "verdict: maybe", "summary: ok"), "verdict must be pass, fail, or inconclusive"),
@@ -53,3 +52,17 @@ def test_reply_without_a_closing_report_block_is_plain_text(text):
 ])
 def test_malformed_block_names_why(lines, reason):
     assert final_report(_block(*lines)) == reason
+
+
+@pytest.mark.parametrize("length", [8_000, 8_001])
+def test_report_summary_keeps_the_8000_character_bound(length):
+    raw = "é" * length
+    report = final_report(_block("status: done", f"summary: {raw}"))
+    assert isinstance(report, dict), report
+    if length == 8_000:
+        assert report["summary"] == raw
+    else:
+        summary = report["summary"]
+        assert len(summary) == 8_000
+        assert summary.startswith("[summary truncated]\n\n")
+        assert raw.startswith(summary.split("\n\n", 1)[1])
