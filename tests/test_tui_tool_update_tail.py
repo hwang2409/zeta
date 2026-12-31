@@ -93,7 +93,7 @@ def test_running_and_finished_card_match_the_tail_render(kind: str) -> None:
     expected.finish_tool(call.id, render_event(end), end)
     assert widget.render(WIDTH) == expected.render(WIDTH)
     # A finished card's search reads the final result, not the last chunk.
-    assert shown.search_renderable.plain == want.search_renderable.plain
+    assert _ansi(shown.search_renderable) == _ansi(want.search_renderable)
     assert widget.toggle_fold_in_view() == expected.toggle_fold_in_view()
     assert widget.render(WIDTH) == expected.render(WIDTH)
 
