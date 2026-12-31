@@ -81,8 +81,6 @@ _RAW_PUBLICATION = {
     ("core/session_files.py", "bump_generation", "os.replace"),
     # disposable derived sidecar: a rebuild installs its staged copy whole
     ("core/store/_history_index.py", "_rebuild", "os.replace"),
-    # same sidecar: an observer refill installs its private build only while the index is absent
-    ("core/store/_history_index.py", "install_detached", "os.replace"),
     # immutable model cache: published only after its pinned sha256 matches
     ("voice/whisper_cpp.py", "download_model", "os.replace"),
     # Rebuildable model metadata cache, not stored session state.

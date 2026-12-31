@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 from contextlib import closing
 from pathlib import Path
@@ -134,110 +136,102 @@ def test_live_owner_keeps_the_index_to_itself(closed: Path) -> None:
         owner.close()
 
 
-def test_owner_open_waits_at_lock_and_adopts_the_installed_index(
+_OPEN_PROBE = """
+import sys
+from zeta.core.session_execution import SessionOwnedError
+from zeta.core.store import ConversationStore
+try:
+    store = ConversationStore(sys.argv[1], session_id=sys.argv[2], _must_exist=True)
+except SessionOwnedError as exc:
+    print("owned", exc.owner_surface)
+else:
+    try:
+        print("open", store._history_index.available, len(store.branch_refs()))
+    finally:
+        store.close()
+"""
+
+
+def _open_in_another_process(root: Path) -> str:
+    result = subprocess.run(
+        [sys.executable, "-c", _OPEN_PROBE, str(root), _SID],
+        capture_output=True, text=True, timeout=hang_guard(60), check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_writable_open_from_another_process_meets_a_normal_owner(
     closed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    os.unlink(closed / _SID / _INDEX)
+    index = closed / _SID / _INDEX
+    os.unlink(index)
     parked = threading.Event()
     release = threading.Event()
-    original_serves = HistoryIndex.serves
-
-    def parked_serves(index: HistoryIndex, facts: object) -> bool:
-        # Runs under .lock, after the second owner probe.
-        parked.set()
-        assert release.wait(hang_guard(10)), "install gate was never released"
-        return original_serves(index, facts)
-
-    rebuilds: list[str] = []
     original_rebuild = HistoryIndex._rebuild
 
-    def counted_rebuild(index: HistoryIndex, *args: object) -> None:
-        rebuilds.append(threading.current_thread().name)
+    def parked_rebuild(index: HistoryIndex, *args: object) -> None:
+        # Runs inside the refill's writable open: lease and .lock held.
+        parked.set()
+        assert release.wait(hang_guard(30)), "rebuild gate was never released"
         original_rebuild(index, *args)
 
-    leased = threading.Event()
-    original_lease = ConversationStore._open_execution_lease
-
-    def signalled_lease(store: ConversationStore, *args: object) -> object:
-        lease = original_lease(store, *args)
-        leased.set()
-        return lease
-
-    # test-contract: seam park the refill inside its install window
-    monkeypatch.setattr(HistoryIndex, "serves", parked_serves)
-    # test-contract: seam count sidecar rebuilds by the owner open
-    monkeypatch.setattr(HistoryIndex, "_rebuild", counted_rebuild)
-    # test-contract: seam know when the owner holds its lease and heads for .lock
-    monkeypatch.setattr(ConversationStore, "_open_execution_lease", signalled_lease)
+    # test-contract: seam park the refill inside the writer rebuild
+    monkeypatch.setattr(HistoryIndex, "_rebuild", parked_rebuild)
     observer = _observer(closed)
     results: dict[str, object] = {}
 
     def refill() -> None:
-        results["installed"] = _history_rebuild.refill_observer_index(observer)
-
-    def open_owner() -> None:
-        try:
-            results["owner"] = ConversationStore(closed, session_id=_SID, _must_exist=True)
-        except BaseException as exc:  # noqa: BLE001 -- reported by the assertion below
-            results["owner"] = exc
+        results["refilled"] = _history_rebuild.refill_observer_index(observer)
 
     refiller = threading.Thread(target=refill)
-    opener = threading.Thread(target=open_owner)
     try:
         refiller.start()
-        assert parked.wait(hang_guard(10)), "refill never reached its install window"
-        opener.start()
-        assert leased.wait(hang_guard(10)), "owner never took its lease"
-        # The owner holds its lease and now waits for .lock behind the install.
-        assert opener.is_alive()
+        assert parked.wait(hang_guard(10)), "refill never reached the writer rebuild"
+        # Another process meets the refill exactly as it meets any owner.
+        assert _open_in_another_process(closed) == "owned serve"
         release.set()
-        refiller.join(hang_guard(10))
-        opener.join(hang_guard(10))
-        assert not refiller.is_alive() and not opener.is_alive()
-        assert results["installed"] is True
-        owner = results["owner"]
-        assert isinstance(owner, ConversationStore), owner
-        try:
-            assert owner._history_index.available
-            assert rebuilds == []
-        finally:
-            owner.close()
+        refiller.join(hang_guard(30))
+        assert not refiller.is_alive()
+        assert results["refilled"] is True
     finally:
         release.set()
-        refiller.join(hang_guard(10))
-        opener.join(hang_guard(10))
+        refiller.join(hang_guard(30))
         observer.close()
+    inode = index.stat().st_ino
+    assert (closed / _SID / "runtime.lease").read_bytes() == b""
+    assert _open_in_another_process(closed) == "open True 36"
+    assert index.stat().st_ino == inode
+    _append_turns(closed, 100, 1)
+    writer = ConversationStore(closed, session_id=_SID, _must_exist=True)
+    try:
+        seqs = [writer.entry(ref).seq for ref in writer._resident_rows.rows]
+    finally:
+        writer.close()
+    assert len(set(seqs)) == len(seqs) == 39
 
 
 def test_current_index_is_never_replaced(closed: Path) -> None:
     index = closed / _SID / _INDEX
     inode = index.stat().st_ino
+    current = _stored_facts(index)
     observer = _observer(closed)
     try:
-        assert _history_rebuild.refill_observer_index(observer) is False
+        _history_rebuild.refill_observer_index(observer)
     finally:
         observer.close()
     assert index.stat().st_ino == inode
+    assert _stored_facts(index) == current
     assert _leftovers(closed / _SID) == []
 
 
-def test_log_growth_during_the_build_discards_it(
-    closed: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_log_growth_after_the_snapshot_sends_no_writer(closed: Path) -> None:
     os.unlink(closed / _SID / _INDEX)
-    original = HistoryIndex.build_detached
-
-    def build_then_append(index: HistoryIndex, *args: object) -> str:
-        name = original(index, *args)
-        # A writer opens, appends, and closes while the build was outside .lock.
-        _append_turns(closed, 100, 1)
-        os.unlink(closed / _SID / _INDEX)
-        return name
-
-    # test-contract: seam race an append against the unlocked build
-    monkeypatch.setattr(HistoryIndex, "build_detached", build_then_append)
     observer = _observer(closed)
     try:
+        # A writer opens, appends, and closes after the observer's snapshot.
+        _append_turns(closed, 100, 1)
+        os.unlink(closed / _SID / _INDEX)
         assert _history_rebuild.refill_observer_index(observer) is False
     finally:
         observer.close()
@@ -274,31 +268,17 @@ def test_writer_append_after_the_observer_snapshot_keeps_the_current_index(
     assert len(set(seqs)) == len(seqs) == 40
 
 
-def test_owner_lease_taken_during_the_build_blocks_the_install(
-    closed: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_external_owner_lease_refuses_the_refill(closed: Path) -> None:
     os.unlink(closed / _SID / _INDEX)
-    original = HistoryIndex.build_detached
-    held: list[int] = []
-
-    def build_then_lease(index: HistoryIndex, *args: object) -> str:
-        name = original(index, *args)
-        # An owner takes runtime.lease after the first probe, before .lock.
-        fd = os.open(closed / _SID / "runtime.lease", os.O_RDWR | os.O_CREAT, 0o600)
-        held.append(fd)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return name
-
-    # test-contract: seam start an owner between the two owner probes
-    monkeypatch.setattr(HistoryIndex, "build_detached", build_then_lease)
     observer = _observer(closed)
+    # Another open file description holds runtime.lease, as another process would.
+    fd = os.open(closed / _SID / "runtime.lease", os.O_RDWR | os.O_CREAT, 0o600)
     try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert _history_rebuild.refill_observer_index(observer) is False
     finally:
+        os.close(fd)
         observer.close()
-        for fd in held:
-            os.close(fd)
-    assert held
     assert not (closed / _SID / _INDEX).exists()
     assert _leftovers(closed / _SID) == []
 
@@ -328,13 +308,9 @@ def test_stale_index_of_a_closed_session_is_replaced(closed: Path, stale: str) -
         assert "needle 101" in repr(pages[1].groups)
 
 
-def test_plain_observer_open_writes_nothing_and_staging_leftovers_are_ignored(
-    closed: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_plain_observer_open_writes_nothing(closed: Path) -> None:
     directory = closed / _SID
     os.unlink(directory / _INDEX)
-    leftover = directory / f"{_INDEX}.observer-0123abcd"
-    leftover.write_bytes(b"not a sqlite database")
     before = sorted(os.listdir(directory))
     for snapshot in (False, True):
         observer = ConversationStore(
@@ -345,17 +321,3 @@ def test_plain_observer_open_writes_nothing_and_staging_leftovers_are_ignored(
         finally:
             observer.close()
     assert sorted(os.listdir(directory)) == before
-
-    modes: list[int] = []
-    original = HistoryIndex.install_detached
-
-    def checked_install(index: HistoryIndex, name: str) -> None:
-        modes.append(stat.S_IMODE(os.stat(name, dir_fd=index._directory_fd).st_mode))
-        original(index, name)
-
-    # test-contract: seam observe the private staging file before install
-    monkeypatch.setattr(HistoryIndex, "install_detached", checked_install)
-    assert all(page is not None for page in _observer_pages(closed))
-    assert modes == [0o600]
-    assert leftover.read_bytes() == b"not a sqlite database"
-    assert _leftovers(directory) == [leftover.name]

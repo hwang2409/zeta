@@ -4,23 +4,18 @@ catch-up, and the one background owner that rebuilds a lost sidecar."""
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import os
-import sqlite3
 import threading
-import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING
 
 from ...agent.receipt import encode_json
-from ...locking import shape_lock
 from ...protocol.types import ToolCall
 from ...storage_format import StorageFeature, feature_enabled
-from ..checkpoints import ConversationEntry
-from ..session_execution import execution_owner_state
-from ..session_files import open_session_file
+from ..checkpoints import ConversationEntry, ConversationIntegrityError
+from ..session_execution import OwnerHint, SessionExecutionLease
+from ..session_files import SessionError, SessionInUseError
 from ..transcript_recovery import recovery_status
 from . import _row_history
 from ._history_index import (
@@ -35,8 +30,6 @@ from ._history_index import (
 )
 
 _HISTORY_PAGE_ATTEMPTS = 16
-# An appender holds .lock for milliseconds; a refill install never waits long.
-_INSTALL_LOCK_SECONDS = 5.0
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -137,73 +130,47 @@ def join_history_index(
     return history_index_ready(store, cancel)
 
 
-@contextmanager
-def _install_lock(store: ConversationStore) -> Iterator[bool]:
-    """Hold ``.lock`` like an appender, giving up after a short deadline."""
-    deadline = time.monotonic() + _INSTALL_LOCK_SECONDS
-    with shape_lock():
-        fd = open_session_file(store.directory_fd, ".lock", os.O_RDWR | os.O_CREAT)
-        try:
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        yield False
-                        return
-                    time.sleep(0.01)
-            try:
-                yield True
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-
-
 def refill_observer_index(store: ConversationStore) -> bool:
-    """Install a sidecar for an index-only observer read that found none.
+    """Refill a missing or stale sidecar for an index-only observer read.
 
-    Only when no execution owner exists: an owner rebuilds its own index. The
-    build runs outside ``.lock`` into a private staging file, so it never
-    blocks an owner open; the install runs under ``.lock`` only while there is
-    still no owner, the log still has the facts the build used, and the
-    installed index (if any) is still missing or stale. The live log must
-    still be the observer's snapshot, before the build and at install: rows
-    from an older snapshot under newer stat facts would let a writable open
-    trust an index that misses rows. A lost race discards the build and the
-    read stays retryable. Plain observer opens never call this.
+    The refill is a short-lived normal owner: it takes ``runtime.lease`` the
+    way a writable open does, refusing any owner (this process's included),
+    and the writable open rebuilds the sidecar under ``.lock`` from the log it
+    reads itself, exactly like every other owner open. It runs only when the
+    observer's snapshot is the whole current log, so a stale snapshot or a
+    torn tail never sends it to a writer. A refused lease or a failed open
+    leaves the read retryable. Plain observer opens never call this.
     """
-    directory_fd = store.directory_fd
-    if execution_owner_state(directory_fd) is not None:
-        return False
-    builder = HistoryIndex(store.session_dir, directory_fd)
     try:
-        facts = store._history_index_facts()
-        if not store._facts_describe_resident_log(facts):
+        if not store._facts_describe_resident_log(store._history_index_facts()):
             return False
-        refs = store._resident_rows.resident_refs()
-        staging = builder.build_detached(
-            facts, refs, store._resident_rows.stream_validated_rows(refs)
+        lease = SessionExecutionLease.acquire(
+            store.directory_fd,
+            session_id=store.session_id,
+            owner=OwnerHint("serve"),
+            require_unowned=True,
+            home=store._storage_lease.home,
         )
-    except (HistoryIndexError, OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+    except (SessionInUseError, OSError):
         return False
     try:
-        with _install_lock(store) as locked:
-            if (
-                not locked
-                or execution_owner_state(directory_fd) is not None
-                or not store._facts_describe_resident_log(live := store._history_index_facts())
-                or live != facts
-                or builder.serves(facts)
-            ):
-                return False
-            builder.install_detached(staging)
-            return True
-    except OSError:
+        owner = type(store)(
+            store.root_dir,
+            session_id=store.session_id,
+            _must_exist=True,
+            _storage_lease=store._storage_lease,
+            _execution_lease=lease,
+            _mutation_target=True,
+        )
+    except (SessionError, ConversationIntegrityError, OSError):
         return False
+    else:
+        try:
+            return owner._history_index.available
+        finally:
+            owner.close()
     finally:
-        builder._remove_file(staging)
+        lease.close()
 
 
 def settle_history_rebuild(store: ConversationStore) -> None:
