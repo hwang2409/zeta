@@ -2,7 +2,7 @@
 
 Zeta's file and shell tools run on the host as the current user. A root
 session's tools are not sandboxed. A child agent's shell commands run in an OS
-write sandbox on macOS (see below); it limits where they can write, not what
+write sandbox on macOS and Linux (see below); it limits where they can write, not what
 they can read or which hosts they can reach.
 
 ## Tool availability
@@ -107,17 +107,20 @@ policy and can only remove tools.
 
 ## Child agent write sandbox
 
-On macOS, every `bash` command and background task of a child agent runs under
-`/usr/bin/sandbox-exec` with a write-only profile. Reads, network access, and
-process creation are not limited. The child can write:
+Every `bash` command and background task of a child agent runs in a write-only
+OS sandbox: on macOS under `/usr/bin/sandbox-exec`, on Linux under landlock
+(ABI 2 or later, applied by the launcher before it runs the command). Reads,
+network access, and process creation are not limited. The child can write:
 
 - its cwd, the OS temp dirs (`/private/tmp`, `/private/var/tmp`, the per-user
-  folder that holds `$TMPDIR`), `/dev`, and tool caches (`~/.cache`, `~/.npm`,
+  folder that holds `$TMPDIR` on macOS; `/tmp`, `/var/tmp`, `/dev/shm` on Linux),
+  `/dev`, and tool caches (`~/.cache`, `~/.npm`,
   `~/Library/Caches`, uv and cargo caches, and the dirs named by
   `UV_CACHE_DIR`, `XDG_CACHE_HOME`, and `npm_config_cache`);
 - `~/.zeta/scratch`;
 - in a linked worktree: its own git dir, the repository's objects, refs, branch
-  reflogs, `packed-refs`, `.worktrees/`, worktree metadata, and `merge-gate`;
+  reflogs, `packed-refs` (macOS only), `.worktrees/`, worktree metadata, and
+  `merge-gate`;
 - in a plain repository: its `.git`, except `config`, `hooks`, and `info`.
 
 It cannot write the rest of `~/.zeta` (sessions, accounts, settings, agents,
@@ -136,9 +139,11 @@ Children also get `branch.autoSetupMerge=false`, `gc.auto=0`, and
 of the user's), and a private `TMUX_TMPDIR`, so `tmux -L` servers of one child
 are out of reach of others.
 
-The state is `on`, `inherited` (zeta already runs in a sandbox; profiles cannot
-nest, so zeta adds none), `unavailable` (no `sandbox-exec`, a scope too deep to
-express, or Linux, where enforcement is not shipped yet), or `off`. Programs
+The state is `on`, `inherited` (zeta already runs in a macOS sandbox; profiles
+cannot nest, so zeta adds none; landlock stacks, so Linux has no such state),
+`unavailable` (no `sandbox-exec`, a scope too deep to express, a kernel without
+landlock or with landlock ABI 1, or a cwd too wide for 512 landlock rules), or
+`off`. Programs
 that apply their own macOS sandbox (headless Chrome, SwiftPM, zeta's telemetry
 capture worker) fail inside a child; use their no-sandbox option.
 
@@ -162,6 +167,10 @@ hostile process. Known residuals:
 | Scripts in `~/.zeta/scratch` | Scratch stays writable for lane files, test records, and leases, so a child can edit helper scripts stored there that unsandboxed processes run later. |
 | `launchd` and `open` | Programs started via `launchd`, `open -a`, or `osascript` run outside the sandbox. |
 | Keychain writes | Mach access to `securityd` stays open for `gh` and git credentials, so keychain writes are allowed. |
+| Linux: new entries in an expanded dir | Landlock can only allow. A root that holds a protected entry (cwd = `$HOME` holds `~/.ssh`) is granted child by child, so no new file or dir can be created directly in it, and entries created there after the child starts are not writable. |
+| Linux: temp roots | `/tmp` is granted whole, so the host tmux dir, other children's tmux dirs, and a `$ZETA_HOME` or zeta checkout inside `/tmp` (`--no-session`, replays, test homes) stay writable; `reason` names a `$ZETA_HOME` or checkout. |
+| Linux: the running zeta worktree | When zeta runs from `<main>/.worktrees/<w>`, `.worktrees/` is granted whole, so that worktree is writable; `reason` names it. The main checkout and `.git` stay protected. |
+| Linux: plain-repository `.git` | A child whose cwd is a plain repository can write its `.git/config`, `hooks`, and `info`; `reason` says so. `packed-refs` cannot be granted, so `git branch -D` and `push --delete` fail in a linked worktree. |
 | `scripts/worktree.py prepare` upstream | Cannot write branch upstream config inside a child because `<common>/config` is protected (`git push -u origin <branch>` still pushes with a harmless config error; zeta sets upstream on the parent side for worktrees it creates). |
 
 ## Host execution and extensions
