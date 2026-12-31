@@ -923,10 +923,12 @@ def macos_red_tests(gate: Gate) -> tuple[str, set[str]] | None:
     return named, tests
 
 
-def request_macos(gate: Gate, pr: int, head: str) -> str:
-    """Start one PR macOS run for head, PR pr's head, by removing and re-adding the `macos` label (only a `labeled`
-    event runs ci-macos-label.yml), at most once per head: the state record keeps a re-run from asking again. Never
+def request_macos(gate: Gate, pr: int) -> str:
+    """Start one macOS run on PR pr's current head by removing and re-adding the `macos` label (only a `labeled`
+    event runs ci-macos-label.yml), at most once per head: the state record keeps a re-run from asking again. The
+    current head, not the held one: merge_solo holds the reviewed head after its own main merge moved the PR. Never
     waits. Returns what the refusal tells the caller."""
+    head = gate.read_pr(pr)["head"]["sha"]
     again = f"re-run after `{MACOS_CHECK}` is green on head {head[:12]}"
     if gate.state.macos_request(head):
         return f"macOS was already requested on head {head[:12]}; {again}"
@@ -956,7 +958,7 @@ def macos_hold(gate: Gate, pr: int, head: str, red: tuple[str, set[str]] | None 
         return
     mac = outcome(gate.check_runs(head).get(MACOS_CHECK))
     if mac != "success":
-        why = (request_macos(gate, pr, head) if mac == "missing"
+        why = (request_macos(gate, pr) if mac == "missing"
                else f"macOS is {mac} on head {head[:12]}; re-run once it is green")
         raise GateExit(REFUSED, f"{named} fails {', '.join(held)}, which this PR changes; merge after main macOS is "
                                 f"green, or {why}")
