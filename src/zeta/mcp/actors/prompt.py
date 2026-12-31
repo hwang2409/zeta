@@ -13,6 +13,7 @@ from ...telemetry import SpanHandle
 from ..client import CALLER_TRACE, CallerTrace, MCPClient, MCPPrompt, degrades_server
 
 if TYPE_CHECKING:
+    from ..forms import FormOperation
     from ..server_actor import MCPServerActor
     from .resource import ResourceRequest
 
@@ -42,6 +43,7 @@ class CallRequest:
     result: asyncio.Future[StructuredToolResult]
     trace_context: dict[str, str]
     span: SpanHandle
+    form_operation: FormOperation | None = None
     task: asyncio.Task[StructuredToolResult] | None = None
     client: MCPClient | None = None
 

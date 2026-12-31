@@ -152,7 +152,7 @@ def _websearch_summary(call: ToolCall, structured: object) -> str | None:
 
 
 def _generated_image_label(structured: object) -> str | None:
-    """One line for a generate_image result: its size, format, and saved path."""
+    """One line for a generate_image result: its size, format, input if edited, and saved path."""
 
     if not isinstance(structured, dict):
         return None
@@ -160,6 +160,9 @@ def _generated_image_label(structured: object) -> str | None:
     if not all(isinstance(value, str) and value for value in fields):
         return None
     size, image_format, path = (_strip_terminal_controls(str(value)) for value in fields)
+    source = structured.get("source")
+    if isinstance(source, str) and source:
+        return f"edited {size} {image_format} {_strip_terminal_controls(source)} -> {path}"
     return f"generated {size} {image_format} -> {path}"
 
 
@@ -173,9 +176,18 @@ def _receipt_arguments(
     arguments = call.arguments
     name = call.name.lower()
     if name == "read":
+        if isinstance(files := arguments.get("files"), list):
+            return f"{len(files)} files"
         label = str(arguments.get("path", arguments.get("file", "")))
         limit = arguments.get("limit")
         return f"{label} [limit={limit}]" if limit is not None else label
+    if name == "search" and isinstance(structured, dict) and type(structured.get("match_count")) is int:
+        pattern = str(arguments.get("pattern", ""))
+        paths = arguments.get("paths")
+        location = f"{len(paths)} roots" if isinstance(paths, list) else "."
+        stopped = structured.get("stopped")
+        suffix = f" · {stopped}" if isinstance(stopped, str) else ""
+        return f'"{pattern}" in {location} · {structured["match_count"]} matches{suffix}'
     if name in SUMMARY_TOOLS:
         pattern = arguments.get(
             "pattern", arguments.get("query", arguments.get("path", ""))
