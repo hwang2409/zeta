@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import json
 import logging
 import os
@@ -53,9 +52,6 @@ SANITIZER_VERSION = 4
 INDEX_FILENAME = f"transcript-index-v{SCHEMA_VERSION}.sqlite3"
 MAX_META_BYTES = 1024 * 1024
 _MAX_APPEND_PREPARE_ATTEMPTS = 3
-# A grown source commits a prepared read only after re-hashing its last row;
-# a larger boundary row falls back to requiring an unchanged source.
-MAX_BOUNDARY_ROW_BYTES = 1024 * 1024
 MAX_DIRTY_SOURCES = 1024
 REBUILDING = "index rebuilding"
 NEWER_INDEX = "index was built by a newer zeta; restart this zeta to search it"
@@ -155,8 +151,6 @@ class _PreparedAppend:
     full: bool
     units: tuple[TranscriptUnit, ...]
     next_cursor: _StoredCursor
-    # Start offset and sha256 of the last row read; proves an append-only growth.
-    last_row: tuple[int, str] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -763,7 +757,6 @@ class TranscriptIndex:
                 tail_seq=tail_seq,
                 prefix_digest=read.prefix_digest,
             ),
-            last_row=read.last_row,
         )
 
     def _commit_prepared(self, prepared: _PreparedAppend) -> IndexStatus | None:
@@ -904,15 +897,11 @@ class TranscriptIndex:
                 not stat.S_ISREG(info.st_mode)
                 or info.st_dev != cursor.source_device
                 or info.st_ino != cursor.source_inode
+                or info.st_size != cursor.source_size
+                or info.st_mtime_ns != cursor.source_mtime_ns
+                or info.st_ctime_ns != cursor.source_ctime_ns
                 or not 0 <= cursor.byte_offset <= cursor.source_size
             ):
-                return False
-            unchanged = (
-                info.st_size == cursor.source_size
-                and info.st_mtime_ns == cursor.source_mtime_ns
-                and info.st_ctime_ns == cursor.source_ctime_ns
-            )
-            if not unchanged and not _only_appended(fd, info, prepared):
                 return False
             return _prefix_digest(fd, cursor.source_size) == cursor.prefix_digest
         except (OSError, ValueError, TypeError):
@@ -1268,31 +1257,6 @@ def delete_indexed_session(
             f"{session_id} ({exc}); run zeta project index {project_id} rebuild"
         )
     return None
-
-
-def _only_appended(fd: int, info: os.stat_result, prepared: _PreparedAppend) -> bool:
-    """Whether the source only grew past a read that ended on a complete row.
-
-    The writer appended while this read ran. The prepared units stay exact for
-    the bytes they read, so they commit with the read's cursor and the next
-    refresh reads the growth incrementally. The last row read must still hold
-    the same bytes; the caller checks the prefix digest. Anything else, such
-    as a torn read end or a large boundary row, keeps the exact-identity rule.
-    """
-
-    cursor = prepared.next_cursor
-    if (
-        prepared.last_row is None
-        or info.st_size <= cursor.source_size
-        or cursor.byte_offset != cursor.source_size
-    ):
-        return False
-    start, digest = prepared.last_row
-    length = cursor.byte_offset - start
-    if not 0 < length <= MAX_BOUNDARY_ROW_BYTES:
-        return False
-    row = os.pread(fd, length, start)
-    return len(row) == length and hashlib.sha256(row).hexdigest() == digest
 
 
 def _extends_linearly(
