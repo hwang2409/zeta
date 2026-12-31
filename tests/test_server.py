@@ -13,6 +13,7 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -9451,7 +9452,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
     rows = fixture.read_text().splitlines()
     assert rows[0] == (
         "# baseline origin/main 66c084d8; accepted deltas: "
-        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, fleet"
+        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, brief, fleet"
     )
     assert [without_instance_id(line) for line in observed] == rows[1:]
 
@@ -14215,5 +14216,77 @@ async def test_orphaned_notice_field_in_live_event_and_history(
             assert "orphaned_from" in props
         receipt_variants = schema["sub_agent_receipt"]["params"]["properties"]["data"]["anyOf"]
         assert "orphaned_from" in receipt_variants[0]["properties"]
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fidelity", [False, True], ids=["legacy-wire", "fidelity-wire"])
+async def test_workspace_files_send_live_and_history(tmp_path, fidelity, monkeypatch):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep is not installed")
+    target = tmp_path / "workspace.txt"
+    target.write_text("outside selection\nneedle old\nneedle second\n")
+    unlink = os.unlink
+
+    def fail_backup_cleanup(path, **kwargs):
+        if str(path).startswith(".zeta-edit."):
+            # Let a missing staged name raise FileNotFoundError as it normally would.
+            os.stat(path, dir_fd=kwargs.get("dir_fd"))
+            raise OSError("backup cleanup failure")
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", fail_backup_cleanup)
+    path = str(target)
+    calls = [
+        ToolCall("legacy-read", "read", {"path": path, "offset": 1, "limit": 1}),
+        ToolCall("ranges", "read", {"files": [{"path": path, "ranges": [[2, 2]]}]}),
+        ToolCall("limited", "search", {"pattern": "needle", "paths": [path], "max": 1}),
+        ToolCall("change", "edit", {"files": [{"path": path, "edits": [{"old_string": "needle old", "new_string": "changed"}]}]}),
+        ToolCall("miss", "edit", {"files": [{"path": path, "edits": [{"old_string": "needle old", "new_string": "retry"}]}]}),
+    ]
+    backend = FakeBackend([*(ScriptedTurn(tool_calls=[call]) for call in calls), ScriptedTurn([TextContent("done")])])
+    server = ZetaServer(home=tmp_path, provider="codex", socket_path=_socket_path(tmp_path),
+                        backend_factory=lambda provider, model, home: (backend, model or "offline"))
+    reader, writer = await _connect(server)
+    try:
+        hello = {"protocol_version": "1.1", "features": ["session_history_fidelity"] if fidelity else []}
+        await _request(reader, writer, 1, "hello", hello)
+        session = (await _request(reader, writer, 2, "new_session", {"provider": "codex"}))[-1]["result"]["session"]
+        frames = await _request(reader, writer, 3, "send", {"text": "workspace tools"})
+        for index, call in enumerate(calls, 4):
+            if not any(event["request_id"] == call.id for event in _named_events(frames, "approval_request")):
+                frames += await _frames_until_event(reader, "approval_request")
+            assert _named_events(frames, "approval_request")[-1]["request_id"] == call.id
+            frames += await _request(reader, writer, index, "approve", {"request_id": call.id})
+        if not _named_events(frames, "agent_end"):
+            frames += await _frames_until_event(reader, "agent_end")
+        live = {event["tool_call"]["id"]: event for event in _named_events(frames, "tool_end")}
+        history = (await _request(reader, writer, 20, "session_history", {"session_id": session["session_id"]}))[-1]["result"]["messages"]
+        replay = {row["tool_result"]["tool_call_id"]: row["tool_result"] for row in history if row.get("role") == "tool_result"}
+        assert live.keys() == replay.keys() == {call.id for call in calls}
+        for call in calls:
+            assert live[call.id]["tool_call"]["arguments"] == call.arguments
+            assert live[call.id]["tool_result"]["content"] == replay[call.id]["content"]
+        assert replay["legacy-read"]["content"] == "needle old"
+        assert "2\tneedle old" in replay["ranges"]["content"]
+        assert "needle second" not in replay["limited"]["content"]
+        assert "match cap" in replay["limited"]["content"]
+        assert not live["change"]["tool_result"]["is_error"]
+        assert not replay["change"]["is_error"]
+        assert "committed with 1 cleanup warning" in replay["change"]["content"]
+        assert replay["miss"]["is_error"] and "current excerpt" in replay["miss"]["content"]
+        if fidelity:
+            committed = replay["change"]["structured_content"]
+            assert committed["outcome"] == "committed"
+            (backup,) = target.parent.resolve().glob(".zeta-edit.*.tmp")
+            assert str(backup) in committed["cleanup_warnings"][0]
+            assert "backup cleanup failure" in committed["cleanup_warnings"][0]
+            assert committed == live["change"]["tool_result"]["structured_content"]
+            conflict = replay["miss"]["structured_content"]
+            assert conflict["error"]["message"].startswith("edits 1: old_string not found")
+            assert "changed" in conflict["current_excerpt"]["text"]
+        assert target.read_text() == "outside selection\nchanged\nneedle second\n"
     finally:
         await close_serve(server, writer)

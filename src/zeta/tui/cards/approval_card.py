@@ -33,6 +33,7 @@ def render_approval_card(
     remember_subject: str | None = None,
     execution_display: tuple[str | None, str | None],
     session_cwd: str | None = None,
+    warning: str | None = None,
 ) -> Panel:
     """Render an inline permission-request card styled like Claude/Codex.
 
@@ -60,8 +61,9 @@ def render_approval_card(
         arguments, key=key, shortcut=shortcut, trusted_display=trusted_display,
         can_remember=can_remember, remember_subject=remember_subject,
     )
+    warnings = [Text(warning, style=theme.WARNING)] if warning else []
     return Panel(
-        Group(header, *before, *details, *change, *after, *controls),
+        Group(header, *warnings, *before, *details, *change, *after, *controls),
         border_style=theme.WARNING,
         style=theme.CARD_BG,
         padding=(0, 1),
@@ -83,6 +85,8 @@ def _edit_change(arguments: dict[str, object]) -> tuple[dict[str, object], list[
         else {"edits"}
     )
     rest = {name: value for name, value in arguments.items() if name not in shown}
+    if isinstance(files := rest.pop("files", None), list):
+        rest["paths"] = [file["path"] for file in files if isinstance(file, dict) and "path" in file]
     # No fold opens on an approval card, so the hidden-rows count is plain text.
     return rest, [diff_preview(*edit_diff, hint_style=theme.DIM)[0]]
 

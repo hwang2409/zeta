@@ -1,5 +1,6 @@
 """Serve resource families, each with a local feature flag and method list."""
 
+from ... import attention_forms
 from . import (
     account_list,
     agent_catalog,
@@ -19,6 +20,7 @@ from . import (
     project_init,
     project_writes,
     resident_health,
+    resume_candidates,
     session_compact,
     session_read,
     session_tree_budget,
@@ -27,6 +29,7 @@ from . import (
 from .fleet import send as fleet_send
 
 FAMILIES = (
+    attention_forms,
     home_settings,
     agent_catalog,
     child_control,
@@ -48,6 +51,7 @@ FAMILIES = (
     telemetry_evidence,
     resident_health,
     session_compact,
+    resume_candidates,
     fleet,
     fleet_send,
 )

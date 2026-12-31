@@ -390,6 +390,7 @@ NOTICES: dict[str, dict[str, object]] = {
         "text": _TEXT,
     }),
     # a live health change; never stored, so it has no origin
+    "attention_forms_changed": {"data": _object({"count": INTEGER})},
     "project_inbox_health": {"data": _object(
         {"kind": {"const": "project_inbox_health"}, "state": _enum("healthy", "degraded"), "session_id": STRING},
         {"reason": STRING},
