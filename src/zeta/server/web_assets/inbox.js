@@ -218,21 +218,6 @@ export function inboxView(onPanelChange = null) {
         noted = true;
       }
     }
-    if (typeof response.decision === "string" && response.decision.length) {
-      const replyLabel = text("p", "Reply");
-      replyLabel.className = "entry-label";
-      const replyBody = text("pre", response.decision);
-      replyBody.className = "question-reply";
-      nodes.push(replyLabel, replyBody);
-      if (response.truncated === true && isCut(response.decision)) {
-        nodes.push(cutNote("Reply"));
-        noted = true;
-      }
-    } else if (row.resolved_by?.message_id) {
-      const closedNote = text("p", "Closed by message.");
-      closedNote.className = "help";
-      nodes.push(closedNote);
-    }
     if (response.truncated === true && !noted) {
       nodes.push(cutNote(label));
     }
@@ -404,7 +389,9 @@ export function inboxView(onPanelChange = null) {
       const close = text("button", "Close");
       close.type = "button";
       close.onclick = () => { hideDetail(); button.focus(); };
-      detail.replaceChildren(heading, meta, ...renderAttentionNodes(response, att), close);
+      // A done item's read view shows its body only: options, recommendation, and reply stay in the TUI.
+      const body = {why: response.why, truncated: response.truncated === true && isCut(response.why)};
+      detail.replaceChildren(heading, meta, ...renderAttentionNodes(body, att), close);
       heading.focus();
     } catch {
       if (connection === link && detailRow === row) {
@@ -694,7 +681,7 @@ export function inboxView(onPanelChange = null) {
   }
 
   function openPanel({fromHistory = false} = {}) {
-    if (!layout || panel.hidden) return;
+    if (!layout || panel.hidden) return false;
     const isPhone = Boolean(window.matchMedia?.(phoneMedia)?.matches);
     const wasOpen = isPhone ? layout.dataset.panel === "inbox" : panel.open;
     if (isPhone) {
@@ -710,6 +697,7 @@ export function inboxView(onPanelChange = null) {
     owner?.syncBackground?.(true);
     if (!fromHistory && !wasOpen) onPanelChange?.("inbox");
     if (isPhone) (closeBtn ?? $("inbox-panel-title") ?? projects)?.focus();
+    return true;
   }
 
   if (openBtn) {
@@ -812,7 +800,7 @@ export function inboxView(onPanelChange = null) {
         if (panel.open && projects.options.length > 1) maybePreselectProject();
       }
     },
-    openPanel(opts) { openPanel(opts); },
+    openPanel(opts) { return openPanel(opts); },
     closePanel(focusTrigger = false, opts) { closePanel(focusTrigger, opts); },
   };
 }

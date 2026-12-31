@@ -310,7 +310,7 @@ _STATE = {
         _params({"project_id": _PROJECT_ID, "attention_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),
         _object({
             "attention": OBJECT, "why": STRING, "options": _array(STRING),
-            "recommendation": _nullable(STRING), "decision": _nullable(STRING), "truncated": BOOLEAN,
+            "recommendation": _nullable(STRING), "truncated": BOOLEAN,
         }),
     ),
     "state_settings": _home_page("mcp", "redacted_keys"),

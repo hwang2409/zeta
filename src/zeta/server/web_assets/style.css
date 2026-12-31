@@ -322,7 +322,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .approval-id { color: var(--muted); font: .75rem/1.5 var(--mono); margin-top: .35rem; overflow-wrap: anywhere; }
 #approval-panel pre, #project-inbox pre { white-space: pre-wrap; overflow-wrap: anywhere; font: .8125rem/1.5 var(--mono); margin: .25rem 0; }
 #project-inbox pre { max-height: 11rem; overflow: auto; }
-#project-inbox .question-why, #project-inbox .question-reply { max-height: min(24rem, 45dvh); }
+#project-inbox .question-why { max-height: min(24rem, 45dvh); }
 #project-inbox .meta { gap: .2rem .35rem; }
 .meta-age { white-space: nowrap; }
 #project-inbox .help:not(:empty) { margin-block: .4rem; }

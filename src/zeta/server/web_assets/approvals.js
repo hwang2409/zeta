@@ -111,7 +111,7 @@ export function approvalView(reconcile, onPanelChange = null) {
   }
 
   function openPanel({fromHistory = false} = {}) {
-    if (!layout) return;
+    if (!layout) return false;
     const wasOpen = panelOpen;
     panelOpen = true;
     layout.dataset.panel = "approvals";
@@ -123,6 +123,7 @@ export function approvalView(reconcile, onPanelChange = null) {
     }
     if (!fromHistory && !wasOpen) onPanelChange?.("approvals");
     (firstEnabledButton() ?? closeBtn ?? panel)?.focus();
+    return true;
   }
 
   if (trigger) {

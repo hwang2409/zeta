@@ -10,7 +10,6 @@ const pageSize = 20;
 const sessionIdPattern = /^[a-f0-9]{32}$/;
 const validPanels = new Set(["approvals", "children", "inbox"]);
 let current;
-const knownRows = new Map();
 
 function normalizeRoute(route) {
   const session = typeof route?.session === "string" && sessionIdPattern.test(route.session) ? route.session : null;
@@ -53,6 +52,7 @@ function pushNav(next, {replace = false} = {}) {
       normalized.panel === navState.panel &&
       normalized.child === navState.child) return;
   navState = normalized;
+  routeSeq++; // A user navigation supersedes a pending history route.
   const url = location.pathname + location.search + buildHash(normalized);
   history[replace ? "replaceState" : "pushState"]({zetaNav: true, ...normalized}, "", url);
 }
@@ -60,8 +60,8 @@ function pushNav(next, {replace = false} = {}) {
 const inbox = inboxView((panel) => {
   pushNav({session: work.viewingSession ? work.id : null, panel, child: null});
 });
-const children = childrenView((panel, child) => {
-  pushNav({session: work.viewingSession ? work.id : null, panel, child});
+const children = childrenView((panel, child, options) => {
+  pushNav({session: work.viewingSession ? work.id : null, panel, child}, options);
 });
 const work = workspace((reload) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
@@ -76,17 +76,15 @@ const work = workspace((reload) => {
 });
 
 async function findSessionRow(state, sessionId) {
-  if (knownRows.has(sessionId)) return knownRows.get(sessionId);
+  // Always read fresh rows: a cached row can carry a stale resident flag into select.
   let offset = 0;
   for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
     if (state !== current || !state.connected) return null;
     try {
       const page = await state.rpc.call("list_sessions", {offset, limit: 50});
       if (state !== current || !Array.isArray(page?.sessions)) return null;
-      for (const row of page.sessions) {
-        if (row?.session_id) knownRows.set(row.session_id, row);
-        if (row?.session_id === sessionId) return row;
-      }
+      const row = page.sessions.find((candidate) => candidate?.session_id === sessionId);
+      if (row) return row;
       if (page.next_offset === null || !Number.isSafeInteger(page.next_offset) || page.next_offset <= offset) break;
       offset = page.next_offset;
     } catch {
@@ -96,68 +94,64 @@ async function findSessionRow(state, sessionId) {
   return null;
 }
 
+function applyPanel(route) {
+  const closeOthers = (keep) => {
+    if (keep !== "children") children.close(false, {fromHistory: true});
+    if (keep !== "approvals") work.closeApprovals(null, {fromHistory: true});
+    if (keep !== "inbox") inbox.closePanel(false, {fromHistory: true, closeDetails: true});
+  };
+  closeOthers(route.panel);
+  const opened = route.panel === "approvals" ? work.openApprovals({fromHistory: true}) :
+    route.panel === "inbox" ? inbox.openPanel({fromHistory: true}) :
+    route.panel === "children" ? children.open({fromHistory: true, childId: route.child}) : false;
+  return opened ? route : {...route, panel: null, child: null};
+}
+
+// Applies a route from a deep link or Back/Forward. Returns the route shown, or null when none was.
 async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
   const route = normalizeRoute(rawRoute);
   const seq = ++routeSeq;
   if (!current?.connected) {
     pendingRoute = route;
     navState = route;
-    return false;
+    return null;
   }
   navState = route;
-  if (!route.session) {
-    suppressHistory = true;
-    try {
-      children.close(false, {fromHistory: true});
-      work.closeApprovals(null, {fromHistory: true});
-      work.showCatalog({fromHistory: true});
-      if (route.panel === "inbox") inbox.openPanel({fromHistory: true});
-      else inbox.closePanel(false, {fromHistory: true, closeDetails: true});
-    } finally {
-      suppressHistory = false;
-    }
-    return false;
-  }
   const state = current;
+  const stale = () => seq !== routeSeq || current !== state || !state.connected;
   let row = null;
-  if (work.id !== route.session) {
+  if (route.session && work.id !== route.session) {
     row = await findSessionRow(state, route.session);
-    if (seq !== routeSeq || current !== state || !state.connected) return false;
+    if (stale()) return null;
     if (!row) {
       $("list-status").textContent = "Session from link was not found on this server.";
       if (replaceOnMissing) pushNav({session: null, panel: null, child: null}, {replace: true});
-      return false;
+      return null;
     }
   }
+  // A running session operation ignores select; keep this route pending until it settles, so the URL
+  // and the view never disagree for longer than that operation.
+  while (work.busy && work.id !== route.session) {
+    await work.settled();
+    if (stale()) return null;
+  }
   suppressHistory = true;
+  let shown;
   try {
-    if (work.id === route.session) {
+    if (!route.session) {
+      work.showCatalog({fromHistory: true});
+    } else if (work.id === route.session) {
       work.revealSelected();
-    } else if (row) {
+    } else {
       children.close(false, {fromHistory: true});
       work.select(row, {fromHistory: true});
     }
-    if (route.panel === "approvals") {
-      children.close(false, {fromHistory: true});
-      inbox.closePanel(false, {fromHistory: true, closeDetails: true});
-      work.openApprovals({fromHistory: true});
-    } else if (route.panel === "inbox") {
-      children.close(false, {fromHistory: true});
-      work.closeApprovals(null, {fromHistory: true});
-      inbox.openPanel({fromHistory: true});
-    } else if (route.panel === "children") {
-      work.closeApprovals(null, {fromHistory: true});
-      inbox.closePanel(false, {fromHistory: true, closeDetails: true});
-      children.open({fromHistory: true, childId: route.child});
-    } else {
-      children.close(false, {fromHistory: true});
-      work.closeApprovals(null, {fromHistory: true});
-      inbox.closePanel(false, {fromHistory: true, closeDetails: true});
-    }
+    shown = applyPanel(route);
   } finally {
     suppressHistory = false;
   }
-  return true;
+  if (shown.panel !== route.panel) pushNav(shown, {replace: true});
+  return shown;
 }
 
 function node(tag, content, className) {
@@ -232,7 +226,6 @@ function offline(message = "", focus = false, keepRows = false) {
     $("list-status").textContent = "Offline · showing last loaded sessions (stale).";
   } else {
     delete $("rows").dataset.stale;
-    knownRows.clear();
     $("rows").replaceChildren();
     $("rows").hidden = true;
     $("scope-legend").hidden = true;
@@ -273,9 +266,6 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
     }
     state.offsets = offsets;
     state.next = page.next_offset;
-    for (const row of page.sessions) {
-      if (row?.session_id) knownRows.set(row.session_id, row);
-    }
     delete $("rows").dataset.stale;
     $("rows").replaceChildren(...page.sessions.map(sessionRow));
     $("rows").hidden = !page.sessions.length;
@@ -300,7 +290,6 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
   } catch {
     if (state !== current) return;
     delete $("rows").dataset.stale;
-    knownRows.clear();
     $("rows").replaceChildren();
     $("rows").hidden = true;
     $("scope-legend").hidden = true;
@@ -441,7 +430,14 @@ async function negotiate(state, role, restoring = false) {
       if (pendingRoute) {
         const target = pendingRoute;
         pendingRoute = null;
-        openedDeepLink = await applyRoute(target, {replaceOnMissing: true});
+        const shown = await applyRoute(target, {replaceOnMissing: true});
+        if (shown && state === current && (shown.session || shown.panel)) {
+          // The link is the first entry of this tab: put the catalog under it, so Back stays in the app.
+          const base = location.pathname + location.search;
+          history.replaceState({zetaNav: true, session: null, panel: null, child: null}, "", base);
+          history.pushState({zetaNav: true, ...shown}, "", base + buildHash(shown));
+          openedDeepLink = Boolean(shown.session);
+        }
       }
       if (!openedDeepLink && state === current &&
           (document.activeElement === $("disconnect") || document.activeElement === document.body)) {

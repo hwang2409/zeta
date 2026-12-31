@@ -624,7 +624,7 @@ def check_ux_regressions(browser, base, tokens, release):
             expect(tab2.locator("#acquire")).to_have_text("Join live work", timeout=15000)
             expect(tab2.locator("#access")).to_have_text("Live · read-only", timeout=15000)
             expect(tab2.locator("#session-status")).to_have_text("Ready", timeout=15000)
-            assert tab2_hellos.count(root) == 1, f"expected one exact-id reclaim probe on selection, got {tab2_hellos!r}"
+            assert root not in tab2_hellos, f"a tab that never owned the session must not reclaim it: {tab2_hellos!r}"
 
         # Observer-role connection must never try exact-id reclaim on a resident row.
         with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as obs_ctx:

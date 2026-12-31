@@ -172,13 +172,15 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
     expect(rows.get_by_text("Read this FYI", exact=True)).to_be_visible()
     expect(rows.get_by_text("Closed by message", exact=False)).to_have_count(1)
     assert not _HEX32.search(rows.inner_text()), f"raw id in done rows: {rows.inner_text()!r}"
-    # m5: Done items get a read view with body and reply text.
+    # m5: Done items get a read view with title, kind, status, and body (no reply text).
     done_view_btn = page.get_by_role("button", name="View: Pick a route")
     done_view_btn.click()
     done_detail = page.locator("#inbox-detail")
     expect(done_detail).to_be_visible()
     expect(done_detail.locator(".question-why")).to_have_text(_WHY)
-    expect(done_detail.locator(".question-reply")).to_have_text(reply_text)
+    expect(done_detail.locator("h4")).to_have_text("Pick a route")
+    expect(done_detail.locator(".meta")).to_contain_text("Decision")
+    expect(done_detail.locator(".question-reply")).to_have_count(0)
     done_detail.get_by_role("button", name="Close", exact=True).click()
     expect(done_detail).to_be_hidden()
     assert [call for method, call in writes if method == "slash_run"] == [
@@ -611,6 +613,11 @@ def check_background_work(browser):
                     poll_page.route_web_socket("**/web/socket", route_bg_poll)
                     login(poll_page, base, tokens)
                     poll_page.get_by_role("button", name="Background owner", exact=True).click()
+                    # A new tab never owned the session: it reads, and taking it back is an explicit choice.
+                    expect(poll_page.locator("#acquire")).to_have_text("Join live work", timeout=15000)
+                    poll_page.locator("#acquire").click()
+                    expect(poll_page.locator("#acquire")).to_have_text("Reclaim session", timeout=15000)
+                    poll_page.locator("#acquire").click()
                     expect(poll_page.locator("#access")).to_have_text("Live · owner", timeout=15000)
                     expect(poll_page.locator("#session-status")).to_have_text(
                         "Ready · 1 background task running", timeout=10000

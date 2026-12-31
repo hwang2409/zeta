@@ -164,7 +164,7 @@ export function childrenView(onNavChange = null) {
     return runs;
   }
   function open({fromHistory = false, childId = null} = {}) {
-    if (!root) return;
+    if (!root) return false;
     if (childId) pendingChildId = childId;
     if (paneOpen()) {
       if (childId && selection?.id !== childId && known(childId)) {
@@ -173,7 +173,7 @@ export function childrenView(onNavChange = null) {
       } else if (!childId && panel.dataset.narrow === "detail") {
         panel.dataset.narrow = "tree";
       }
-      return;
+      return true;
     }
     const layout = document.querySelector(".layout");
     if (layout?.dataset.panel) {
@@ -190,6 +190,7 @@ export function childrenView(onNavChange = null) {
     if (!fromHistory) onNavChange?.("children", childId || null);
     $("children-title").focus();
     void refresh();
+    return true;
   }
   const known = (id) => scope?.rows?.get(id) ?? nested.get(id);
   function discover(s, rows, older = false) {
@@ -453,6 +454,7 @@ export function childrenView(onNavChange = null) {
         select(targetId, {fromHistory: true});
       } else if (pendingChildId && (!rows.size || offset == null)) {
         pendingChildId = null;
+        onNavChange?.("children", null, {replace: true}); // An unknown child id leaves the link.
       }
       if (selection && !known(selection.id)) {
         selection.live = false;
