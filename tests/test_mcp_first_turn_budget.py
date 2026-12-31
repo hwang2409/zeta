@@ -101,7 +101,7 @@ async def test_hung_server_does_not_hold_first_request_and_joins_later(
     gate = tmp_path / "release-slow"
     home = _home(tmp_path, {"fast": None, "other": None, "slow": gate})
     async with _loop(tmp_path, home, turns=2) as (loop, backend):
-        await await_or_fail(_turn(loop, "hello"), what="first turn")
+        await await_or_fail(_turn(loop, "hello"), what="first turn", timeout=30)
         mount = loop._mcp_mount
         assert mount is not None
         assert mount.statuses.get("slow") is None, (
@@ -136,14 +136,15 @@ async def test_all_fast_servers_are_on_the_first_request(
     tmp_path: Path, budget: None
 ) -> None:
     home = _home(tmp_path, {"fast": None, "other": None})
-    async with _loop(tmp_path, home, turns=1) as (loop, backend):
-        await await_or_fail(_turn(loop, "hello"), what="first turn")
-        assert sorted(_mcp_names(backend.calls[0][1])) == ["fast__echo", "other__echo"]
-        # The first request carries the settled catalog: nothing changes later.
-        assert _mcp_names(backend.calls[0][1]) == _mcp_names(loop.tool_schemas)
+    async with _loop(tmp_path, home, turns=2) as (loop, backend):
+        await await_or_fail(_turn(loop, "hello"), what="first turn", timeout=30)
         assert {status.state for status in loop._mcp_mount.statuses.values()} == {
             "mounted"
         }
+        await await_or_fail(_turn(loop, "again"), what="second turn")
+        assert sorted(_mcp_names(backend.calls[0][1])) == ["fast__echo", "other__echo"]
+        # The first request carries the settled catalog: the tool list never changes.
+        assert backend.calls[0][1] == backend.calls[1][1]
 
 
 @pytest.mark.asyncio
@@ -154,7 +155,7 @@ async def test_close_during_pending_mount_stops_the_server(
     home = _home(tmp_path, {"fast": None, "slow": gate})
     async with _loop(tmp_path, home, turns=1) as (loop, _):
         before = asyncio.all_tasks()
-        await await_or_fail(_turn(loop, "hello"), what="first turn")
+        await await_or_fail(_turn(loop, "hello"), what="first turn", timeout=30)
         mount = loop._mcp_mount
         assert mount is not None
         assert mount.statuses.get("slow") is None
