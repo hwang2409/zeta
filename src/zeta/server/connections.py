@@ -1253,19 +1253,19 @@ class ConnectionRegistry(ReplayOutput):
                 return self._read_child_history_locked(root, slot, params, features)
 
         try:
-            selected = connection.server.controllers.selected(connection, params["session_id"])
+            with connection.server.controllers.selected(connection, params["session_id"]) as selected:
+                runtime = selected.runtime
+                if runtime.opened is None or params["session_id"] != runtime.session_id:
+                    raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
+                root = ChildRoot.of(runtime.opened.store)
+                return self._shape_history_for_features(
+                    connection, await self.run_read(connection, lambda: read(root), selected),
+                )
         except ProtocolError as error:
             if not child_runs.not_resident(error):
                 raise
-            # not resident here: read-only from the stored child files, as the TUI reads a child log
-            result = await self.run_blocking(lambda: child_runs.read_stored(connection.server, params["session_id"], read))
-            return self._shape_history_for_features(connection, result)
-        with selected:
-            runtime = selected.runtime
-            if runtime.opened is None or params["session_id"] != runtime.session_id:
-                raise ProtocolError(ErrorDescriptor.NO_ACTIVE_SESSION, "session is not active")
-            root = ChildRoot.of(runtime.opened.store)
-            result = await self.run_read(connection, lambda: read(root), selected)
+        # not resident here: read-only from the stored child files, as the TUI reads a child log
+        result = await self.run_blocking(lambda: child_runs.read_stored(connection.server, params["session_id"], read))
         return self._shape_history_for_features(connection, result)
 
     async def read_child_run_events(

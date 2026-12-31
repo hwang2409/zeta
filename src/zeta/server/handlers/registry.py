@@ -741,13 +741,15 @@ async def revoke_session_grants(client, request_id, params, controller):
 
 async def child_run_list(client, request_id, params, controller):
     try:
-        selected = client.server.controllers.selected(client, validation.required_string(params, "session_id"))
+        with client.server.controllers.selected(
+            client, validation.required_string(params, "session_id")
+        ) as selected:
+            return await child_runs.list_runs(client, params, selected)
     except ProtocolError as error:
         if not child_runs.not_resident(error):
             raise
-        return await child_runs.list_stored_runs(client, params)
-    with selected:
-        return await child_runs.list_runs(client, params, selected)
+    # not resident here (stored, or another process owns it): read-only stored rows
+    return await child_runs.list_stored_runs(client, params)
 
 
 async def child_run_send(client, request_id, params, controller):

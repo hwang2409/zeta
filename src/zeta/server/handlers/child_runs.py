@@ -52,7 +52,8 @@ class ChildRoot:
 
 
 def not_resident(error: ProtocolError) -> bool:
-    """``selected`` found no record of this session on this serve."""
+    """The session is not (or no longer) resident on this serve: ``selected`` found no
+    record, or the record left during the read. Either way the stored read applies."""
     return error.descriptor is ErrorDescriptor.NO_ACTIVE_SESSION
 
 
