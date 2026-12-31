@@ -1386,6 +1386,8 @@ class TUIApp(
         if front is not None and pager.descriptors[0].key != front:
             # The pager evicted its oldest segment: the widget drops what it showed.
             self._transcript.drop_older_than(pager.descriptors[0].page.units)
+        # A row printed outside a turn (a notice, a command result) has no stream paint to ride.
+        self._invalidate_background_prompt()
 
     def _settle_pending_answer(self, *, end: bool = False) -> None:
         """Settle the printed answer; repaint when that changed the pager's printed rows."""
