@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.support.owned import await_or_fail, hang_guard
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from zeta import storage_format
 from zeta.upgrade import _launch, coordinator, watch
 from zeta.upgrade import lifecycle as life
@@ -269,13 +269,15 @@ class Host:
         return life.pending_reopens(home=self.home, surface="serve")
 
 
-async def run_with_host(host: Host, apply):
+async def run_with_host(host: Host, apply, before=lambda: None):
+    """Run `before` once the host is present, then `apply` while it watches."""
     watcher = asyncio.create_task(watch.watch(home=host.home, surface="serve", fence=host, drain_host=host.drain))
     try:
         async with asyncio.timeout(hang_guard(10)):
             while not await asyncio.to_thread(coordinator._hosts, host.home):
                 await asyncio.sleep(0)
-        return await await_or_fail(asyncio.to_thread(apply), timeout=hang_guard(60))
+        seen = await asyncio.to_thread(before)
+        return seen, await await_or_fail(asyncio.to_thread(apply), timeout=hang_guard(60), what="upgrade apply")
     finally:
         watcher.cancel()
         await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), hang_guard(10))
@@ -287,10 +289,10 @@ async def test_drained_host_relaunches_its_same_root_on_the_outcome_build(world,
     home, repo = world
     host = Host(home, repo, monkeypatch)
     install = FixtureInstall(repo.root, setup="" if outcome == "done" else FAIL_BEFORE_BACKUP)
-    plan = await asyncio.to_thread(coordinator.plan, home, install=install)
+    plan, journal = await run_with_host(
+        host, lambda: coordinator.apply(home, install=install, target=repo.target, timing=FAST),
+        before=lambda: coordinator.plan(home, install=install))
     assert [(item.pid, item.roots, item.idle) for item in plan.hosts] == [(os.getpid(), ("lead",), True)]
-    journal = await run_with_host(host, lambda: coordinator.apply(home, install=install, target=repo.target,
-                                                                  timing=FAST))
     assert journal.state == outcome and len(host.handoffs) == 1
     (handoff,) = host.handoffs
     expected = life.Build(repo.target, host.old.origin, host.old.executable) if outcome == "done" else host.old
@@ -314,8 +316,8 @@ async def test_a_host_that_cannot_drain_aborts_without_waiting_or_changing(world
     host = Host(home, repo, monkeypatch, drains=False)
     install = FixtureInstall(repo.root)
     slow = coordinator.Timing(drain=hang_guard(60), outcome=hang_guard(60), reopen=0.2, settle=0.2)
-    journal = await run_with_host(host, lambda: coordinator.apply(home, install=install, target=repo.target,
-                                                                  timing=slow))
+    _, journal = await run_with_host(host, lambda: coordinator.apply(home, install=install, target=repo.target,
+                                                                     timing=slow))
     assert journal.state == "aborted" and "could not drain" in journal.error
     assert repo.head() == repo.old and epoch(home) == OLD_EPOCH and backups(home) == []
 
@@ -384,22 +386,18 @@ async def test_tui_slash_upgrade_renders_status_and_refuses_an_unconfirmed_apply
     monkeypatch.setenv("ZETA_HOME", str(home))
     output = StringIO()
     backend = FakeBackend([])
-    store = ConversationStore(tmp_path / "sessions")
-    app = TUIApp(AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()), provider="codex",
-                 model="offline", console=Console(file=output, force_terminal=False, width=200))
-    try:
-        app._submissions.wake()
-        for text in ("/upgrade status", "/upgrade apply 0123456789ab"):
-            app._submissions.submit(text, steer=False)
-            async with asyncio.timeout(hang_guard(10)):
-                while app._submissions.active:
-                    await asyncio.sleep(0)
-        rendered = output.getvalue()
-        assert "no upgrade has run on this home" in rendered
-        assert "upgrade unavailable" in rendered or "upgrade unchanged" in rendered
-        assert backend.calls == []
-        assert coordinator.status(home)["state"] == "none"
-    finally:
-        await app._submissions.close()
-        await app.loop.close()
-        store.close()
+    with ConversationStore(tmp_path / "sessions") as store:
+        app = TUIApp(AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()), provider="codex",
+                     model="offline", console=Console(file=output, force_terminal=False, width=200))
+        async with owned_app(app):
+            app._submissions.wake()
+            for text in ("/upgrade status", "/upgrade apply 0123456789ab"):
+                app._submissions.submit(text, steer=False)
+                async with asyncio.timeout(hang_guard(10)):
+                    while app._submissions.active:
+                        await asyncio.sleep(0)
+    rendered = output.getvalue()
+    assert "no upgrade has run on this home" in rendered
+    assert "upgrade unavailable" in rendered or "upgrade unchanged" in rendered
+    assert backend.calls == []
+    assert coordinator.status(home)["state"] == "none"
