@@ -312,9 +312,13 @@ def _settle_recovered_child(
             and terminal.get("state") == "completed"
             else "canceled"
         )
-        parent.close_child_questions(child_instance_id, reason=reason)
-        if notification_store is not parent:
-            notification_store.close_child_questions(child_instance_id, reason=reason)
+        show = loop._background_owner.show_recovered_receipt
+        for store in (parent,) if notification_store is parent else (parent, notification_store):
+            for withdrawn in store.close_child_questions(
+                child_instance_id, reason=reason, root=store is notification_store,
+            ):
+                if conversation_channel.owes_client_frame(withdrawn):
+                    show(withdrawn)
         def finalize(receipt: Mapping[str, object]) -> dict[str, object] | None:
             if run_owner is None:
                 return None
@@ -323,7 +327,6 @@ def _settle_recovered_child(
             )
             return run_owner.lifecycle()
 
-        show = loop._background_owner.show_recovered_receipt
         notification = conversation_channel.recover_completion_mirrors(
             notification_store, parent, child_instance_id, finalize=finalize, show=show,
         )
@@ -416,7 +419,7 @@ def _recover_agent_children(
     policy_bounds: set[PolicyRevision] = set()
     child_markers = loop.store.agent_children()
     if not child_markers:
-        recover_orphaned_questions(loop.store)
+        recover_orphaned_questions(loop)
         return policy_bounds
     surviving: set[str] = set()
     for marker_key, marker in child_markers.items():
@@ -436,7 +439,7 @@ def _recover_agent_children(
             _decide_recovered_child(
                 loop, loop.store, marker_key, marker, recovery_stores, home_epoch, surviving, policy_bounds
             )
-    recover_orphaned_questions(loop.store, excluded_child_subtrees=surviving)
+    recover_orphaned_questions(loop, excluded_child_subtrees=surviving)
     return policy_bounds
 
 BuildResult = Callable[..., dict[str, object]]

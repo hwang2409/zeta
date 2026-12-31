@@ -22,11 +22,10 @@ from ..core.agent_progress import (
 from ..core.checkpoints import ConversationEntry
 from ..core.child_notice import (
     CHILD_CATEGORY,
-    CHILD_DISPOSITION,
     ChildIdleCategory,
+    admit_child_notice,
     board_only,
     completion_category,
-    recipient_disposition,
 )
 from ..core.child_questions import reply_prefix
 from ..core.delivery_tool_policy import public_notification_fields
@@ -44,18 +43,13 @@ if TYPE_CHECKING:
     from .child_run_owner import ChildRunTransitionOwner
     from .pending_delivery import DeliveryInput, ProducerResult, StepDeliveryFlow
     from .provider_failover import ChildFailover, SwitchOutcome
+    from .recovery_lease import AgentLoopForRecovery
 
 
 def _recipient_data(
     store: ConversationStore, data: Mapping[str, Any], *, root: bool,
 ) -> dict[str, Any]:
-    result = dict(data)
-    result.pop(CHILD_DISPOSITION, None)
-    if not store.child_notice_disposition_enabled:
-        result.pop(CHILD_CATEGORY, None)
-    elif recipient_disposition(result, root=root) == "board_only":
-        result[CHILD_DISPOSITION] = "board_only"
-    return result
+    return admit_child_notice(data, enabled=store.child_notice_disposition_enabled, root=root)
 
 
 def recover_completion_mirrors(
@@ -171,10 +165,12 @@ def has_follow_up_loop(*, accepts_follow_ups: bool, background: bool) -> bool:
 
 
 def recover_orphaned_questions(
-    store: ConversationStore, *, excluded_child_subtrees: set[str] | None = None
-) -> int:
+    loop: AgentLoopForRecovery, *, excluded_child_subtrees: set[str] | None = None
+) -> None:
     """Withdraw persisted questions whose child did not survive restart."""
 
+    store = loop.store
+    owner = loop._background_owner
     excluded_child_subtrees = excluded_child_subtrees or set()
     child_ids = {
         child_id
@@ -186,10 +182,12 @@ def recover_orphaned_questions(
             for root in excluded_child_subtrees
         )
     }
-    return sum(
-        store.close_child_questions(child_id, reason="canceled")
-        for child_id in child_ids
-    )
+    for child_id in child_ids:
+        for withdrawn in store.close_child_questions(
+            child_id, reason="canceled", root=store is owner.notification_store,
+        ):
+            if owes_client_frame(withdrawn):
+                owner.show_recovered_receipt(withdrawn)
 
 
 class HoldWake:
@@ -1118,7 +1116,7 @@ class ConversationChannel:
             item = NotificationInput(
                 "question_answer_ack" if q["state"] == "answered" else "child_question_close",
                 {"child_instance_id": child_id, "question_id": q["question_id"], **(
-                    {"reason": "canceled"} if q["state"] == "withdrawn" else {}
+                    {"reason": "canceled", CHILD_CATEGORY: "question_withdrawn"} if q["state"] == "withdrawn" else {}
                 )},
             )
             _, live_store = await self.produce_to_live_parent(child_id, lambda _store, item=item: item)
@@ -1132,6 +1130,8 @@ class ConversationChannel:
                     await await_joined_offload(self._settle_inactive_question, child_id, target_id, item)
 
     def _settle_inactive_question(self, child_id: str, target_id: str, item: DeliveryInput) -> None:
+        from .pending_delivery import NotificationInput
+
         root = self._root_store
         segments = child_run_segments(root.session_id, target_id)
         child = child_run_segments(root.session_id, child_id)
@@ -1143,6 +1143,8 @@ class ConversationChannel:
         if not path.is_dir():
             return
         with ConversationStore(path.parent, session_id=path.name, _storage_lease=root._storage_lease) as store:
+            if isinstance(item, NotificationInput) and CHILD_CATEGORY in item.data:
+                item = replace(item, data=_recipient_data(store, item.data, root=False))
             store._commit_delivery_input(item)
 
     def question_answered(self, child_instance_id: str, question_id: str) -> None:
@@ -1161,27 +1163,29 @@ class ConversationChannel:
         for question_id in self._legacy_pending_questions.pop(child_instance_id, ()):
             self._legacy_question_targets.pop((child_instance_id, question_id), None)
         self._owner.notification_lifecycle_changed()
-        item = NotificationInput(
-            "child_question_close",
-            {"child_instance_id": child_instance_id, "reason": reason},
-        )
+        data = {"child_instance_id": child_instance_id, "reason": reason, CHILD_CATEGORY: "question_withdrawn"}
         targets_by_store = {
-            id(target.flow.store): target for target in self._delivery_targets.values()
+            id(target.flow.store): (target_id, target) for target_id, target in self._delivery_targets.items()
         }
         targets = tuple(
-            target
+            targets_by_store[id(store)]
             for store in self._owner.conversation_stores()
-            if (target := targets_by_store.get(id(store))) is not None
+            if id(store) in targets_by_store
         )
         reservations = tuple(
-            (target, asyncio.get_running_loop().create_future()) for target in targets
+            (target, asyncio.get_running_loop().create_future()) for _target_id, target in targets
         )
         for target, reservation in reservations:
             target.accepted.add(reservation)
         try:
-            results = [
-                await self._produce_to_target(target, item) for target in targets
-            ]
+            results = []
+            for target_id, target in targets:
+                result = await self._produce_to_target(target, NotificationInput(
+                    "child_question_close",
+                    _recipient_data(target.flow.store, data, root=target_id is None),
+                ))
+                self._show_new_rows(result)
+                results.append(result)
         finally:
             for target, reservation in reservations:
                 target.accepted.discard(reservation)

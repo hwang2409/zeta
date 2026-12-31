@@ -390,7 +390,7 @@ def test_closing_a_child_question_keeps_its_cause(tmp_path) -> None:
             **notification_payloads()["child_question"], "child_instance_id": "child-q",
             "delivery_policy_bounds": [bound.to_stored()],
         })
-        assert store.close_child_questions("child-q", reason="finished") == 1
+        assert len(store.close_child_questions("child-q", reason="finished", root=False)) == 1
         (withdrawn,) = store.agent_notifications()
         assert withdrawn.data["kind"] == "child_question_withdrawn"
         assert read_policy_bounds(withdrawn.data) == (bound,), "a withdrawal must keep the question's cause"

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
-from ..child_notice import board_only
+from ..child_notice import CHILD_CATEGORY, CHILD_DISPOSITION, board_only
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._pending_prompts import PENDING_PROMPT_ID_METADATA
@@ -353,7 +353,7 @@ def _commit_notification_mutation(
         if kind == "question_answer_ack":
             entries, rows = _question_answer_ack_rows(store, data)
         else:
-            entries, rows = _child_question_mutation_rows(store, kind, data)
+            entries, rows = child_question_mutation_rows(store, kind, data)
         appended = store._append_many_unlocked(rows) if rows else []
         return ProducerResult(
             tuple(store._snapshot_entry(entry) for entry in appended),
@@ -376,7 +376,7 @@ def _question_answer_ack_rows(
     return entries, rows
 
 
-def _child_question_mutation_rows(
+def child_question_mutation_rows(
     store: ConversationStore, kind: DeliveryKind, data: Mapping[str, Any]
 ) -> tuple[list[ConversationEntry], list[tuple[str, dict[str, Any]]]]:
     child_id = data.get("child_instance_id")
@@ -407,6 +407,8 @@ def _child_question_mutation_rows(
                         "question_id": entry.data["question_id"],
                         "description": "child question withdrawn",
                         **{key: entry.data[key] for key in ("agent_description", "harness", DELIVERY_POLICY_BOUNDS) if key in entry.data},
+                        # The producer's admitted category and this recipient's disposition.
+                        **{key: data[key] for key in (CHILD_CATEGORY, CHILD_DISPOSITION) if key in data},
                         "status": "withdrawn",
                         "text": (
                             "question withdrawn: child "
