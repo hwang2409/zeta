@@ -548,6 +548,9 @@ def test_child_bash_inside_code_enforces_the_write_sandbox(layout: Layout) -> No
     content = result["structuredContent"]
     assert content["exit_code"] != 0 and EPERM in content["stderr"], result
     assert content["error"]["kind"] == "exit_nonzero"
-    assert content["sandbox"] == {"state": "on", "reason": None}
+    assert content["sandbox"] == {
+        "state": "on", "reason": None, "source": "kernel", "dropped": 0, "complete": True,
+        "denials": [{"op": "file-write-create", "path": str(layout.checkout / "x"), "process": "touch", "count": 1}],
+    }
     assert (work / "ok").exists()
     assert not (layout.checkout / "x").exists()
