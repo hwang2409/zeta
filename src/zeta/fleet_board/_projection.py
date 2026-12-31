@@ -29,6 +29,11 @@ ROOT_TRANSCRIPT = ''
 RETRY: Literal['retry'] = 'retry'
 SOURCE_LIMIT = 256  # Unsealed lead transcripts and unindexed live children per root.
 _BATCH = 2048
+# Rollback journal: a reader and a committing writer briefly exclude each other.
+# Off-loop callers wait out one bounded batch commit instead of reporting a live
+# root unavailable; the writer's shorter wait becomes one coalesced retry.
+_READ_BUSY_TIMEOUT = 2.0
+_WRITE_BUSY_TIMEOUT = 0.25
 _RELEVANT = ('child_run_started', 'notification', 'notification_ack')
 _IDLE_ISSUES = frozenset({'decision', 'blocker', 'scheduler_stall', 'repository_stall'})
 _HOLD_AUTO_RECOVERY = {'recovering_hold': True, 'unrecovering_hold': False}
@@ -115,7 +120,7 @@ def database(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]
         elif not session_files.regular_file_exists(directory.fd, cache.name):
             raise FileNotFoundError(cache.name)
     uri = cache.as_uri() + ('?mode=rw' if write else '?mode=ro')
-    with closing(sqlite3.connect(uri, uri=True, timeout=0.25 if write else 0)) as db:
+    with closing(sqlite3.connect(uri, uri=True, timeout=_WRITE_BUSY_TIMEOUT if write else _READ_BUSY_TIMEOUT)) as db:
         db.execute('PRAGMA trusted_schema=OFF')
         db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
         yield db
@@ -445,8 +450,14 @@ def advance_board(root_path: Path, identity: tuple[int, int] | None = None) -> b
                 except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
                     continue
             return RETRY if contended else None
+    except sqlite3.OperationalError as exc:
+        return RETRY if _busy(exc) else None
     except (HistoryIndexError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SourceNotCurrent):
         return None
+
+
+def _busy(exc: sqlite3.Error) -> bool:
+    return getattr(exc, 'sqlite_errorcode', 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 def refresh_board(root_path: Path) -> bool:

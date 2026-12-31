@@ -49,6 +49,17 @@ async def test_commits_coalesce_while_projection_advances_in_batches(
     outcomes = []
     worker_ids = set()
     advance = _maintenance.advance_board
+    # A trailing pass can end at the old tip after a later commit, so wait for
+    # the projected sequence the worker reached, not for any pass at a tip.
+    projected = threading.Condition()
+    through = [0]
+
+    def reached(sequence: int) -> threading.Event:
+        with projected:
+            assert projected.wait_for(lambda: through[0] >= sequence, hang_guard())
+        done = threading.Event()
+        done.set()
+        return done
 
     # test-contract: seam pause the worker outside both SQLite transactions.
     def gated_advance(path, identity):
@@ -65,6 +76,10 @@ async def test_commits_coalesce_while_projection_advances_in_batches(
                 raise TimeoutError('projection continuation was not released')
         if outcome is True:
             ready.set()
+            # The sole board writer reads its own committed batch.
+            with projected:
+                through[0] = max(through[0], read_board(path).projected_through or 0)
+                projected.notify_all()
         return outcome
 
     monkeypatch.setattr(_maintenance, 'advance_board', gated_advance)
@@ -91,9 +106,8 @@ async def test_commits_coalesce_while_projection_advances_in_batches(
 
         # Sync commit from a loop skips history SQLite on that thread. The
         # maintenance signal still catches up the shared index without a read.
-        ready.clear()
         row = store.append_child_run_started(f'{root.name}:6', None, None, 'offline', NOW)
-        page = await _current(root, row.seq, ready)
+        page = await _current(root, row.seq, await asyncio.to_thread(reached, row.seq))
         assert page.watermark is not None and page.watermark.row_id == row.id
     finally:
         release.set()

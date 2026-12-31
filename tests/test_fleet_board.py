@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from tests.support.owned import hang_guard
 from zeta.core.session_metadata import SessionMetadata
 from zeta.core.store import ConversationStore
 from zeta.fleet_board import (
@@ -24,7 +27,7 @@ from zeta.fleet_board import (
     refresh_board,
     reserve_ci,
 )
-from zeta.fleet_board._projection import board_path
+from zeta.fleet_board._projection import RETRY, advance_board, board_path
 from zeta.storage_format import open_writer
 
 pytestmark = pytest.mark.platform  # Pinned session folders, atomic files and flock.
@@ -574,3 +577,43 @@ def test_terminal_receipt_provenance_survives_replay(
             assert entry.lifecycle.source == expected, f'{phase} chose a less authoritative terminal receipt'
             assert entry.issue == Issue('blocked', expected), f'{phase} lost the winning blocker provenance'
             assert entry.questions == ()
+
+
+def test_live_board_waits_out_a_concurrent_board_commit(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    with ConversationStore(root.parent, session_id=root.name, cwd=tmp_path) as store:
+        store.append_child_run_started('root:1', None, None, 'private task', NOW)
+        assert refresh_board(root)
+        locked = threading.Event()
+
+        def commit() -> None:
+            # A board writer's commit holds the exclusive lock for one batch.
+            with sqlite3.connect(board_path(root), timeout=0) as writer:
+                writer.execute('BEGIN EXCLUSIVE')
+                locked.set()
+                # test-contract: latency hold the commit lock while the reader starts.
+                time.sleep(0.2)
+                writer.rollback()
+
+        thread = threading.Thread(target=commit)
+        thread.start()
+        try:
+            assert locked.wait(hang_guard())
+            assert read_board(root).status is BoardStatus.CURRENT, 'live root read as unavailable during a commit'
+        finally:
+            thread.join(hang_guard())
+
+
+def test_board_commit_blocked_by_a_reader_retries(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    with ConversationStore(root.parent, session_id=root.name, cwd=tmp_path) as store:
+        store.append_child_run_started('root:1', None, None, 'private task', NOW)
+        assert refresh_board(root)
+        store.append_child_run_started('root:2', None, None, 'private task', NOW)
+        with sqlite3.connect(board_path(root), timeout=0) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT count(*) FROM source').fetchone()
+            assert advance_board(root) == RETRY, 'reader contention stopped board maintenance'
+            reader.rollback()
+        assert refresh_board(root)
+        assert read_board(root).status is BoardStatus.CURRENT
