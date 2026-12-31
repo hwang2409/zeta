@@ -131,7 +131,7 @@ class _Harness:
         return await self.bridge.send(self.address, "info", "relay delivery", "hello")
 
     async def records(self):
-        return (await asyncio.wait_for(asyncio.to_thread(self.inbox.read, self.project), 10))["new"]
+        return (await await_or_fail(asyncio.to_thread(self.inbox.snapshot, self.project), what="inbox snapshot"))["new"]
 
 
 @pytest_asyncio.fixture

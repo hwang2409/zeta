@@ -142,7 +142,7 @@ def _projects(home: Path, stage: str) -> dict[str, object] | None:
         family,
         ProjectRegistry,
         ("create_project", "list_projects", "load_memory", "update_memory"),
-    ) or _missing_api(family, ProjectInbox, ("send", "read")):
+    ) or _missing_api(family, ProjectInbox, ("send", "messages")):
         return None
     registry = ProjectRegistry(home / "projects")
     if stage == "predecessor":
@@ -168,8 +168,8 @@ def _projects(home: Path, stage: str) -> dict[str, object] | None:
         if memory.get("brief.md") != "predecessor-memory\n" and stage == "candidate":
             raise RuntimeError("candidate did not read predecessor project memory")
         inbox = ProjectInbox(registry, sessions_root=home / "sessions")
-        messages = inbox.read(target.project_id)["new"]
-        ids = {message["id"] for message in messages}
+        found = inbox.messages(target.project_id, (_MESSAGE_ID_A, _MESSAGE_ID_B))
+        ids = {message_id for message_id, (status, _record) in found.items() if status == "new"}
         if _MESSAGE_ID_A not in ids:
             raise RuntimeError(f"{stage} did not read predecessor project inbox")
         if stage == "candidate":
