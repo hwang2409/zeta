@@ -853,9 +853,9 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         line = f"todo · {label}"
     elif name == "skill" and isinstance(skill := call.arguments.get("name"), str):
         line = f"skill {_strip_terminal_controls(skill)}"
-    elif name == "generate_image" and (label := _generated_image_label(result.structured_content)):
-        line = label
-    elif name == "lane" and (label := _lane_label(call.arguments, result.structured_content)) is not None:
+    elif (name == "generate_image" and (label := _generated_image_label(result.structured_content))) or (
+        name == "lane" and (label := _lane_label(call.arguments, result.structured_content))
+    ):
         line = label
     else:
         return _tool_receipt(event, scan)
