@@ -168,8 +168,11 @@ def refill_observer_index(store: ConversationStore) -> bool:
     build runs outside ``.lock`` into a private staging file, so it never
     blocks an owner open; the install runs under ``.lock`` only while there is
     still no owner, the log still has the facts the build used, and the
-    installed index (if any) is still missing or stale. A lost race discards
-    the build. Plain observer opens never call this.
+    installed index (if any) is still missing or stale. The live log must
+    still be the observer's snapshot, before the build and at install: rows
+    from an older snapshot under newer stat facts would let a writable open
+    trust an index that misses rows. A lost race discards the build and the
+    read stays retryable. Plain observer opens never call this.
     """
     directory_fd = store.directory_fd
     if execution_owner_state(directory_fd) is not None:
@@ -177,6 +180,8 @@ def refill_observer_index(store: ConversationStore) -> bool:
     builder = HistoryIndex(store.session_dir, directory_fd)
     try:
         facts = store._history_index_facts()
+        if not store._facts_describe_resident_log(facts):
+            return False
         refs = store._resident_rows.resident_refs()
         staging = builder.build_detached(
             facts, refs, store._resident_rows.stream_validated_rows(refs)
@@ -188,7 +193,8 @@ def refill_observer_index(store: ConversationStore) -> bool:
             if (
                 not locked
                 or execution_owner_state(directory_fd) is not None
-                or store._history_index_facts() != facts
+                or not store._facts_describe_resident_log(live := store._history_index_facts())
+                or live != facts
                 or builder.serves(facts)
             ):
                 return False
@@ -325,6 +331,16 @@ class HistoryPageStoreMixin:
             "prefix_fingerprint": self._log_prefix_fingerprint.hex(),
             "repair_generation": self._repair_generation,
         }
+
+    def _facts_describe_resident_log(
+        self: ConversationStore, facts: Mapping[str, object]
+    ) -> bool:
+        """Whether ``facts`` read live from disk name the log the resident rows came from."""
+        return (
+            (facts["st_dev"], facts["st_ino"], facts["ctime_ns"]) == self._log_identity
+            and facts["byte_boundary"] == self._log_offset
+            and facts["mtime_ns"] == self._log_mtime_ns
+        )
 
     def _sync_history_index(
         self: ConversationStore, entries: Iterable[ConversationEntry]

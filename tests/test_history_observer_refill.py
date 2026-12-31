@@ -1,5 +1,7 @@
 """Index-only observer reads refill a missing or stale history index of a closed session."""
 
+import fcntl
+import json
 import os
 import sqlite3
 import stat
@@ -239,6 +241,64 @@ def test_log_growth_during_the_build_discards_it(
         assert _history_rebuild.refill_observer_index(observer) is False
     finally:
         observer.close()
+    assert not (closed / _SID / _INDEX).exists()
+    assert _leftovers(closed / _SID) == []
+
+
+def test_writer_append_after_the_observer_snapshot_keeps_the_current_index(
+    closed: Path,
+) -> None:
+    index = closed / _SID / _INDEX
+    observer = _observer(closed)
+    try:
+        # A short-lived writer appends one turn and closes after the snapshot.
+        _append_turns(closed, 100, 1)
+        inode = index.stat().st_ino
+        current = _stored_facts(index)
+        assert json.loads(current)["last_seq"] == 39
+        page = observer.history_index_page({"backward": True, "before": None})
+    finally:
+        observer.close()
+    assert index.stat().st_ino == inode
+    assert _stored_facts(index) == current
+    assert page is None
+    assert _leftovers(closed / _SID) == []
+    writer = ConversationStore(closed, session_id=_SID, _must_exist=True)
+    try:
+        seqs = [writer.entry(ref).seq for ref in writer._resident_rows.rows]
+        assert len(seqs) == 39
+        writer.append_message(_user("after"))
+        seqs = [writer.entry(ref).seq for ref in writer._resident_rows.rows]
+    finally:
+        writer.close()
+    assert len(set(seqs)) == len(seqs) == 40
+
+
+def test_owner_lease_taken_during_the_build_blocks_the_install(
+    closed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.unlink(closed / _SID / _INDEX)
+    original = HistoryIndex.build_detached
+    held: list[int] = []
+
+    def build_then_lease(index: HistoryIndex, *args: object) -> str:
+        name = original(index, *args)
+        # An owner takes runtime.lease after the first probe, before .lock.
+        fd = os.open(closed / _SID / "runtime.lease", os.O_RDWR | os.O_CREAT, 0o600)
+        held.append(fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return name
+
+    # test-contract: seam start an owner between the two owner probes
+    monkeypatch.setattr(HistoryIndex, "build_detached", build_then_lease)
+    observer = _observer(closed)
+    try:
+        assert _history_rebuild.refill_observer_index(observer) is False
+    finally:
+        observer.close()
+        for fd in held:
+            os.close(fd)
+    assert held
     assert not (closed / _SID / _INDEX).exists()
     assert _leftovers(closed / _SID) == []
 
