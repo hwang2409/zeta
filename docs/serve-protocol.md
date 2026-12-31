@@ -3397,7 +3397,10 @@ An approval request may also
 carry `label`, an optional display-only string that names the call's target for
 the operator (for example `"beta (p_...)"` for an inbox send to a project); it is
 derived from the call, never stored, and is absent when there is no label or when
-the lookup that would produce it fails. `approval_end`
+the lookup that would produce it fails. A live request for an MCP tool may also
+carry `warning`, a display-only string built from the server's tool annotations
+(for example a `destructiveHint`, or an unverified `readOnlyHint`); it never
+changes authorization and is absent from `session_history`. `approval_end`
 carries the same `request_id` as its matching `approval_request`, the tool call,
 and `data`. When a durable outcome is stored, `data.decision` is `allow`, `deny`,
 or `abort`, and an abort also sets `data.reason`. `data` can carry other
@@ -5203,7 +5206,8 @@ produced (for example `served_turn_end` history rows); their sections say so.
 Event field notes the schema cannot state:
 
 - `approval_request`: `agent_instance_id` exists only for a delegated request,
-  `label` is display-only, and `harness` names an external child.
+  `label` and `warning` are display-only (`warning` is live-only), and `harness`
+  names an external child.
 - `served_turn_end` exists only as a `session_history` row (with `id` and
   `role`); it is never sent live.
 - `replay_stream_ended` never carries `seq`.
@@ -6269,9 +6273,11 @@ Live `session_tree_budget_changed` events are routed to the root (`session_id`).
 Each metric emits one warning at 80% and one exhaustion at 100%, in metric order
 and warning before exhaustion for a simultaneous crossing. Use `status` as the
 baseline on reconnect: these events are not replayed. A refused call emits the
-ordinary terminal `error` with code `session_tree_budget_exhausted` and message
-`session tree usage budget exhausted`; negotiated clients also receive the
-snapshot in `data.session_tree_budget`. A budgeted call whose endpoint returns
+ordinary terminal `error` with code `session_tree_budget_exhausted`.
+Clients with the corresponding budget capability receive a snapshot in
+`data.session_tree_budget` and, for a user send, a message with the exhausted
+counters and what to do next. Other clients still receive the message
+`session tree usage budget exhausted`. A budgeted call whose endpoint returns
 no token usage ends with the terminal `error` code
 `session_tree_budget_usage_missing` and message
 `endpoint returned no token usage; session budgets need it`. No budget event or error snapshot carries
@@ -6326,7 +6332,8 @@ snapshot has `root_session_id`, `state`, `kind`, `window_id`, `starts_at`,
 The accounting maps have the same keys as cumulative budgets. The end is
 exclusive and timestamps are UTC. A refused call still emits
 `session_tree_budget_exhausted`; window-aware clients also receive
-`data.session_tree_budget_window`. A client without window support can attach
+`data.session_tree_budget_window` and, for a user send, the UTC reset time in
+`error.message`. A client without window support can attach
 and remains subject to enforcement; it gets no window events or snapshots,
 not even a cumulative substitute. Cumulative roots always use the v1 projection.
 
