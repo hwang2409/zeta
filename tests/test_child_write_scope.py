@@ -13,15 +13,15 @@ import pytest
 
 from tests.support.child_sandbox import Layout, git, make_layout
 from zeta.config.settings import Settings
-from zeta.tools._shared import sandbox
-from zeta.tools._shared.sandbox import ChildWriteScope, child_write_scope
+from zeta.tools._shared import write_scope
+from zeta.tools._shared.write_scope import ChildWriteScope, child_write_scope
 
 
 @pytest.fixture
 def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Layout:
     # test-contract: seam the kernel probes; these rows check the scope decision only.
-    monkeypatch.setattr(sandbox, "SANDBOX_EXEC", sys.executable)
-    monkeypatch.setattr(sandbox, "process_is_sandboxed", lambda: False)
+    monkeypatch.setattr(write_scope, "SANDBOX_EXEC", sys.executable)
+    monkeypatch.setattr(write_scope, "process_is_sandboxed", lambda: False)
     return make_layout(tmp_path)
 
 
@@ -64,6 +64,21 @@ def test_most_specific_entry_wins(layout: Layout) -> None:
     refused = scope(layout, home, settings=Settings(sandbox_write=(str(zeta_home / "sessions" / "x"),)))
     assert not refused.allows_write(zeta_home / "sessions" / "x")
     assert f"write extra {zeta_home / 'sessions' / 'x'} refused" in refused.reason
+
+
+def test_write_extra_equal_to_literal_protected_file_opens_it(layout: Layout) -> None:
+    """S1 review r1 minor #3 (design 4.1/m6): an extra equal to ~/.npmrc opens it."""
+    home = layout.home
+    built = scope(layout, home, settings=Settings(sandbox_write=("~/.npmrc",)))
+    assert built.state == "on"
+    assert built.allows_write(home / ".npmrc")
+    assert not built.allows_write(home / ".gitconfig")
+    assert not built.allows_write(home / ".netrc")
+    payload = built.os_payload()
+    assert payload is not None
+    npmrc = str(home / ".npmrc")
+    assert any(layer.allow and npmrc in layer.literals for layer in payload.layers)
+    assert not any((not layer.allow) and npmrc in layer.literals for layer in payload.layers)
 
 
 def test_too_deep_nesting_is_unavailable(layout: Layout) -> None:

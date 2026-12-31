@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from .attention_records import (
     MAX_REPLY_BYTES,
@@ -34,6 +34,9 @@ from .runtime.project_registry_state import (
 )
 from .state_snapshot import timestamp_ns
 from .storage_format import StorageFeature, feature_enabled, storage_upgrade
+
+if TYPE_CHECKING:
+    from .core.session import SessionMetadata
 
 _TOO_LARGE = "the reply does not fit the item's stored size limit"
 
@@ -143,14 +146,19 @@ class AttentionReplies:
             os.close(fd)
 
     @contextmanager
-    def _operation(self) -> Iterator[ReplyOutcome]:
+    def _locked_operation(self) -> Iterator[None]:
         with self._lock():
             try:
-                yield self._recover_locked()
+                yield
             except ReplyConflict:
                 raise
             except Exception as exc:
                 raise RuntimeError(str(exc)) from exc
+
+    @contextmanager
+    def _operation(self) -> Iterator[ReplyOutcome]:
+        with self._locked_operation():
+            yield self._recover_locked()
 
     def recover(self) -> ReplyOutcome:
         with self._operation() as recovered:
@@ -482,24 +490,65 @@ class AttentionReplies:
             )
 
     def dismiss(self, attention_id: str) -> ReplyOutcome:
+        return self._dismiss(attention_id)
+
+    def dismiss_item(self, record: AttentionRecord) -> str:
+        """Apply the operator's explicit dismiss command to one visible item."""
+        if record.auto_acknowledged:
+            return f"already acknowledged {record.id}"
+        if record.kind == "decision":
+            outcome = self._dismiss_stale_decision(record.id, record.project_id)
+            if outcome.already_resolved:
+                return f"already resolved {record.id}"
+        else:
+            self.dismiss(record.id)
+        return f"dismissed {record.id}"
+
+    def _dismiss_stale_decision(self, attention_id: str, project_id: str | None) -> ReplyOutcome:
+        """Close one explicitly selected decision while its root is fenced from resume."""
+        from .attention_decisions import dead_owner
+        from .core.session import read_session_metadata
+        from .core.session_execution import SessionOwnedError
+        from .core.session_files import SessionError
+
+        try:
+            with dead_owner(self.home, self.source_session_id, registry_state=self.registry_state) as replies:
+                owner = read_session_metadata(self.home / "sessions", self.source_session_id)
+                if owner.parent_session_id is None and owner.project_id == project_id:
+                    return replies._dismiss(attention_id, stale_owner=owner)
+        except SessionOwnedError as exc:
+            raise ReplyConflict("decision attention items require a reply while the owner session is live") from exc
+        except (OSError, SessionError) as exc:
+            raise ReplyConflict("cannot dismiss decision: owner session state is unknown") from exc
+        raise ReplyConflict("cannot dismiss decision: owner is not a root in the item's project")
+
+    def _dismiss(self, attention_id: str, *, stale_owner: SessionMetadata | None = None) -> ReplyOutcome:
         attention_id = self._validate_attention_id(attention_id)
-        with self._operation() as recovered:
-            self._reject_staged(attention_id, recovered)
+        with self._locked_operation():
+            # Dismissal is not a reply operation: leave all sending journals intact.
+            if (self.staged_dir / attention_id).is_file():
+                self._raise_staged_conflict(attention_id)
+            if any(
+                os.path.lexists(journal / attention_id)
+                for journal in self.attention_dir.glob("sending-*-*")
+            ):
+                self._raise_conflict(f"attention {attention_id} has a pending reply in a sending journal")
             record = self._record(attention_id)
             self._check_session(record)
             if record.status == "resolved":
-                return self._outcome(
-                    recovered,
+                return ReplyOutcome(
                     items=(ReplyItemOutcome(attention_id, "already-resolved"),),
                 )
-            if record.kind == "decision":
+            if stale_owner is not None and (
+                record.kind != "decision" or record.project_id != stale_owner.project_id
+            ):
+                self._raise_conflict("cannot dismiss decision: item changed")
+            if record.kind == "decision" and stale_owner is None:
                 self._raise_conflict("decision attention items require a reply")
             AttentionStore(self.session_dir, writer_epoch=observed_epoch_for_session(self.session_dir)).replace(
                 replace(record, status="resolved", resolved_at=_now(), decision=None)
             )
-            return self._outcome(
-                recovered, items=(ReplyItemOutcome(attention_id, "applied"),)
-            )
+            return ReplyOutcome(items=(ReplyItemOutcome(attention_id, "applied"),))
 
     def stage_and_flush(
         self, replies: list[tuple[str, str]], from_session: str
