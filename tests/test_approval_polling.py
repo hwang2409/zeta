@@ -411,3 +411,161 @@ async def test_delegated_abort_resolution_aborts_the_turn_signal(
             task.cancel()
             await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
         harness.close()
+
+
+def _other_process_store(store: ConversationStore) -> ConversationStore:
+    """A second store on the same session, as another process opens it."""
+    return ConversationStore(store.session_dir.parent, session_id=store.session_id)
+
+
+def _bash_capability(call: ToolCall) -> ResolvedCapability:
+    return ResolvedCapability(
+        "bash", None, True, "command", "pwd", ApprovalBinding.CWD, None, call.arguments
+    )
+
+
+@pytest.mark.asyncio
+async def test_delegated_waits_settle_cross_process_without_sqlite_connects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression (ZETA-625): each waiting approval polled every 50 ms through a
+    # thread hop and a new history-index sqlite connection. The wait now reads
+    # the resident projection, and a resolution written by another store on
+    # the same session (another process) must still settle every waiter.
+    import sqlite3
+
+    root_store = ConversationStore(tmp_path / "root", cwd=tmp_path)
+    stores = [root_store]
+    root = ApprovalPolicy(store=root_store)
+    decisions = ["allow", "deny", "abort"]
+    expected = {"allow": ApprovalDecision.ALLOW, "deny": ApprovalDecision.DENY, "abort": None}
+    waiters: list[tuple[ConversationStore, ToolCall, str]] = []
+    tasks: list[asyncio.Task[ApprovalDecision | None]] = []
+    pending: set[int] = set()
+    all_pending = asyncio.Event()
+    signals = [AbortSignal() for _ in range(15)]
+    connects = 0
+    connect = sqlite3.connect
+
+    def counting_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        nonlocal connects
+        connects += 1
+        return connect(*args, **kwargs)
+
+    ticks: list[float] = []
+    polled = asyncio.Event()
+    sleep = asyncio.sleep
+
+    async def counting_tick(delay: float) -> None:
+        if delay == 0.05:
+            ticks.append(delay)
+        if len(ticks) >= 3 * len(signals):
+            polled.set()
+        await sleep(delay)
+
+    # test-contract: seam count poll ticks so the wait window is event-bounded
+    monkeypatch.setattr(approval_module._poll.asyncio, "sleep", counting_tick)
+
+    def mark(index: int) -> None:
+        pending.add(index)
+        if len(pending) == len(signals):
+            all_pending.set()
+
+    try:
+        for index, signal in enumerate(signals):
+            store = ConversationStore(tmp_path / f"child-{index}", cwd=tmp_path)
+            stores.append(store)
+            policy = ChildApprovalPolicy(
+                root, store, f"child {index}", f"child-{index}", child_cwd=tmp_path
+            )
+            call = ToolCall(f"call-{index}", "bash", {"command": "pwd", "cwd": str(tmp_path)})
+            waiters.append((store, call, decisions[index % 3]))
+            tasks.append(asyncio.create_task(policy.authorize(
+                call, signal, execution_token=f"token-{index}",
+                capability=_bash_capability(call),
+                on_pending=lambda index=index: mark(index),
+            )))
+        await await_or_fail(all_pending.wait(), what="all delegated approvals pending")
+        others = [_other_process_store(store) for store, _, _ in waiters]
+        stores.extend(others)
+        # test-contract: seam count sqlite connects made by the waiting polls
+        monkeypatch.setattr(sqlite3, "connect", counting_connect)
+        ticks.clear()
+        await await_or_fail(polled.wait(), what="three poll ticks per waiter")
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        assert not any(task.done() for task in tasks)
+        assert connects == 0, f"waiting approval polls opened {connects} sqlite connections"
+        for other, (_store, call, decision) in zip(others, waiters, strict=True):
+            assert other.resolve_approval(call.id, decision)
+        results = await await_or_fail(asyncio.gather(*tasks), what="cross-process resolutions")
+        assert results == [expected[decision] for _, _, decision in waiters]
+    finally:
+        for signal in signals:
+            signal.abort()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await await_or_fail(asyncio.gather(*tasks, return_exceptions=True), what="approval waiters")
+        for store in reversed(stores):
+            store.close()
+
+
+@pytest.mark.asyncio
+async def test_rebalanced_long_child_still_sees_pending_and_resolved_approvals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Rebalancing evicts approval payloads from a long child's resident rows;
+    # the resident wait read must decode them again and match the index read.
+    from zeta.core.store._rows import ResidentRows
+    from zeta.protocol.types import TextContent
+
+    # test-contract: seam shrink the recent window so approval payloads leave it
+    monkeypatch.setattr(ResidentRows, "_RECENT_WINDOW", 0)
+    root_store = ConversationStore(tmp_path / "root", cwd=tmp_path)
+    child = ConversationStore(tmp_path / "child", cwd=tmp_path)
+    stores = [root_store, child]
+    child._resident_rows.payload_cache_bytes = 0
+    root = ApprovalPolicy(store=root_store)
+    policy = ChildApprovalPolicy(root, child, "child", "child", child_cwd=tmp_path)
+    resolved = ToolCall("resolved", "bash", {"command": "pwd", "cwd": str(tmp_path)})
+    waiting = ToolCall("waiting", "bash", {"command": "pwd", "cwd": str(tmp_path)})
+    signal = AbortSignal()
+    pending = asyncio.Event()
+    task: asyncio.Task[ApprovalDecision | None] | None = None
+    try:
+        child.append_message_with_approval_requests(
+            Message(MessageRole.ASSISTANT, [ToolUseContent(resolved)]), [(resolved.id, resolved)]
+        )
+        assert child.resolve_approval(resolved.id, "deny")
+        for index in range(80):
+            child.append_message(Message(MessageRole.ASSISTANT, [TextContent(f"filler {index} " + "x" * 500)]))
+        task = asyncio.create_task(policy.authorize(
+            waiting, signal, execution_token="token",
+            capability=_bash_capability(waiting), on_pending=pending.set,
+        ))
+        await await_or_fail(pending.wait(), what="long child approval pending")
+        child._resident_rows._rebalance_resident()
+        approval_seqs = {
+            ref.seq for ref in child.branch_refs()
+            if ref.type == "approval_resolution" or (
+                ref.type == "message" and getattr(ref.facts, "approval_request_ids", ())
+            )
+        }
+        assert len(approval_seqs) == 3
+        assert not approval_seqs & set(child._resident_rows.payloads)
+        child._approval_now_cache = None
+        assert await child.approval_state_fresh(resolved.id) == (resolved, "deny")
+        assert await child.approval_state_fresh(waiting.id) == (waiting, None)
+        assert await child.approval_state(resolved.id) == (resolved, "deny")
+        assert await child.approval_state(waiting.id) == (waiting, None)
+        other = _other_process_store(child)
+        stores.append(other)
+        assert other.resolve_approval(waiting.id, "allow")
+        assert await await_or_fail(task, what="long child resolution") is ApprovalDecision.ALLOW
+    finally:
+        signal.abort()
+        if task is not None and not task.done():
+            task.cancel()
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="long child waiter")
+        for store in reversed(stores):
+            store.close()

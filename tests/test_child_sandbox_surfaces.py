@@ -109,18 +109,31 @@ async def test_background_spawn_and_status_show_the_child_sandbox_state(tmp_path
         structured = end.tool_result.structured_content
         handle = structured["child_instance_id"]
         child = loop._background_owner.loop_for_run(handle)
-        expected = child.tool_registry.write_scope.wire()
+        scope = child.tool_registry.write_scope
+        expected = scope.status_wire()
         label = describe_sandbox(expected["state"], expected["reason"])
+        assert expected["denials"] == 0
         assert structured["sandbox"] == expected
         assert f"\nsandbox: {label}" in end.tool_result.content
         assert f"child sandbox: {label}"[:60] in _rendered(end)  # a long reason wraps in the card
         assert _served(end)["sandbox"] == expected
 
         await await_or_fail(backend.child_started.wait(), what="child running")
-        status = await loop.tool_registry.execute(ToolCall("st", "agent_status", {}))
+        # S4-f: the live counter; a real denial adds to it in SandboxRun.finish (test_child_sandbox_denials).
+        scope._denials[0] = 2  # test-contract: seam the per-child counter without a kernel denial
+        status_call = ToolCall("st", "agent_status", {})
+        status = await loop.tool_registry.execute(status_call)
         [row] = status["structuredContent"]["children"]
-        assert row["sandbox"] == expected
-        assert f"; sandbox: {label}" in status["content"][0]["text"]
+        assert row["sandbox"] == {**expected, "denials": 2}
+        counted = describe_sandbox(expected["state"], expected["reason"], 2)
+        assert counted.endswith(", 2 denials")
+        assert f"; sandbox: {counted}" in status["content"][0]["text"]
+        status_end = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END, tool_call=status_call,
+            tool_result=validated_tool_result(status, status_call.id),
+        )
+        assert f"sandbox: {counted}" in _rendered(status_end)
+        assert _served(status_end)["children"][0]["sandbox"] == row["sandbox"]
     finally:
         backend.release_child.set()
         await wait_background_owner(loop)
@@ -153,7 +166,10 @@ async def test_foreground_receipt_and_child_bash_carry_the_sandbox_state(tmp_pat
         child_store = ConversationStore(store.session_dir / "agents", session_id="1")
         try:
             [bash] = [m.tool_result for m in branch_messages(child_store) if m.tool_result]
-            assert bash.structured_content["sandbox"] == sandbox
+            record = bash.structured_content["sandbox"]
+            assert (record["state"], record["reason"]) == (sandbox["state"], sandbox["reason"])
+            # the child ran `true`: no denials, and the parent's counter says the same
+            assert record.get("denials", []) == [] and sandbox["denials"] == 0
         finally:
             child_store.close()
     finally:
@@ -219,3 +235,39 @@ async def test_scope_builds_off_the_event_loop_on_spawn_and_resume(
         release.set()
     assert len(builds) == 2
     assert loop_thread not in builds
+
+
+@pytest.mark.asyncio
+async def test_failed_child_construction_releases_tmux_dir_after_scope_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1 review r1 minor #9: failing between scope build and clone_for_session releases zt-<uid>/<h10>."""
+    from zeta.agent.child_run_owner import ChildControlError
+    from zeta.tools._shared.write_scope import ChildWriteScope
+
+    tmux_dir = tmp_path / "zt-test" / "0123456789"
+    tmux_dir.mkdir(parents=True)
+    scope = ChildWriteScope("on", None, tmux_dir=str(tmux_dir))
+
+    # test-contract: seam fail between scope build and clone_for_session
+    monkeypatch.setattr(child_context, "_build_write_scope", lambda cwd, key: scope)
+    backend = FakeBackend([])
+    backend.model = "gpt-5.6-sol"
+    backend.provider = "codex"
+    skills = SkillCatalog.empty()
+    with ConversationStore(tmp_path / "sessions", cwd=tmp_path) as store:
+        registry = ToolRegistry(cwd=tmp_path, skill_catalog=skills)
+        loop = AgentLoop(backend, store, registry=registry, skill_catalog=skills)
+        try:
+            def boom(*args, **kwargs):
+                raise RuntimeError("clone failed")
+
+            monkeypatch.setattr(registry, "clone_for_session", boom)
+            with pytest.raises(ChildControlError):
+                await await_or_fail(
+                    runner.spawn_child(loop, agent_type="general", task="work", cwd=None),
+                    what="spawn failure cleanup",
+                )
+            assert not tmux_dir.exists()
+        finally:
+            await await_or_fail(loop.close(), what="close root loop")

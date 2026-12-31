@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
 from ..checkpoints import ConversationEntry
+from ..child_notice import CHILD_CATEGORY, CHILD_DISPOSITION, board_only
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._delivery_fold import is_ordinary_child_update, is_waking_notification
@@ -21,6 +22,7 @@ from ._validation import (
     CHILD_QUESTION_NOTIFICATION_KIND,
     CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND,
     CHILD_STALL_NOTIFICATION_KIND,
+    FLEET_NOTIFICATION_KIND,
     NOTIFICATION_KINDS,
     PROJECT_INBOX_NOTIFICATION_KIND,
     TASK_EXITED_NOTIFICATION_KIND,
@@ -36,6 +38,7 @@ type JSONValue = (
 type DeliveryKind = Literal[
     "task_exit",
     "inbox",
+    "fleet_message",
     "child_idle",
     "child_hold",
     "child_stall",
@@ -114,6 +117,7 @@ TERMINAL_DISPOSITION: Mapping[str, TerminalRoute] = MappingProxyType(
         CHILD_HOLD_NOTIFICATION_KIND: TerminalRoute("keep", "reroute"),
         CHILD_STALL_NOTIFICATION_KIND: TerminalRoute("keep", "reroute"),
         PROJECT_INBOX_NOTIFICATION_KIND: TerminalRoute("keep", "keep"),
+        FLEET_NOTIFICATION_KIND: TerminalRoute("keep", "keep"),
         TASK_EXITED_NOTIFICATION_KIND: TerminalRoute("ack_moot", "ack_moot"),
         CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND: TerminalRoute("ack_moot", "ack_moot"),
     }
@@ -236,18 +240,29 @@ def _commit_delivery_input(
             and data.get("child_instance_id") in store._delivery_fold.completions_by_child
         ):
             return ProducerResult((), False)
+        if kind == FLEET_NOTIFICATION_KIND:
+            from ...fleet.provenance import fleet_notification_fingerprint
+
+            if (receipt := store._delivery_fold.fleet_notifications.get(data["event_id"])) is not None:
+                if receipt.fingerprint != fleet_notification_fingerprint(data):
+                    raise ValueError("fleet event has different durable notification data")
+                return ProducerResult((), False)
         existing = _existing_notification(store, kind, data, item.dedupe_key)
         if existing is not None:
+            pending_mirror = existing.id in store._delivery_fold.active_notifications
             if (
                 not is_waking_notification(existing.data)
                 and is_waking_notification(data)
+                and (pending_mirror or board_only(existing.data))
+                and not (board_only(existing.data) and not board_only(data))
             ):
-                # Upgrade the root's display-only mirror to the model-visible
-                # report (the drain or a sealed retry moved the completion to
-                # root). Ack the mirror and append the real row in one batch.
-                _ack, entry = store._append_many_unlocked(
+                # Upgrade the root's display-only mirror to the recipient's
+                # receipt (the drain or a sealed retry moved the completion to
+                # root). A pending mirror is acked in the same batch; a
+                # board-only mirror was never pending and never becomes a wake.
+                *_ack, entry = store._append_many_unlocked(
                     [
-                        ("notification_ack", {"notification_id": existing.id}),
+                        *([("notification_ack", {"notification_id": existing.id})] if pending_mirror else []),
                         ("notification", data),
                     ]
                 )
@@ -339,7 +354,7 @@ def _commit_notification_mutation(
         if kind == "question_answer_ack":
             entries, rows = _question_answer_ack_rows(store, data)
         else:
-            entries, rows = _child_question_mutation_rows(store, kind, data)
+            entries, rows = child_question_mutation_rows(store, kind, data)
         appended = store._append_many_unlocked(rows) if rows else []
         return ProducerResult(
             tuple(store._snapshot_entry(entry) for entry in appended),
@@ -362,7 +377,7 @@ def _question_answer_ack_rows(
     return entries, rows
 
 
-def _child_question_mutation_rows(
+def child_question_mutation_rows(
     store: ConversationStore, kind: DeliveryKind, data: Mapping[str, Any]
 ) -> tuple[list[ConversationEntry], list[tuple[str, dict[str, Any]]]]:
     child_id = data.get("child_instance_id")
@@ -393,6 +408,8 @@ def _child_question_mutation_rows(
                         "question_id": entry.data["question_id"],
                         "description": "child question withdrawn",
                         **{key: entry.data[key] for key in ("agent_description", "harness", DELIVERY_POLICY_BOUNDS) if key in entry.data},
+                        # The producer's admitted category and this recipient's disposition.
+                        **{key: data[key] for key in (CHILD_CATEGORY, CHILD_DISPOSITION) if key in data},
                         "status": "withdrawn",
                         "text": (
                             "question withdrawn: child "
@@ -656,6 +673,7 @@ def validate_delivery_input(item: DeliveryInput) -> DeliverySource:
     if item.kind not in {
         "task_exit",
         "inbox",
+        "fleet_message",
         "child_idle",
         "child_hold",
         "child_stall",
@@ -674,6 +692,8 @@ def validate_delivery_input(item: DeliveryInput) -> DeliverySource:
         and not item.dedupe_key
     ):
         raise ValueError(f"{item.kind} requires a dedupe key")
+    if item.kind == FLEET_NOTIFICATION_KIND and (item.dedupe_key != item.data.get("event_id") or item.tui_presented):
+        raise ValueError("fleet input requires the exact event ID and no presentation marker")
     if item.after_commit is not None and item.kind not in {
         "inbox",
         "child_completion",

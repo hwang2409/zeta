@@ -96,6 +96,9 @@ _RAW_PUBLICATION = {
     ("subscription_proxy/status.py", "_publish", "os.replace"),
     # Lease-checked diagnostic projection, not authoritative session or budget state.
     ("resident/health.py", "write_resident_health", "os.replace"),
+    # Ephemeral lease-checked fleet presence and per-home random machine ID, not stored session/project format.
+    ("fleet/machine_identity.py", "_publish_id", "os.replace"),
+    ("core/session_execution/lifetime.py", "publish", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
     # Standalone enrollment secret, not session or project stored-format state.
     ("relay/credential.py", "_publish", "os.replace"),
@@ -107,7 +110,6 @@ _RAW_PUBLICATION = {
     ("tools/_atomic_replace.py", "replace", "os.replace"),
     ("remote_sync/memory.py", "_atomic_write_file", "os.replace"),
     ("remote_sync/memory.py", "_atomic_copy_file", "os.replace"),
-    ("remote_sync/memory.py", "_machine_id", "os.replace"),
     ("remote_sync/__init__.py", "_rewrite_cwd", "os.replace"),
     ("remote_sync/__init__.py", "_atomic_copy_file", "os.replace"),
     ("remote_sync/__init__.py", "_write_json", "os.replace"),
@@ -150,7 +152,7 @@ _RAW_DELETION = {
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     # A finished child's dead tmux sockets in its private /private/tmp/zt-<uid>/<h10> dir; not stored data.
-    ("tools/_shared/sandbox.py", "release", "unlink"),
+    ("tools/_shared/write_scope.py", "release", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
@@ -217,7 +219,6 @@ _RAW_DELETION = {
     ("remote_sync/memory.py", "_atomic_copy_file", "unlink"),
     ("remote_sync/memory.py", "_atomic_write_file", "unlink"),
     ("remote_sync/memory.py", "_copy_memory_file", "unlink"),
-    ("remote_sync/memory.py", "_machine_id", "unlink"),
     ("remote_sync/project_publish.py", "_prune_versions", "unlink"),
     ("remote_sync/project_publish.py", "_remove_incoming", "unlink"),
     ("remote_sync/project_publish.py", "atomic_publish_file", "unlink"),
@@ -254,6 +255,9 @@ _RAW_DELETION = {
     # private capture files and a failed model download's partial file
     ("voice/audio.py", "remove_file", "unlink"),
     ("voice/whisper_cpp.py", "download_model", "unlink"),
+    # staged temp-file cleanup on failed atomic fleet presence / machine-id write
+    ("fleet/machine_identity.py", "_publish_id", "unlink"),
+    ("core/session_execution/lifetime.py", "publish", "unlink"),
 }
 
 _VARIANT_APPEND_SEAMS = {

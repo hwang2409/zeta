@@ -44,6 +44,8 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.core.hooks", "_trust_pins", "settings"),
     ("zeta.core.session_files", "copy_session_tree", "in-memory value"),
     ("zeta.core.transcript_recovery.__init__", "reconcile_pending", "in-memory value"),
+    # The one decoder of the fleet.list address that fleet.send and fleet.brief params carry.
+    ("zeta.fleet.provenance", "address_from_wire", "rpc params"),
     ("zeta.mcp.forms.__init__", "dispatch", "rpc params"),
     ("zeta.mcp.forms.schema", "form_answer", "in-memory value"),
     ("zeta.memory.entry_history", "set_memory_profile", "in-memory value"),

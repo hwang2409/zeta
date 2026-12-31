@@ -93,7 +93,7 @@ def _render_resumed(tmp_path) -> str:
         reopened.close()
 
 
-async def test_spawned_child_reaches_wait_and_the_model_once_and_renders_in_the_code_cell(
+async def test_spawned_child_reaches_wait_and_renders_in_the_code_cell(
         tmp_path, children, waiting):  # noqa: F811
     release, started = children
     events, triggers = [], []
@@ -121,9 +121,10 @@ async def test_spawned_child_reaches_wait_and_the_model_once_and_renders_in_the_
     assert [(e["kind"], e["handle"], e["status"]) for e in value["seen"]["events"]] == [
         ("child_completion", handle, "completed")]
     assert "child report body" not in result.content
-    # The model gets the completion body once, after the code call; never inside the code result.
+    # A root success is board-only: wait returns it, and the body reaches neither the code result
+    # nor the model. test_code_wait covers an urgent completion's one delivery after the code call.
     assert len(calls) == 2
-    assert _model_text(calls[1][0]).count("child report body") == 1
+    assert all("child report body" not in _model_text(call[0]) for call in calls)
     # The receipt went to the script only: the transcript has no result for the nested call id.
     store = ConversationStore(tmp_path / "session", session_id="test")
     try:

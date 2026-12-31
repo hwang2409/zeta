@@ -16,8 +16,9 @@ from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from zeta import attention_replies, project_inbox
 from zeta.attention_records import AttentionRecord, AttentionStore, Broken
-from zeta.attention_replies import AttentionReplies, ReplyOutcome
+from zeta.attention_replies import AttentionReplies, ReplyConflict, ReplyOutcome
 from zeta.core.session import SessionManager
+from zeta.core.session_execution import SessionOwnedError
 from zeta.core.store import ConversationStore
 from zeta.project_inbox import ProjectInbox, SentMessageTracker
 from zeta.runtime.loop import AgentLoop
@@ -627,7 +628,15 @@ def test_attention_replies_public_table(
                 fixture.answerer_session_id,
             )
         elif operation == "dismiss":
-            outcome = replies.dismiss(target.id)
+            if selection == "selected":
+                with pytest.raises(ReplyConflict, match="pending reply"):
+                    replies.dismiss(target.id)
+            else:
+                assert replies.dismiss(target.id).items[0].status == "applied"
+            assert publications == []
+            assert fixture.inbox_messages() == []
+            assert len(list(fixture.attention_dir.glob("sending-*-*"))) == 1
+            return
         elif operation == "stage_and_flush":
             outcome = replies.stage_and_flush(
                 [(target.id, "sealed" if target is sealed else "target")],
@@ -1065,6 +1074,72 @@ def _attention_files(fixture: ReplyFixture) -> dict[str, bytes]:
         for path in fixture.attention_dir.rglob("*")
         if path.is_file() and path.name != ".resolution.lock"
     }
+
+
+@pytest.mark.platform
+def test_stale_dismiss_fences_same_process_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _fixture(tmp_path, count=1)
+    [target] = fixture.records
+    manager = SessionManager(tmp_path)
+    read_record = AttentionReplies._record
+
+    def try_resume(replies: AttentionReplies, attention_id: str) -> AttentionRecord:
+        with pytest.raises(SessionOwnedError):
+            resumed = manager.open(fixture.session_id)
+            resumed.store.close()
+        return read_record(replies, attention_id)
+
+    # test-contract: seam try a normal resume after dismissal acquires ownership
+    monkeypatch.setattr(AttentionReplies, "_record", try_resume)
+    assert fixture.replies.dismiss_item(target) == f"dismissed {target.id}"
+    resumed = manager.open(fixture.session_id)
+    try:
+        shared = manager.open(fixture.session_id)
+        try:
+            assert shared.store.execution_lease.epoch == resumed.store.execution_lease.epoch
+        finally:
+            shared.store.close()
+    finally:
+        resumed.store.close()
+
+
+@pytest.mark.parametrize("selection", ["staged", "pending", "skipped", "unrelated"])
+def test_stale_dismiss_only_touches_selected_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str
+) -> None:
+    fixture = _fixture(tmp_path, count=3)
+    target, unrelated, broken = fixture.records
+    replies = fixture.replies
+    if selection == "staged":
+        replies.stage(target.id, "chosen")
+    else:
+        replies.stage(broken.id, "another staged reply")
+    pairs = [(unrelated, "another pending reply")]
+    if selection in {"pending", "skipped"}:
+        pairs.append((target, "chosen"))
+    journals = _leave_sealed_journals(fixture, replies, monkeypatch, pairs)
+    if selection == "skipped":
+        # A broken sibling makes normal recovery skip the entire selected journal.
+        (journals[-1] / broken.id).write_text("answer", encoding="utf-8")
+        (fixture.attention_dir / f"{broken.id}.json").write_bytes(b"{")
+    before = _attention_files(fixture)
+    if selection == "unrelated":
+        assert replies.dismiss_item(target) == f"dismissed {target.id}"
+        store = AttentionStore(replies.session_dir, writer_epoch=5)
+        resolved = store.get(target.id)
+        assert (resolved.status, resolved.decision, resolved.resolved_by) == ("resolved", None, None)
+    else:
+        reply_state = "staged" if selection == "staged" else "pending"
+        with pytest.raises(ReplyConflict, match=rf"{target.id}.*{reply_state} reply"):
+            replies.dismiss_item(target)
+    after = _attention_files(fixture)
+    if selection == "unrelated":
+        del before[f"{target.id}.json"]
+        del after[f"{target.id}.json"]
+    assert after == before, "dismissal changed files outside its selected transition"
+    assert fixture.inbox_messages() == [], "dismissal sent a journal reply"
 
 
 def test_flush_sends_good_staged_reply_and_keeps_broken_one(tmp_path: Path) -> None:

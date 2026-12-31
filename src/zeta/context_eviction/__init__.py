@@ -636,6 +636,53 @@ def active_compacted_ranges(
     ]
 
 
+def _hidden_recall_rows(branch: Sequence[ConversationEntry]) -> list[ConversationEntry]:
+    ranges = active_compacted_ranges(branch)
+    # A later eviction can receipt a summary marker's record at the marker's
+    # own seq, so a covered summary marker is recallable like a message row.
+    return [
+        entry
+        for entry in branch
+        if (
+            entry.type == "message"
+            or (entry.type == "compaction" and entry.data.get("kind") != EVICTION_KIND)
+        )
+        and _covered(entry.seq, ranges)
+    ]
+
+
+def _scan_recall_range(
+    store: ConversationStore, seq_start: int, seq_end: int,
+) -> tuple[ConversationEntry, ...]:
+    """Original exact recall: resolve coverage from fully decoded branch entries."""
+    branch = tuple(store.stream_rows(store.branch_refs()))
+    hidden_seqs = {entry.seq for entry in _hidden_recall_rows(branch)}
+    return tuple(
+        entry for entry in branch
+        if seq_start <= entry.seq <= seq_end
+        and (entry.type == "message" or entry.seq in hidden_seqs)
+    )
+
+
+def _recall_range(
+    store: ConversationStore, seq_start: int, seq_end: int, offset: int, max_chars: int
+) -> str:
+    refs = store.recall_range_refs(seq_start, seq_end)
+    selected = (
+        _scan_recall_range(store, seq_start, seq_end)
+        if refs is None else tuple(store.stream_rows(refs))
+    )
+    if not selected:
+        return RECALL_NO_RANGE_MATCH
+    return _render_range(
+        selected,
+        offset=offset,
+        max_chars=max_chars,
+        requested_start=seq_start,
+        requested_end=seq_end,
+    )
+
+
 def recall_history(
     store: ConversationStore,
     *,
@@ -652,49 +699,19 @@ def recall_history(
     if type(offset) is not int or offset < 0:
         raise ValueError("offset must be a nonnegative integer")
     max_chars = min(max_chars, RECALL_HARD_MAX_CHARS)
-    branch = tuple(store.stream_rows(store.branch_refs()))
-    ranges = active_compacted_ranges(branch)
-    # A later eviction can receipt a summary marker's record at the marker's
-    # own seq, so a covered summary marker is recallable like a message row.
-    hidden = [
-        entry
-        for entry in branch
-        if (
-            entry.type == "message"
-            or (entry.type == "compaction" and entry.data.get("kind") != EVICTION_KIND)
-        )
-        and _covered(entry.seq, ranges)
-    ]
     if seq_start is not None or seq_end is not None:
         if type(seq_start) is not int or type(seq_end) is not int:
             raise ValueError("seq_start and seq_end must be provided together")
         if seq_start < 1 or seq_end < seq_start:
             raise ValueError("invalid sequence range")
-        # An exact range is a read, not a search: truncation notes name seqs
-        # that are still visible, so every message row on the branch counts.
-        hidden_seqs = {entry.seq for entry in hidden}
-        selected = [
-            entry
-            for entry in branch
-            if seq_start <= entry.seq <= seq_end
-            and (entry.type == "message" or entry.seq in hidden_seqs)
-        ]
-        if not selected:
-            return RECALL_NO_RANGE_MATCH
-        return _render_range(
-            selected,
-            offset=offset,
-            max_chars=max_chars,
-            requested_start=seq_start,
-            requested_end=seq_end,
-        )
+        return _recall_range(store, seq_start, seq_end, offset, max_chars)
+    hidden = _hidden_recall_rows(tuple(store.stream_rows(store.branch_refs())))
     if query is None or not query.strip():
         raise ValueError("provide query or both seq_start and seq_end")
     folded = query.casefold().strip()
     tokens = re.findall(r"\w+", folded)
-    matches: list[tuple[int, int, str]] = []
+    matches: list[tuple[int, int, ConversationEntry]] = []
     for entry in hidden:
-        rendered = _render_entry(entry)
         # Search the unescaped text so non-ASCII queries (CJK, emoji, accents)
         # match; the returned snippet keeps the stable escaped rendering.
         searchable = _searchable_entry(entry).casefold()
@@ -702,10 +719,13 @@ def recall_history(
             searchable.count(token) for token in tokens
         )
         if score:
-            snippet = rendered if len(rendered) <= 400 else f"{rendered[:397]}..."
-            matches.append((score, entry.seq, snippet))
+            matches.append((score, entry.seq, entry))
     matches.sort(key=lambda item: (-item[0], item[1]))
-    body = "\n".join(item[2] for item in matches[:20])
+    snippets: list[str] = []
+    for _, _, entry in matches[:20]:
+        rendered = _render_entry(entry)
+        snippets.append(rendered if len(rendered) <= 400 else f"{rendered[:397]}...")
+    body = "\n".join(snippets)
     if not body:
         body = RECALL_NO_QUERY_MATCH
     return _bounded_with_hint(body, max_chars, "refine the query for more matches")

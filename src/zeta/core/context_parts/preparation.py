@@ -18,7 +18,13 @@ from ...context_eviction.notification_lanes import RawNotificationSource
 from ...protocol.types import Message
 from ..checkpoints import ConversationIntegrityError
 from ..store import ConversationEntry, ConversationStore
-from ..store._rows import MessageFacts, NotificationEvidence, RowRef, TranscriptRows
+from ..store._rows import (
+    MessageFacts,
+    NotificationEvidence,
+    NotificationHistorySnapshot,
+    RowRef,
+    TranscriptRows,
+)
 from .eviction_sources import CallRows, EvictionSources
 from .markers import ProjectionCache
 from .types import _AssemblyPreparation
@@ -250,7 +256,7 @@ class ContextPreparation:
         )
 
     async def notification_history(
-        self, snapshot: TranscriptRows,
+        self, snapshot: NotificationHistorySnapshot,
     ) -> tuple[
         tuple[RawNotificationSource, ...],
         tuple[NotificationEvidence, ...],
@@ -264,7 +270,7 @@ class ContextPreparation:
 
     @staticmethod
     def _load_notification_history(
-        snapshot: TranscriptRows,
+        snapshot: NotificationHistorySnapshot,
     ) -> tuple[
         tuple[RawNotificationSource, ...],
         tuple[NotificationEvidence, ...],
@@ -276,7 +282,7 @@ class ContextPreparation:
         latest = {}
         inbox_calls = set()
         inbox_done = set()
-        for ref in snapshot.refs:
+        for ref in snapshot.branch.refs:
             if ref.type == "notification":
                 notifications[ref.id] = ref
                 if (evidence := NotificationEvidence.from_ref(ref)) is not None:
@@ -287,15 +293,22 @@ class ContextPreparation:
                     call, project, message_id = facts.inbox_done_result
                     if call in inbox_calls:
                         inbox_done.add((project, message_id))
-                if facts.agent_notification_ids:
-                    joined = tuple(notifications.get(item) for item in facts.agent_notification_ids)
+                ids = facts.agent_notification_ids
+                if ids and snapshot.fleet_ids.isdisjoint(ids):
+                    joined = tuple(notifications.get(item) for item in ids)
                     if any(item is None for item in joined):
                         raise ConversationIntegrityError("notification receipt has no active raw item")
                     sources.append((ref, joined))
+                elif ids:
+                    # Provider history counts a fleet stage only on the lineage
+                    # that delivered it; its raw row is root-owned.
+                    joined = tuple(snapshot.settled_fleet.get(item) for item in ids)
+                    if all(item is not None for item in joined):
+                        sources.append((ref, joined))
         selected = {item.id: item for source, items in sources for item in (source, *items)}
         decoded = {
             entry.id: entry for entry in TranscriptRows(
-                snapshot.path, tuple(selected.values()), snapshot.source_identity,
+                snapshot.branch.path, tuple(selected.values()), snapshot.branch.source_identity,
             ).read()
         }
         raw_sources = tuple(

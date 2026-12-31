@@ -574,6 +574,49 @@ async def test_inbox_send_saved_for_retry_tells_the_client_not_to_resend(
 
 
 @pytest.mark.asyncio
+async def test_inbox_send_retry_of_a_retired_delivery_is_not_delivered(tmp_path: Path) -> None:
+    from zeta.project_inbox_retirement.maintenance import apply, preview
+
+    _alpha, beta = await _off_loop(_projects, tmp_path)
+    server = _server(tmp_path)
+    reader, writer = await _in_process(server, [*FEATURES, "session_cwd"])
+    try:
+        created = await _request(reader, writer, "new", "new_session", {
+            "provider": "codex", "cwd": str((tmp_path / "alpha").resolve()),
+        })
+        assert "result" in created[-1], created
+        gone = "d" * 32
+        params = {"project_id": beta, "mutation": {
+            "kind": "question", "title": "t", "body": "b", "delivery_id": "web-gone", "to_session": gone,
+        }}
+        sent = await _request(reader, writer, "send", "project_inbox_send", params)
+        message_id = sent[-1]["result"]["data"]["message_id"]
+
+        def retire() -> list[dict[str, str]]:
+            registry = ProjectRegistry(tmp_path / "home" / "projects")
+            try:
+                inbox = ProjectInbox(registry, sessions_root=tmp_path / "home" / "sessions")
+                (row,) = preview(inbox, beta)["rows"]
+                return apply(inbox, beta, action="retire-exact", items=[(message_id, row["token"])],
+                             reason="gone", retired_session=gone)
+            finally:
+                registry._storage_lease.close()
+
+        assert (await _off_loop(retire))[0]["result"] == "applied"
+        retry = await _request(reader, writer, "retry", "project_inbox_send", params)
+        assert retry[-1]["error"]["data"] == {
+            "code": "invalid_params", "reason": "delivery_retired",
+            "detail": "not delivered: inbox delivery was retired",
+        }, retry
+        inbox = await _request(reader, writer, "inbox", "project_inbox", {"project_id": beta})
+        assert inbox[-1]["result"]["messages"] == []
+        done = await _request(reader, writer, "done", "project_inbox", {"project_id": beta, "status": "done"})
+        assert [row["disposition"] for row in done[-1]["result"]["messages"]] == ["undeliverable"]
+    finally:
+        await close_serve(server, writer)
+
+
+@pytest.mark.asyncio
 async def test_inbox_resend_below_delegation_epoch_is_idempotent(tmp_path: Path) -> None:
     below = storage_format.FEATURE_EPOCHS[storage_format.StorageFeature.INBOX_DELEGATION] - 1
     _alpha, beta = await _off_loop(_projects, tmp_path, writer_epoch=below)
