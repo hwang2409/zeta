@@ -121,8 +121,9 @@ def listing_lock(store: AccountStore, account: AccountId) -> Iterator[None]:
 def write_cached_listing(store: AccountStore, cached: CachedListing, *, locked: bool = False) -> bool:
     """Replace the account's ``models.json``; False when nothing was written.
 
-    Never waits: another writer holding ``models.lock`` means this one skips;
-    ``locked`` means the caller already holds it through ``listing_lock``.
+    Never waits for ``models.lock``: another writer holding it means this one skips;
+    ``locked`` means the caller already holds it through ``listing_lock``. Waits briefly
+    for the registry lock, so it runs off the event loop.
     Writes nothing below MODEL_LISTING's epoch, for a logged-out account, or for
     a login that is no longer current.
     """
