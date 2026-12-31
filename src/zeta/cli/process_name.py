@@ -36,10 +36,11 @@ class _QualifiedSource:
 
 def main() -> int:
     cli_startup()
-    _name_console_process()
     from .main import main as run
 
-    return run()
+    # The CLI names the process once it has selected the route: the macOS alias
+    # writes under the home and re-executes, so a read-only route must skip it.
+    return run(name_process=_name_console_process)
 
 
 def _name_console_process() -> None:
