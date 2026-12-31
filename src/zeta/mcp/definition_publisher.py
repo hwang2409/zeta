@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 from ..core.abort import AbortSignal
 from ..protocol.types import StructuredToolResult
+from ..runtime.execution import NESTED_TOOL_PARENT, ToolExecutionContext
 from ..telemetry.effects import (
     ExternalToolCancelled,
     ExternalToolEffectSpec,
@@ -28,6 +29,7 @@ from ..tools.registry import ToolRegistry
 from ..tools.wire_schema import wire_parameters
 from .client import MCPTool, make_error_result, notice
 from .config import MCPServerConfig, tool_prefix
+from .forms import FormOperation
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +85,8 @@ class MCPDefinitionPublisher:
             return False
 
         async def handler(
-            arguments: dict[str, object], abort_signal: AbortSignal
+            arguments: dict[str, object], abort_signal: AbortSignal,
+            *, execution_context: ToolExecutionContext | None = None,
         ) -> StructuredToolResult:
             linked = current_effect_link() is not None
             if self._primary_registry_only and target is not self._registry:
@@ -95,9 +98,20 @@ class MCPDefinitionPublisher:
             effect = begin_current_effect(ExternalToolEffectSpec(
                 "external_tool", "mcp_call", self.name, tool.name, generation, "submitted",
             )) if linked else None
+            operation = None
+            if (execution_context is not None and execution_context.mcp_forms is not None
+                    and execution_context.form_binding_live is not None):
+                parent = NESTED_TOOL_PARENT.get()
+                wall = parent.wall_left() if parent is not None and parent.wall_left is not None else None
+                operation = FormOperation(
+                    execution_context.mcp_forms, self.name, name, execution_context.tool_call.id,
+                    execution_context.form_binding_live, abort_signal,
+                    code_parent_id=parent.call_id if parent is not None else None,
+                    code_deadline=asyncio.get_running_loop().time() + max(0, wall) if wall is not None else None,
+                )
             try:
                 result = await self.call_tool(
-                    tool.name, arguments, abort_signal, generation=generation
+                    tool.name, arguments, abort_signal, generation=generation, form_operation=operation
                 )
             except asyncio.CancelledError:
                 if effect is not None:
@@ -124,6 +138,7 @@ class MCPDefinitionPublisher:
                 parameters=tool.input_schema,
                 approval_subject=self.config.approval_subjects.get(tool.name),
                 validate_arguments=False,
+                annotations=tool.annotations,
             )
         except (TypeError, ValueError) as exc:
             logger.warning("skipping MCP tool %s: invalid input schema: %s", name, exc)
