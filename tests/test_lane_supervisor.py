@@ -24,7 +24,7 @@ from zeta.accounts import AccountId
 from zeta.cli.main import build_parser
 from zeta.core.session import SessionManager
 from zeta.durable_roles import LaneConflict, RoleConflict, claim_role, host, read_roles
-from zeta.durable_roles.lane_commands import EditQueue, SkipTicket
+from zeta.durable_roles.lane_commands import EditQueue, ReserveLead, SkipTicket
 from zeta.durable_roles.lane_control import (
     LaneCommandError,
     commit_lane,
@@ -90,7 +90,7 @@ async def lanes(tmp_path, monkeypatch):
     monkeypatch.setattr("zeta.agent.runner.spawn_child", spawn_child)
     worktree = await asyncio.to_thread(_worktree, tmp_path, "lead")
     return SimpleNamespace(
-        registry=registry, project=project, root=root, sessions=manager.sessions_dir, spawned=spawned,
+        registry=registry, project=project, root=root, sessions=manager.sessions_dir, spawned=spawned, manager=manager,
         spawn=spawn_child, gate=gate, worktree=worktree, tmp_path=tmp_path,
     )
 
@@ -364,6 +364,32 @@ async def test_an_unavailable_worktree_or_profile_holds_the_lane(lanes, blocker,
     _, lane = await asyncio.to_thread(_lane, env)
     assert lane.lead.hold_reason.value == blocker and env.spawned == {}
     assert loop.notices[-1] == f"[zeta] lane: lane durable: held: {blocker}"
+
+
+async def test_an_unbound_reservation_of_an_earlier_root_holds_ambiguous(lanes):
+    env = lanes
+    await asyncio.to_thread(_create, env, ["ZETA-1"])
+    record, lane = await asyncio.to_thread(_lane, env)
+    await asyncio.to_thread(commit_lane, env.registry, env.project, record, lane.lane_id, ReserveLead(), retries=0)
+    opened = await asyncio.to_thread(
+        env.manager.create, provider="codex", model=MODEL, cwd=env.tmp_path, project_id=env.project,
+    )
+    opened.store.close()
+    successor = opened.metadata.session_id
+
+    def switch():
+        with claim_role(env.registry, env.project, ROLE) as claim:
+            claim.switch(expected=claim.read(), switch_id="c" * 32, new_root=successor, refs=(), permit=host.host_permit)
+
+    await asyncio.to_thread(switch)
+    loop = _RootLoop(env)
+    loop.store.session_id = successor
+    async with AsyncExitStack() as stack:
+        await _supervise(stack, env, loop)
+    _, lane = await asyncio.to_thread(_lane, env)
+    # The earlier root may have started a lead before the switch: never a second one on a guess.
+    assert lane.lead.reservation.source_root == env.root and lane.lead.hold_reason.value == "ambiguous"
+    assert env.spawned == {}
 
 
 async def test_lane_tool_row_renders_its_status():

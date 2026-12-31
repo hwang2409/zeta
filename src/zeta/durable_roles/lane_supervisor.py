@@ -11,6 +11,7 @@ runs off the loop. Per lane:
     reserved, unbound -> verify worktree + profile -> idempotent spawn -> ConfirmLead
     bound, running    -> nothing (child recovery re-attaches it after a restart)
     bound, completed  -> FinishLead (done reserves the next ticket in the same CAS)
+    reserved by an earlier root, unbound -> hold ambiguous (it may have started a lead)
     held / reported   -> nothing until a person retries or skips
 
 A paused host (upgrade fence) reserves and starts nothing; it still folds
@@ -155,9 +156,11 @@ class LaneSupervisor:
             return None
         reservation = slot.reservation
         if slot.run_id is None:
-            # A reservation made by an earlier root is started under that source's context (not wired yet).
-            if self._paused() or reservation.source_root != record.current_root:
+            if self._paused():
                 return None
+            if reservation.source_root != record.current_root:
+                # An earlier root reserved it and may have started a lead before the switch: a person decides.
+                return await self._hold(record, lane, reservation, HoldReason.AMBIGUOUS)
             return await self._start(record, lane, reservation)
         entry = self._loop.store.delivery_fold.completions_by_child.get(slot.run_id)
         if entry is None:
