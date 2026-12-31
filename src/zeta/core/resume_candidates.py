@@ -12,7 +12,7 @@ under a settled one is re-homed by recovery, so it still counts. What only trans
 record (a completion notice, an accepted finish report) is not checked: a counted child
 is unfinished by compact state, and recovery may still settle it.
 
-Roots come newest first from ``session_recency.newest_roots``, which reads a root's
+Roots come newest first from ``session_metadata.recency.newest_roots``, which reads a root's
 metadata only when the scan reaches it. Every scan has one work budget, charged one unit
 for each root's metadata and each child file it reads (marker, lifecycle, state), and one
 byte budget charged at every read, with a per-file byte limit. It stops at once when
@@ -50,7 +50,7 @@ from .session_files import (
     session_directory,
 )
 from .session_metadata import SessionMetadata
-from .session_recency import newest_roots
+from .session_metadata.recency import newest_roots
 
 logger = logging.getLogger(__name__)
 

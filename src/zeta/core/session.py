@@ -99,7 +99,7 @@ from .session_metadata import (
     META_VERSION, OpenedSession, SessionMetadata, legacy_relay_authority_warning, prepare_metadata_publication,
     warn_legacy_relay_authority,
 )
-from .session_recency import newest_roots
+from .session_metadata.recency import newest_roots
 from .session_links import (
     _PROJECT_ROLES,
     associate_project as associate_project_link,

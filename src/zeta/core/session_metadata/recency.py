@@ -22,8 +22,8 @@ from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from .session_files import session_root
-from .session_metadata import SessionMetadata
+from ..session_files import session_root
+from . import SessionMetadata
 
 MTIME_MARGIN_NS = 5_000_000_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
