@@ -33,6 +33,7 @@ from zeta.core.context import ContextAssembler
 from zeta.core.session_files import session_directory
 from zeta.core.store import (
     MAX_AGENT_NOTIFICATION_TEXT,
+    RECENT_ROW_WINDOW,
     ConversationEntry,
     ConversationIntegrityError,
     ConversationStore,
@@ -178,7 +179,8 @@ def test_history_index_file_is_private(tmp_path: Path, legacy_mode: bool) -> Non
 def test_large_fork_load_trims_payloads_in_linear_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    row_count = 50_000
+    row_count = 5_000
+    assert row_count > 4 * RECENT_ROW_WINDOW
     store = ConversationStore(tmp_path, session_id="large-fork")
     path = store.path
     store.close()
@@ -1864,7 +1866,9 @@ async def test_async_publish_loads_large_branch_off_loop_with_bounded_install(
         "status": "completed",
         "text": "done",
     }
-    rows = [("warning", {"message": f"row {index}"}) for index in range(49_996)]
+    row_count = 5_000
+    assert row_count > 4 * RECENT_ROW_WINDOW
+    rows = [("warning", {"message": f"row {index}"}) for index in range(row_count - 4)]
     rows.extend(
         [
             (

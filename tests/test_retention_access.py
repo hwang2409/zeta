@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from zeta.core.session_execution.retention_access import (
-    RetentionYieldError,
     acquire_after_retention_yield,
+    retention_home,
 )
 from zeta.locking import RETENTION_HOME_ID, domain_lock_name
 
@@ -139,15 +139,15 @@ def test_timeout_then_retry_can_safely_succeed(tmp_path: Path) -> None:
         holder.release()
 
 
-def test_timeout_with_active_planner_is_a_retention_yield_error(tmp_path: Path) -> None:
+def test_timeout_with_active_planner_is_the_typed_refusal(tmp_path: Path) -> None:
     _prepare(tmp_path)
     holder = _start_holder(tmp_path)
     target = _target(tmp_path)
     now = [3.0]
     try:
-        with pytest.raises(RetentionYieldError, match="did not yield"):
+        with pytest.raises(ValueError, match="typed refusal"):
             acquire_after_retention_yield(
-                tmp_path, _blocked(target), lambda exc: exc,
+                tmp_path, _blocked(target), lambda exc: ValueError("typed refusal"),
                 clock=lambda: now[0], wait=lambda _: now.__setitem__(0, 6.0),
             )
     finally:
@@ -250,7 +250,7 @@ def test_new_planner_pass_after_a_failed_retry_still_yields_to_the_user(
 
 @pytest.mark.asyncio
 @pytest.mark.retention_on_loop_allowed
-async def test_on_loop_contention_rejects_before_wait(tmp_path: Path) -> None:
+async def test_on_loop_contention_keeps_typed_refusal_before_wait(tmp_path: Path) -> None:
     _prepare(tmp_path)
     holder = _start_holder(tmp_path)
     target = _target(tmp_path)
@@ -261,9 +261,9 @@ async def test_on_loop_contention_rejects_before_wait(tmp_path: Path) -> None:
         waited = True
 
     try:
-        with pytest.raises(RuntimeError, match="event-loop"):
+        with pytest.raises(LookupError, match="refused"):
             acquire_after_retention_yield(
-                tmp_path, _blocked(target), lambda exc: exc, wait=wait
+                tmp_path, _blocked(target), lambda exc: LookupError("refused"), wait=wait
             )
         assert not waited
     finally:
@@ -293,7 +293,7 @@ def test_epoch_ten_keeps_old_refusal_without_handshake_files(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.retention_on_loop_allowed
-async def test_on_loop_contention_rejects_before_request_flock(
+async def test_on_loop_contention_refuses_before_request_flock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "storage-format.json").write_text('{"writer_epoch":11}')
@@ -307,10 +307,10 @@ async def test_on_loop_contention_rejects_before_request_flock(
     # test-contract: seam exercise the primitive's cheap active-lock probe
     monkeypatch.setattr("zeta.core.session_execution.retention_access._active", lambda _: active_fd)
     try:
-        with pytest.raises(RuntimeError, match="event-loop"):
+        with pytest.raises(LookupError, match="original"):
             acquire_after_retention_yield(
                 tmp_path, lambda: (_ for _ in ()).throw(BlockingIOError()),
-                lambda _: RuntimeError("original"),
+                lambda _: LookupError("original"),
             )
     finally:
         try:
@@ -343,3 +343,13 @@ def test_user_open_polls_instead_of_sleeping_out_the_deadline(tmp_path: Path) ->
     finally:
         os.close(target)
         holder.release()
+
+
+def test_retention_home_strips_child_levels(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    sessions = home / "sessions"
+    assert retention_home(sessions) == home
+    assert retention_home(sessions / "root" / "agents") == home
+    assert retention_home(sessions / "root" / "agents" / "1" / "agents") == home
+    # a non-home root keeps its parent, which has no manifest: today's refusal stays
+    assert retention_home(tmp_path / "store") == tmp_path

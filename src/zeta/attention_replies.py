@@ -167,7 +167,7 @@ class AttentionReplies:
 
     def resolve_local(self, attention_id: str, reply: str) -> ReplyOutcome:
         attention_id = self._validate_attention_id(attention_id)
-        reply = self._validate_reply(reply)
+        reply = self.validate_reply(reply)
         with self._operation() as recovered:
             self._reject_staged(attention_id, recovered)
             record = self._record(attention_id)
@@ -251,7 +251,7 @@ class AttentionReplies:
             return self._refusal(candidate, record.title, "the reply is empty")
         if len(body.encode()) > MAX_REPLY_BYTES:
             return self._refusal(candidate, record.title, f"the reply is over {MAX_REPLY_BYTES:,} bytes")
-        return self._validate_reply(body)
+        return self.validate_reply(body)
 
     @staticmethod
     def _record_unverified(
@@ -339,7 +339,7 @@ class AttentionReplies:
         from_session: str | None = None,
     ) -> ReplyOutcome:
         attention_id = self._validate_attention_id(attention_id)
-        reply = self._validate_reply(reply)
+        reply = self.validate_reply(reply)
         flush_ids = self._validate_flush_ids(flush_ids)
         if flush_ids is not None or from_session is not None:
             from_session = self._validate_from_session(from_session)
@@ -465,7 +465,7 @@ class AttentionReplies:
 
     def reply(self, attention_id: str, reply: str, from_session: str) -> ReplyOutcome:
         attention_id = self._validate_attention_id(attention_id)
-        reply = self._validate_reply(reply)
+        reply = self.validate_reply(reply)
         from_session = self._validate_from_session(from_session)
         with self._operation() as recovered:
             self._reject_staged(attention_id, recovered)
@@ -645,7 +645,7 @@ class AttentionReplies:
         return attention_id
 
     @staticmethod
-    def _validate_reply(reply: object) -> str:
+    def validate_reply(reply: object) -> str:
         if (
             not isinstance(reply, str)
             or not reply.strip()
@@ -679,7 +679,7 @@ class AttentionReplies:
                     "replies must be a list of attention id and reply pairs"
                 )
             pairs.append(
-                (cls._validate_attention_id(item[0]), cls._validate_reply(item[1]))
+                (cls._validate_attention_id(item[0]), cls.validate_reply(item[1]))
             )
         if len({item_id for item_id, _reply in pairs}) != len(pairs):
             raise ValueError("replies must contain unique attention ids")

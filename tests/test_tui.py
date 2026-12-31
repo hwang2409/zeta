@@ -14656,7 +14656,7 @@ async def test_tui_close_hands_off_blocked_todo_source(
     control = app._agent_navigation._todo_control
     control.request(child.session_dir)
     assert control._task is not None
-    await control._task
+    await await_or_fail(control._task, what="todo source first refresh")
     source = control._source
     assert source is not None
     entered = threading.Event()
@@ -14695,7 +14695,8 @@ async def test_tui_close_hands_off_blocked_todo_source(
         source._lock.release()
 
     assert await asyncio.to_thread(closed.wait, 10)
-    assert source._store is None
+    assert source._closed
+    assert source._snapshot is None
     assert control._snapshot is None
     assert not published.is_set()
     assert _fd_count() <= baseline
