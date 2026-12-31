@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -2837,11 +2838,17 @@ def hub_sha(kind: int, number: int) -> str:
 
 class TrainHub:
     """github and git for one gate: PR heads and their checks, trains built with merge-tree and commit-tree, CI that
-    takes ci_s on the clock, reruns, and merges that move main. A train is red while it holds a red PR; a flaky PR
-    makes only the first CI attempt of a train red."""
+    takes ci_s on the clock (queue_s of it waiting for a runner), reruns, and merges that move main. A train is red
+    while it holds a red PR; a flaky PR makes only the first CI attempt of a train red; an early PR makes ruff fail
+    at once on the first attempt while pytest still runs. Like github, a rerun of a run in progress is refused."""
+
+    TURN_CAP_S = 12 * 3600  # virtual time one turn may take: a regression that never exits fails, never hangs
 
     def __init__(self, module, state: Path, clock: GateClock, ci_s: float = 900) -> None:
-        self.module, self.state, self.clock, self.ci_s = module, state, clock, ci_s
+        self.module, self.state, self.clock, self.ci_s, self.queue_s = module, state, clock, ci_s, 60.0
+        self.argv: tuple[str, ...] = ()  # extra `run` options of every turn
+        self.early: set[int] = set()
+        self.refused: list[str] = []  # reruns github refused
         self.main, self.base = hub_sha(1, 0), {}  # base: the main sha a commit was built on
         self.prs: dict[int, dict] = {}  # number -> head, state, merged, checks (green/pending/red) or train facts
         self.members: dict[str, set[int]] = {}  # commit -> source PRs it merges
@@ -2864,11 +2871,11 @@ class TrainHub:
         gate.command = self.command
         return gate
 
-    def queue_run(self, pr: int) -> None:
+    def queue_run(self, pr: int, *argv: str) -> None:
         """pr's run joins and waits: a live pr lock and an admission."""
         self.fds[pr] = self.module.try_flock(self.state / f"pr-{pr}.lock")
         assert self.fds[pr] is not None
-        gate = self.queued[pr] = self.gate("run", str(pr), "--lane", f"l{pr}", "--head", self.prs[pr]["head"])
+        gate = self.queued[pr] = self.gate("run", str(pr), "--lane", f"l{pr}", "--head", self.prs[pr]["head"], *argv)
         with gate.state.locked():
             self.module.join_queue(gate, None, gate.args.head)
 
@@ -2876,10 +2883,20 @@ class TrainHub:
         """pr's run (a re-run of its queued one, as its lane would) takes its turn: its exit code."""
         os.close(self.fds.pop(pr))
         self.queued.pop(pr, None)
+        cap = self.clock.now + self.TURN_CAP_S
+
+        def capped() -> None:
+            if self.clock.now > cap:
+                pytest.fail(f"#{pr}'s turn ran past {self.TURN_CAP_S} s of gate time")
+
+        self.clock.on_sleep = capped
         try:
-            return self.module.run(self.gate("run", str(pr), "--lane", f"l{pr}", "--head", self.prs[pr]["head"]))
+            return self.module.run(self.gate("run", str(pr), "--lane", f"l{pr}", "--head", self.prs[pr]["head"],
+                                             *self.argv))
         except self.module.GateExit as error:
             return error.code
+        finally:
+            self.clock.on_sleep = lambda: None
 
     def close(self) -> None:
         for fd in self.fds.values():
@@ -2900,10 +2917,18 @@ class TrainHub:
         running = self.clock.now - facts["started"]
         red = bool(self.members[sha] & self.red) or (facts["attempt"] == 1 and bool(self.members[sha] & self.flaky))
         attempt = facts["attempt"]
-        return [{"id": attempt * 100000 + pr * 10 + i, "name": n,
-                 "status": "queued" if running < 60 else "in_progress" if running < self.ci_s else "completed",
-                 "conclusion": None if running < self.ci_s else "failure" if red and n == "pytest" else "success",
-                 "details_url": f"https://github.com/o/r/actions/runs/{pr}/job/{attempt}"} for i, n in enumerate(names)]
+        early = attempt == 1 and bool(self.members[sha] & self.early) and running >= self.queue_s
+
+        def check(i: int, n: str) -> dict:
+            if early and n == "ruff":
+                status, conclusion = "completed", "failure"
+            else:
+                status = "queued" if running < self.queue_s else "in_progress" if running < self.ci_s else "completed"
+                conclusion = None if running < self.ci_s else "failure" if red and n == "pytest" else "success"
+            return {"id": attempt * 100000 + pr * 10 + i, "name": n, "status": status, "conclusion": conclusion,
+                    "details_url": f"https://github.com/o/r/actions/runs/{pr}/job/{attempt}"}
+
+        return [check(i, n) for i, n in enumerate(names)]
 
     def reply(self, status: int, body: object) -> str:
         return f"HTTP/2.0 {status} X\n\n{json.dumps(body)}"
@@ -2916,8 +2941,12 @@ class TrainHub:
             code = self.merge(int(args[3]), args[6])
         elif args[1:3] == ["run", "rerun"]:
             train = self.prs[int(args[3])]
-            train.update(attempt=train["attempt"] + 1, started=self.clock.now)
-            self.ci_rounds += 1
+            if self.clock.now - train["started"] < self.ci_s:  # github: the workflow run is still in progress
+                self.refused.append(args[3])
+                code = 1
+            else:
+                train.update(attempt=train["attempt"] + 1, started=self.clock.now)
+                self.ci_rounds += 1
         else:
             out = self.api(args[4], args[5].removeprefix("repos/{owner}/{repo}/"), args[6:][1::2])
         return subprocess.CompletedProcess(args, code, out, "")
@@ -3121,3 +3150,96 @@ def test_a_dead_entry_at_the_queue_head_does_not_block_the_lock(hub: TrainHub) -
     assert waiting is None, f"a dead entry blocked the lock: {waiting}"
     assert [e["pr"] for e in json.loads((hub.state / "queue.json").read_text())] == [12]
     waiter.release()
+
+
+def test_a_hold_or_solo_run_passes_every_rider_behind_an_idle_driver(hub: TrainHub) -> None:
+    hub.pull(10, "pending")
+    hub.pull(11, "pending")
+    for pr in (10, 11):
+        hub.queue_run(pr)
+    queue = json.loads((hub.state / "queue.json").read_text())
+    queue[0]["idle_until"] = hub.clock.now + 600  # #10 drove a turn and found nothing ready, #11 included
+    (hub.state / "queue.json").write_text(json.dumps(queue))
+    hub.fds[12] = hub.module.try_flock(hub.state / "pr-12.lock")
+    solo = hub.gate("run", "12", "--lane", "l12")
+    with solo.state.locked():
+        hub.module.join_queue(solo, None, hub.pull(12))
+    try:
+        with solo.state.locked():
+            waiting = hub.module.turn_once(solo)
+        assert waiting is None, f"a rider the idle driver found not ready blocked a solo run: {waiting}"
+    finally:
+        solo.release()
+
+
+def test_a_ruff_red_while_pytest_runs_reruns_once_the_run_completed_and_merges_the_train(hub: TrainHub) -> None:
+    for pr in (11, 12, 13):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    hub.early.add(12)  # ruff fails on the first attempt within a minute; pytest runs on for 15 min
+    code = hub.turn(11)
+    assert hub.refused == [], "the gate asked github to rerun a workflow run still in progress"
+    assert hub.merged == [[11, 12, 13]], "a flake that failed while CI ran split the train without its rerun"
+    assert code == 0 and hub.ci_rounds == 2
+    [hold] = turn_records(hub)
+    assert [(r["result"], r.get("rerun")) for r in hold["rounds"]] == [("merged", ["ruff"])]
+
+
+def test_a_refused_rerun_cancels_the_reruns_it_started_and_counts_red(hub: TrainHub) -> None:
+    calls: list[list[str]] = []
+
+    def command(args: list[str]) -> subprocess.CompletedProcess:
+        calls.append(args[1:])
+        return subprocess.CompletedProcess(args, int(args[1:4] == ["run", "rerun", "72"]), "", "")
+
+    runs = [{"details_url": f"https://github.com/o/r/actions/runs/{n}/job/1"} for n in (71, 72)]
+    assert hub.module.rerun_failed(SimpleNamespace(command=command), runs) is False
+    assert calls == [["run", "rerun", "71", "--failed"], ["run", "rerun", "72", "--failed"], ["run", "cancel", "71"]]
+
+
+@pytest.mark.parametrize("cap, merged, code", [("240", [[11]], 0), ("120", [], 3)])
+def test_a_runner_wait_pauses_each_round_bound_but_counts_against_the_hold_cap(
+        hub: TrainHub, cap: str, merged: list, code: int) -> None:
+    # each CI attempt waits 50 min for a runner, then runs 8: a red round with its rerun is 116 min of wall clock
+    # and 16 counted, past the 20 min bound only if a pause counted; the cut half's round brings the hold to 174 min
+    hub.queue_s, hub.ci_s = 50 * 60.0, 58 * 60.0
+    hub.argv = ("--deadline-min", "20", "--hold-cap-min", cap)
+    for pr in (11, 12):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    hub.red.add(12)
+    assert hub.turn(11) == code
+    assert hub.merged == merged
+    [hold] = turn_records(hub)
+    if code:
+        assert "lock-hold cap reached (120 min" in hold["result"], hold
+    else:
+        assert hold["hold_s"] > 170 * 60
+
+
+def test_a_train_member_past_its_queue_bound_keeps_its_admission_while_its_train_runs(hub: TrainHub) -> None:
+    for pr in (11, 12):
+        hub.pull(pr)
+    hub.queue_run(12, "--queue-max-min", "1")
+    member = hub.queued[12]
+    driver = hub.gate("run", "11", "--lane", "l11", "--head", hub.prs[11]["head"])
+    assert driver.try_take()
+    try:
+        with driver.state.locked():  # #11 drives a train with #12 in it
+            driver.state.write_owner({**driver.state.owner(), "train_keys": [member.admission_key]})
+        polls = []
+
+        def poll(seconds: float, sleep=member.sleep) -> None:
+            polls.append(seconds)
+            if sum(polls) > 150:  # the bisect outlasts #12's 60 s queue bound
+                raise StopIteration
+            sleep(seconds)
+
+        member.sleep = poll
+        with pytest.raises(StopIteration):
+            hub.module.wait_turn(member, member.args.head)
+        with member.state.locked():
+            record = member.state.admission(member.admission_key)
+        assert record["state"] == "active", f"#12 abandoned an admission its running train still tests: {record}"
+    finally:
+        driver.release()
