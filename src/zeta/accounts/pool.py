@@ -193,7 +193,9 @@ def apply_facts(state: PoolState, facts: Sequence[PoolFact], now: float) -> tupl
                 extra.discard(fact.account)
                 woke = True
         elif isinstance(fact.value, float):
-            login.setdefault(fact.account, fact.value)
+            # the newest logout counts: an older since would stay stale after a missed clear
+            if fact.value > login.get(fact.account, -math.inf):
+                login[fact.account] = fact.value
         elif login.pop(fact.account, None) is not None:
             woke = True
     after = replace(state, marks=marks, extra_usage=frozenset(extra), login=login)
@@ -221,9 +223,10 @@ class AccountPool:
 
     # -- reads ---------------------------------------------------------------
 
-    def enabled(self) -> bool:
+    def enabled(self, feature: StorageFeature = StorageFeature.ACCOUNT_POOL) -> bool:
+        """Whether the home is at the pool's epoch (or ``feature``'s, a later pool feature)."""
         with open_writer(self._store.home, expected_identity=self._store._expected_identity) as lease:
-            return feature_enabled(lease.observed_epoch, StorageFeature.ACCOUNT_POOL)
+            return feature_enabled(lease.observed_epoch, feature)
 
     def read(self) -> PoolState | None:
         """The stored pool without the lock; None below the epoch. Off the event loop."""
@@ -251,10 +254,14 @@ class AccountPool:
             key = str(item.account)
             usage = item.usage
             fresh = usage is not None and usage.freshness == "now" and not usage.auth_failed
+            since = state.login.get(key)
+            # the same stale rule as ``choose``: a newer login hides the flag
+            if since is not None and (mtime := _mtime(self._store.credential_path(item.account))) is not None:
+                since = None if mtime > since else since
             rows.append(PoolAccountRow(
                 item.account, item.label,
                 100.0 - max(live_windows(usage, now), default=0.0) if fresh else None,
-                len(state.picks.get(key, ())), state.marks.get(key), state.login.get(key),
+                len(state.picks.get(key, ())), state.marks.get(key), since,
                 key in state.extra_usage,
             ))
         return PoolStatus(tuple(rows), state.alert)
@@ -313,7 +320,7 @@ class AccountPool:
             return self._rank(options, displays, PoolState(), exclude, credentials)
 
     def _rank(self, options, displays, state: PoolState, exclude, credentials) -> Choice | None:
-        from .status import pick_child_account
+        from .status import failover_target_blocked, pick_child_account
 
         now = datetime.now(UTC)
         blocked = {str(account) for account in exclude} | set(state.extra_usage) | set(state.marks)
@@ -337,6 +344,12 @@ class AccountPool:
                 account for name in (refused.available_on if refused else ())
                 if str(account := AccountId(*name.split(":", 1))) not in blocked
             ]
+            if (
+                refused is None and str(anchor) not in blocked and anchor in refusals
+                and not failover_target_blocked(displays, anchor, now)
+            ):
+                # no account has fresh usage: the anchor (the caller's or the default) still serves
+                listed.append(anchor)
             chosen = pick_child_account(
                 anchor, displays, now, default=default, eligible=eligible,
                 fallback=sorted(listed, key=lambda account: account != default), penalty=penalty,
@@ -457,6 +470,10 @@ class PoolMarks:
     def extra_usage(self, account: AccountId) -> None:
         self._put(PoolFact(str(account), "extra_usage", True), account)
 
+    def logged_out(self, account: AccountId) -> None:
+        """The provider refused this account's login; ``choose`` skips it until a newer login."""
+        self._put(PoolFact(str(account), "login", time.time()), account)
+
     def served(self, account: AccountId, *, held: bool, extra_cleared: Collection[AccountId]) -> None:
         """A request on ``account`` succeeded: clear what this process knows was flagged. Memory only."""
         if held:
@@ -486,19 +503,25 @@ class PoolMarks:
                 self._worker.start()
 
     def _drain(self) -> None:
-        while True:
+        try:
+            while True:
+                with self._lock:
+                    facts = list(self._facts.values())
+                    self._facts.clear()
+                    if not facts:
+                        self._worker = None
+                        return
+                try:
+                    self._pool.commit(facts)
+                except (AccountError, OSError, StorageFormatError, ValueError) as exc:
+                    if not self._failure_logged:
+                        self._failure_logged = True
+                        logger.warning("account pool write failed: %s", type(exc).__name__)
+        finally:
+            # an unexpected exit must not leave a dead worker that blocks every later drain
             with self._lock:
-                facts = list(self._facts.values())
-                self._facts.clear()
-                if not facts:
+                if self._worker is threading.current_thread():
                     self._worker = None
-                    return
-            try:
-                self._pool.commit(facts)
-            except (AccountError, OSError, StorageFormatError, ValueError) as exc:
-                if not self._failure_logged:
-                    self._failure_logged = True
-                    logger.warning("account pool write failed: %s", type(exc).__name__)
 
 
 # -- stored format -------------------------------------------------------------

@@ -23,7 +23,7 @@ from ...agent.receipt import (
     split_killed_task_notice,
     terminal_state,
 )
-from ...core.child_lifecycle import SWITCH_REASONS, resolve_recorded_child_model
+from ...core.child_lifecycle import STORED_SWITCH_REASONS, resolve_recorded_child_model
 from ...core.child_questions import answer_question_id
 from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
@@ -677,7 +677,7 @@ def _render_child_hold(
     result = f"{reason.replace('_', ' ')} until {until}"
     if switch:
         not_switched = switch.get("reason")
-        known = isinstance(not_switched, str) and not_switched in SWITCH_REASONS
+        known = isinstance(not_switched, str) and not_switched in STORED_SWITCH_REASONS
         result += f"; no switch: {not_switched.replace('_', ' ') if known else 'unknown'}"
     return render_agent_message(
         _notice_header(event, "hold", identity, "held"),

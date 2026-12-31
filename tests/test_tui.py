@@ -2520,6 +2520,14 @@ def test_scrollback_stream_events_render() -> None:
                 "source": "settings", "account": "codex:work1",
             },
         ),
+        StreamEventType.ACCOUNT_FAILOVER: StreamEvent(
+            StreamEventType.ACCOUNT_FAILOVER,
+            data={
+                "agent_instance_id": "root:1", "cause": "usage_limit", "class": "frontier",
+                "from_account": "anthropic:work", "to_account": "codex:work2",
+                "from_model": "claude-opus-5-5", "to_model": "gpt-6.2-sol",
+            },
+        ),
         StreamEventType.TOOL_EXECUTION_START: StreamEvent(
             StreamEventType.TOOL_EXECUTION_START, tool_call=call
         ),

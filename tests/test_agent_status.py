@@ -97,7 +97,6 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
             "prompt": "inspect",
             "description": "background",
             "background": True,
-            "pin_provider": True,
         },
     )
     backend = PerActorFakeBackend(
@@ -160,7 +159,7 @@ async def test_agent_status_round_trip_and_live_snapshot(tmp_path: Path) -> None
         (Path(child_path) / "agent_lifecycle.json").read_text(encoding="utf-8")
     )
     assert durable_lifecycle["current_step"] == "starting"
-    assert durable_lifecycle["provider_switch"] == {"state": "pinned"}
+    assert "provider_switch" not in durable_lifecycle
 
     try:
         await await_or_fail(
@@ -857,7 +856,7 @@ def test_child_card_shows_switched_from_model_for_live_and_receipt(tmp_path: Pat
         card.set_child_session_path(path)
         live = StringIO()
         Console(file=live, force_terminal=False, width=200).print(card.current())
-        assert "offline · switched from gpt-5.6-sol · running" in live.getvalue()
+        assert "offline · switched from gpt-5.6-sol (subscription limit) · running" in live.getvalue()
         event = StreamEvent(
             StreamEventType.TOOL_EXECUTION_END,
             tool_call=call,
@@ -867,7 +866,12 @@ def test_child_card_shows_switched_from_model_for_live_and_receipt(tmp_path: Pat
         )
         receipt = AgentCard.render_receipt(event)
         assert receipt is not None
-        assert "0 tool calls · switched from gpt-5.6-sol" in receipt.plain
+        assert "0 tool calls · switched from gpt-5.6-sol (subscription limit)" in receipt.plain
+        # the card shows the last switch: a later account move replaces the model switch
+        moved = {**_SWITCHED, "state": "moved", "reason": "usage_limit", "to_account": "codex:work2"}
+        publish_live_agent_lifecycle(child.agent_lifecycle_path, _seed_provider_switch(child, moved))
+        last = AgentCard.render_receipt(event)
+        assert last is not None and "moved codex:work1 -> codex:work2 (usage limit)" in last.plain, last.plain
         publish_live_agent_lifecycle(child.agent_lifecycle_path, _seed_provider_switch(child, {"state": "pinned"}))
         unswitched = AgentCard.render_receipt(event)
         assert unswitched is not None

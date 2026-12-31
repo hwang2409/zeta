@@ -246,18 +246,50 @@ def test_write_behind_marks_coalesce_and_skip_unchanged(tmp_path: Path) -> None:
     assert pool_wake_stamp(home) is None
 
 
-@pytest.mark.parametrize("relogged", [False, True])
-def test_a_login_mark_is_stale_once_oauth_json_is_newer(tmp_path: Path, relogged: bool) -> None:
+@pytest.mark.parametrize("case", ["relogged", "still_out", "newer_logout"])
+def test_a_login_mark_is_stale_once_oauth_json_is_newer(tmp_path: Path, case: str) -> None:
     _, store = _home(tmp_path, used=(90.0, 10.0))
     credential = store.credential_path(SECOND)
     mtime = credential.stat().st_mtime
-    since = mtime - 60 if relogged else mtime + 60
-    assert store.pool.commit([PoolFact(str(SECOND), "login", float(since))])
+    since = mtime - 60 if case == "relogged" else mtime + 60
+    if case == "newer_logout":
+        # an older logout first; the newer one must replace it, or the mark looks stale
+        assert store.pool.commit([PoolFact(str(SECOND), "login", float(mtime - 60))])
+    assert store.pool.commit([PoolFact(str(SECOND), "login", float(since))]), "each newer logout is recorded"
     choice = store.pool.choose((MODEL,), FIRST)
     assert choice is not None
-    assert choice.account == (SECOND if relogged else FIRST), (
+    assert choice.account == (SECOND if case == "relogged" else FIRST), (
         "a login newer than the mark makes it stale; otherwise the account is skipped"
     )
+    (row,) = [row for row in store.pool.status(store.list_display()).accounts if row.account == SECOND]
+    assert (row.login_since is None) is (case == "relogged"), "the panel row matches choose"
+
+
+def test_an_unexpected_drain_failure_does_not_stop_later_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, store = _home(tmp_path)
+    original = store.pool.commit
+    calls: list[int] = []
+
+    def commit(facts):
+        calls.append(len(facts))
+        if len(calls) == 1:
+            raise RuntimeError("unexpected")
+        return original(facts)
+
+    # test-contract: seam the first write-behind commit dies with an exception the drain does not expect
+    monkeypatch.setattr(store.pool, "commit", commit)
+    with pytest.MonkeyPatch.context() as quiet:
+        quiet.setattr(threading, "excepthook", lambda args: None)
+        store.pool.marks.mark(FIRST, "rate_limit", datetime.now(UTC) + timedelta(minutes=5))
+        worker = store.pool.marks._worker
+        assert worker is not None
+        worker.join(hang_guard())
+        assert not worker.is_alive() and store.pool.marks._worker is None, "the dead worker is released"
+    store.pool.marks.mark(SECOND, "rate_limit", datetime.now(UTC) + timedelta(minutes=5))
+    assert store.pool.marks.wait_idle(hang_guard())
+    assert "codex:second" in _stored(home).marks, "a later mark still reaches the pool"
 
 
 @pytest.mark.asyncio
@@ -310,6 +342,8 @@ async def test_accounts_panel_renders_pool_and_account_rows(tmp_path: Path) -> N
         loop.manager = manager
         loop.session_metadata = opened.metadata
         loop.account_context = context
+        # one class with a model no provider knows, one with no usable model at all
+        loop.tool_registry.model_classes = {"pair": ("gpt-6.2-sol", "mystery-model"), "ghost": ("mystery-model",)}
         app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
         async with owned_app(app):
             # test-contract: seam dispatch /accounts through the real slash command table.
@@ -322,6 +356,11 @@ async def test_accounts_panel_renders_pool_and_account_rows(tmp_path: Path) -> N
             assert "pool · 2 accounts · 1 live pick · 1 skipped" in plain, plain
             assert f"pool: usage limit until {stamp}" in plain, plain
             assert "pool: 1 live pick" in plain, plain
+            # codex:second is marked, so one codex account is ready; the unknown model is dropped
+            assert "class pair · gpt-6.2-sol (1 ready)" in plain, plain
+            assert "mystery-model" not in plain, plain
+            assert "class ghost · no usable model" in plain, plain
+            assert "class default · " in plain, plain
     finally:
         await asyncio.to_thread(opened.store.close)
 
@@ -337,6 +376,9 @@ async def test_serve_account_pool_status_rows_carry_no_identity_or_token(
     await asyncio.to_thread(store.pool.commit, [PoolFact(str(SECOND), "mark", Mark("rate_limit", until))])
     await asyncio.to_thread(store.pool.choose, (MODEL,), FIRST)
     monkeypatch.setenv("ZETA_ACCOUNT_HOME", str(home))
+    await asyncio.to_thread(
+        (home / "settings.toml").write_text, '[model_classes]\npair = ["gpt-6.2-sol", "mystery-model"]\n',
+    )
     server = ZetaServer(home=home, cwd=tmp_path, socket_path=short_socket_path(home), ws_port=0,
                         ws_discovery=home.parent / "ws.json", provider="codex")
     await await_or_fail(server.start(), what="serve start")
@@ -359,5 +401,9 @@ async def test_serve_account_pool_status_rows_carry_no_identity_or_token(
     assert rows["codex:first"]["headroom"] == pytest.approx(90.0)
     assert rows["codex:second"]["mark"] == {"cause": "rate_limit", "until": pytest.approx(until)}
     assert raw["result"]["alert"] is None
+    # the same class rows as /accounts: the configured class (unknown model dropped), then the default
+    classes = raw["result"]["classes"]
+    assert classes[0] == {"name": "pair", "models": ["gpt-6.2-sol"]}
+    assert [row["name"] for row in classes] == ["pair", "default"] and classes[1]["models"]
     text = json.dumps(raw)
     assert _codex_token("first") not in text and "refresh" not in text and "identity" not in text

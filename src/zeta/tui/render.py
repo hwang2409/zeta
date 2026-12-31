@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -554,6 +554,19 @@ def _compact_notification_text(value: str, limit: int) -> str:
     return bounded.plain + "..."
 
 
+def _account_failover_row(data: Mapping[str, Any], identity_index: AgentIdentityIndex | None) -> Text:
+    """One compact line: ``worker switched anthropic:work -> codex:work2 (usage limit) · gpt-6.2-sol``."""
+    handle, target = data.get("agent_instance_id"), data.get("to_account")
+    if not isinstance(handle, str) or not isinstance(target, str):
+        return Text("account switch unavailable", style=theme.ERROR)
+    identity = (identity_index or AgentIdentityIndex()).resolve(handle)
+    source = data.get("from_account") if isinstance(data.get("from_account"), str) else "its account"
+    cause = str(data.get("cause", "")).replace("_", " ")
+    model = data.get("to_model") if data.get("to_model") != data.get("from_model") else None
+    line = f"{identity.label} switched {source} -> {target} ({cause})" + (f" · {model}" if model else "")
+    return Text(_strip_terminal_controls(line), style=theme.NOTICE, overflow="ellipsis", no_wrap=True)
+
+
 # Every stream event is owned by scrollback, another TUI component, or is hidden
 # by design. Keep this exhaustive when adding a StreamEventType member.
 BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
@@ -565,6 +578,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
     StreamEventType.MODEL_SUCCESSOR,
+    StreamEventType.ACCOUNT_FAILOVER,
 })
 STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
@@ -581,6 +595,7 @@ STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN,
     StreamEventType.MODEL_SUCCESSOR,
+    StreamEventType.ACCOUNT_FAILOVER,
     StreamEventType.TOOL_EXECUTION_START,
     StreamEventType.TOOL_EXECUTION_UPDATE,
     StreamEventType.TOOL_EXECUTION_END,
@@ -660,6 +675,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.ACCOUNT_LIMIT: EventRow.NOTICE,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
     StreamEventType.MODEL_SUCCESSOR: EventRow.NOTICE,
+    StreamEventType.ACCOUNT_FAILOVER: EventRow.NOTICE,
     StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
 }
@@ -1052,6 +1068,8 @@ def render_event(
             overflow="ellipsis",
             no_wrap=True,
         )
+    if event.type is StreamEventType.ACCOUNT_FAILOVER:
+        return _account_failover_row(event.data, identity_index)
     if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call:
         message_render = render_agent_tool_message(event, True, identity_index)
         if message_render is not None:

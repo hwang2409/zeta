@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from ..models.catalog import ModelUnavailable
     from ..runtime.loop import AgentLoop
     from .background_owner import BackgroundAgentOwner, CancellationRequest
+    from .conversation_channel import HoldWake
     from .turn_limit import ChildTurnControl
 
 
@@ -83,6 +84,8 @@ class ChildRunTransitionOwner:
         self._cancellation: CancellationRequest | None = None
         self._winner: str | None = None
         self.quiescing = False
+        # the child's hold watcher and failover; the runtime's recovery hook reads it
+        self.hold_wake: HoldWake | None = None
         self._shutdown_suspended = False
         self._shutdown_settled = False
         self._provider_phase = "running"

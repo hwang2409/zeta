@@ -257,14 +257,25 @@ def held_attempt_failure(
     return replace(error, message=message)
 
 
-def account_generation(loop: Any) -> Callable[[], object]:
-    """Read the session's backend and account identity; a change ends a rate-limit hold."""
+def hold_probes(loop: Any) -> dict[str, Callable[[], object] | None]:
+    """The ``CompletionControl`` probes a rate-limit hold stats on each poll.
+
+    ``account_generation`` reads the session's backend and account identity: a
+    change ends the hold. ``pool_wake`` (children only; root failover is separate)
+    stats the account pool's wake stamp: a change hands the hold back to Deciding.
+    """
+
+    from ...accounts.pool import pool_wake_stamp
 
     context = getattr(loop, "account_context", None)
-    return lambda: (
-        loop.backend,
-        None if context is None else (context.active_provider, context.switch_sequence),
-    )
+    home = getattr(getattr(context, "store", None), "home", None)
+    return {
+        "account_generation": lambda: (
+            loop.backend,
+            None if context is None else (context.active_provider, context.switch_sequence),
+        ),
+        "pool_wake": None if home is None or loop.agent_instance_id is None else lambda: pool_wake_stamp(home),
+    }
 
 
 def task_is_cancelling() -> bool:
@@ -388,7 +399,8 @@ class InferenceObservation:
             reason = event.data.get("stop_reason")
             if type(reason) is str:
                 self._finish_reason = reason
-        elif event.type is StreamEventType.RETRY and "reason" in event.data:
+        elif event.type is StreamEventType.RETRY and "reason" in event.data and event.data.get("wake") != "pool":
+            # a pool wake re-emits the hold notice; it is no new attempt
             self._retries += 1
             delay = event.data.get("delay")
             self._span.retry(

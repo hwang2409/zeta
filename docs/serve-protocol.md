@@ -2887,9 +2887,10 @@ metadata, not vendor output or the profile name. With `child_recovery`, a
 suspended run has `status: "suspended"`; clients without it receive
 `status: "running"`.
 A row includes `provider_switch` only when the child lifecycle records one. It
-is an object with a nonempty string `state` (`"pinned"` when the `agent` call
-passed `pin_provider: true`) and optional string-or-null fields such as
-`reason`, `from_model`, `from_account`, `to_model`, `to_account`, and `detail`
+is an object with a nonempty string `state` (the last switch: `"moved"`,
+`"switched"`, or `"recovered"`; older records may say `"pinned"`) and optional
+string-or-null fields such as `reason` (the failover cause), `class`,
+`from_model`, `from_account`, `to_model`, `to_account`, and `detail`
 (at most 160 characters). Clients must accept a `state` or `reason` they do not
 know. `model` is always the child's current model.
 The negotiated `child_recovered` event carries a durable display-only notification
@@ -3602,27 +3603,29 @@ ignore it. Accepted feedback is a persisted `harness_notice` instead.
 
 `child_hold` is sent once per hold when a
 background child waits more than 15 minutes on a provider rate limit or a
-subscription limit; its data has `reason` (`rate_limit` or
-`subscription_limit`), `until` (ISO 8601), `provider`, `account` (string or
+subscription limit; its data has `reason` (`rate_limit`, `subscription_limit`,
+`login_required`, or `model_unavailable`), `until` (ISO 8601), `provider`, `account` (string or
 null), and `retry_after` (seconds). The child stays running. When the provider
 gave no reset time for a subscription limit (an Anthropic extra-usage
 rejection with no overage-reset header), `until` is only the next check time,
 not a reset, and the notice `text` says "no reset time from the provider"
 instead of "resets <time>".
-A subscription hold of a native child also carries `provider_switch`, an object
-with `state` (`moved`, `switched`, or `not_switched`), `reason`, `from_model`,
-`from_account`, `to_model`, `to_account`, and `detail` (string or null, at most
-160 characters). `moved` (reason `subscription_limit`) means the child moved to
-`to_account`, another account of the same provider with cached headroom, on the
-same model and continues there; the lifecycle records no `provider_switch` for a
-move. `switched` (reason `subscription_limit`) means the child moved
-once to the next model in its model class on another provider and continues there; `status`
-stays `held` and `to_model` is its model from then on. `not_switched` reasons are
-`target_account_held`, `no_target_account`, `no_target_model`,
-`already_switched`, `pinned`, and `switch_failed` (stored notices may also name
-`same_provider_headroom` or `no_fallback_model`). A child on an OpenAI-compatible endpoint account never
-moves account or switches provider: its hold reports `not_switched` with reason
-`pinned`, and no child switches to an OpenAI-compatible model;
+A native child held at a subscription limit first asks the account pool for the
+next account, then the next model of its class, as often as it is held. A move
+or switch that continues the child sends no `child_hold`; it sends an
+`account_failover` event instead. A native child that refuses for a login
+(`reason` `login_required`) or an unavailable model (`model_unavailable`) and
+has no target left also sends one `child_hold` at once and waits for the pool;
+its row shows `held` until an account is usable again. Such a `child_hold`
+carries `provider_switch`, an object with `state` (`not_switched`), `reason`,
+`class`, `from_model`, `from_account`, `to_model` and `to_account` (both null),
+and `detail` (string or null, at most 160 characters). Reasons are `exhausted`
+(no account has room for any model of the class) and `switch_failed` (each
+target refused its commit); stored notices may also name `target_account_held`,
+`no_target_account`, `no_target_model`, `already_switched`, `pinned`,
+`same_provider_headroom`, or `no_fallback_model`. A child on an
+OpenAI-compatible endpoint account never fails over: its hold has no
+`provider_switch`, and no child switches to an OpenAI-compatible model;
 clients must accept a `state` or `reason` they do not know.
 
 `child_stall` is sent once per stall when a background child is `running`, is
@@ -3984,6 +3987,25 @@ serve process sends one `model_successor` event, to clients that negotiated
 
 `source` is `profile`, `settings`, or `default`; `account` is an account
 whose list holds the successor. The event is live only and is not stored.
+
+### account failover (`account_failover_v1` feature)
+
+A native child held at a usage limit, refused for an account limit or login, or
+refused a model continues on another account of its model, or on the next model
+of its model class, with the same conversation and worktree. Each switch sends
+one live `account_failover` event to clients that negotiated
+`account_failover_v1` (offered only on a home with the account pool):
+
+```json
+{"agent_instance_id":"s1:1","cause":"usage_limit","class":"frontier","from_account":"anthropic:work","to_account":"codex:work2","from_model":"claude-opus-5-5","to_model":"gpt-6.2-sol"}
+```
+
+`cause` is `usage_limit`, `account_limit`, `login_required`, or
+`model_unavailable`; `class` is the class name, or `null` for a profile with one
+model; `from_account` is `null` when unknown. Accounts are `provider:name`
+labels, never identities or tokens. A switch wakes no agent; the child's row
+`provider_switch` shows the last one. Only a child with no target left wakes its
+parent, with `child_hold`.
 
 ### home settings (`home_settings_v1` feature)
 
@@ -4971,7 +4993,7 @@ at the storage epoch that has the pool. One row per subscription account
 (`anthropic`, `codex`):
 
 ```json
-{"accounts":[{"account":"anthropic:work","label":"work","headroom":62.0,"picks":1,"extra_usage":false,"login_since":null,"mark":{"cause":"rate_limit","until":1767200000.0}}],"alert":null}
+{"accounts":[{"account":"anthropic:work","label":"work","headroom":62.0,"picks":1,"extra_usage":false,"login_since":null,"mark":{"cause":"rate_limit","until":1767200000.0}}],"alert":null,"classes":[{"name":"frontier","models":["gpt-6.2-sol","claude-opus-5-5"]}]}
 ```
 
 - `headroom` is 100 less the highest live cached usage window, or `null` without
@@ -4984,6 +5006,9 @@ at the storage epoch that has the pool. One row per subscription account
   choices until the mark ends or a request on it succeeds.
 - `alert` is the one class-exhausted episode, or `null`; `refs` maps an account to a
   non-secret login ref.
+- `classes` lists each configured model class and the packaged default with its
+  resolved models in failover order (the `/accounts` class rows). A child held on
+  one model tries the next model of its class.
 - No row carries a login identity, token, session id, or attention id. The read runs
   off the event loop. A busy pool lock never blocks it.
 
@@ -5383,6 +5408,7 @@ Event routing is:
 | `account_limit` | none | `read` | session | no | none | none |
 | `account_state_unknown` | none | `read` | session | no | none | none |
 | `model_successor` | `model_successor_v1` | `read` | session | no | none | none |
+| `account_failover` | `account_failover_v1` | `read` | session | no | none | none |
 | `turn_end` | none | `read` | session | no | none | none |
 | `served_turn_end` | none | `read` | session | no | none | none |
 | `agent_end` | none | `read` | session | no | none | none |
@@ -6428,7 +6454,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 | `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
-| `account_failover_v1` | none | none | reserved for the account autopilot switch event; no effect yet |
+| `account_failover_v1` | none | none | adds the live `account_failover` event: a child continued on another account or model of its class; see [account failover](#account-failover-account_failover_v1-feature) |
 | `account_login_remote_v1` | `account_list_idle_v1`, `login_callback_submit_v1` | none | enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): `login_start {account, remote: true}` and `login_complete` by `login_id` |
 | `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
 <!-- /generated:features -->

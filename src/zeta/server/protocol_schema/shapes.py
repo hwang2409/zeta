@@ -365,7 +365,9 @@ NOTICES: dict[str, dict[str, object]] = {
     "child_recovered": _notice("child_recovered", _RECOVERY),
     "child_suspended": _notice("child_suspended", _RECOVERY),
     "child_hold": _notice("child_hold", {
-        **_CHILD_NOTICE, "status": {"const": "held"}, "reason": _enum("rate_limit", "subscription_limit"),
+        **_CHILD_NOTICE, "status": {"const": "held"}, "reason": _enum(
+            "rate_limit", "subscription_limit", "login_required", "model_unavailable",
+        ),
         "until": _TEXT, "provider": _TEXT, "account": _nullable(STRING), "retry_after": {"type": "number"},
     }, {"provider_switch": OBJECT}),
     "child_stall": _notice("child_stall", {
@@ -446,6 +448,12 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         "configured_model": STRING, "successor_model": STRING, "provider": STRING,
         "source": _enum("profile", "settings", "default"), "account": STRING,
     })}, {}),
+    "account_failover": ({"data": _object({
+        "agent_instance_id": STRING,
+        "cause": _enum("usage_limit", "account_limit", "login_required", "model_unavailable"),
+        "class": _nullable(STRING), "from_account": _nullable(STRING), "to_account": STRING,
+        "from_model": STRING, "to_model": STRING,
+    }, closed=True)}, {}),
     # every builder sends tool_calls; the agent loop also sends turn and sometimes completion
     "turn_end": ({"data": _object({"tool_calls": INTEGER}, {"turn": INTEGER, "completion": True})}, {}),
     # a session_history row only; never sent live

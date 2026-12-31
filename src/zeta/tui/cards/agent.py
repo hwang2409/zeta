@@ -200,9 +200,17 @@ def _read_lifecycle(path: str) -> dict[str, Any]:
 
 
 def _switched_from(lifecycle: dict[str, Any] | None) -> str | None:
+    """The child's last account move or model switch, from its lifecycle record."""
     record = lifecycle.get("provider_switch") if lifecycle else None
-    if type(record) is dict and record.get("state") == "switched" and isinstance(source := record.get("from_model"), str):
-        return f"switched from {strip_terminal_controls(source)}"
+    if type(record) is not dict:
+        return None
+    reason = record.get("reason")
+    cause = f" ({reason.replace('_', ' ')})" if isinstance(reason, str) and reason != "recovered" else ""
+    source, target = record.get("from_account"), record.get("to_account")
+    if record.get("state") == "moved" and isinstance(source, str) and isinstance(target, str):
+        return strip_terminal_controls(f"moved {source} -> {target}{cause}")
+    if record.get("state") in ("switched", "recovered") and isinstance(model := record.get("from_model"), str):
+        return strip_terminal_controls(f"switched from {model}{cause}")
     return None
 
 

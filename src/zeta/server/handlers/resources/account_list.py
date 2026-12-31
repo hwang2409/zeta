@@ -37,10 +37,12 @@ METHODS = (
 )
 
 
-def project_pool(status):
-    """The public pool rows: no identity, credential, session, or attention id."""
+def project_pool(read):
+    """The public pool rows and model classes: no identity, credential, session, or attention id."""
+    status, classes = read
+    projected = [{"name": name, "models": list(models)} for name, models in classes]
     if status is None:
-        return {"accounts": [], "alert": None}
+        return {"accounts": [], "alert": None, "classes": projected}
     alert = status.alert
     return {
         "accounts": [
@@ -54,6 +56,7 @@ def project_pool(status):
         "alert": None if alert is None else {
             name: alert[name] for name in ("episode", "accounts", "classes", "refs", "opened_at")
         },
+        "classes": projected,
     }
 
 
@@ -66,8 +69,13 @@ async def account_pool_status(client, request_id, params, controller):
     require_params(params)
 
     def read():
+        from ....config.settings import load_settings
+        from ....models.classes import model_class_rows
+
         # the pool is files only: no session or controller is needed to read it
-        return AccountStore(account_home(client.server.home)).pool.status()
+        status = AccountStore(account_home(client.server.home)).pool.status()
+        # the same class rows as /accounts: each configured class and the default, in failover order
+        return status, model_class_rows(load_settings(home=client.server.home).settings.model_classes)
 
     return await run_owner(
         client, read, family="account", project=project_pool,

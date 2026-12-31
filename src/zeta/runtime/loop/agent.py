@@ -41,6 +41,7 @@ from ...agent.plan_mode import (
     PLAN_MODE_POLICY,
     plan_mode_tool_schemas,
 )
+from ...agent.provider_failover.runtime_hook import provider_recovery
 from ...agent.result_payload import ChildResultPayloadMixin
 from ...agent.runner import run_agent_tool
 from ...agent.tool_results import validated_tool_result as _validated_tool_result
@@ -117,10 +118,10 @@ from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
     ObservedCompletion,
     _error_info,
-    account_generation,
     account_safe_message,
     can_retry_context,
     held_attempt_failure,
+    hold_probes,
     provider_prompt_tokens,
     rate_limit_failure,
     subscription_limit_failure,
@@ -773,19 +774,6 @@ class AgentLoop(
         return self._finalize_tool_results([tool_call], [None])[0]
     def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None:
         return self.store.tool_result(tool_call_id)
-    @staticmethod
-    def _can_recover_provider(owner, budget: CompletionRetryBudget | None) -> bool:
-        return (
-            owner is not None and owner.provider_recovery_enabled and budget is not None
-            and budget.exhausted and budget.first_failure_retryable and not budget.committed
-        )
-
-    @staticmethod
-    async def _suspend_for_provider(owner, budget: CompletionRetryBudget, *, reset: bool) -> AsyncIterator[StreamEvent]:
-        if reset:
-            yield StreamEvent(StreamEventType.ASSISTANT_RESET)
-        await owner.provider_suspend(budget.first_failure_code, budget.failure_elapsed)
-
     async def _run_turn_impl(
         self,
         user_text: str,
@@ -1059,7 +1047,7 @@ class AgentLoop(
                             ),
                             budget=provider_retry_budget,
                             task_deadline=task_deadline,
-                            account_generation=account_generation(self),
+                            **hold_probes(self),
                             account_limit=getattr(getattr(self, "account_context", None), "subscription_limit_event", None),
                         ),
                     )
@@ -1237,16 +1225,17 @@ class AgentLoop(
                 if provider_started and has_active_delivery:
                     await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
                     wake_acknowledged = True
-                if provider_error.code != "harness_error" and self._can_recover_provider(owner, provider_retry_budget):
+                if provider_error.code != "harness_error" and (recovery := await provider_recovery(
+                        owner, provider_retry_budget, provider_error, source)) is not None:
                     delivery_published |= provider_started and has_active_delivery
-                    async for recovery_event in self._suspend_for_provider(
-                        owner, provider_retry_budget, reset=bool(partial_blocks or assistant_message is not None),
+                    async for recovery_event in recovery.events(
+                        reset=bool(partial_blocks or assistant_message is not None),
                     ):
                         yield recovery_event
                     partial_blocks = []
                     assistant_message = None
                     provider_retry_budget = None
-                    redispatch = "provider"
+                    redispatch = recovery.redispatch
                     continue
                 if (
                     provider_error.code != "harness_error"

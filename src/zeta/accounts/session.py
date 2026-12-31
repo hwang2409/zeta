@@ -67,6 +67,8 @@ class AccountListSnapshot:
     defaults: dict[str, AccountId]
     # the machine-wide pool rows; None below its storage epoch
     pool: PoolStatus | None = None
+    # (class name, resolved models) for every model class; the TUI fills it when the pool is on
+    classes: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,15 +390,21 @@ class SessionAccountContext:
 
     def child_snapshot(
         self, provider: str | None, model: str | None = None, *, spread: bool = False,
+        account: AccountId | None = None,
     ) -> SessionAccountContext:
-        """Freeze a child's pins; ``spread`` asks the machine-wide account pool for its provider's account."""
+        """Freeze a child's pins; ``spread`` asks the machine-wide account pool for its provider's account.
+
+        ``account`` is a failover target the pool already chose: it is pinned as given.
+        """
         model = model or self.metadata.model
         key = self._pin_key(provider or "", model)
         # Only the child's own OpenAI endpoint selection is carried; others belong to the parent.
         child_pins = {name: pin for name, pin in self._pins.items() if pin.provider != "openai"}
-        child_pins["codex"] = self.resolve("codex")
+        child_pins["codex"] = account if account is not None and key == "codex" else self.resolve("codex")
         if key is not None and not api_key_mode(provider or ""):
-            child_pins[key] = self.resolve(provider or "", model)
+            if account is not None:
+                self.store.require_available(account)
+            child_pins[key] = account if account is not None else self.resolve(provider or "", model)
         # OpenAI accounts are bound to an endpoint profile, so headroom spreading stays subscription-only.
         if spread and key in {"anthropic", "codex"} and key in child_pins:
             child_pins[key] = self._pool_pick(child_pins[key], model)

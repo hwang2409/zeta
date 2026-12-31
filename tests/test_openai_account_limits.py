@@ -253,15 +253,12 @@ def _preset(model_class: str) -> AgentPreset:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alternatives", [0, 1])
-async def test_held_openai_child_never_moves_or_switches_provider(
-    monkeypatch: pytest.MonkeyPatch, alternatives: int,
-) -> None:
-    commits: list[str] = []
+async def test_held_openai_child_never_moves_or_switches_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    commits: list[object] = []
 
-    async def commit(self, target, from_model, from_account, *, move):
-        commits.append(target)
-        return SwitchOutcome({"state": "moved" if move else "switched", "to_model": target}, "")
+    async def commit(self, step, base, held):
+        commits.append(step)
+        return SwitchOutcome({"state": "switched", "to_model": step.model})
 
     # test-contract: seam S1-S5 need a live tree; the rule under test is whether they start
     monkeypatch.setattr(ChildFailover, "_commit", commit)
@@ -272,13 +269,8 @@ async def test_held_openai_child_never_moves_or_switches_provider(
     child = SimpleNamespace(backend=SimpleNamespace(model=MODEL, provider="openai"), account_context=None)
     store = SimpleNamespace(agent_lifecycle=lambda: {"model": MODEL})
     failover = ChildFailover(parent, child, preset_name="worker", run_id="child", child_store=store)
-    status = {"account": "openai:work", "held": True, "usable_alternatives": alternatives, "cached_used_percent": None}
-    outcome = await failover.attempt(
-        {"provider": "openai", "account": "openai:work", "limit": "subscription"}, status,
-    )
-    assert outcome.record["state"] == "not_switched", outcome.record
-    assert outcome.record["reason"] == "pinned"
-    assert (outcome.record["to_model"], outcome.record["to_account"]) == (None, None)
+    # an endpoint account is bound to its endpoint profile: the child never takes part in failover
+    assert await failover.attempt("usage_limit", WORK) is None
     assert commits == []
 
 

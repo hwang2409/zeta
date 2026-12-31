@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 33  # dev epoch on feature/account-autopilot; main+1 at the port
+WRITER_EPOCH: Final = 34  # dev epoch on feature/account-autopilot; main+1 at the port
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -77,6 +77,8 @@ class StorageFeature(StrEnum):
     MODEL_LISTING = "model_listing"
     WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
     ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
+    # child_hold notices for a failover child waiting on a refused login or model
+    ACCOUNT_FAILOVER = "account_failover"
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -126,6 +128,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.INBOX_DURABLE_INTENT: 10,
     StorageFeature.WEB_DEVICES: 32,  # dev epoch on feature/account-autopilot; main+1 at the port
     StorageFeature.ACCOUNT_POOL: 33,  # dev epoch on feature/account-autopilot; main+1 at the port
+    StorageFeature.ACCOUNT_FAILOVER: 34,  # dev epoch on feature/account-autopilot; main+1 at the port
 }
 
 
@@ -483,6 +486,8 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     ),
     "inbox.schema_version": frozenset({1}),
     "provider_cause.code": frozenset({"logged_out", "usage_limit", "provider_error"}),
+    # login_required and model_unavailable since ACCOUNT_FAILOVER
+    "child_hold.reason": frozenset({"rate_limit", "subscription_limit", "login_required", "model_unavailable"}),
     "memory.format": frozenset({1, 2}),
     "project.repo_agents": frozenset({"include", "ignore"}),
     "project.schema_version": frozenset({1}),

@@ -34,6 +34,7 @@ class AccountsPicker:
     refreshing: bool = False
     logout_confirmation: AccountId | None = None
     pool: PoolStatus | None = None
+    classes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     index: int = 0
 
     @property
@@ -80,6 +81,7 @@ class AccountsPicker:
         rows: list[Text] = [Text("select an account", style=theme.COMMAND)]
         if self.pool is not None:
             rows.append(Text(pool_summary(self.pool), style=theme.DIM))
+            rows.extend(Text(class_row(name, models, self.pool), style=theme.DIM) for name, models in self.classes)
         for position, account in enumerate(self.accounts):
             rows.extend(self._render_account_row(account, position))
         if self.refreshing:
@@ -127,6 +129,26 @@ def pool_facts(row: PoolAccountRow) -> str:
     if row.picks:
         facts.append(_count(row.picks, "live pick"))
     return " · ".join(facts)
+
+
+def class_row(name: str, models: tuple[str, ...], pool: PoolStatus) -> str:
+    """One model class in failover order, with how many accounts each model could move to now."""
+    from ...accounts.pins import account_provider
+    from ...models.catalog import provider_for_model
+
+    def ready(model: str) -> int:
+        try:
+            provider = account_provider(provider_for_model(model))
+        except ValueError:
+            return 0
+        return sum(
+            1 for row in pool.accounts
+            if row.account.provider == provider and row.mark is None and row.login_since is None
+            and not row.extra_usage and (row.headroom is None or row.headroom > 0)
+        )
+
+    walk = " -> ".join(f"{model} ({ready(model)} ready)" for model in models) or "no usable model"
+    return f"class {name} · {walk}"
 
 
 def pool_summary(pool: PoolStatus) -> str:
