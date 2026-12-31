@@ -11706,6 +11706,12 @@
       "implies": [],
       "requires": []
     },
+    "attention_fyi_noted_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "child_recovery": {
       "implies": [],
       "requires": [

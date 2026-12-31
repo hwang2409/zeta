@@ -793,6 +793,8 @@ class ProjectInbox:
                         }
                         if record["origin"] == RELAY_ORIGIN:
                             row.update(origin=RELAY_ORIGIN, relay_message_id=record["relay_message_id"])
+                        if (retired := disposition(record)) is not None:
+                            row.update(disposition=retired, retire_reason=clip(record["retire_reason"], 512)[0])
                         if reply_cause and REPLY_CAUSE_FIELD in record:
                             row[REPLY_CAUSE_FIELD] = record[REPLY_CAUSE_FIELD]
                         if message_id is not None:

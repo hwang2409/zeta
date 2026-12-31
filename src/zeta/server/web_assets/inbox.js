@@ -1,6 +1,8 @@
 import {$, phoneMedia, sessionTitle} from "./transcript.js";
 
-export const inboxFeatures = ["state_read_v1", "attention_card_v1", "project_writes_v1", "inbox_reply_to_v1"];
+export const inboxFeatures = [
+  "state_read_v1", "attention_card_v1", "attention_fyi_noted_v1", "project_writes_v1", "inbox_reply_to_v1",
+];
 const text = (tag, value) => Object.assign(document.createElement(tag), {textContent: value});
 const hexId = (value) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
 const has = (link, method, feature) => link?.requests.includes(method) && (!feature || link.features.includes(feature));
@@ -21,6 +23,9 @@ const kindLabels = {
   info: "Info", question: "Question", bug_report: "Bug report", change_request: "Change request", reply: "Reply",
 };
 const kindLabel = (kind) => kindLabels[kind] ?? String(kind ?? "");
+// The FYI list also carries auto-acknowledged notes (attention_fyi_noted_v1): already noted, nothing to dismiss.
+const statusLabel = (row, mode) => mode === "fyi" && row.status !== "open" ? "noted" : row.status;
+const shortReason = (value) => value.length > 120 ? `${value.slice(0, 119)}…` : value;
 const isQuestionKind = (row) => row?.requires_action === true || row?.kind === "decision" || row?.kind === "deferred";
 const nsToDate = (ns) => {
   if (typeof ns !== "number" || !Number.isFinite(ns) || ns <= 0) return null;
@@ -337,7 +342,7 @@ export function inboxView(onPanelChange = null) {
     }
   }
 
-  function readAttention(row, button, entry) {
+  function readAttention(row, button, entry, status) {
     const link = connection;
     if (row.project_id !== projects.value) return;
     detailRow = row;
@@ -358,7 +363,7 @@ export function inboxView(onPanelChange = null) {
     detail.setAttribute("aria-label", row.title || "Item details");
     const meta = document.createElement("p");
     meta.className = "meta";
-    const metaParts = [kindLabel(row.kind), row.status, sessionLabel(row.session_id)].filter(Boolean);
+    const metaParts = [kindLabel(row.kind), status, sessionLabel(row.session_id)].filter(Boolean);
     if (metaParts.length) meta.append(metaParts.join(" · "));
     appendStamp(meta, metaParts.length > 0, timeNode(row.created_ns, {full: true}));
     const close = text("button", "Close");
@@ -381,13 +386,19 @@ export function inboxView(onPanelChange = null) {
     meta.className = "meta";
     const parts = [
       kindLabel(row.kind),
-      row.status,
+      statusLabel(row, mode),
       isInbox ? senderLabel(row.sender) : sessionLabel(row.session_id),
     ].filter(Boolean);
     if (parts.length) meta.append(parts.join(" · "));
     appendStamp(meta, parts.length > 0, timeNode(row.created_ns));
     entry.append(text("strong", title), meta);
     if (row.resolved_by?.message_id) entry.append(text("p", "Closed by message"));
+    if (isInbox && row.disposition && typeof row.retire_reason === "string") {
+      const tag = text("p", `retired: ${shortReason(row.retire_reason)}`);
+      tag.className = "meta";
+      tag.title = row.retire_reason;
+      entry.append(tag);
+    }
     if ((isInbox && hexId(row.message_id)) || (!isInbox && hexId(row.attention_id))) {
       const label = isInbox ? "Read message" :
         (row.status !== "open" || isReadOnly()) ? "View" : "Review actions";
@@ -395,7 +406,7 @@ export function inboxView(onPanelChange = null) {
       button.type = "button";
       button.setAttribute("aria-label", `${label}: ${title}`);
       button.onclick = () => isInbox ? void readBody(row, button, entry) :
-        row.status !== "open" ? readAttention(row, button, entry) :
+        row.status !== "open" ? readAttention(row, button, entry, statusLabel(row, mode)) :
         compose(row, button, entry);
       entry.append(button);
     }

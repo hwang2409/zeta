@@ -82,6 +82,9 @@ def test_operator_retires_a_message_addressed_to_a_gone_session(
     assert retired["disposition"] == "undeliverable"
     assert retired["retire_reason"] == "root session was removed"
     assert "claimer_session" not in retired
+    # serve state rows (the web inbox) carry the retirement too
+    (state_row,) = inbox.state_rows(beta, status="done")
+    assert (state_row["disposition"], state_row["retire_reason"]) == ("undeliverable", "root session was removed")
     # The bare listing shows the same terminal state.
     code, out, _err = _zeta("--project", "beta")
     assert code == 0

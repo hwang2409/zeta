@@ -32,7 +32,9 @@ _FILTERS = {
 _DETAILS = {"memory_detail": "memory_id", "inbox_detail": "message_id"}
 
 
-def request(collection: str, params: dict[str, Any], profile_kinds: bool) -> tuple[tuple, Resume | None, int]:
+def request(
+    collection: str, params: dict[str, Any], profile_kinds: bool, *, fyi_noted: bool,
+) -> tuple[tuple, Resume | None, int]:
     project_id = params.get("project_id")
     allowed = {"project_id"} if collection != "projects" else set()
     if (collection not in {"projects", "attention"} or project_id is not None) and (
@@ -67,7 +69,8 @@ def request(collection: str, params: dict[str, Any], profile_kinds: bool) -> tup
         raise InvalidParams("invalid page params")
     scope = (collection, project_id, value)
     if attention_list is not None:
-        scope += (attention_list,)
+        # attention_fyi_noted_v1: the FYI list is the TUI FYI panel's list, auto-acknowledged notes included
+        scope += (attention_list, fyi_noted and attention_list == "fyi")
     return scope, resume(params.get("cursor"), scope, (), _order(collection)), limit
 
 
@@ -92,6 +95,7 @@ def snapshot(
     home: Path, scope: tuple, stable: Callable, profile_kinds: bool, attention_card: bool, reply_cause: bool,
 ) -> Any:
     collection, project_id, selector, *attention_list = scope
+    attention_list, noted = attention_list or (None, False)
     resource = collection.removesuffix("_detail")
     manifest = home / "storage-format.json"
 
@@ -136,9 +140,9 @@ def snapshot(
             if open_queue:
                 return [
                     item.record.state_row(card=attention_card)
-                    for item in open_attention_items(home, project_id, epoch=epoch)
+                    for item in open_attention_items(home, project_id, epoch=epoch, include_auto_ack=noted)
                     if isinstance(item.record, AttentionRecord)
-                    and (not attention_list or item.is_fyi == (attention_list[0] == "fyi"))
+                    and (attention_list is None or item.is_fyi == (attention_list == "fyi"))
                 ]
             return attention_records.state_attention_home_rows(
                 sessions, epoch, project_id, selector, card=attention_card,
