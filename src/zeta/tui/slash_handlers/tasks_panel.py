@@ -207,6 +207,8 @@ class BackgroundTasksMixin:
         lines = ["background tasks:"]
         for task in tasks:
             status = task_status(task)
+            if not task.running and task.terminal_phase == "task_timeout":
+                status = "timed out" if task.exit_code is not None else "timed out (exit unobserved)"
             if status == "exited" and task.exit_code is not None:
                 status = f"exited {task.exit_code}"
             runtime = (

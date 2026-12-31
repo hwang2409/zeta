@@ -383,7 +383,6 @@ class TUIStallWatchdog:
             "collected": delta[2],
             "uncollectable": delta[3],
             "in_progress_ms": round(min(max(in_progress_ms, 0.0), duration_ms), 3),
-            "freeze_count": gc.get_freeze_count(),
             "counts": gc.get_count(),
         }
 

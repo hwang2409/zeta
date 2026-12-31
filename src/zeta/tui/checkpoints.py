@@ -693,6 +693,7 @@ class CheckpointTranscriptMixin:
                     self._finish_startup_replay(completed=False)
                 self._restore_startup_submissions()
                 return False
+            self.loop.tool_registry.mcp_forms.set_tui(self._form_rows_changed)
             await self.loop.ensure_mcp_servers()
             if not self._startup_presented:
                 self._present_startup_output()
@@ -1165,11 +1166,25 @@ def render_replayed_message(
                 data = nested_call_data(call_id, event.tool_call.id)
                 if not data or call_id in tool_calls:
                     continue
+                structured: dict[str, object] = {}
+                error_info = summary.get("error")
+                exit_code = summary.get("exit_code")
+                if type(exit_code) is not int and isinstance(error_info, dict):
+                    exit_code = error_info.get("exit_code")
+                if type(exit_code) is int:
+                    structured["exit_code"] = exit_code
+                if isinstance(error_info, dict) and error_info.get("timed_out") is True:
+                    structured["timed_out"] = True
                 inner = StreamEvent(
                     StreamEventType.TOOL_EXECUTION_END,
                     tool_call=ToolCall(call_id, name, {}),
-                    tool_result=ToolResult(call_id, content, is_error=summary.get("state") == "error",
-                                           is_canceled=summary.get("state") == "canceled"),
+                    tool_result=ToolResult(
+                        call_id,
+                        content,
+                        is_error=summary.get("state") == "error",
+                        is_canceled=summary.get("state") == "canceled",
+                        structured_content=structured or None,
+                    ),
                     data=data,
                 )
                 if callable(replay):

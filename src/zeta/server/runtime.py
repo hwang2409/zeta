@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial
@@ -75,6 +76,7 @@ from ..protocol.types import (
     TextContent,
 )
 from ..providers.completion import owned_completion
+from ..providers.stream_attempt import report_attempt_usage
 from ..runtime import RuntimeComposition, compose_runtime
 from ..runtime.backend_state import prepare_session_budget
 from ..runtime.cleanup import close_session
@@ -131,10 +133,12 @@ class _TestScriptedBackend(CompletionBackend):
         yield StreamEvent(StreamEventType.MESSAGE_START)
         await asyncio.sleep(0.1)
         yield StreamEvent(StreamEventType.MESSAGE_UPDATE, delta=text)
+        usage = {"input_tokens": len(prompt), "output_tokens": len(text)}
+        report_attempt_usage(usage, terminal=True)
         yield StreamEvent(
             StreamEventType.MESSAGE_END,
             message=Message(MessageRole.ASSISTANT, [TextContent(text)]),
-            data={"usage": {"input_tokens": len(prompt), "output_tokens": len(text)}},
+            data={"usage": usage},
         )
 
 
@@ -293,6 +297,7 @@ class ServerRuntime:
         # Shared with borrowed(): every sink and reaper field starts unset in both.
         self._background_event_sink: SessionEventSink | None = None
         self._background_wake_sink: SessionWakeSink | None = None
+        self._before_activate: Callable[[], None] | None = None
         self._approval_control_binder: ApprovalControlBinder | None = None
         self._memory_notice_sink: MemoryNoticeSink | None = None
         self._run_work_event_sink: RunWorkEventSink | None = None
@@ -629,7 +634,7 @@ class ServerRuntime:
             projection,
             lambda current_projection: load_project_context(
                 cwd=session_cwd,
-                repo_root=repo_root,
+                project_discovery=discovery,
                 zeta_home=self.home,
                 catalog=skill_catalog,
                 session_project=session_project,
@@ -687,6 +692,7 @@ class ServerRuntime:
             store=opened.store,
             home=self.home,
             repo_root=repo_root,
+            project_discovery=discovery,
             inbox_enabled=config.inbox_enabled,
             session_project=session_project,
             cwd_project=cwd_project,
@@ -804,7 +810,7 @@ class ServerRuntime:
                         )
                         return compose_project_context(
                             cwd=session_cwd,
-                            repo_root=repo_root,
+                            project_discovery=discovery,
                             zeta_home=self.home,
                             home_identity_text=cached_instruction.text,
                             home_instruction_revision=cached_instruction.revision,
@@ -1069,6 +1075,14 @@ class ServerRuntime:
                 len(self._setup_reapers),
             )
 
+    @contextmanager
+    def before_activate(self, bind: Callable[[], None]) -> Iterator[None]:
+        previous, self._before_activate = self._before_activate, bind
+        try:
+            yield
+        finally:
+            self._before_activate = previous
+
     async def _replace(
         self, composition: RuntimeComposition, *, budget_limits: BudgetLimits | None = None,
         window_policy: BudgetWindowPolicy | None = None, assignment_limit: int | None = None,
@@ -1087,6 +1101,8 @@ class ServerRuntime:
             if self._approval_control_binder is not None:
                 self._approval_control_binder(state.policy)
             self._bind_background_event_sink(state)
+            if self._before_activate is not None:
+                self._before_activate()
             await state.loop.activate()
             if self._require_tools:
                 await state.loop.ensure_mcp_servers()
