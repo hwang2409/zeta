@@ -62,6 +62,7 @@ ALERT_LANE = "account_pool"
 DRAIN_WAIT_SECONDS = 2.0
 MAX_DISCOVERY_BYTES = 64 * 1024
 _MAX_ORIGIN = 200
+_MAX_CLASS = 128
 _MORE_TAIL = " +256 more: see /accounts."
 _POOL_PROVIDERS = frozenset({"anthropic", "codex"})
 
@@ -115,7 +116,8 @@ def class_exhausted(store: AccountStore, session_dir: Path, class_name: str, mod
         return
     try:
         store.pool.marks.wait_idle(DRAIN_WAIT_SECONDS)
-        _run(store, root[0], (root[1], _providers(models), class_name))
+        # pool.json bounds each stored class name
+        _run(store, root[0], (root[1], _providers(models), _clip(class_name, _MAX_CLASS)))
     except (AccountError, OSError, ValueError, StorageFormatError) as exc:
         logger.warning("account pool alert failed: %s", type(exc).__name__)
 
