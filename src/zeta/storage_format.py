@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 32  # dev epoch on feature/account-autopilot; main+1 at the port
+WRITER_EPOCH: Final = 33  # dev epoch on feature/account-autopilot; main+1 at the port
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -75,8 +75,8 @@ class StorageFeature(StrEnum):
     ATTENTION_DEFAULT = "attention_default"
     CATALOG_LOGIN_ID = "catalog_login_id"
     MODEL_LISTING = "model_listing"
-    ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
     WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
+    ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -115,7 +115,6 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.REPLY_CAUSE: 28,
     StorageFeature.CATALOG_LOGIN_ID: 30,
     StorageFeature.MODEL_LISTING: 30,  # accounts/<p>/<n>/models.json
-    StorageFeature.ACCOUNT_POOL: 32,  # dev epoch (durable-roles holds 31)
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
@@ -126,6 +125,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
     StorageFeature.WEB_DEVICES: 32,  # dev epoch on feature/account-autopilot; main+1 at the port
+    StorageFeature.ACCOUNT_POOL: 33,  # dev epoch on feature/account-autopilot; main+1 at the port
 }
 
 
