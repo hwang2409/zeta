@@ -24,7 +24,7 @@ from ..core.child_questions import reply_prefix
 from ..core.delivery_tool_policy import public_notification_fields
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
 from ..core.store._child_runs import child_run_segments
-from ..core.store._delivery_fold import CHILD_NOTE_ACTION, is_ordinary_child_update
+from ..core.store._delivery_fold import is_ordinary_child_update
 from ..core.store._step_delivery import TerminalTargetSealedError
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StreamEvent, StreamEventType
@@ -89,7 +89,7 @@ def child_note_prefix(child_instance_id: str, note_kind: ChildNoteKind) -> str:
     """Start of a note's ``child_idle`` text; the TUI reads it to label the card."""
 
     action = {
-        "note": CHILD_NOTE_ACTION,
+        "note": "notes (no reply needed; it keeps working)",
         "decision": "needs a decision (it keeps working)",
         "blocker": "reports a blocker (it keeps working)",
     }[note_kind]

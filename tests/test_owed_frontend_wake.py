@@ -293,6 +293,7 @@ def _passive_note_mid_turn(run: _Run, _monkeypatch: pytest.MonkeyPatch) -> None:
         assert flow is not None
         payload = {
             **notification_payloads()["child_idle"],
+            "display_only": True,
             "text": child_note_prefix("root:1", "note") + "mid-turn progress",
         }
         await flow.produce(NotificationInput("child_idle", payload))
@@ -317,6 +318,7 @@ def _urgent_plus_passive_mid_turn(run: _Run, _monkeypatch: pytest.MonkeyPatch) -
         assert flow is not None
         note = {
             **notification_payloads()["child_idle"],
+            "display_only": True,
             "text": child_note_prefix("root:1", "note") + "routine step",
         }
         await flow.produce(NotificationInput("child_idle", note))

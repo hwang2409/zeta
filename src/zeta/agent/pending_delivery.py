@@ -318,7 +318,7 @@ class StepDeliveryFlow:
             (
                 entry
                 for entry in self.store.delivery_fold.active_notifications.values()
-                if entry.data.get("display_only") is not True and match(entry)
+                if is_waking_notification(entry.data) and match(entry)
             ),
             key=lambda entry: entry.seq,
         ))
@@ -595,7 +595,7 @@ class StepDeliveryFlow:
             self._low_capacity_notifications = True
             if not self._low_capacity_notice_emitted:
                 count = sum(
-                    entry.data.get("display_only") is not True
+                    is_waking_notification(entry.data)
                     for entry in self.store.delivery_fold.active_notifications.values()
                 )
                 record_path = str(self.store.path)
@@ -812,7 +812,7 @@ class StepDeliveryFlow:
         prompts = len(fold.active_prompts)
         lines = [f"{prompts} follow-up message(s)"] if prompts else []
         for entry in fold.active_notifications.values():
-            if entry.data.get("display_only") is True:
+            if not is_waking_notification(entry.data):
                 continue
             digest = _notification_digest(entry)
             label = " ".join(

@@ -46,13 +46,12 @@ async def _start_serve_client(server: ZetaServer) -> ServeClient:
 
 
 @pytest.mark.asyncio
-async def test_passive_routine_note_without_display_only_never_wakes_and_delivers_once_on_user_turn(
+async def test_passive_routine_note_never_wakes_and_delivers_once_on_user_turn(
     tmp_path: Path,
 ) -> None:
     payloads = notification_payloads()
     note_text = child_note_prefix("root:1", "note") + "tests green on branch"
-    note_data = {**payloads["child_idle"], "text": note_text}
-    assert "display_only" not in note_data
+    note_data = {**payloads["child_idle"], "text": note_text, "display_only": True}
 
     with ConversationStore(tmp_path) as store:
         session_id = store.session_id
@@ -138,17 +137,16 @@ async def test_tui_real_render_path_shows_passive_note_once_without_idle_wake(
             bind_notice_owner(loop._background_owner, child_store, "root:1")
             async with owned_app(app):
                 flow = await loop._ensure_step_delivery()
-                # Publish a routine progress note WITHOUT display_only via channel.publish_idle.
+                # Publish a routine progress note the way publish_note does.
                 entry = await loop._background_owner.conversation_channel.publish_idle(
                     child_instance_id="root:1",
                     child_session_path=str(child_store.session_dir),
                     description="worker",
                     text="milestone reached cleanly",
                     prefix=child_note_prefix("root:1", "note"),
-                    priority=True,
+                    priority=False,
                 )
                 assert entry is not None
-                assert "display_only" not in entry.data
                 if app._background_drain is not None:
                     await await_or_fail(app._background_drain, what="tui live note drain")
                 rendered = output.getvalue()
@@ -257,10 +255,9 @@ async def test_serve_real_render_path_passive_note_does_not_wake_idle(
             description="worker",
             text="serve passive milestone",
             prefix=child_note_prefix(run_id, "note"),
-            priority=True,
+            priority=False,
         )
         assert note_entry is not None
-        assert "display_only" not in note_entry.data
         live_note = await await_or_fail(client.event("child_idle"), what="serve live passive note")
         assert live_note["data"]["notification_id"] == note_entry.id
         assert "serve passive milestone" in live_note["data"]["text"]

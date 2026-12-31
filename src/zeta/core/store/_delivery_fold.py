@@ -40,23 +40,18 @@ if TYPE_CHECKING:
 _REPORT_STATUSES = frozenset({"done", "blocked", "failed"})
 
 
-CHILD_NOTE_ACTION = "notes (no reply needed; it keeps working)"
+def is_waking_notification(data: Mapping[str, object]) -> bool:
+    """The one rule for whether a notification is pending input that wakes its owner.
+
+    Producers mark every non-waking row ``display_only`` (routine child notes,
+    recovery notices, root display mirrors); everything else must be read.
+    """
+    return data.get("display_only") is not True
 
 
 def is_ordinary_child_update(data: Mapping[str, object]) -> bool:
-    """An idle notice belongs in the ordinary-update digest, not the wake batch."""
-    if data.get("kind") != CHILD_IDLE_NOTIFICATION_KIND:
-        return False
-    text = data.get("text")
-    child = data.get("child_instance_id")
-    return data.get("display_only") is True or (
-        isinstance(text, str) and isinstance(child, str)
-        and text.startswith(f"child {child} {CHILD_NOTE_ACTION}: ")
-    )
-
-
-def is_waking_notification(data: Mapping[str, object]) -> bool:
-    return data.get("display_only") is not True and not is_ordinary_child_update(data)
+    """An idle notice that belongs in the ordinary-update digest, not the wake batch."""
+    return data.get("kind") == CHILD_IDLE_NOTIFICATION_KIND and not is_waking_notification(data)
 
 
 def staged_notification_ids(metadata: Mapping[str, object]) -> tuple[str, ...]:
