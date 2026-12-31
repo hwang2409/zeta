@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import IO, Mapping
+from typing import IO, TYPE_CHECKING, Mapping
 
 from ..locking import execution_lock
 from ..relay.address import canonical_relay_assignment_senders
@@ -107,6 +107,9 @@ from .session_links import (
     reconcile_child_links,
     valid_pending_link,
 )
+
+if TYPE_CHECKING:
+    from ..watch.effects import WatchEffects
 
 logger = logging.getLogger(__name__)
 class SessionLoopThreadLockError(SessionError):
@@ -266,6 +269,8 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         self.project_registry_state = state
         self.project_registry = state.registry
         self.project_registry_unavailable = state.unavailable
+        # Set once by the host (TUI bootstrap or ServerRuntime); `None` is fail closed.
+        self.watch_effects: WatchEffects | None = None
 
     @property
     def observed_storage_epoch(self) -> int:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
@@ -61,6 +62,7 @@ from ..tools._shared.process import (
     BackgroundTaskShutdownNotice,
 )
 from ..tools.code._guest import missing_runtime_notice
+from ..watch.host_authority import DeploymentGate, host_watch_effects, host_watch_notice
 from . import early_keys
 from . import theme as _theme
 from .key_bindings import KeybindingError, resolve_keybindings
@@ -284,6 +286,10 @@ def create_app(
         raise
 
 
+def _interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
 def _ready(launch: LaunchInput, guide: Callable[[LaunchInput, NeedsSetup], Ready] | None) -> Ready:
     try:
         result = check(launch)
@@ -384,6 +390,9 @@ def _create_app_with_root(
         )), guide)
     assert ready is not None
     discovery, loaded_settings, config = ready.discovery, ready.loaded_settings, ready.config
+    watch_gate = DeploymentGate.tui(runtime_home, interactive=getattr(args, "prompt", None) is None and _interactive())
+    manager.watch_effects = host_watch_effects(loaded_settings.settings, watch_gate)
+    watch_notice = host_watch_notice(loaded_settings.settings, watch_gate)
     effective_cwd = discovery.cwd
     repo_root = discovery.primary_root or discovery.cwd
     project_dir = (invocation_cwd if explicit_resume else repo_root) / ".zeta"
@@ -650,7 +659,7 @@ def _create_app_with_root(
         + project_registry_notice
         + external_tools.notices
         + theme_notices
-        + tuple(filter(None, (missing_runtime_notice(),)))
+        + tuple(filter(None, (missing_runtime_notice(), watch_notice)))
     )
     startup_warnings = (
         tuple(loaded_settings.warnings) + external_tools.warnings + account_warnings

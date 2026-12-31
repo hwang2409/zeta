@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..context_eviction.notification_lanes import PendingQuestionSnapshot
 from ..core.delivery_tool_policy import DeliveryPolicyBinding
@@ -19,6 +19,9 @@ from ..providers.recovery_schedule import ProviderRecoveryCoordinator
 from .child_run_owner import ChildRunTransitionOwner
 from .conversation_channel import ConversationChannel
 from .finish_gate import CausalEpisodeRegistry
+
+if TYPE_CHECKING:
+    from ..watch.effects import WatchEffects
 
 # The confirm makes two child store writes; on a loaded host it took up to 2.4 s.
 AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS = 10.0
@@ -82,6 +85,8 @@ class BackgroundAgentOwner:
             raise ValueError("finish_gate_task_timeout must be positive")
         self.notification_store = notification_store
         self.child_owner_surface: OwnerSurface | None = None
+        # The host's watch authority for this tree; `None` keeps external watches closed.
+        self.watch_effects: WatchEffects | None = None
         self.deferred_policies = DeferredPolicies(notification_store)
         self.provider_recovery = ProviderRecoveryCoordinator()
         self._child_recovery_enabled = notification_store.child_recovery_enabled

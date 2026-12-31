@@ -9,10 +9,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from tests.support.login import isolated_logins
 from tests.support.owned import hang_guard
+from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeContract, validate_frame
+from tests.support.server_client import open_serve_tcp, request
+from tests.support.sockets import short_socket_path
+from tests.test_watch_host_authority import write_watch_home
 from zeta.core.slash import create_slash_registry
 from zeta.project_registry import ProjectRegistry
 from zeta.runtime.loop.idle_compaction import IdleCompaction
@@ -32,6 +37,7 @@ from zeta.server.protocol import (
     served_methods,
 )
 from zeta.server.resource_protocol import collect_families
+from zeta.server.server import ZetaServer
 from zeta.server.session_visibility import ReadScope
 from zeta.skills import SkillCatalog
 
@@ -2035,3 +2041,35 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_27 is not None and upgrade_27.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["watch_v1"]
     assert storage_upgrade(28) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listener, key, notice", [
+    ("unix", True, None),
+    ("unix", False, "github watches off: private key is missing"),
+    ("tcp", True, "github watches off: serve has a TCP listener"),
+])
+async def test_hello_names_a_gated_off_github_watch_host(
+    tmp_path: Path, listener: str, key: bool, notice: str | None,
+) -> None:
+    home, _ = write_watch_home(
+        tmp_path, key=rsa.generate_private_key(public_exponent=65537, key_size=2048) if key else None,
+    )
+    if listener == "unix":
+        server = ZetaServer(home=home, socket_path=short_socket_path(tmp_path), provider="codex")
+    else:
+        server = ZetaServer(home=home, port=0, provider="codex")
+    await server.start()
+    writer = None
+    try:
+        if listener == "unix":
+            reader, writer = await asyncio.open_unix_connection(str(server.socket_path))
+        else:
+            reader, writer = await open_serve_tcp(server)
+        frames = await request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
+        hello, = (frame["result"] for frame in frames if frame.get("id") == 1)
+        assert (server.manager.watch_effects is None) == (notice is not None)
+    finally:
+        await close_serve(server, *((writer,) if writer is not None else ()))
+    shown = [line for line in hello.get("notices", []) if "github watches" in line]
+    assert shown == ([] if notice is None else [notice])

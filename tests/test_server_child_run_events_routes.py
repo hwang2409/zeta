@@ -1369,11 +1369,12 @@ async def test_live_and_rejoined_child_projection_keeps_park_scoped(tmp_path: Pa
         await serve.join(plain, None)
         await serve.controller.request(serve.request_id(), "send", {"text": "delegate"})
 
-        async def parked_event():
+        async def parked_event(count: int | None = None):
             while True:
                 event = await observer.event()
                 if (event.get("event") == "child_progress" and event.get("run_id") == run
-                        and event["child"]["status"] == "parked"):
+                        and event["child"]["status"] == "parked"
+                        and count in (None, event["child"]["parked_count"])):
                     return event["child"]
 
         parked = await await_or_fail(parked_event(), what="parked child lifecycle over serve")
@@ -1397,6 +1398,8 @@ async def test_live_and_rejoined_child_projection_keeps_park_scoped(tmp_path: Pa
             "action": "cancel", "child_run_id": run, "watch_id": watch["watch_id"],
         })
         assert canceled["result"]["watches"][0]["state"] == "canceled"
+        # The cancel reply precedes the child's park re-commit; wait for that commit.
+        await await_or_fail(parked_event(1), what="park count back to the owned child after cancel")
         assert not any(row.get("event") == "child_progress" for row in await serve.drain(plain))
         rejoined = await serve.observer()
         await serve.join(rejoined, None)
