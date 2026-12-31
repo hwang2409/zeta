@@ -59,9 +59,6 @@ SCHEMA_VERSION = 1
 BODY_SPILL_BYTES = 64 * 1024
 DONE_HISTORY_LIMIT = 100
 SENT_PAGE_LIMIT = 100
-LIST_PAGE_DEFAULT_LIMIT = 50
-LIST_PAGE_LIMIT = 100
-_LIST_STATUSES = ("new", "claimed", "done")
 _SENT_TRACKING_FILE = "project-inbox-sent.json"
 SENT_STATUS_EVENT = "project_inbox_sent_status"
 KINDS = frozenset(str(value) for value in CLOSED_VARIANTS["inbox.kind"])
@@ -286,24 +283,6 @@ def validate_inbox_record(
     _validate_inbox_fields(value)
     _validate_inbox_body(value, message_id, bodies_fd, resolve_body)
     return value
-
-
-def _sort_status_records(status: str, records: list[dict[str, Any]]) -> None:
-    if status == "done":
-        records.sort(key=lambda item: item.get("id", ""))
-        records.sort(key=lambda item: item.get("done_at", ""), reverse=True)
-    elif status == "claimed":
-        records.sort(
-            key=lambda item: (
-                item.get("claimed_at", ""),
-                item.get("created_at", ""),
-                item.get("id", ""),
-            )
-        )
-    else:
-        records.sort(
-            key=lambda item: (item.get("created_at", ""), item.get("id", ""))
-        )
 
 
 def _remove_terminal_body(bodies_fd: int, message_id: str) -> None:
@@ -677,92 +656,22 @@ class ProjectInbox:
             }
         if session_id is not None:
             session_id = _id(session_id, "session id")
-            for status in _LIST_STATUSES:
+            for status in ("new", "claimed", "done"):
                 result[status] = [
                     record
                     for record in result[status]
                     if record.get("to_session") in {None, session_id}
                 ]
-        for status in _LIST_STATUSES:
-            _sort_status_records(status, result[status])
+        # Deterministic order per status so tool pages are stable between calls.
+        for status, key in (("new", "created_at"), ("claimed", "claimed_at"), ("done", "done_at")):
+            result[status].sort(key=lambda item, key=key: (item.get(key, ""), item.get("id", "")), reverse=status == "done")
         delegations = self._delegations(target.project_id)
-        for status in _LIST_STATUSES:
+        for status in ("new", "claimed", "done"):
             result[status] = [
                 decorate(self.registry, target.project_id, item, delegations, self.sessions_root)
                 for item in result[status]
             ]
         return result
-
-    def list_page(
-        self,
-        project: str,
-        *,
-        status: str = "new",
-        session_id: str | None = None,
-        offset: int = 0,
-        limit: int = LIST_PAGE_DEFAULT_LIMIT,
-    ) -> dict[str, Any]:
-        """Return one bounded page for one status after visibility filtering.
-
-        This bounds output size after scanning the status directory (not I/O
-        bounding). Offsets iterate over live inbox state and are not a snapshot.
-        """
-        if status not in _LIST_STATUSES:
-            raise InboxError("status must be one of: new, claimed, done")
-        if type(offset) is not int or offset < 0:
-            raise InboxError("offset must be a nonnegative integer")
-        if type(limit) is not int or not 1 <= limit <= LIST_PAGE_LIMIT:
-            raise InboxError(
-                f"limit must be an integer from 1 to {LIST_PAGE_LIMIT}"
-            )
-        if session_id is not None:
-            session_id = _id(session_id, "session id")
-        target = self._resolve_project(project)
-        invalid: list[dict[str, str]] = []
-        status_index = _LIST_STATUSES.index(status)
-        with self._directories(target.project_id, create=True) as dirs:
-            self._recover_stale(
-                *dirs[:3], bodies_fd=dirs[3], inbox_fd=dirs[5], invalid=invalid
-            )
-            records = self._read_directory(
-                dirs[status_index], dirs[3], status=status, invalid=invalid
-            )
-        if session_id is not None:
-            records = [
-                record
-                for record in records
-                if record.get("to_session") in {None, session_id}
-            ]
-        _sort_status_records(status, records)
-        total = len(records)
-        page_records = records[offset : offset + limit]
-        page_end = offset + len(page_records)
-        next_offset = page_end if page_end < total else None
-        delegations = self._delegations(target.project_id)
-        messages = [
-            decorate(
-                self.registry,
-                target.project_id,
-                item,
-                delegations,
-                self.sessions_root,
-            )
-            for item in page_records
-        ]
-        status_invalid = sorted(
-            (item for item in invalid if item["status"] == status),
-            key=lambda item: (item["filename"], item["reason"]),
-        )
-        return {
-            "status": status,
-            "messages": messages,
-            "invalid": status_invalid,
-            "offset": offset,
-            "limit": limit,
-            "next_offset": next_offset,
-            "total": total,
-            "truncated": next_offset is not None,
-        }
 
     def sent(
         self,

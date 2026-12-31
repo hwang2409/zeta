@@ -10,8 +10,6 @@ from typing import Any
 from ...project_errors import ProjectRegistryBusyError
 from ...project_inbox import (
     KINDS,
-    LIST_PAGE_DEFAULT_LIMIT,
-    LIST_PAGE_LIMIT,
     InboxBusyError,
     InboxError,
     ProjectInbox,
@@ -23,6 +21,9 @@ from ...project_schema import PROJECT_ID_PATTERN
 from ...protocol.types import StructuredToolResult, ToolCall
 from .._results import _success_result, text_block
 from ..registry import ToolAction, ToolRegistry
+
+LIST_PAGE_DEFAULT_LIMIT = 50
+LIST_PAGE_LIMIT = 100
 
 _ACTIONS = {
     "send": ToolAction(
@@ -274,13 +275,26 @@ def _run_inbox(
     if action == "send":
         return _send(inbox, project_id, session_id, arguments)
     if action == "list":
-        page = inbox.list_page(
-            project_id,
-            status=arguments.get("status", "new"),
-            session_id=session_id,
-            offset=arguments.get("offset", 0),
-            limit=arguments.get("limit", LIST_PAGE_DEFAULT_LIMIT),
-        )
+        status = arguments.get("status", "new")
+        offset = arguments.get("offset", 0)
+        limit = arguments.get("limit", LIST_PAGE_DEFAULT_LIMIT)
+        listed = inbox.list(project_id, session_id=session_id)
+        # Output bounding after visibility filtering; the store still scans the
+        # whole status directory, and offsets over a live inbox are not a snapshot.
+        records = listed[status]
+        page_messages = records[offset : offset + limit]
+        end = offset + len(page_messages)
+        next_offset = end if end < len(records) else None
+        page = {
+            "status": status,
+            "messages": page_messages,
+            "invalid": [item for item in listed["invalid"] if item["status"] == status],
+            "offset": offset,
+            "limit": limit,
+            "next_offset": next_offset,
+            "total": len(records),
+            "truncated": next_offset is not None,
+        }
         return _result("list", project_id, page)
     if action == "sent":
         page = inbox.sent(
