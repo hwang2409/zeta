@@ -432,8 +432,9 @@ def _queue_facts(session_dir: Path, epoch: int) -> _QueueFacts:
 
 
 def open_attention_counts(home: Path, session_id: str) -> tuple[int, int, int, int]:
-    """Count what `open_decisions` lists, in one walk, with no item list or sort.
+    """Count the open items `open_decisions` lists, in one walk, with no item list or sort.
 
+    Auto-acknowledged FYIs are listed but not counted, as in the decisions badge.
     Returns the viewed queue's open action, FYI, and broken counts, and the open
     items that need action in other projects' queues. Each queue's record facts
     are reused until one of its record files changes, so repeated polls do not
