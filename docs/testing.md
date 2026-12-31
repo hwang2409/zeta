@@ -17,9 +17,9 @@ Run `uv run python scripts/bench/session_cost_report.py --since <iso-time> --unt
 
 macOS is optimistic (ZETA-639): `scripts/merge_gate.py run` merges on the required checks and `merge resolution`
 and never waits for PR macOS, whatever the PR's labels. PR macOS (`ci-macos-label.yml`: the platform subset plus
-the PR's changed test files) runs only on request, as advisory signal: adding the `macos` label runs it on the
-current head, and removing and re-adding it runs it again on a new head. A push starts nothing, so the few hosted
-macOS slots stay free for main macOS. Main runs the full macOS suite after each merge; a red main macOS names the
+the PR's changed test files) runs only when the merge gate requests it, as advisory signal: the gate adds the
+`macos-run` label, which runs it on the current head (ZETA-643). A push and the `macos` label start nothing, so the
+few macOS slots stay free for main macOS and the required Linux jobs. Main runs the full macOS suite after each merge; a red main macOS names the
 PRs in its range and holds PRs that change a failing test file until main is green again, unless the PR head's own
 macOS check is green at that moment. When that head has no macOS result, the gate starts one (it re-adds the
 label, once per head) and exits 1; re-run it after macOS is green.

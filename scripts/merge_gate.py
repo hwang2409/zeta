@@ -3,7 +3,7 @@
 
 usage:
   merge_gate.py run <pr> [--lane <lane>] [--head <sha>] [--red-main-fix | --macos-revert]
-                     [--deadline-min 50] [--queue-max-min 180]
+                     [--deadline-min 50] [--hold-cap-min 180] [--queue-max-min 180]
   merge_gate.py verify [<merge-sha>] [--deadline-min 50]
   merge_gate.py status
   merge_gate.py leave <pr>
@@ -18,9 +18,9 @@ nothing takes over a live holder.
 
 Optimistic macOS (ZETA-639): no PR waits for macOS. A 30-day audit found every
 PR and main macOS red to be a test timing flake or a test-environment bug, none a
-macOS-only product bug. PR macOS runs only when someone adds the `macos` label
-(a push starts none) or the red-main hold below asks for it, as advisory signal;
-the gate never reads it except for that hold. Main
+macOS-only product bug. PR macOS runs only when the red-main hold below asks for it (it adds the
+`macos-run` label; a push or a lane's `macos` label starts none, ZETA-643), as
+advisory signal; the gate never reads it except for that hold. Main
 runs the full macOS suite after each merge: `verify` settles it, names the
 suspects of a red, and `repair-macos` reverts a confirmed red range.
 
@@ -128,7 +128,7 @@ result, exclusive) in `suspects`, and until a later main commit has green macOS
 `run` refuses PRs that change a test file the red job failed, unless the PR head
 is green on macOS itself (one read of its `pytest (macos-latest)` check with no
 wait). With no macOS result on that head the gate starts one run (it removes and
-re-adds the `macos` label, once per head, recorded in macos-request-<head>.json)
+re-adds the `macos-run` label, once per head, recorded in macos-request-<head>.json)
 and refuses: re-run once it is green. Every other check is the commit's own
 result, unless its workflow (`CI`, or `CI py3.12` for `pytest (ubuntu-latest)`) never ran jobs
 on the commit: no run 20 min after it landed, or every run ended
@@ -139,6 +139,11 @@ covers them (`checks_covered_by`); a red or missing later result never covers.
 pauses while it holds the lock; past it the run exits 3 before taking the lock, with the reason in an `abandoned`
 receipt and its queue place kept for a re-run. --deadline-min (the lock-hold bound) restarts at each lock
 acquisition and covers the update, checks, train, and merge (past it: exit 3, "lock-hold bound reached").
+It pauses while the required checks wait only for a runner (ZETA-643: every unfinished one queued or not created
+yet, no check run on the commit in progress, advisory macOS aside), read from the check runs each poll already
+loads: a backlogged GitHub Actions does not void a train whose CI has not started, and the lock stays held because
+strict branch protection would make the train stale if another merge went first. --hold-cap-min bounds the whole
+hold, pauses included (past it: exit 3, "lock-hold cap reached", naming the checks still queued).
 `run` releases the merge lock, hands its verifier lock to a detached worker, and waits for
 its result until the verification deadline. The worker survives the caller exiting.
 `verify` adopts one receipt (or every pending one), holding a flock per
@@ -187,7 +192,7 @@ refreshes it for --queue-grace-seconds while queued, or no `take`/`renew` for
 `run <pr>` takes over the hold of the same PR inside one state.lock section:
 the queue place, or the head of the queue when the hold owns the lock, so no
 other waiter can take the lock in between. `release` never stops a `run`.
-A labeled PR's macOS runs the platform subset (tests/support/platform_marks.py)
+A requested PR macOS run covers the platform subset (tests/support/platform_marks.py)
 plus every test file the PR changes, not the full suite (ZETA-470); its
 aggregate check passes only when every shard passed.
 Standard library only, so it runs without the zeta install.
@@ -219,7 +224,9 @@ RECEIPT_STATES = ("merging", "verifying", "green", "red", "abandoned")
 ADMISSION_SCHEMA_VERSION = 1
 ADMISSION_STATES = ("active", "green", "red", "abandoned")
 ADMISSION_KEY = re.compile(r"[0-9a-f]{32}")
-MACOS_LABEL = "macos"
+# the one label that starts PR macOS (ci-macos-label.yml); only request_macos adds it, so a lane's `macos` label
+# starts nothing and the few macOS slots stay free for main macOS and the required Linux jobs (ZETA-643)
+MACOS_RUN_LABEL = "macos-run"
 MACOS_CHECK = "pytest (macos-latest)"
 MACOS_SHARD_PREFIX = "pytest (macos-latest, shard "
 SHARD_RED = ("failure", "timed_out")  # shard conclusions that are a test result: a failed test or a hang
@@ -238,6 +245,8 @@ REPO = "repos/{owner}/{repo}"
 MAX_DEADLINE_SECONDS = 3600
 MAX_CANCELLED_RERUNS = 2
 HEAD_MOVE_POLLS = 5
+# check-run statuses of a job no runner has taken yet (ZETA-643: the lock-hold bound pauses on them)
+RUNNER_WAIT = ("queued", "waiting", "pending", "requested")
 MERGE_RESERVE_SECONDS = 90  # time left needed to start the final checks and the merge call
 LOCK_RETRY_SECONDS = 0.05
 STOP_SECONDS = 30.0  # bound for a hold to start or to stop after SIGTERM
@@ -591,10 +600,15 @@ class Gate:
         # two clocks for `run`: deadline bounds the time without the merge lock (--queue-max-min: queued),
         # paused while it holds the lock; hold_deadline (--deadline-min) restarts at each lock
         # acquisition and covers the hold, then the main verification after a merge. Other commands: deadline only.
+        # The hold clock pauses while the required checks wait only for a runner (paused_since, runner_wait);
+        # hold_cap (--hold-cap-min) bounds the whole hold, pauses included.
         bound = getattr(args, "queue_max_min", None) or getattr(args, "deadline_min", 50)
         self.deadline = time.monotonic() + bound * 60
         self.hold_deadline: float | None = None
         self.held_since = 0.0
+        self.hold_cap = math.inf
+        self.paused_since: float | None = None
+        self.runner_wait: list[str] = []
         self.state = State(args.state_dir, self.sleep)
         self.nonce = secrets.token_hex(16)
         self.merge_fd: int | None = None
@@ -608,17 +622,45 @@ class Gate:
     # time
 
     def remaining(self) -> float:
-        return (self.deadline if self.hold_deadline is None else self.hold_deadline) - time.monotonic()
+        now = time.monotonic()
+        if self.hold_deadline is None:
+            return self.deadline - now
+        # a pause moves the bound with the clock; never more than one bound left (the verifier budget)
+        hold = self.hold_deadline + (now - self.paused_since if self.paused_since is not None else 0.0)
+        left = min(hold - now, self.args.deadline_min * 60)
+        return left if self.merged else min(left, self.hold_cap - now)
 
     def start_hold(self) -> None:
-        """`run` took the merge lock: the lock-hold bound starts, and the clock without the lock pauses."""
+        """`run` took the merge lock: the lock-hold bound and its cap start, and the clock without the lock pauses."""
         self.held_since = time.monotonic()
         self.hold_deadline = self.held_since + self.args.deadline_min * 60
+        self.hold_cap = self.held_since + self.args.hold_cap_min * 60
+        self.paused_since, self.runner_wait = None, []
+
+    def pause_hold(self, queued: list[str]) -> None:
+        """The required checks wait only for a runner (queued, none started): the lock-hold bound stops counting."""
+        if self.paused_since is None and self.hold_deadline is not None:
+            self.paused_since = time.monotonic()
+            say(f"required checks wait for a runner ({', '.join(queued[:3])}{', ...' if len(queued) > 3 else ''}); "
+                f"lock-hold bound paused, cap {self.args.hold_cap_min:g} min")
+        self.runner_wait = queued
+
+    def resume_hold(self, note: bool = True) -> None:
+        if self.paused_since is not None and self.hold_deadline is not None:
+            self.hold_deadline += time.monotonic() - self.paused_since
+            if note:
+                say("a required check started; lock-hold bound runs")
+        self.paused_since, self.runner_wait = None, []
 
     def sleep(self, seconds: float) -> None:
         if self.remaining() <= seconds:
             queued = self.args.command == "run" and not self.merged
-            if self.hold_deadline is not None and self.merge_fd is not None:
+            capped = self.hold_deadline is not None and not self.merged and self.hold_cap - time.monotonic() <= seconds
+            if capped and self.merge_fd is not None:
+                waiting = f"; still waiting for a runner: {', '.join(self.runner_wait)}" if self.runner_wait else ""
+                reached = (f"lock-hold cap reached ({self.args.hold_cap_min:g} min since #{self.pr} took the merge "
+                           f"lock{waiting})")
+            elif self.hold_deadline is not None and self.merge_fd is not None:
                 reached = f"lock-hold bound reached ({self.args.deadline_min:g} min since #{self.pr} took the merge lock)"
             elif queued and self.hold_deadline is None:
                 reached = f"queue bound reached ({self.args.queue_max_min:g} min without the merge lock)"
@@ -1095,22 +1137,22 @@ def macos_red_tests(gate: Gate) -> tuple[str, set[str]] | None:
 
 
 def request_macos(gate: Gate, pr: int) -> str:
-    """Start one macOS run on PR pr's current head by removing and re-adding the `macos` label (only a `labeled`
-    event runs ci-macos-label.yml), at most once per head: the state record keeps a re-run from asking again. The
-    current head, not the held one: merge_solo holds the reviewed head after its own main merge moved the PR. Never
-    waits. Returns what the refusal tells the caller."""
+    """Start one macOS run on PR pr's current head by removing and re-adding the `macos-run` label (only a
+    `labeled` event for that label runs ci-macos-label.yml), at most once per head: the state record keeps a re-run
+    from asking again. The current head, not the held one: merge_solo holds the reviewed head after its own main
+    merge moved the PR. Never waits. Returns what the refusal tells the caller."""
     head = gate.read_pr(pr)["head"]["sha"]
     again = f"re-run after `{MACOS_CHECK}` is green on head {head[:12]}"
     if gate.state.macos_request(head):
         return f"macOS was already requested on head {head[:12]}; {again}"
-    status, _ = gate.api(f"issues/{pr}/labels/{MACOS_LABEL}", "DELETE")
+    status, _ = gate.api(f"issues/{pr}/labels/{MACOS_RUN_LABEL}", "DELETE")
     if status not in (200, 404):
-        raise GateExit(REFUSED, f"could not remove the `{MACOS_LABEL}` label of #{pr}: HTTP {status}")
-    status, _ = gate.api(f"issues/{pr}/labels", "POST", (f"labels[]={MACOS_LABEL}",))
+        raise GateExit(REFUSED, f"could not remove the `{MACOS_RUN_LABEL}` label of #{pr}: HTTP {status}")
+    status, _ = gate.api(f"issues/{pr}/labels", "POST", (f"labels[]={MACOS_RUN_LABEL}",))
     if status != 200:
-        raise GateExit(REFUSED, f"could not add the `{MACOS_LABEL}` label to #{pr}: HTTP {status}")
+        raise GateExit(REFUSED, f"could not add the `{MACOS_RUN_LABEL}` label to #{pr}: HTTP {status}")
     gate.state.write_macos_request(pr, head)
-    return f"started macOS on head {head[:12]} (re-added the `{MACOS_LABEL}` label of #{pr}); {again}"
+    return f"started macOS on head {head[:12]} (re-added the `{MACOS_RUN_LABEL}` label of #{pr}); {again}"
 
 
 def macos_hold(gate: Gate, pr: int, head: str, red: tuple[str, set[str]] | None | bool = True) -> None:
@@ -1136,7 +1178,7 @@ def macos_hold(gate: Gate, pr: int, head: str, red: tuple[str, set[str]] | None 
     if mac != "success":
         why = (request_macos(gate, pr) if mac == "missing"
                else f"macOS is pending on head {head[:12]}; re-run once it is green" if mac == "pending"
-               else f"macOS is {mac} on head {head[:12]}; remove and re-add the `{MACOS_LABEL}` label for a fresh "
+               else f"macOS is {mac} on head {head[:12]}; remove and re-add the `{MACOS_RUN_LABEL}` label for a fresh "
                     "run, then re-run once it is green")
         raise GateExit(REFUSED, f"{named} fails {', '.join(held)}, which this PR changes; merge after main macOS is "
                                 f"green, or {why}")
@@ -1415,28 +1457,52 @@ def classify(states: dict[str, str]) -> str:
     return "done" if values == {"success"} else "wait"
 
 
+def runner_wait(runs: dict[str, dict], states: dict[str, str]) -> list[str]:
+    """The queued check runs when the unfinished required checks wait only for a runner (ZETA-643), else [].
+    True when every unfinished required check is queued or not created yet (an aggregate job waits on its shards),
+    no check run on the commit is in progress, and at least one is queued. Advisory macOS runs on another runner
+    pool and never counts."""
+    ours = {name: run for name, run in runs.items()
+            if name != MACOS_CHECK and not str(name).startswith(MACOS_SHARD_PREFIX)}
+    if any(run.get("status") == "in_progress" for run in ours.values()):
+        return []
+    if any(state == "pending" and ours.get(name, {}).get("status") not in RUNNER_WAIT
+           for name, state in states.items()):
+        return []
+    return sorted(name for name, run in ours.items() if run.get("status") in RUNNER_WAIT)
+
+
 def wait_required(gate: Gate, head: str, required: list[str], number: int | None = None,
                   members: list[dict] | None = None) -> None:
+    """Wait for the required checks on head; the lock-hold bound pauses while they wait only for a runner."""
     reruns = 0
     keys = [m.get("admission_key") for m in members] if members else [gate.admission_key]
-    while True:
-        gate.self_check()
-        runs = gate.check_runs(head)
-        states = {name: outcome(runs.get(name)) for name in required}
-        with gate.state.locked():
-            for key in keys:
-                gate.state.observe(key, head, states)
-        say(" ".join(f"{name}={state}" for name, state in states.items()))
-        verdict = classify(states)
-        if verdict == "done":
-            return
-        if verdict == "fail":
-            failed = [name for name, state in states.items() if state == "failure"]
-            raise GateExit(REFUSED, f"required check failed: {', '.join(failed)}")
-        if verdict == "rerun":
-            reruns += 1
-            rerun_cancelled(gate, head, [runs[n] for n, s in states.items() if s == "cancelled"], reruns, number)
-        gate.sleep(gate.args.github_poll_seconds)
+    try:
+        while True:
+            gate.self_check()
+            runs = gate.check_runs(head)
+            states = {name: outcome(runs.get(name)) for name in required}
+            with gate.state.locked():
+                for key in keys:
+                    gate.state.observe(key, head, states)
+            say(" ".join(f"{name}={state}" for name, state in states.items()))
+            verdict = classify(states)
+            if verdict == "done":
+                return
+            if verdict == "fail":
+                failed = [name for name, state in states.items() if state == "failure"]
+                raise GateExit(REFUSED, f"required check failed: {', '.join(failed)}")
+            if verdict == "rerun":
+                reruns += 1
+                rerun_cancelled(gate, head, [runs[n] for n, s in states.items() if s == "cancelled"], reruns, number)
+            queued = runner_wait(runs, states) if verdict == "wait" else []
+            if queued:
+                gate.pause_hold(queued)
+            else:
+                gate.resume_hold()
+            gate.sleep(gate.args.github_poll_seconds)
+    finally:
+        gate.resume_hold(note=False)
 
 
 def verify_and_merge(gate: Gate, head: str, number: int | None = None, extra: dict | None = None) -> None:
@@ -2589,6 +2655,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                           help="the repair-macos revert PR: admitted only on its controller intent and exact tree")
     run_parser.add_argument("--queue-max-min", type=float, default=180.0,
                             help="bound on the time without the merge lock (queued)")
+    run_parser.add_argument("--hold-cap-min", type=float, default=180.0,
+                            help="cap on the whole merge-lock hold, including time the checks wait for a runner")
     verify_parser = commands.add_parser("verify", help="verify main's checks on merge commits with receipts")
     verify_parser.add_argument("sha", nargs="?", help="one merge sha; default: every pending receipt")
     worker_parser = commands.add_parser("verify-worker", help=argparse.SUPPRESS)
@@ -2634,6 +2702,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("invalid inherited verifier budget")
     if args.command == "run" and not args.queue_max_min > 0:
         parser.error("--queue-max-min must be above 0")
+    if args.command == "run" and not args.hold_cap_min > 0:
+        parser.error("--hold-cap-min must be above 0")
     return args
 
 
