@@ -40,6 +40,7 @@ from .transcript_recovery import (
 )
 from .transcript_recovery.runtime import format_repair_transcript_command
 from .store._child_runs import child_run_segments
+from .store.completion_mirror import is_compact_mirror, mirror_payload
 from .session_execution import (
     RUNTIME_LEASE_NAME, OwnerHint, OwnerSurface,
     SessionExecutionLease,
@@ -1293,6 +1294,12 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
                 for line in handle:
                     if line.strip():
                         row = load_session_json(line)
+                        data = row.get("data") if isinstance(row, dict) else None
+                        if isinstance(data, dict) and row["type"] == "notification" and is_compact_mirror(data):
+                            # The export holds no agents/ tree: carry the report a full mirror held.
+                            row = {**row, "data": mirror_payload(directory_fd, data)}
+                            sink.write(json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n")
+                            continue
                         sink.write(json.dumps(row, separators=(",", ":")) + "\n")
         except (ConversationIntegrityError, OSError) as exc:
             try:

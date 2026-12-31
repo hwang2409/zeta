@@ -322,6 +322,7 @@ def _fit_history_groups(
             tuple(cache_groups),
             tuple(cache_sizes),
             projection.frontier,
+            mirror_payload=projection.mirror_payload,
         ),
     )
 
@@ -887,7 +888,7 @@ def _indexed_backward_history(
     )
     projection = history_projection_from_groups(
         page.groups, page.approval_calls, served_turn_end=served_turn_end,
-        nested_anchors=page.nested_anchors,
+        nested_anchors=page.nested_anchors, mirror_payload=store.completion_mirror_payload,
         **({"association_owners": page.association_owners or {}} if terminal_association else {}),
     )
     local_before = len(page.groups)
@@ -953,7 +954,7 @@ def _forward_history_request(
         )
     projection = history_projection_from_groups(
         page.groups, page.approval_calls, served_turn_end=served_turn_end,
-        nested_anchors=page.nested_anchors,
+        nested_anchors=page.nested_anchors, mirror_payload=store.completion_mirror_payload,
         **({"association_owners": page.association_owners or {}} if terminal_association else {}),
     )
     result, _expanded = page_history(

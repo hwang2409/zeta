@@ -27,7 +27,7 @@ from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 34
+WRITER_EPOCH: Final = 36
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -78,6 +78,7 @@ class StorageFeature(StrEnum):
     CATALOG_LOGIN_ID = "catalog_login_id"
     MODEL_LISTING = "model_listing"
     INBOX_RETIREMENT = "inbox_retirement"  # operator-retired inbox rows kept as a replay fence
+    COMPACT_COMPLETION_MIRROR = "compact_completion_mirror"  # root mirrors point at the receipt
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -121,6 +122,7 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
     StorageFeature.INBOX_RETIREMENT: 32,  # 31 is claimed by open PR #2733
+    StorageFeature.COMPACT_COMPLETION_MIRROR: 36,  # 35 is claimed by open PRs #2733 and #2782
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
@@ -244,6 +246,12 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only", "harness",
     }),
     "fleet_notification": frozenset({"kind", "origin", "event_id", "operation_id", "fleet"}),
+    # a root display mirror that points at its receipt (COMPACT_COMPLETION_MIRROR)
+    "agent_completion_mirror": frozenset({
+        "origin", "kind", "child_instance_id", "child_session_path", "description", "status",
+        "report_status", "child_category", "child_disposition", "display_only", "mirror_of",
+    }),
+    "agent_completion_mirror.mirror_of": frozenset({"session", "id", "seq"}),
     "fleet_message_envelope": frozenset({"origin", "author", "authority", "from", "text", "on_behalf_of"}),
     "fleet_attribution_claim": frozenset({"label"}),
     "child_resume": frozenset({
