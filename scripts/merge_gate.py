@@ -86,9 +86,9 @@ published by atomic replacement and terminal receipts expire after 14 days.
   macOS verdict. It is not a pre-merge macOS result.
 - A train's top-level `pr` and `head` identify the train PR, not its source PRs.
   It also has `train` (branch-name string) and `members` (array of objects in train
-  order). Each member has its own `pr` (integer) and `head` (full SHA string), plus
-  optional `macos_covered_by` (the PR head used for pre-merge macOS coverage;
-  absent or null means none recorded). Members inherit the outer merge SHA and
+  order). Each member has its own `pr` (integer) and `head` (full SHA string).
+  A member `macos_covered_by` exists only in receipts written before pre-merge
+  macOS was removed; readers ignore it. Members inherit the outer merge SHA and
   state; they have no separate SHA-keyed receipts. Non-train receipts omit these
   train fields. Additional diagnostic fields may be present.
 
