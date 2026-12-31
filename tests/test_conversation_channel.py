@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.notification_fixtures import bind_notice_owner
+from tests.support.notification_fixtures import bind_notice_owner, seed_child_question
 from zeta.agent.background_owner import BackgroundAgentOwner
 from zeta.agent.pending_delivery import StepDeliveryFlow
 from zeta.core.store import ConversationStore
@@ -165,3 +165,216 @@ async def test_direct_child_completion_remains_pending_for_root(tmp_path: Path) 
     assert len(notifications) == 1
     assert "display_only" not in notifications[0].data
     assert root_wakes == [None]
+
+
+class _Tree:
+    """Root, two mid children, three leaves each; every node has a live delivery flow."""
+
+    def __init__(self, tmp_path: Path, *, register: bool = True) -> None:
+        self.root = ConversationStore(tmp_path, session_id="root")
+        self.owner = BackgroundAgentOwner(self.root)
+        self.stores: dict[str | None, ConversationStore] = {None: self.root}
+        watcher = asyncio.current_task()
+        assert watcher is not None
+        for mid in ("1", "2"):
+            mid_id = f"root:{mid}"
+            self.stores[mid_id] = ConversationStore(self.root.session_dir / "agents", session_id=mid)
+            self.owner.register(mid_id, lambda: None, watcher, parent_store=self.root)
+            for leaf in ("1", "2", "3"):
+                leaf_id = f"{mid_id}:{leaf}"
+                self.stores[leaf_id] = ConversationStore(
+                    self.stores[mid_id].session_dir / "agents", session_id=leaf
+                )
+                self.owner.register(
+                    leaf_id, lambda: None, watcher,
+                    parent_store=self.stores[mid_id], parent_instance_id=mid_id,
+                )
+        for instance_id, store in self.stores.items():
+            if instance_id is not None:
+                self.owner.track_store(store)
+                self.owner.conversation_channel.register_loop(instance_id)
+                bind_notice_owner(self.owner, store, instance_id)
+        if register:
+            self.register_flows()
+
+    def register_flows(self) -> None:
+        for instance_id, store in self.stores.items():
+            self.owner.conversation_channel.register_delivery_flow(
+                instance_id, StepDeliveryFlow(store, wake_sink=lambda _source: None)
+            )
+
+    @property
+    def leaves(self) -> list[str]:
+        return [i for i in self.stores if i is not None and i.count(":") == 2]
+
+    def rows(self) -> dict[str | None, list[tuple[dict, bool]]]:
+        """Each store's notifications in order, with whether each is still open."""
+        result = {}
+        for instance_id, store in self.stores.items():
+            open_ids = {entry.id for entry in store.agent_notifications()}
+            result[instance_id] = [
+                (entry.data, entry.id in open_ids) for entry in store.agent_notifications(pending_only=False)
+            ]
+        return result
+
+    def close(self) -> None:
+        for store in self.stores.values():
+            store.close()
+
+
+def _count_produces(monkeypatch: pytest.MonkeyPatch, kind: str) -> list[ConversationStore]:
+    """Every store a ``kind`` input was produced into: each is one store lock, reload, and commit."""
+    seen: list[ConversationStore] = []
+    produce = StepDeliveryFlow.produce
+
+    async def counted(self, item, /):
+        if getattr(item, "kind", None) == kind:
+            seen.append(self.store)
+        return await produce(self, item)
+
+    # test-contract: seam count child_question_close commits per store.
+    monkeypatch.setattr(StepDeliveryFlow, "produce", counted)
+    return seen
+
+
+async def _ask(tree: _Tree, child_id: str, question_id: str) -> ConversationStore:
+    return await tree.owner.conversation_channel.publish_question(
+        child_instance_id=child_id, question_id=question_id, question="continue?", options=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_leaf_completions_without_questions_commit_no_question_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = _Tree(tmp_path)
+    try:
+        closes = _count_produces(monkeypatch, "child_question_close")
+        before = tree.rows()
+        for leaf in tree.leaves:
+            assert await tree.owner.conversation_channel.close_questions(leaf, reason="finished") == 0
+        assert len(closes) == 0, f"{len(closes)} no-op question-close commits across the tree"
+        assert tree.rows() == before
+    finally:
+        tree.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["mid", "root", "asked_twice", "already_closed", "seeded_before_flow"])
+async def test_question_close_writes_only_where_a_card_is_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    tree = _Tree(tmp_path, register=case != "seeded_before_flow")
+    channel = tree.owner.conversation_channel
+    leaf = "root:1:2"
+    try:
+        if case == "seeded_before_flow":
+            # a card from an earlier process: in the store before its flow registers
+            seed_child_question(tree.stores["root:1"], child_instance_id=leaf, question_id="q1", question="continue?")
+            tree.register_flows()
+            holders = ["root:1"]
+        elif case == "root":
+            # the mid is not live: the question lands at root
+            tree.owner.conversation_channel._wakes.pop("root:1")
+            assert await _ask(tree, leaf, "q1") is tree.root
+            holders = [None]
+        else:
+            assert await _ask(tree, leaf, "q1") is tree.stores["root:1"]
+            holders = ["root:1"]
+            if case == "asked_twice":
+                await _ask(tree, leaf, "q2")
+            if case == "already_closed":
+                assert await channel.close_questions(leaf, reason="finished") == 1
+        closes = _count_produces(monkeypatch, "child_question_close")
+        before = tree.rows()
+
+        closed = await channel.close_questions(leaf, reason="finished")
+
+        after = tree.rows()
+        changed = sorted((i for i in tree.stores if after[i] != before[i]), key=str)
+        if case == "already_closed":
+            assert (closed, changed) == (0, [])
+            return
+        cards = 2 if case == "asked_twice" else 1
+        assert closed == cards
+        assert changed == sorted(holders, key=str)
+        held_before, held_after = before[holders[0]], after[holders[0]]
+        assert [(data, False) for data, _open in held_before] == held_after[:len(held_before)]
+        assert [(data["kind"], data["status"], is_open) for data, is_open in held_after[len(held_before):]] == [
+            ("child_question_withdrawn", "withdrawn", True)
+        ] * cards
+        assert closes == [tree.stores[holders[0]]]
+    finally:
+        tree.close()
+
+
+@pytest.mark.asyncio
+async def test_grandchild_completion_reaches_parent_before_root_mirror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = _Tree(tmp_path)
+    order: list[tuple[str, bool]] = []
+    produce = StepDeliveryFlow.produce
+
+    async def ordered(self, item, /):
+        result = await produce(self, item)
+        if getattr(item, "kind", None) == "child_completion":
+            order.append((self.store.session_id, bool(item.data.get("display_only"))))
+        return result
+
+    # test-contract: seam record the commit order of completion inputs.
+    monkeypatch.setattr(StepDeliveryFlow, "produce", ordered)
+    try:
+        await tree.owner.conversation_channel.publish_completion(
+            child_instance_id="root:1:2",
+            marker_key="child-call",
+            child_session_path="/sessions/root:1:2",
+            description="nested work",
+            status="completed",
+            text="nested work complete",
+            stats=None,
+            killed_task_ids=None,
+            killed_task_count=None,
+            killed_task_ids_truncated=False,
+        )
+        assert order == [("1", False), ("root", True)]
+        (parent_row,) = tree.stores["root:1"].agent_notifications(pending_only=False)
+        (mirror_row,) = tree.root.agent_notifications(pending_only=False)
+        assert mirror_row.data == {**parent_row.data, "display_only": True}
+    finally:
+        tree.close()
+
+
+@pytest.mark.asyncio
+async def test_sealed_parent_completion_upgrades_the_root_mirror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = _Tree(tmp_path)
+    produce = StepDeliveryFlow.produce
+
+    async def seal_first(self, item, /):
+        if self.store is tree.stores["root:1"] and not self.store.pending_prompt_queue.seal.drained:
+            await self.store.drain_step_delivery_terminal()
+        return await produce(self, item)
+
+    # test-contract: seam the parent settles after the completion resolved it as the live parent.
+    monkeypatch.setattr(StepDeliveryFlow, "produce", seal_first)
+    try:
+        await tree.owner.conversation_channel.publish_completion(
+            child_instance_id="root:1:2",
+            marker_key="child-call",
+            child_session_path="/sessions/root:1:2",
+            description="nested work",
+            status="completed",
+            text="nested work complete",
+            stats=None,
+            killed_task_ids=None,
+            killed_task_count=None,
+            killed_task_ids_truncated=False,
+        )
+        rows = [(data.get("display_only"), is_open) for data, is_open in tree.rows()[None]]
+        # the mirror lands first and the rerouted completion replaces it
+        assert rows == [(True, False), (None, True)]
+        assert tree.stores["root:1"].agent_notifications(pending_only=False) == []
+    finally:
+        tree.close()

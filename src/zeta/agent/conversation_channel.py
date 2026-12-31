@@ -449,6 +449,9 @@ class ConversationChannel:
         self._released_deliveries: dict[ConversationStore, set[asyncio.Future[Any]]] = {}
         self._legacy_question_targets: dict[tuple[str, str], ConversationStore] = {}
         self._legacy_pending_questions: dict[str, set[str]] = {}
+        # child -> live target stores that may hold its open question card: the
+        # only stores close_questions writes to (every other target is a no-op)
+        self._question_stores: dict[str, set[ConversationStore]] = {}
         self._root_wake: Callable[[], None] | None = None
 
     def set_root_wake(self, callback: Callable[[], None] | None) -> None:
@@ -465,6 +468,8 @@ class ConversationChannel:
         """
         self._wakes.pop(instance_id, None)
         target = self._delivery_targets.pop(instance_id, None)
+        if target is not None:
+            self._forget_question_store(target.flow.store)
         if target is not None and target.accepted:
             self._released_deliveries[target.flow.store] = target.accepted
 
@@ -484,9 +489,21 @@ class ConversationChannel:
         self._delivery_targets[instance_id] = _DeliveryTarget(
             loop or asyncio.get_running_loop(), flow
         )
+        # cards already in the store (resume, recovery) were written before this target existed
+        for entry in flow.store._delivery_fold.active_notifications.values():
+            if entry.data.get("kind") == "child_question" and type(child_id := entry.data.get("child_instance_id")) is str:
+                self._question_stores.setdefault(child_id, set()).add(flow.store)
+
+    def _forget_question_store(self, store: ConversationStore) -> None:
+        for child_id, stores in tuple(self._question_stores.items()):
+            stores.discard(store)
+            if not stores:
+                self._question_stores.pop(child_id, None)
 
     async def unregister_delivery_flow(self, instance_id: str | None) -> None:
         target = self._delivery_targets.pop(instance_id, None)
+        if target is not None:
+            self._forget_question_store(target.flow.store)
         if target is not None and target.accepted:
             await asyncio.gather(*tuple(target.accepted), return_exceptions=True)
 
@@ -501,6 +518,11 @@ class ConversationChannel:
     async def _produce_to_target(
         self, target: _DeliveryTarget, item: DeliveryInput, /
     ) -> ProducerResult:
+        if getattr(item, "kind", None) == "child_question":
+            # recorded before the write, so a racing close never misses the card
+            self._question_stores.setdefault(
+                str(item.data["child_instance_id"]), set()
+            ).add(target.flow.store)
         if target.loop is asyncio.get_running_loop():
             result = await target.flow.produce(item)
         else:
@@ -521,6 +543,8 @@ class ConversationChannel:
         self,
         child_instance_id: str,
         build: Callable[[ConversationStore], DeliveryInput],
+        *,
+        before_reroute: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[ProducerResult, ConversationStore]:
         """Single owner for every child->parent publication.
 
@@ -531,7 +555,8 @@ class ConversationChannel:
         ``_live_parent`` steps over drained stores, so each retry moves strictly
         up, and root is never drained, so the bounded loop ends there at the
         latest. ``build`` receives the store the notice will land in, so the
-        payload can reflect the ancestor actually chosen.
+        payload can reflect the ancestor actually chosen. ``before_reroute``
+        runs after each refusal, before the next ancestor is tried.
         """
 
         from .pending_delivery import NotificationInput
@@ -549,6 +574,8 @@ class ConversationChannel:
                     item = replace(item, data={**item.data, "orphaned_from": original_parent})
                 return await self.produce_to(parent_id, item), store
             except TerminalTargetSealedError:
+                if before_reroute is not None:
+                    await before_reroute()
                 continue
         raise TerminalTargetSealedError(child_instance_id)
 
@@ -803,22 +830,29 @@ class ConversationChannel:
 
         # Mirror a display-only copy onto the root transcript when the effective
         # parent is not root, so a non-root recipient shows one card and the user
-        # still sees the completion. A sealed retry that lands at root upgrades
-        # this mirror to the model-visible row.
+        # still sees the completion. The parent is delivered first: the mirror
+        # waits on the root store, which every descendant completion shares. A
+        # refused (sealed) parent writes the mirror before the retry, so a retry
+        # that lands at root upgrades it to the model-visible row.
         root_mirror: ConversationEntry | None = None
-        if self._root_store is not parent_store:
-            root_result = await self.produce_to(
-                None,
-                NotificationInput(
-                    "child_completion",
-                    {**data, "display_only": True},
-                    dedupe_key=child_instance_id,
-                ),
-            )
-            root_mirror = root_result.entries[0]
+
+        async def mirror() -> None:
+            nonlocal root_mirror
+            if root_mirror is None and self._root_store is not parent_store:
+                root_result = await self.produce_to(
+                    None,
+                    NotificationInput(
+                        "child_completion",
+                        {**data, "display_only": True},
+                        dedupe_key=child_instance_id,
+                    ),
+                )
+                root_mirror = root_result.entries[0]
+
         result, final_store = await self.produce_to_live_parent(
-            child_instance_id, build
+            child_instance_id, build, before_reroute=mirror
         )
+        await mirror()
         # child_ended fires once, for the receipt actually created in the store
         # that finally accepted the completion (the effective parent after any
         # re-resolution past a sealed store), never for a refused attempt and
@@ -1066,8 +1100,13 @@ class ConversationChannel:
             "child_question_close",
             {"child_instance_id": child_instance_id, "reason": reason},
         )
+        # only a store that holds this child's open card writes a row; a close
+        # into any other store is a lock, reload, and empty commit
+        question_stores = self._question_stores.pop(child_instance_id, set())
         targets_by_store = {
-            id(target.flow.store): target for target in self._delivery_targets.values()
+            id(target.flow.store): target
+            for target in self._delivery_targets.values()
+            if target.flow.store in question_stores
         }
         targets = tuple(
             target
