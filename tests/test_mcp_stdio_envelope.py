@@ -11,8 +11,10 @@ from pathlib import Path
 
 import pytest
 
+import zeta.mcp.envelope as envelope_module
 import zeta.mcp.server_actor as server_actor_module
 import zeta.mcp.stdio as stdio_module
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.core.abort import AbortSignal
 from zeta.mcp import MCPConfig, MCPServerConfig, StdioMCPClient
 from zeta.mcp.client import canceled_result, make_error_result
@@ -364,9 +366,9 @@ async def test_stdio_abort_records_initiating_and_displaced_results_synchronousl
     write_count = 0
     write_request = client._write_request
 
-    async def observe_write(*args) -> None:
+    async def observe_write(*args, **kwargs) -> None:
         nonlocal write_count
-        await write_request(*args)
+        await write_request(*args, **kwargs)
         request = args[1]
         if request.get("method") == "tools/call":
             write_count += 1
@@ -383,10 +385,10 @@ async def test_stdio_abort_records_initiating_and_displaced_results_synchronousl
         displaced = asyncio.create_task(
             client.call_tool("echo", {"n": 3}, AbortSignal())
         )
-        await writes_complete.wait()
+        await await_or_fail(writes_complete.wait(), what="all three tool requests written")
         first_signal.abort()
         second_signal.abort()
-        results = await asyncio.gather(first, second, displaced)
+        results = await await_or_fail(asyncio.gather(first, second, displaced), what="tool requests settle after abort")
         assert results[:2] == [canceled_result(), canceled_result()]
         assert results[2] == make_error_result(
             "MCP stdio server abort restarted after a call limit; retry the tool"
@@ -486,16 +488,17 @@ async def test_valid_large_stdio_frame_parse_allows_event_loop_heartbeat(
     heartbeat = threading.Event()
     parse_threads: list[int] = []
     main_thread = threading.get_ident()
-    real_load = json.load
+    real_load = envelope_module._load_json
 
-    def observed_load(handle):
+    def observed_load(data):
         parse_threads.append(threading.get_ident())
         if threading.get_ident() != main_thread:
             loop.call_soon_threadsafe(heartbeat.set)
             heartbeat.wait(10)
-        return real_load(handle)
+        return real_load(data)
 
-    monkeypatch.setattr(stdio_module.json, "load", observed_load)
+    # test-contract: seam observe the off-thread JSON parse of a spilled frame
+    monkeypatch.setattr(envelope_module, "_load_json", observed_load)
     try:
         frames = [item async for item in client._read_messages(stream, 0, asyncio.Future())]
         assert len(frames) == 1
@@ -587,8 +590,8 @@ async def test_cancel_during_stdio_invalidation_observes_pending_future_error(
         write_request = client._write_request
         real_kill = stdio_module._kill_and_reap
 
-        async def observe_write(*args) -> None:
-            await write_request(*args)
+        async def observe_write(*args, **kwargs) -> None:
+            await write_request(*args, **kwargs)
             if args[1].get("method") == "tools/call":
                 request_written.set()
 
@@ -945,3 +948,74 @@ async def test_stdio_close_reaps_with_escaped_stderr_holder(
             await await_or_fail(client.close(), what="retire escaped-stderr test server")
             if calling is not None:
                 await asyncio.wait_for(asyncio.gather(calling, return_exceptions=True), 10)
+
+
+@pytest.mark.asyncio
+async def test_stdio_queued_request_does_not_make_sent_form_owner_ambiguous(monkeypatch) -> None:
+    config = MCPServerConfig("queued", "stdio", sys.executable, ("-u", "-c", _server_source("")))
+    client = StdioMCPClient(config, form_enabled=True)
+    entered: asyncio.Queue[int] = asyncio.Queue()
+    written: asyncio.Queue[int] = asyncio.Queue()
+    write = client._write_request
+    calls = []
+
+    async def observe_write(process, request, **kwargs):
+        if request.get("method") == "tools/call":
+            entered.put_nowait(request["id"])
+        await write(process, request, **kwargs)
+        if request.get("method") == "tools/call":
+            written.put_nowait(request["id"])
+
+    # test-contract: seam observe entry and completion of the real locked writer.
+    monkeypatch.setattr(client, "_write_request", observe_write)
+    try:
+        await client.connect()
+        calls.append(asyncio.create_task(client.call_tool("echo", {}, AbortSignal())))
+        first = await await_or_fail(written.get(), what="first request written to peer")
+        assert entered.get_nowait() == first
+        async with client._write_lock:
+            calls.append(asyncio.create_task(client.call_tool("echo", {}, AbortSignal())))
+            second = await await_or_fail(entered.get(), what="second request queued at write lock")
+            assert second != first and written.empty()
+            assert client._forms.stdio_owner() == first, "queued request made the sent owner ambiguous"
+        assert await await_or_fail(written.get(), what="second request written to peer") == second
+        assert client._forms.stdio_owner() is None, "two sent requests must be ambiguous"
+    finally:
+        for call in calls:
+            call.cancel()
+        await await_or_fail(asyncio.gather(*calls, return_exceptions=True), what="stdio call cleanup")
+        await client.close()
+
+
+@pytest.mark.parametrize("join_spill", [True, False], ids=["stdio", "http"])
+@pytest.mark.asyncio
+async def test_cold_spill_seal_does_not_block_independent_loop_work(monkeypatch, join_spill: bool) -> None:
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    seal = envelope_module._FrameSeal
+
+    def cold_seal():
+        loop.call_soon_threadsafe(entered.set)
+        # Do not deadlock the fail-first revision, which calls this on the loop.
+        if threading.get_ident() != loop_thread:
+            assert release.wait(hang_guard()), "independent work did not release the seal constructor"
+        return seal()
+
+    # test-contract: seam hold the real lazy AEAD construction at worker entry.
+    monkeypatch.setattr(envelope_module, "_FrameSeal", cold_seal)
+    store = SpillStore()
+    store.configure_transient_limit(LIMIT)
+    envelope = MCPCallEnvelope(LIMITS, store, join_spill=join_spill)
+    spill = asyncio.create_task(envelope.append(b"x" * (LIMITS.spill_after_bytes + 1)))
+    try:
+        await await_or_fail(entered.wait(), what="independent coroutine runs while seal construction is held")
+        assert not spill.done(), "spill seal construction ran on the event loop"
+    finally:
+        release.set()
+        try:
+            await await_or_fail(spill, what="spill finishes after seal construction is released")
+        finally:
+            await envelope.close()
+            store.close()

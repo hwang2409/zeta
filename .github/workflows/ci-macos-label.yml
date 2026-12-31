@@ -58,6 +58,8 @@ jobs:
           else
             echo "::warning title=macOS full suite::the checkout is not the merge ref of $PR_HEAD"
           fi
+      - name: Set up runner dependencies
+        run: sh scripts/ci_runner/dependencies.sh
       - uses: ./.github/workflows/pytest
         with:
           python-version: "3.12"

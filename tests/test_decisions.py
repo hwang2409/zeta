@@ -51,7 +51,7 @@ from zeta.tui.layout import status_toolbar
 from zeta.tui.overlay import OverlayControl
 from zeta.tui.overlay_text_field import OverlayTextField
 from zeta.tui.render import format_status
-from zeta.tui.slash_handlers.decisions_panel import DecisionsMixin, _DecisionsScanOwner
+from zeta.tui.slash_handlers.decisions_panel import DecisionsMixin
 
 
 def _plain(lines: list[list[tuple[str, str]]]) -> str:
@@ -714,24 +714,17 @@ async def test_decisions_slash_labels_project_queue_owners(tmp_path: Path) -> No
         _request, other, project.project_id, "Other", "Not this one."
     )
 
-    app = SimpleNamespace(
-        _home=tmp_path,
-        _decisions_session_id=current.store.session_id,
-        _decisions_scan_owner=_DecisionsScanOwner(),
-        loop=current,
-        _run_attention_operation=lambda operation, *args: asyncio.to_thread(
-            operation, *args
-        ),
-        _attention_replies=lambda session_id: AttentionReplies(tmp_path, session_id),
-    )
-    output = await DecisionsMixin.slash_decisions(app, "")
-    assert "Current" in output
-    assert "Other" in output
-    assert current.store.session_id[:8] in output
-    assert other.store.session_id[:8] in output
-
-    await asyncio.to_thread(current.store.close)
-    await asyncio.to_thread(other.store.close)
+    app = _decisions_app(tmp_path, current)
+    try:
+        output = await app.slash_decisions("")
+        assert "Current" in output
+        assert "Other" in output
+        assert current.store.session_id[:8] in output
+        assert other.store.session_id[:8] in output
+    finally:
+        await app.close()
+        await asyncio.to_thread(current.store.close)
+        await asyncio.to_thread(other.store.close)
 
 
 def test_discussion_fork_decisions_use_source_session(tmp_path: Path) -> None:

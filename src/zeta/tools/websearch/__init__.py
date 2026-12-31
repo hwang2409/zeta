@@ -4,24 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from html.parser import HTMLParser
 from typing import Any, TypedDict
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
-from ...codex import CodexLoginRequiredError
+from ...codex import CodexAuthError, CodexHTTPError, CodexLoginRequiredError
 from ...core.abort import AbortSignal
 from ...protocol.types import StructuredToolResult
 from ...telemetry.final_body import current_tool_recorder, logical_call_scope
+from .._codex_side_call import CodexSideCallError
 from .._web_clients import SessionWebClients
-from ..fetch import MAX_RESPONSE_BYTES, get_response, response_text
+from ..fetch import MAX_RESPONSE_BYTES, FetchHTTPError, get_response, response_text
 from ..registry import ToolRegistry, _success_result, text_block
 from . import codex
 
 DDG_HTML_ENDPOINT = "https://html.duckduckgo.com/html/"
 DDG_LITE_ENDPOINT = "https://lite.duckduckgo.com/lite/"
-DIAGNOSTIC_BODY_PREFIX_BYTES = 200
+DDG_ROUTE_DEADLINE = 15.0
 DDG_BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -221,44 +223,102 @@ def parse_lite_search_results(body: str, *, max_results: int) -> list[SearchResu
     return parser.results[:max_results]
 
 
+def _http_cause(status: int, *, codex_login: bool = False) -> str:
+    if status == 401 and codex_login:
+        action = "sign in to Codex again"
+    elif status == 429:
+        action = "rate limited; try again later"
+    elif status in {408, 500, 502, 503, 504}:
+        action = "provider unavailable; try again later"
+    elif status in {401, 403, 451}:
+        action = "access refused; check provider access"
+    else:
+        action = "request rejected; check provider status"
+    return f"HTTP {status} ({action})"
+
+
+def _codex_cause(exc: Exception) -> str:
+    cause = exc.__cause__
+    if isinstance(cause, CodexSideCallError):
+        if cause.reason == "timeout":
+            return "timed out; try again later"
+        if cause.reason == "transport":
+            return "connection failed; check network access"
+        if cause.reason == "limited":
+            return "all Codex accounts reached their usage limit; wait for quota reset"
+    if isinstance(exc, CodexHTTPError) and exc.status_code is not None:
+        return _http_cause(exc.status_code, codex_login=True)
+    if isinstance(exc, CodexAuthError):
+        return "credentials unavailable; check Codex login"
+    if isinstance(exc, codex.SearchStreamError):
+        return f"{exc}; try again later"
+    return "search failed; check Codex status"
+
+
+def _ddg_cause(exc: Exception) -> str:
+    if isinstance(exc, FetchHTTPError):
+        return _http_cause(exc.status_code)
+    if isinstance(exc, SearchProviderChallengeError):
+        return "provider challenge; try again later"
+    if isinstance(exc, SearchParserError):
+        return "could not parse results; check provider status"
+    cause = exc.__cause__
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(
+        cause, (TimeoutError, httpx.TimeoutException)
+    ):
+        return "timed out; check network access or try again later"
+    if isinstance(exc, httpx.RequestError) or isinstance(cause, (httpx.RequestError, socket.gaierror)):
+        return "connection failed; check network access"
+    return "request failed; check network access and provider status"
+
+
+def _check_abort(signal: AbortSignal) -> None:
+    if signal.aborted:
+        raise asyncio.CancelledError
+
+
 async def _ddg_search(
-    query: str, max_results: int, web_clients: SessionWebClients
+    query: str, max_results: int, web_clients: SessionWebClients, signal: AbortSignal
 ) -> list[SearchResult]:
-    response = await get_response(
-        DDG_HTML_ENDPOINT,
-        user_agent=DDG_BROWSER_USER_AGENT,
-        max_bytes=MAX_RESPONSE_BYTES,
-        method="POST",
-        data={"q": query},
-        headers=DDG_BROWSER_HEADERS,
-        web_clients=web_clients,
-    )
-    try:
-        return parse_search_results(response_text(response), max_results=max_results)
-    except (SearchProviderChallengeError, SearchParserError) as primary_error:
+    causes: list[str] = []
+    for route, endpoint, parse in (
+        ("HTML", DDG_HTML_ENDPOINT, parse_search_results),
+        ("Lite", DDG_LITE_ENDPOINT, parse_lite_search_results),
+    ):
+        _check_abort(signal)
         try:
-            lite_response = await get_response(
-                DDG_LITE_ENDPOINT,
-                user_agent=DDG_BROWSER_USER_AGENT,
-                max_bytes=MAX_RESPONSE_BYTES,
-                method="POST",
-                data={"q": query},
-                headers=DDG_BROWSER_HEADERS,
-                web_clients=web_clients,
-            )
-            return parse_lite_search_results(
-                response_text(lite_response), max_results=max_results
-            )
-        except (SearchProviderChallengeError, SearchParserError):
-            raise _with_response_diagnostics(primary_error, response) from primary_error
-
-
-def _with_response_diagnostics(
-    error: WebsearchError, response: httpx.Response
-) -> WebsearchError:
-    body_preview = response_text(response)[:DIAGNOSTIC_BODY_PREFIX_BYTES]
-    body_preview = " ".join(body_preview.split())
-    return type(error)(f"{error} (HTTP {response.status_code}, body: {body_preview!r})")
+            # Bound the whole route, including redirects and a slow-drip body.
+            async with asyncio.timeout(DDG_ROUTE_DEADLINE):
+                response = await get_response(
+                    endpoint,
+                    user_agent=DDG_BROWSER_USER_AGENT,
+                    max_bytes=MAX_RESPONSE_BYTES,
+                    method="POST",
+                    data={"q": query},
+                    headers=DDG_BROWSER_HEADERS,
+                    web_clients=web_clients,
+                )
+            _check_abort(signal)
+            try:
+                body = response_text(response)
+            except LookupError:
+                _check_abort(signal)
+                causes.append(
+                    f"DuckDuckGo {route}: unsupported text encoding; check provider status "
+                    f"(HTTP {response.status_code})"
+                )
+                break
+            try:
+                return parse(body, max_results=max_results)
+            except (SearchProviderChallengeError, SearchParserError) as exc:
+                _check_abort(signal)
+                # Only the existing HTML page failures have evidence for using Lite.
+                causes.append(f"DuckDuckGo {route}: {_ddg_cause(exc)} (HTTP {response.status_code})")
+        except (ValueError, TimeoutError, httpx.RequestError) as exc:
+            _check_abort(signal)
+            causes.append(f"DuckDuckGo {route}: {_ddg_cause(exc)}")
+            break
+    raise WebsearchError("\n".join(causes))
 
 
 async def _websearch(
@@ -268,6 +328,7 @@ async def _websearch(
 ) -> StructuredToolResult:
     query = arguments["query"]
     max_results = arguments.get("max_results", 8)
+    _check_abort(abort_signal)
     codex_reason: str | None = None
     try:
         context = registry.account_context
@@ -276,6 +337,7 @@ async def _websearch(
             if context is not None
             else {}
         )
+        _check_abort(abort_signal)
         with logical_call_scope(
             recorder=current_tool_recorder(),
             logical_owner_class="model_tool",
@@ -285,33 +347,10 @@ async def _websearch(
             )
     except CodexLoginRequiredError:
         hosted = None
-    except Exception as exc:
-        if abort_signal.aborted:
-            raise
-        codex_reason = str(exc)
-        try:
-            results = await _ddg_search(query, max_results, registry.web_clients)
-        except Exception as ddg_exc:
-            raise WebsearchError(
-                f"Codex search failed: {codex_reason}; DuckDuckGo search failed: {ddg_exc}"
-            ) from ddg_exc
-        serialized = json.dumps(
-            {
-                "backend": "duckduckgo",
-                "codex_failure": codex_reason,
-                "results": results,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        return _success_result(
-            text_block(serialized),
-            structured_content={
-                "backend": "duckduckgo",
-                "codex_failure": codex_reason,
-                "results": results,
-            },
-        )
+    except Exception as exc:  # noqa: BLE001 - preserve fallback without exposing provider errors
+        hosted = None
+        codex_reason = _codex_cause(exc)
+    _check_abort(abort_signal)
     if hosted is not None:
         answer = {
             "backend": "codex",
@@ -339,15 +378,19 @@ async def _websearch(
             text_block(serialized),
             structured_content=answer,
         )
-    results = await _ddg_search(query, max_results, registry.web_clients)
-    serialized = json.dumps(
-        {"backend": "duckduckgo", "results": results},
-        ensure_ascii=False,
-        indent=2,
-    )
+    try:
+        results = await _ddg_search(query, max_results, registry.web_clients, abort_signal)
+    except WebsearchError as exc:
+        if codex_reason is None:
+            codex_reason = "not signed in; sign in to use hosted search"
+        raise WebsearchError(f"Codex: {codex_reason}\n{exc}") from None
+    _check_abort(abort_signal)
+    fallback: dict[str, Any] = {"backend": "duckduckgo", "results": results}
+    if codex_reason is not None:
+        fallback["codex_failure"] = codex_reason
     return _success_result(
-        text_block(serialized),
-        structured_content={"backend": "duckduckgo", "results": results},
+        text_block(json.dumps(fallback, ensure_ascii=False, indent=2)),
+        structured_content=fallback,
     )
 
 

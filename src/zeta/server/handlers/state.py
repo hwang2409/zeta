@@ -35,6 +35,7 @@ def _project_state_handler(collection):
                 client.server.home, collection, params, lambda result: client.codec.response_fits(request_id, result),
                 profile_kinds="memory_profile_kinds" in client.features,
                 attention_card=_attention_card(client),
+                reply_cause="inbox_reply_cause_v1" in client.features,
             )
         except InvalidParams:
             raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None
