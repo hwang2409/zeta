@@ -25,7 +25,7 @@ function unavailableReason() {
   return "";
 }
 
-export function notifyView(onOpenSession = null) {
+export function notifyView(onOpenSession = null, isViewingSession = null) {
   const control = $("alerts-control");
   const enableBtn = $("enable-alerts");
   const statusEl = $("alerts-status");
@@ -53,12 +53,17 @@ export function notifyView(onOpenSession = null) {
   function renderControls() {
     if (!control || !enableBtn || !statusEl) return;
     control.hidden = !enabled;
-    if (!enabled) return;
+    if (!enabled) {
+      statusEl.textContent = "";
+      statusEl.hidden = true;
+      return;
+    }
     const reason = unavailableReason();
     if (reason) {
       enableBtn.textContent = "Enable alerts";
       enableBtn.disabled = true;
       statusEl.textContent = reason;
+      statusEl.hidden = false;
       return;
     }
     const perm = window.Notification.permission;
@@ -66,14 +71,17 @@ export function notifyView(onOpenSession = null) {
       enableBtn.textContent = "Alerts enabled";
       enableBtn.disabled = true;
       statusEl.textContent = "";
+      statusEl.hidden = true;
     } else if (perm === "denied") {
       enableBtn.textContent = "Enable alerts";
       enableBtn.disabled = true;
       statusEl.textContent = "Browser alerts are blocked for this site. Tab title count still works.";
+      statusEl.hidden = false;
     } else {
       enableBtn.textContent = requesting ? "Requesting…" : "Enable alerts";
       enableBtn.disabled = requesting;
       statusEl.textContent = "";
+      statusEl.hidden = true;
     }
   }
 
@@ -199,9 +207,12 @@ export function notifyView(onOpenSession = null) {
         }
       }
 
-      notices.unshift({id: ++noticeSeq, kind, fixedText, sessionId, label, time: new Date()});
-      if (notices.length > maxNotices) notices.length = maxNotices;
-      renderNotices();
+      const viewingHere = Boolean(!hidden && document.hasFocus() && isViewingSession?.(sessionId));
+      if (!viewingHere) {
+        notices.unshift({id: ++noticeSeq, kind, fixedText, sessionId, label, time: new Date()});
+        if (notices.length > maxNotices) notices.length = maxNotices;
+        renderNotices();
+      }
       return true;
     },
     clearTitleCount,

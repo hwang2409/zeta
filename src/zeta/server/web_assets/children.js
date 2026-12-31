@@ -99,6 +99,7 @@ export function childrenView(onNavChange = null) {
   const tree = childTree({select, expand: (id) => void expand(id)});
   let root, scope, selection;
   let pendingChildId = null;
+  let childNotFound = false;
   let savedRootScroll = null;
   let fastRefreshTimer;
   let activeBranchCursor = 0;
@@ -144,6 +145,7 @@ export function childrenView(onNavChange = null) {
   }
   function close(focus = false, {fromHistory = false} = {}) {
     pendingChildId = null;
+    childNotFound = false;
     if (!paneOpen()) return;
     panel.hidden = true;
     $("transcript").classList.remove("child-view-open");
@@ -181,6 +183,15 @@ export function childrenView(onNavChange = null) {
     selection.syncAgain = false;
     selection = undefined;
   }
+  function openAncestors(childId) {
+    if (!root?.id || typeof childId !== "string") return;
+    const prefix = `${root.id}:`;
+    if (!childId.startsWith(prefix)) return;
+    const segments = childId.slice(prefix.length).split(":");
+    for (let depth = 1; depth < segments.length; depth++) {
+      tree.open(prefix + segments.slice(0, depth).join(":"));
+    }
+  }
   function open({fromHistory = false, childId = null} = {}) {
     if (!root) return false;
     pendingChildId = childId || null;
@@ -188,11 +199,14 @@ export function childrenView(onNavChange = null) {
       // Cached levels can know the run before this reader lists it: refresh selects it then.
       if (childId && scope?.listed && known(childId)) {
         pendingChildId = null;
+        openAncestors(childId);
         select(childId, {fromHistory: true});
+        tree.show(childId);
       } else if (childId && scope?.listed) {
         void revealPending(scope);
       } else if (!childId) {
         const priorId = selection?.id;
+        childNotFound = false;
         clearSelection();
         panel.dataset.narrow = "tree";
         paint();
@@ -275,6 +289,7 @@ export function childrenView(onNavChange = null) {
   }
   function select(id, {fromHistory = false} = {}) {
     if (!scope?.listed || !known(id)) return;
+    childNotFound = false;
     if ($("child-list-status").textContent === notFoundNotice) note("child-list-status", "");
     if (selection?.id !== id) {
       if (!drafts.has(id)) drafts.set(id, {text: "", revision: 0, notice: "", pending: false, uncertain: false, queued: false});
@@ -309,8 +324,9 @@ export function childrenView(onNavChange = null) {
     tree.update(levels, s?.id, {approvals: approvalRunIds()});
     detail.hidden = !s;
     $("child-detail-empty").hidden = Boolean(s);
-    note("child-detail-empty-help", canFollowUp() ?
-      "Select a child run to inspect its transcript and send follow-ups." : "Select a child run to read its transcript.");
+    const emptyPrompt = canFollowUp() ?
+      "Select a child run to inspect its transcript and send follow-ups." : "Select a child run to read its transcript.";
+    note("child-detail-empty-help", childNotFound ? `${notFoundNotice} ${emptyPrompt}` : emptyPrompt);
     if (!s) return;
     const terminal = isTerminal(row?.status);
     note("child-title", row ? childName(row) : s.id);
@@ -431,14 +447,19 @@ export function childrenView(onNavChange = null) {
     if (scope !== reader || pendingChildId !== target) return;
     pendingChildId = null;
     if (found && known(target)) {
+      openAncestors(target);
       select(target, {fromHistory: true});
       tree.show(target);
       return;
     }
+    childNotFound = true;
+    clearSelection();
     note("child-list-status", notFoundNotice);
     panel.dataset.narrow = "tree";
     onNavChange?.("children", null, {replace: true}); // the tree stays; the link drops the missing run
     paint();
+    const statusEl = $("child-list-status");
+    if (statusEl?.offsetHeight) statusEl.scrollIntoView({block: "nearest"});
   }
   function branchHasNonTerminal(id) {
     const row = rowOf(id);
@@ -490,6 +511,7 @@ export function childrenView(onNavChange = null) {
       clearTimeout(reader.timer);
       reader.listing = true;
       if (manual) {
+        childNotFound = false;
         reader.manualListing = true;
         note("child-list-status", "Reading child agents…");
         paint();
@@ -702,6 +724,7 @@ export function childrenView(onNavChange = null) {
   const applyFilter = () => tree.setFilter({text: $("child-filter").value.trim(), state: $("child-state-filter").value});
   $("child-filter").addEventListener("input", applyFilter);
   $("child-state-filter").addEventListener("change", applyFilter);
+  $("child-sort")?.addEventListener("change", () => tree.setSort($("child-sort").value));
   $("child-back-root").onclick = () => {
     const hasPending = (root?.pendingApprovals?.size ?? 0) > 0;
     if (!hasPending) {
@@ -783,6 +806,8 @@ export function childrenView(onNavChange = null) {
         activeBranchCursor = 0;
         restBranchCursor = 0;
         tree.reset();
+        childNotFound = false;
+        if ($("child-sort")) $("child-sort").value = "order";
         panel.dataset.narrow = "tree";
       }
       root = next;

@@ -154,8 +154,11 @@ export function inboxView(onPanelChange = null) {
     const canCompose = !current.sending && !current.uncertain &&
       (!availability("message", current.row) || Boolean(current.row && !availability("reply", current.row)));
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = !canCompose;
+    body.readOnly = !canCompose;
     $("inbox-write-help").textContent = [...new Set(reasons.filter(Boolean))].join(" ");
-    $("inbox-write-sender").textContent = owner ? `Sending as ${ownerLabel(owner)}` : "Open a session you control to reply or send.";
+    const senderEl = $("inbox-write-sender");
+    senderEl.textContent = owner ? `Sending as ${ownerLabel(owner)}` : "";
+    senderEl.hidden = !owner;
   }
 
   function clearDraft() {
@@ -167,6 +170,8 @@ export function inboxView(onPanelChange = null) {
     question.replaceChildren();
     if (form.parentElement !== panel) rows.before(form);
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = false;
+    body.readOnly = false;
+    $("inbox-write-sender").hidden = false;
     $("inbox-write-status").textContent = "";
     $("inbox-write-help").textContent = "";
   }
@@ -240,6 +245,7 @@ export function inboxView(onPanelChange = null) {
     draft = nextDraft;
     form.reset();
     for (const id of ["inbox-kind", "inbox-title", "inbox-body"]) $(id).disabled = false;
+    body.readOnly = false;
     clearFeedback();
     $("inbox-message-fields").hidden = Boolean(row);
     $("inbox-title").required = !row;
