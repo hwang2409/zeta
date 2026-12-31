@@ -1,4 +1,4 @@
-"""Process ownership for test-pr and the host test-slot shim."""
+"""Single owner for test-pr subprocesses. Never signal a process group."""
 
 import ctypes
 import errno
@@ -11,8 +11,6 @@ import sys
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-
-from test_slot import GATE, Pool
 
 CATCHABLE = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
 
@@ -202,8 +200,8 @@ def _child_wakeup():
         previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
         cleanup.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
 
-        def wait(timeout=None):
-            if selector.select(timeout):
+        def wait():
+            if selector.select():
                 os.read(read_fd, 4096)
 
         yield wait
@@ -230,7 +228,6 @@ class Owner:
             self.tree = LinuxTree()
         else:
             raise OSError(f"no safe test subprocess ownership on {sys.platform}")
-        self.grouped = os.environ.pop(GATE, None) is not None
         self.active = False
 
     def on_signal(self, signum, _frame):
@@ -264,7 +261,7 @@ class Owner:
         try:
             try:
                 proc = subprocess.Popen(
-                    cmd, env=env, start_new_session=not self.grouped,
+                    cmd, env=env, start_new_session=True,
                     stdout=subprocess.PIPE if capture or log is not None else None,
                     stderr=subprocess.STDOUT if log is not None else None,
                 )
@@ -302,38 +299,6 @@ class Owner:
             if "proc" in locals():
                 proc.poll()
 
-    def run_slot_command(self, cmd):
-        # Keep this group leader alive until cleanup; the command can exit
-        # while its shell/package-manager workers still hold the lease.
-        proc = None
-        self.active = True
-        try:
-            self.check()
-            proc = subprocess.Popen(cmd)
-            with _child_wakeup() as wait:
-                deadline = None
-                while True:
-                    if self.interrupted is not None and deadline is None:
-                        sig = self.interrupted
-                        if sig in (signal.SIGINT, signal.SIGTERM) and os.getpgrp() == os.getpid():
-                            os.killpg(os.getpid(), sig)
-                        else:
-                            # A nested shim borrows the surrounding group;
-                            # never broadcast into someone else's lease.
-                            proc.send_signal(sig)
-                        deadline = time.monotonic() + 2
-                    if (rc := proc.poll()) is not None:
-                        return rc
-                    timeout = None if deadline is None else deadline - time.monotonic()
-                    if timeout is not None and timeout <= 0:
-                        # A stubborn leader must not keep the lease forever.
-                        return 1
-                    wait(timeout)
-        finally:
-            self.clean()
-            if proc is not None:
-                proc.poll()
-
     def emit(self, chunk, log, output):
         if output is not None:
             output.extend(chunk)
@@ -348,23 +313,10 @@ class Owner:
                 self.forwarding = False
 
 
-def _needs_slot(argv):
-    skip = False
-    for arg in argv:
-        if skip:
-            skip = False
-        elif arg == "--":
-            break
-        elif arg == "--record":
-            skip = True
-        elif arg in ("-h", "--help", "--plan"):
-            return False
-    return True
-
-
-def relay(entry, argv, *, pool=None):
-    # Keep the public PID outside the new group. Cleanup owns only the fresh
-    # owner's descendants, even when a caller execs us with live children.
+def relay():
+    # A caller can exec test-pr with its own live children. Start the owner in
+    # a new process so neither backend can mistake those children for test jobs.
+    # The relay owns no test state; it only routes signals and exit status.
     first = None
 
     def receive(sig, _frame):
@@ -372,57 +324,21 @@ def relay(entry, argv, *, pool=None):
         if first is None:
             first = sig
 
-    def spawn(*, inherit_group=False, gate=None):
-        child_env = os.environ.copy()
-        child_env.pop(GATE, None)
-        if gate is not None or inherit_group:
-            child_env[GATE] = str(gate if gate is not None else -1)
-        return subprocess.Popen(
-            [sys.executable, "-E", "-S", str(entry), *argv],
-            start_new_session=not inherit_group, env=child_env,
-            pass_fds=() if gate is None else (gate,),
-        )
-
     for sig in CATCHABLE:
         signal.signal(sig, receive)
-    rc = 0
-    with _child_wakeup() as wait:
-        admission = None
-        if pool is None:
-            admission = spawn(), None
-        else:
-            label = f"{os.getcwd()}: {entry.name} {' '.join(argv)}".replace("\n", " ")[:200]
-            start = time.monotonic()
-            next_notice = 0
-            while first is None:
-                if admission := pool.launch(spawn, label):
-                    break
-                waited = time.monotonic() - start
-                if waited >= next_notice:
-                    print(f"test-slot: all {pool.count} test slots busy, waiting ({int(waited)}s)", file=sys.stderr)
-                    next_notice += 60
-                # test-contract: allow cross-process lease release to wake admission within 200 ms.
-                wait(0.2)
-        if admission is not None:
-            owner, slot = admission
-            forwarded = False
-            try:
-                with owner:
-                    while (rc := owner.poll()) is None:
-                        if first is not None and not forwarded:
-                            owner.send_signal(first)
-                            forwarded = True
-                        wait()
-            finally:
-                if slot is not None:
-                    try:
-                        pool.release(slot, owner.pid)
-                    except OSError as exc:
-                        print(f"test-slot: could not release {slot}: {exc}", file=sys.stderr)
+    forwarded = False
+    entry = Path(__file__).with_name("test_pr.py")
+    with subprocess.Popen(
+        [sys.executable, "-E", "-S", str(entry), *sys.argv[1:]], start_new_session=True,
+    ) as owner, _child_wakeup() as wait:
+        while (rc := owner.poll()) is None:
+            if first is not None and not forwarded:
+                owner.send_signal(first)
+                forwarded = True
+            wait()
     if first is not None or rc < 0:
         sig = first if first is not None else -rc
-        if sig != signal.SIGKILL:
-            signal.signal(sig, signal.SIG_DFL)
+        signal.signal(sig, signal.SIG_DFL)
         os.kill(os.getpid(), sig)
     return rc
 
@@ -435,20 +351,6 @@ def _plan_only_exit(argv):
     return test_pr.main_plan_if_selected(argv)
 
 
-def main(argv):
-    plan_rc = _plan_only_exit(argv)
-    if plan_rc is not None:
-        return plan_rc
-    local = os.environ.get("GITHUB_ACTIONS") != "true"
-    try:
-        return relay(
-            Path(__file__).with_name("test_pr.py"), argv,
-            pool=Pool() if local and _needs_slot(argv) else None,
-        )
-    except (OSError, ValueError) as exc:
-        print(f"test-pr: refusing: {exc}", file=sys.stderr)
-        return 2
-
-
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    plan_rc = _plan_only_exit(sys.argv[1:])
+    sys.exit(relay() if plan_rc is None else plan_rc)

@@ -17,7 +17,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from test_pr_owner import Interrupted, Owner
-from test_slot import enter_group
 
 USAGE = """usage: sh scripts/test-pr.sh [--plan] [--record PATH] [TEST_PATH[::NODE]...]
 
@@ -496,10 +495,7 @@ def run_isolated(owner, options, root, scratch, record, prune):
         for index, (label, paths) in enumerate(runs):
             run_dir = scratch / f"r{index}"
             env = isolated_env(run_dir, venv)
-            cmd = [python, "-m", "pytest"]
-            if os.environ.get("GITHUB_ACTIONS") != "true":
-                cmd.extend(["-p", "scripts.test_pr_xdist"])
-            cmd.extend(["-q", *paths])
+            cmd = [python, "-m", "pytest", "-q", *paths]
             header = f"\ncommand: isolated {' '.join(cmd)}\n"
             write(header)
             print(header, end="", flush=True)
@@ -565,5 +561,4 @@ def main():
 
 
 if __name__ == "__main__":
-    enter_group()
     sys.exit(main())
