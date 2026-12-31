@@ -25,8 +25,11 @@ from tests.test_notification_context_registry import (
     _rows,
     _task_catalog,
 )
+from zeta.core import history_status
 from zeta.core.store import ConversationStore
+from zeta.core.store._history_index import HistoryIndex
 from zeta.core.store._history_rebuild import join_history_index
+from zeta.core.store._rows import ResidentRows
 from zeta.core.store._step_delivery import NotificationInput
 from zeta.core.store.notification_context import (
     NotificationContextRegistry,
@@ -35,7 +38,14 @@ from zeta.core.store.notification_context import (
     _Registration,
     claimed_event,
 )
-from zeta.protocol.types import Message, MessageRole, TextContent
+from zeta.protocol.types import (
+    Message,
+    MessageRole,
+    TextContent,
+    ToolCall,
+    ToolResult,
+    ToolUseContent,
+)
 from zeta.server.handlers.history import history
 from zeta.server.protocol import ErrorDescriptor, ProtocolError
 from zeta.storage_format import StorageFormatError, advance, open_writer
@@ -678,3 +688,178 @@ async def test_capacity_and_wire_batch_limit_are_independent_of_staging_budget(t
         assert flow.announce_notification_context(claim) is None
     finally:
         await asyncio.to_thread(store.close)
+
+
+def _index_tables(store):
+    # Every derived table a delta writes, plus the facts that are not file identity.
+    with closing(sqlite3.connect(store.session_dir / "history-index.sqlite3")) as db:
+        facts = json.loads(db.execute("SELECT value FROM meta WHERE key='facts'").fetchone()[0])
+        status = db.execute("SELECT value FROM meta WHERE key='slash_status'").fetchone()
+        return {
+            "facts": {k: v for k, v in facts.items() if k not in {"st_dev", "st_ino", "mtime_ns", "ctime_ns"}},
+            "slash_status": status,
+            **{
+                table: db.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+                for table in ("entries", "warm_rows", "message_tool_calls", "approval_calls",
+                              "accepted_messages", "association_owners")
+            },
+        }
+
+
+class _FailOnce:
+    """Raise at one publish step of the next delta write, then behave normally."""
+
+    def __init__(self, monkeypatch, step):
+        self.fired = False
+        if step == "entries":
+            # Fail inside the entries insert, after its first row.
+            original = HistoryIndex._project_entries
+
+            def project(index, *args):
+                projected, total, tui_total = original(index, *args)
+                return self._rows(projected), total, tui_total
+
+            target, name, value = HistoryIndex, "_project_entries", project
+        else:
+            target, name = {
+                "warm-rows": (history_status, "warm_facts"),
+                "correlations": (HistoryIndex, "_write_correlations"),
+                "meta": (HistoryIndex, "_set_meta"),
+                "status": (history_status, "update"),
+            }[step]
+            original = getattr(target, name)
+
+            def value(*args, **kwargs):
+                if not self.fired:
+                    self.fired = True
+                    raise sqlite3.OperationalError(f"injected {step} failure")
+                return original(*args, **kwargs)
+
+        # test-contract: seam inject a SQLite failure at one sidecar publish step
+        monkeypatch.setattr(target, name, value)
+
+    def _rows(self, projected):
+        yield projected[0]
+        if not self.fired:
+            self.fired = True
+            raise sqlite3.OperationalError("injected entries failure")
+        yield from projected[1:]
+
+
+# ingested: rows appended in this process; warm: reopened from the sidecar;
+# lazy: reopened by full validation, payloads left on disk; durable: warm plus
+# the persistent durable writer that the first async append reloads.
+_LOADS = ("ingested", "warm", "lazy", "durable")
+_STEPS = ("user", "assistant-tool", "notification", "ack", "compaction", "duplicate-ack",
+          "restart", "registration", "fail-entries", "fail-warm-rows", "fail-correlations",
+          "fail-meta", "fail-status")
+
+
+@pytest.mark.parametrize("step", _STEPS)
+@pytest.mark.parametrize("load", _LOADS)
+async def test_history_index_extension_matches_full_rebuild(tmp_path, monkeypatch, load, step):
+    """One table for the extension gate: every route extends or falls back to a rebuild."""
+    live_home, oracle_home = tmp_path / "live", tmp_path / "oracle"
+    oracle = await _new_store(oracle_home, epoch=17)
+    oracle_log, oracle_index = oracle.path, oracle._history_index.path
+    await asyncio.to_thread(oracle.close)
+
+    async def message(store, text, role=MessageRole.USER):
+        metadata = {"zeta.origin": "user"} if role is MessageRole.USER else {}
+        return await store.append_message_async(Message(role, [TextContent(text)], metadata=metadata))
+
+    live = await _new_store(live_home, epoch=17)
+    try:
+        for i in range(6):
+            await message(live, f"m{i}", MessageRole.USER if i % 2 == 0 else MessageRole.ASSISTANT)
+        if load == "lazy":
+            await _notice(live, task="task-000000000099")  # a non-message row forces full validation
+        if load != "ingested":
+            warm_loads = []
+            original_warm = ResidentRows.warm.__func__
+
+            def warm(cls, *args):
+                warm_loads.append(cls)
+                return original_warm(cls, *args)
+
+            # test-contract: seam prove which load path installed the physical rows
+            monkeypatch.setattr(ResidentRows, "warm", classmethod(warm))
+            for _ in range(2):  # the second reopen finds a current sidecar
+                session_id = live.session_id
+                assert await asyncio.to_thread(join_history_index, live)
+                await asyncio.to_thread(live.close)
+                warm_loads.clear()
+                live = await asyncio.to_thread(_open_existing, live_home, session_id)
+            assert bool(warm_loads) is (load != "lazy"), load
+        if load == "durable":
+            await message(live, "first write creates the durable writer")
+        cards = [await _notice(live, task=f"task-{k:012d}") for k in range(3)]
+        assert await asyncio.to_thread(join_history_index, live)
+
+        rebuilds = []
+        original = HistoryIndex._rebuild
+
+        def count_rebuild(index, *args):
+            rebuilds.append(step)
+            original(index, *args)
+
+        # test-contract: seam count whole index passes on the append under test
+        monkeypatch.setattr(HistoryIndex, "_rebuild", count_rebuild)
+        failure = _FailOnce(monkeypatch, step.removeprefix("fail-")) if step.startswith("fail-") else None
+
+        async def ack(*targets):
+            await asyncio.to_thread(live._acknowledge_staged_delivery, None, tuple(c.id for c in targets))
+
+        if step == "user":
+            await message(live, "user row")
+        elif step == "assistant-tool":
+            call = ToolCall("call-1", "read", {"path": "f"})
+            await live.append_message_async(Message(MessageRole.ASSISTANT, [ToolUseContent(call)]))
+            await live.append_message_async(
+                Message(MessageRole.TOOL_RESULT, [], tool_result=ToolResult(call.id, "body"))
+            )
+        elif step == "notification":
+            await _notice(live, task="task-000000000077")
+        elif step == "ack" or failure is not None:
+            await ack(*cards)
+            await message(live, "reply", MessageRole.ASSISTANT)
+        elif step == "compaction":
+            first = live.branch_refs()[0]
+            await asyncio.to_thread(live.append_compaction_marker, "summary", first.seq, first.seq)
+        elif step == "duplicate-ack":
+            await ack(cards[0])
+            await ack(cards[0], cards[1])
+        elif step == "restart":
+            await ack(cards[0])
+            session_id = live.session_id
+            await asyncio.to_thread(live.close)
+            live = await asyncio.to_thread(_open_existing, live_home, session_id)
+            await ack(cards[1])
+            await message(live, "after restart")
+        else:  # a real registration: its ack must rebuild or extend correctly
+            _task_catalog(live, ["task-000000000050"])
+            receipt = await _register(
+                live, terminal_association=True, work={"kind": "background_task", "id": "task-000000000050"},
+            )
+            assert receipt["status"] == "registered"
+            card = await _notice(live, task="task-000000000050")
+            await ack(card)
+
+        if failure is not None:
+            assert failure.fired, step
+            assert rebuilds, f"{load}/{step}: a failed delta write must fall back to a rebuild"
+        elif step not in {"registration", "restart"}:
+            # Inspect the sidecar before a read could repair it.
+            assert rebuilds == [], f"{load}/{step} must extend the history index"
+            assert live._history_index.available
+        assert await asyncio.to_thread(join_history_index, live)
+        oracle_log.write_bytes(live.path.read_bytes())
+        oracle_index.unlink(missing_ok=True)
+        rebuilt = await asyncio.to_thread(_open_existing, oracle_home, live.session_id)
+        try:
+            assert await asyncio.to_thread(join_history_index, rebuilt)
+            assert _index_tables(live) == _index_tables(rebuilt), (load, step)
+        finally:
+            await asyncio.to_thread(rebuilt.close)
+    finally:
+        await asyncio.to_thread(live.close)
