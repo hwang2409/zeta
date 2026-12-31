@@ -113,6 +113,7 @@ _MODULES = {
     "zeta.server.diagnostics": SOCKETS,
     "zeta.tools._atomic_replace": FILESYSTEM,
     "zeta.tools._shared.sandbox": FILESYSTEM,
+    "zeta.tools.websearch": SOCKETS,
     "zeta.tui.stderr_capture": EVENT_LOOP,
 }
 # Product modules that use a platform primitive but whose tests need no macOS run, each
