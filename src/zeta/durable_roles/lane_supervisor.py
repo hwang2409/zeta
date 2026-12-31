@@ -29,6 +29,8 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
+from ..core.child_spawn_operation import ChildSpawnLockOrderError
+from ..core.session_files import SessionError
 from ..protocol.types import StreamEvent, StreamEventType, harness_notice
 from . import RoleConflict, RoleError, RoleRecord, read_roles
 from .host import ROLE_DOC_SCAN_INTERVAL, RoleDocScan
@@ -139,12 +141,22 @@ class LaneSupervisor:
         registry = self._loop.project_registry
         scan = RoleDocScan(registry, self._project_id)
         await asyncio.to_thread(scan.changed)
+        lock_order_noticed = False
         while True:
             self._wake.clear()
             try:
                 await self._rescan()
-            except (RoleError, OSError):
+                lock_order_noticed = False
+            except (RoleError, SessionError, OSError):
                 logger.warning("lane supervisor rescan failed for role %s", self._role_id, exc_info=True)
+            except ChildSpawnLockOrderError:
+                # A harness bug, not a lane state: loud in the log and once per run of failures on the root.
+                logger.exception("lane supervisor lock-order error for role %s", self._role_id)
+                if not lock_order_noticed:
+                    lock_order_noticed = True
+                    await publish_lane_notice(
+                        self._loop, "lane supervisor hit a child-spawn lock-order error; lanes are not advancing",
+                    )
             self.settled.set()
             while True:
                 try:
@@ -280,6 +292,7 @@ class LaneSupervisor:
         try:
             await asyncio.to_thread(
                 commit_lane, self._loop.project_registry, self._project_id, record, lane.lane_id, command,
+                sessions_dir=self._sessions,
                 # A started lead's handle must land even when a hold committed while it started.
                 retries=1 if isinstance(command, ConfirmLead) else 0,
             )

@@ -130,6 +130,14 @@ def test_hold_before_bind_keeps_original_reservation_and_blocks_launch(lane, rea
     assert late_bind.queue == lane.queue
 
 
+def test_a_proven_run_settles_an_ambiguous_hold(lane):
+    # An earlier root's unbound reservation is held ambiguous until its spawn record proves a run.
+    pending = lane.reserve(SOURCE)
+    spawn = binding(pending)
+    proven = pending.hold(spawn.reservation, HoldReason.AMBIGUOUS).confirm(spawn)
+    assert (proven.lead.run_id, proven.lead.hold_reason) == (spawn.run_id, None)
+
+
 @pytest.mark.parametrize("report", [None, FinishReport.BLOCKED, FinishReport.FAILED])
 def test_stopped_without_explicit_success_never_advances(lane, report):
     pending = lane.reserve(SOURCE)

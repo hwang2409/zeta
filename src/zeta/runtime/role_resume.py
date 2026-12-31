@@ -13,6 +13,7 @@ from ..accounts.home import AccountHomes
 from ..accounts.session import SessionAccountContext
 from ..agent.background_owner import BackgroundAgentOwner
 from ..agent.source_recovery import SourceRecovery
+from ..config.settings import SettingsError, load_settings
 from ..core.approval import ApprovalPolicy
 from ..core.session import OpenedSession, account_home
 from ..core.session_links import ChildLineagePublisher
@@ -158,10 +159,18 @@ def _prepare_source(
     project_id = metadata.project_id
     assert project_id is not None
     accounts = SessionAccountContext.load(home, manager, metadata, account_runtime=homes.open(account_home(home)))
-    policy = ApprovalPolicy(store=store, sessions_dir=manager.sessions_dir, persistent_grants_allowed=False)
-    # This checkpoint has no source approval routing. Do not inherit the successor's grants.
-    policy.asks_deny = True
     project_dir = Path(store.cwd) / ".zeta"
+    try:
+        settings = load_settings(home=home, project_dir=project_dir).settings
+    except SettingsError as exc:
+        raise RoleError(f"role source settings invalid: {exc}") from exc
+    # The home's approval rules apply as they do in a resident. This checkpoint has no source
+    # approval routing, so an ask denies; do not inherit the successor's grants.
+    policy = ApprovalPolicy(
+        store=store, sessions_dir=manager.sessions_dir, persistent_grants_allowed=False,
+        always_allow=settings.approval_allow, always_deny=settings.approval_deny, always_ask=settings.approval_ask,
+    )
+    policy.asks_deny = True
     source = SourceExecution(
         home=home, project_id=project_id, root_id=root, store=store,
         owner=BackgroundAgentOwner(store), account_context=accounts,
@@ -170,7 +179,7 @@ def _prepare_source(
     )
     registry = ToolRegistry(
         store.cwd, session_store=store, project_id=metadata.project_id, project_registry=project,
-        approval_policy=policy, account_context=accounts, enforce_approvals=True,
+        approval_policy=policy, account_context=accounts, enforce_approvals=settings.enforce_approvals,
         tool_allow=metadata.tool_allow, tool_deny=metadata.tool_deny, tool_allow_layers=metadata.tool_allow_layers,
         skill_catalog=discover_session_skills(home=home, project_dir=project_dir),
         agent_catalog=discover_session_agents(home=home, project_dir=project_dir),

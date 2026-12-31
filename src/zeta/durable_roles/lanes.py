@@ -260,7 +260,9 @@ class LaneState:
             return self
         if slot.run_id is not None:
             raise RoleConflict("conflicting handle for committed lane spawn")
-        return replace(self, lead=replace(slot, run_id=binding.run_id))
+        # The proof settles an ambiguous hold: the bound run is now the one lead. Other holds stay.
+        hold = None if slot.hold_reason is HoldReason.AMBIGUOUS else slot.hold_reason
+        return replace(self, lead=replace(slot, run_id=binding.run_id, hold_reason=hold))
 
     def hold(self, reservation: Reservation, reason: HoldReason) -> LaneState:
         slot = self.lead
