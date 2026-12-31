@@ -17,6 +17,7 @@ from tests.telemetry.test_capture_v2 import (
     _capture_env,
     _hold_output_slots,
 )
+from zeta.models.catalog import ModelUnavailable
 from zeta.protocol.types import ToolCall
 from zeta.skills import SkillCatalog
 from zeta.telemetry import effects as e
@@ -741,6 +742,10 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
                 monkeypatch.setattr(runner._ExternalChild, "select", refuse_harness)
             if mode == "backend_resolution":
                 monkeypatch.setattr(runner, "resolve_child_backend", lambda *_: (None, error))
+            if mode == "model_unavailable":
+                refused = ModelUnavailable("gpt-x", "codex:work1", ("gpt-a",), (), 0.0)
+                refusal = ChildControlError("model_unavailable", detail=refused.message(), refusal=refused)
+                monkeypatch.setattr(runner, "resolve_child_backend", lambda *_: (None, refusal))
             if mode == "held_backend":
                 monkeypatch.setattr(runner, "refuse_held_child_backend", held)
             if mode == "mcp_setup":

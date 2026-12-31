@@ -44,16 +44,6 @@ class RuntimeCloseMixin:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-    async def _cancel_model_catalog_load(self) -> None:
-        self._model_catalog_refresh_requested = False
-        task = getattr(self, "_model_catalog_task", None)
-        if task is None or task.done():
-            return
-        task.cancel()
-        await asyncio.wait_for(
-            asyncio.gather(task, return_exceptions=True), timeout=10
-        )
-
     async def _cancel_observer_start(self) -> None:
         # Settle first: a late start failure must not print after the terminal is restored.
         task = getattr(self, "_observer_start", None)
@@ -97,7 +87,6 @@ class RuntimeCloseMixin:
                 attempt(clear_status_notice)
             await attempt_async(self.stop_decisions_poll)
             await attempt_async(self._cancel_account_switch)
-            await attempt_async(self._cancel_model_catalog_load)
             close_voice = getattr(self, "_close_voice", None)
             if close_voice is not None:
                 await attempt_async(close_voice)
@@ -169,6 +158,8 @@ class RuntimeCloseMixin:
             foreground_event_publisher = getattr(self, "foreground_event_publisher", None)
             if foreground_event_publisher is not None:
                 attempt(foreground_event_publisher.close)
+            if (signaler := getattr(self, "_terminal_signaler", None)) is not None:
+                attempt(signaler.close)
             attempt(lambda: self.loop.set_background_wake_callback(None))
             attempt(self._detach_ui_notice_sinks)
             await attempt_async(self._transcript.drain_final_tails)

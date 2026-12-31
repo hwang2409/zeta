@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,6 +19,7 @@ from ..accounts import (
     AccountId,
     AccountLockBusyError,
     AccountRegistryBrokenError,
+    AccountUnavailableError,
     SessionAccountContext,
     account_provider,
     api_key_mode,
@@ -28,6 +30,7 @@ from ..core.session import SessionManager, SessionMetadata, account_home
 from ..core.thread_call import run_must_complete_thread_call
 from ..models.catalog import provider_for_model, validate_provider
 from ..oauth import CredentialReadError, ProviderLoginRequiredError
+from ..protocol.terminal_error import MODEL_NOT_FOUND, ProviderCause, provider_cause
 from ..protocol.types import (
     CompletionBackend,
     ContextWindowBackend,
@@ -69,10 +72,19 @@ class ResidentProviderUnavailableError(RuntimeError):
         super().__init__(f"resident provider unavailable: {reason}")
 
 
+LOGGED_OUT = provider_cause("logged_out")
+PROVIDER_ERROR = provider_cause("provider_error")
+
+
 class _ProviderResolutionFailure(RuntimeError):
-    def __init__(self, reason: ResidentProviderFailureReason) -> None:
+    def __init__(self, reason: ResidentProviderFailureReason, cause: ProviderCause | None) -> None:
         self.reason = reason
+        self.cause = cause
         super().__init__(reason)
+
+
+def _no_credential() -> _ProviderResolutionFailure:
+    return _ProviderResolutionFailure("provider_credentials_unavailable", LOGGED_OUT)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +95,7 @@ class ResidentBackendResolution:
     backend: CompletionBackend | None
     provider_state: Literal["ready", "degraded"]
     reason: ResidentProviderFailureReason | None = None
+    cause: ProviderCause | None = None
 
 
 def validate_resident_provider_model(provider: str, model: str) -> tuple[str, str]:
@@ -150,6 +163,40 @@ def classify_provider_failure(error: BaseException | ErrorInfo) -> ResidentProvi
     if status in {401, 403} or code in {"auth_error", "authentication_error"}:
         return "provider_auth_failed"
     return None
+
+
+def provider_failure_cause(
+    error: BaseException | ErrorInfo, *, resets_at: datetime | None = None
+) -> ProviderCause | None:
+    """Map one typed provider failure to its closed reply cause; None when it is not a provider failure.
+
+    Only typed facts count: exception classes, typed attributes, and the shared classifier above.
+    A refused or missing login is ``logged_out``; credential I/O, a malformed response, and every
+    other provider failure is ``provider_error``. ``resets_at`` is the provider's own reset, if any.
+    """
+    if isinstance(error, _ProviderResolutionFailure):
+        return error.cause
+    if isinstance(error, ErrorInfo):
+        if error.code == "subscription_limit":
+            return provider_cause("usage_limit", resets_at)
+        reason = classify_provider_failure(error)
+        if reason == "provider_auth_failed":
+            return LOGGED_OUT
+        # MODEL_NOT_FOUND without provider_error is the runtime's local listing refusal: still the provider's cause
+        return PROVIDER_ERROR if reason is not None or error.provider_error or error.code == MODEL_NOT_FOUND else None
+    limit = getattr(error, "subscription_limit", None)
+    if limit is not None:
+        reset = getattr(limit, "resets_at", None)
+        return provider_cause("usage_limit", reset if isinstance(reset, datetime) else None)
+    if isinstance(error, (ProviderLoginRequiredError, AccountUnavailableError)):
+        return LOGGED_OUT
+    if classify_provider_failure(error) == "provider_auth_failed":
+        return LOGGED_OUT
+    if isinstance(error, (AnthropicAuthError, CodexAuthError)) and not isinstance(
+        error.__cause__, (OSError, ValueError)
+    ):
+        return LOGGED_OUT
+    return PROVIDER_ERROR
 
 
 def _observe_task_failure(task: asyncio.Task[None]) -> None:
@@ -256,6 +303,7 @@ class ResidentBackendOwner:
         self._on_state_change = on_state_change
         self._provider_state: ResidentProviderState = "unknown"
         self._provider_reason: ResidentProviderFailureReason | None = None
+        self._provider_cause: ProviderCause | None = None
         self._active: _BackendLifetime | None = None
         self._backends: dict[int, _BackendLifetime] = {}
         self._retired = False
@@ -282,6 +330,16 @@ class ResidentBackendOwner:
     @property
     def provider_reason(self) -> ResidentProviderFailureReason | None:
         return self._provider_reason
+
+    @property
+    def active_backend(self) -> CompletionBackend | None:
+        """The backend the next request goes to; None until a turn resolves one."""
+        return self._active.backend if self._active is not None else None
+
+    @property
+    def provider_cause(self) -> ProviderCause | None:
+        """The typed cause of the current degraded state, for a terminal relay reply."""
+        return self._provider_cause
 
     @property
     def active_account_context(self) -> SessionAccountContext | None:
@@ -315,7 +373,7 @@ class ResidentBackendOwner:
             if canonical is not None:
                 if api_key_mode(self.provider):
                     if not os.environ.get("ANTHROPIC_API_KEY"):
-                        raise _ProviderResolutionFailure("provider_credentials_unavailable")
+                        raise _no_credential()
                 else:
                     acct_home = self._account_homes.open(account_home(self._home))
                     account_context = SessionAccountContext.load(
@@ -329,10 +387,10 @@ class ResidentBackendOwner:
                     if canonical in {"anthropic", "codex"}:
                         selected = kwargs.get("account")
                         if not isinstance(selected, AccountId) or not account_context.store.contains(selected):
-                            raise _ProviderResolutionFailure("provider_credentials_unavailable")
+                            raise _no_credential()
                         credential = acct_home.credentials(self.provider, selected)
                         if credential.read() is None:
-                            raise _ProviderResolutionFailure("provider_credentials_unavailable")
+                            raise _no_credential()
                     backend_kwargs.update(kwargs)
                 backend_kwargs["require_credentials"] = True
             backend, selected_model = self._backend_builder(
@@ -344,10 +402,8 @@ class ResidentBackendOwner:
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
-            reason = classify_provider_failure(exc)
-            if reason is None:
-                raise _ProviderResolutionFailure("provider_credentials_unavailable") from exc
-            raise _ProviderResolutionFailure(reason) from exc
+            reason = classify_provider_failure(exc) or "provider_credentials_unavailable"
+            raise _ProviderResolutionFailure(reason, provider_failure_cause(exc)) from exc
 
     def _track(self, backend: CompletionBackend) -> _BackendLifetime:
         key = id(backend)
@@ -434,6 +490,7 @@ class ResidentBackendOwner:
             backend=None,
             provider_state="degraded",
             reason=self._provider_reason or "provider_credentials_unavailable",
+            cause=self._provider_cause,
         )
 
     async def prepare_for_turn(self) -> ResidentBackendResolution:
@@ -448,7 +505,7 @@ class ResidentBackendOwner:
                 backend, selected_model, context = await self._resolve()
             except _ProviderResolutionFailure as exc:
                 if not self._retired:
-                    self._degrade(exc.reason)
+                    self._degrade(exc.reason, exc.cause)
             else:
                 entry = self._track(backend)
                 if self._retired:
@@ -457,7 +514,7 @@ class ResidentBackendOwner:
                 if entry.close_task is None:
                     self._activate(entry, selected_model, context)
                 else:
-                    self._degrade("provider_credentials_unavailable")
+                    self._degrade("provider_credentials_unavailable", PROVIDER_ERROR)
             await self._drain_idle_backends()
             if self._active is None:
                 return self._unavailable()
@@ -475,13 +532,15 @@ class ResidentBackendOwner:
             entry.backend.set_token_budget(self._token_budget)
         self._provider_state = "ready"
         self._provider_reason = None
+        self._provider_cause = None
         self._notify()
 
-    def _degrade(self, reason: ResidentProviderFailureReason) -> None:
+    def _degrade(self, reason: ResidentProviderFailureReason, cause: ProviderCause | None) -> None:
         if self._active is not None:
             self._retire_backend(self._active)
         self._provider_state = "degraded"
         self._provider_reason = reason
+        self._provider_cause = cause
         self._notify()
 
     def record_call_failure(
@@ -495,7 +554,7 @@ class ResidentBackendOwner:
         if reason is not None and not self._retired and (
             backend is None or (self._active is not None and backend is self._active.backend)
         ):
-            self._degrade(reason)
+            self._degrade(reason, provider_failure_cause(error))
         return reason
 
     def complete(
@@ -567,5 +626,6 @@ __all__ = [
     "ResidentProviderState",
     "ResidentProviderUnavailableError",
     "classify_provider_failure",
+    "provider_failure_cause",
     "validate_resident_provider_model",
 ]

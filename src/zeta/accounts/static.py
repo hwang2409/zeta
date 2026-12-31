@@ -11,9 +11,15 @@ from typing import TYPE_CHECKING, Protocol
 
 from ..core.session_files import SessionFileTooLarge, read_session_file
 from ..oauth import raise_if_out_of_files
+from .catalog_login import CatalogRouteSnapshot
 from .files import fsync_directory
 from .publication import atomic_publish, publish_mapping
-from .registry import AccountError, AccountId, credential_filename
+from .registry import (
+    AccountError,
+    AccountId,
+    AccountUnavailableError,
+    credential_filename,
+)
 
 if TYPE_CHECKING:
     from .store import AccountStore
@@ -73,7 +79,7 @@ def listed_static_key(home_fd: int, account: AccountId) -> bool:
         return False
 
 
-class StaticCredentials:
+class StaticCredentials(CatalogRouteSnapshot):
     def __init__(self, store: AccountStore, account: AccountId) -> None:
         if account.provider != "openai":
             raise ValueError("static credentials require an openai account")
@@ -106,7 +112,7 @@ class StaticCredentials:
         return None
 
     def login_required_error(self) -> AccountError:
-        return AccountError(
+        return AccountUnavailableError(
             f"account {self.account} is unavailable; sign in again or run "
             f"'zeta login openai --account {self.account.name} --paste --replace'"
         )
@@ -145,6 +151,7 @@ class StaticCredentials:
                     atomic_publish(fd, credential_filename(self.account.provider), raw)
                     fsync_directory(fd)
                 else:
+                    self.store._replace_catalog_login_id(home_fd, self.account, value)
                     self._write(fd, {"key": key, "rejected": False})
                 raw = static_bytes(fd, self.account)
                 if raw is None or parse_static_key(raw) != (key, False):
@@ -152,6 +159,7 @@ class StaticCredentials:
                 if registering:
                     self.store._register_account(home_fd, self.account, value)
                 _delete_publication_pending(fd)
+        self._recapture_catalog_route()
 
     def reject(self, key: str) -> None:
         """Mark only the currently stored key, not a replacement made in flight."""

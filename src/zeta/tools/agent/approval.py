@@ -118,9 +118,12 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
                     arguments.get("cwd"),
                 )
             )
-        if tool_name in {"read", "edit", "write"}:
+        if tool_name in {"read", "edit", "write", "search"}:
             return Path(self.child_store.bash_cwd)
         return self.child_cwd
+
+    def search_root_refused(self, target: str, recursive: bool, rule_cwd: str) -> bool:
+        return self.root.search_root_refused(target, recursive, self.rule_cwd)
 
     async def explicit_deny(self, capability: ApprovalCapability) -> Authorization | None:
         return await self.root.explicit_deny(
@@ -152,6 +155,7 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
         capability: ApprovalCapability, on_pending: Callable[[], None] | None = None,
         on_resolved: Callable[[], None] | None = None,
         force_ask: bool = False, check: Callable[[], bool] | None = None,
+        warning: str | None = None,
     ) -> ApprovalDecision | None:
         del persist_request  # Delegated requests always use the child store.
         return await self.root.authorize_request(
@@ -161,7 +165,7 @@ class ChildApprovalPolicy(ApprovalAbortPolicy):
             persist_request=True, execution_token=execution_token, on_pending=on_pending,
             on_resolved=on_resolved, label=f"{self.description}: {tool_call.name}",
             abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id, capability=capability),
-            abort_child=lambda: abort_signal.abort(), force_ask=force_ask, check=check,
+            abort_child=lambda: abort_signal.abort(), force_ask=force_ask, check=check, warning=warning,
         )
 
     async def _request_external_approval(

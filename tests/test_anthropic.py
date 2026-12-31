@@ -1140,32 +1140,32 @@ async def test_401_refresh_then_retryable_failure_uses_retry_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     statuses = iter((401, 503, 200))
-    refreshes: list[httpx.AsyncClient] = []
+    refreshes = 0
+    token_url = "https://test.invalid/token"
 
     async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal refreshes
+        if str(request.url) == token_url:
+            refreshes += 1
+            return httpx.Response(200, json={"access_token": "fresh-access", "expires_in": 3600})
         status_code = next(statuses)
         if status_code == 200:
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SSE, request=request)
         return httpx.Response(status_code, json={"error": {"message": "busy"}}, request=request)
 
-    async def refresh_token(client: httpx.AsyncClient) -> str:
-        refreshes.append(client)
-        return "fresh-access"
-
     async def no_sleep(delay: float) -> None:
         del delay
 
     monkeypatch.setattr(anthropic_module.asyncio, "sleep", no_sleep)
-    store = anthropic_credentials(tmp_path / "zeta.json")
+    store = anthropic_credentials(tmp_path / "zeta.json", token_url=token_url)
     store.save(OAuthTokens("stale-access", "refresh-test", 4_000_000_000))
-    monkeypatch.setattr(store, "refresh_token", refresh_token)
     client = client_for(handler)
     events = [
         event
         async for event in AnthropicBackend(client=client, token_store=store).complete([], [], control=completion_control())
     ]
 
-    assert len(refreshes) == 1
+    assert refreshes == 1
     assert len([event for event in events if event.type is StreamEventType.RETRY]) == 1
     await client.aclose()
 

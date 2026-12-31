@@ -88,7 +88,9 @@ def page(collection, snapshot, start, limit, fits):
     )
 
 
-def snapshot(home: Path, scope: tuple, stable: Callable, profile_kinds: bool) -> Any:
+def snapshot(
+    home: Path, scope: tuple, stable: Callable, profile_kinds: bool, attention_card: bool, reply_cause: bool,
+) -> Any:
     collection, project_id, selector, *attention_list = scope
     resource = collection.removesuffix("_detail")
     manifest = home / "storage-format.json"
@@ -128,17 +130,19 @@ def snapshot(home: Path, scope: tuple, stable: Callable, profile_kinds: bool) ->
             if collection == "memory_detail":
                 return memory.state_rows(project_id, memory_id=selector, profile_kinds=profile_kinds)
             if collection == "inbox":
-                return inbox.state_rows(project_id, status=selector)
+                return inbox.state_rows(project_id, status=selector, reply_cause=reply_cause)
             if collection == "inbox_detail":
-                return inbox.state_rows(project_id, message_id=selector)
+                return inbox.state_rows(project_id, message_id=selector, reply_cause=reply_cause)
             if open_queue:
                 return [
-                    item.record.state_row()
+                    item.record.state_row(card=attention_card)
                     for item in open_attention_items(home, project_id, epoch=epoch)
                     if isinstance(item.record, AttentionRecord)
                     and (not attention_list or item.is_fyi == (attention_list[0] == "fyi"))
                 ]
-            return attention_records.state_attention_home_rows(sessions, epoch, project_id, selector)
+            return attention_records.state_attention_home_rows(
+                sessions, epoch, project_id, selector, card=attention_card,
+            )
 
     try:
         return stable(generation, rows)

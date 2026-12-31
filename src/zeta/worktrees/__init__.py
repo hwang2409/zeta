@@ -33,6 +33,8 @@ RECEIPT_KEYS = ("path", "owner", "branch")
 GIT_TIMEOUT = 120
 _HEX_CHARS = frozenset("0123456789abcdef")
 _MAX_RECEIPT_BYTES = 65_536
+_CONFIG_LOCK_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.23, 0.25)
+_LOGGER = logging.getLogger(__name__)
 
 
 class Refused(Exception):
@@ -62,6 +64,7 @@ class ReservedTarget(NamedTuple):
     path: Path
     branch: str
     base_sha: str
+    base: str | None = None
 
 
 class RegisteredWorktree(NamedTuple):
@@ -165,6 +168,68 @@ def git(cwd: Path, *args: str) -> str:
     if proc.returncode:
         raise Refused(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout
+
+
+def _git_optional(cwd: Path, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=GIT_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        raise Refused(f"git {' '.join(args)} timed out after {GIT_TIMEOUT}s") from None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _base_remote(repo: Repo, base: str | None) -> str | None:
+    """Resolve the remote for `base`: remote-tracking or tracked local ref's remote, sole remote, or None."""
+    remotes = [line.strip() for line in git(repo.root, "remote").splitlines() if line.strip()]
+    if not remotes:
+        return None
+    if base:
+        full_ref = (_git_optional(repo.root, "rev-parse", "--symbolic-full-name", base) or "").strip()
+        if full_ref.startswith("refs/remotes/"):
+            rest = full_ref.removeprefix("refs/remotes/")
+            for remote in sorted(remotes, key=len, reverse=True):
+                if rest.startswith(f"{remote}/"):
+                    return remote
+        elif full_ref.startswith("refs/heads/"):
+            local_branch = full_ref.removeprefix("refs/heads/")
+            tracked = (_git_optional(repo.root, "config", "--get", f"branch.{local_branch}.remote") or "").strip()
+            if tracked in remotes:
+                return tracked
+    return remotes[0] if len(remotes) == 1 else None
+
+
+def _is_config_lock_error(message: str) -> bool:
+    lower = message.lower()
+    return "could not lock config file" in lower or "config.lock" in lower
+
+
+def _git_config_set(repo: Repo, key: str, value: str) -> bool:
+    for attempt in range(len(_CONFIG_LOCK_RETRY_DELAYS) + 1):
+        try:
+            git(repo.root, "config", key, value)
+            return True
+        except (Refused, OSError) as exc:
+            if attempt < len(_CONFIG_LOCK_RETRY_DELAYS) and _is_config_lock_error(str(exc)):
+                jitter = 0.8 + 0.4 * (secrets.randbelow(1000) / 1000)
+                time.sleep(_CONFIG_LOCK_RETRY_DELAYS[attempt] * jitter)
+                continue
+            _LOGGER.warning("failed to set git config %s=%s in %s: %s", key, value, repo.root, exc)
+            return False
+    return False
+
+
+def _set_branch_upstream(repo: Repo, branch: str, base: str | None) -> None:
+    """Best-effort: configure branch.<b>.remote and branch.<b>.merge so plain `git push` works without `-u`."""
+    try:
+        remote = _base_remote(repo, base)
+    except (Refused, OSError) as exc:
+        _LOGGER.warning("failed to resolve base remote for %s in %s: %s", branch, repo.root, exc)
+        return
+    if remote is None:
+        return
+    if not _git_config_set(repo, f"branch.{branch}.remote", remote):
+        return
+    _git_config_set(repo, f"branch.{branch}.merge", f"refs/heads/{branch}")
 
 
 class Repo:
@@ -439,6 +504,7 @@ def create(
         base_sha = git(repo.root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
         exclude_from_spotlight(path.parent, create=True)
         git(repo.root, "worktree", "add", "-b", branch, str(path), base_sha)
+        _set_branch_upstream(repo, branch, base)
         extra = verify(path) if verify is not None else {}
         receipt = {
             "name": name,
@@ -497,6 +563,7 @@ def resolve_worktree_target(repo: Repo, *, name: str, base: str, branch: str) ->
         path=target_path,
         branch=branch,
         base_sha=base_sha,
+        base=base,
     )
 
 
@@ -650,6 +717,7 @@ def reserve_or_recover_worktree(
                 )
             exclude_from_spotlight(worktrees_dir, create=True)
             git(repo.root, "worktree", "add", "-b", target.branch, str(target.path), target.base_sha)
+            _set_branch_upstream(repo, target.branch, target.base)
             if after_worktree_add is not None:
                 after_worktree_add(target.path)
             after_registered = repo.registered_details()
@@ -674,6 +742,8 @@ def reserve_or_recover_worktree(
             head = _verify_registered_worktree(
                 repo, target, registered, require_head_at_base=True
             )
+            if not (_git_optional(repo.root, "config", "--get", f"branch.{target.branch}.remote") or "").strip():
+                _set_branch_upstream(repo, target.branch, target.base)
             adopted_receipt: dict[str, Any] = {
                 "name": target.name,
                 "path": str(target.path),

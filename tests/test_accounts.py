@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from io import StringIO
 from pathlib import Path
@@ -26,6 +26,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
+import zeta.accounts.pins as account_pins
 import zeta.accounts.store as account_store
 import zeta.cli.main as cli_main
 import zeta.codex as codex_module
@@ -96,7 +97,6 @@ from zeta.skills import SkillCatalog
 from zeta.tools import websearch
 from zeta.tools.websearch import codex as websearch_codex
 from zeta.tui import bootstrap as tui_bootstrap
-from zeta.tui import models as tui_models
 from zeta.tui.app import TUIApp
 from zeta.tui.render import render_event
 
@@ -454,6 +454,9 @@ def _run_virtual_clock_codex_turn(
     class VirtualClock:
         def now(self) -> float:
             return now[0]
+
+        def call_at(self, _deadline: float, _callback: Callable[[], None]) -> Callable[[], None]:
+            return lambda: None
 
         async def wait_until(self, _deadline: float) -> None:
             await await_or_fail(
@@ -1845,22 +1848,6 @@ def test_migration_then_every_reader_uses_the_account_store(
         ),
         "claude-sonnet-4-6",
     )
-    monkeypatch.setattr(
-        tui_models.httpx,
-        "get",
-        lambda *args, **kwargs: SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: {"data": []},
-        ),
-    )
-    manager = SessionManager(tmp_path)
-    opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
-    context = SessionAccountContext.load(tmp_path, manager, opened.metadata)
-    assert (
-        tui_models.load_model_catalog("claude", account_context=context) == frozenset()
-    )
-    opened.store.close()
-
     expected = AccountStore(tmp_path).credential_path(AccountId("anthropic", "default"))
     assert error is None
     assert child is not None
@@ -2723,37 +2710,6 @@ async def test_live_child_websearch_ignores_later_parent_switch(
         opened.store.close()
 
 
-def test_model_catalog_uses_session_pinned_account(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    session_account = AccountId("anthropic", "session")
-    default_account = AccountId("anthropic", "global")
-    named_account_credentials(tmp_path, "anthropic", "session").save(tokens())
-    named_account_credentials(tmp_path, "anthropic", "global").save(
-        OAuthTokens("wrong", "wrong-refresh", 9_999_999_999.0)
-    )
-    AccountStore(tmp_path).set_default(default_account)
-    requests: list[httpx.Request] = []
-
-    def request(url: str, **kwargs: object):
-        requests.append(httpx.Request("GET", url, headers=kwargs["headers"]))
-        return SimpleNamespace(
-            raise_for_status=lambda: None,
-            json=lambda: {"data": [{"id": "claude-sonnet-4-6"}]},
-        )
-
-    monkeypatch.setattr(tui_models.httpx, "get", request)
-    manager = SessionManager(tmp_path)
-    opened = manager.create(provider="claude", model="claude-sonnet-4-6", cwd=tmp_path)
-    manager.record_account_selection(opened.metadata, session_account, boundary=0)
-    context = SessionAccountContext.load(tmp_path, manager, opened.metadata)
-    assert tui_models.load_model_catalog(
-        "claude", account_context=context
-    ) == frozenset({"claude-sonnet-4-6"})
-    opened.store.close()
-    assert requests[0].headers["authorization"] == f"Bearer {_SENTINEL}"
-
-
 def test_api_key_mode_skips_named_accounts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3204,7 +3160,7 @@ def test_logout_cannot_race_live_child_pin_publication(
     child.activate_runtime_lease()
     scan_finished = threading.Event()
     publish_finished = threading.Event()
-    original_scan = account_store._live_session_pins
+    original_scan = account_pins.live_session_pins
 
     def gated_scan(sessions_root: Path, selected: AccountId) -> bool:
         result = original_scan(sessions_root, selected)
@@ -3212,7 +3168,7 @@ def test_logout_cannot_race_live_child_pin_publication(
         publish_finished.wait(timeout=1)
         return result
 
-    monkeypatch.setattr(account_store, "_live_session_pins", gated_scan)
+    monkeypatch.setattr(account_pins, "live_session_pins", gated_scan)
     publish_error: list[BaseException] = []
 
     def publish_pin() -> None:
