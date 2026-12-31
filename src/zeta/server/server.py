@@ -95,11 +95,6 @@ def _redacted(error: Exception, traceback: TracebackType | None) -> ExcInfo:
     return (Exception, Exception(type(error).__name__), traceback)
 
 
-def unix_listener_only(port: int | None, ws_port: int | None, prebound: socket.socket | None) -> bool:
-    """Whether serve listens only on a local Unix socket (no TCP or WebSocket port)."""
-    return port is None and ws_port is None and (prebound is None or prebound.family == socket.AF_UNIX)
-
-
 # A GC finalizer only queues a lease release; an idle serve must still run it,
 # or another process stays refused the session until serve's next lease call.
 IDLE_DRAIN_INTERVAL = 1.0
@@ -151,7 +146,8 @@ class ZetaServer:
         if runtime is not None and role_resume is not None:
             raise ValueError("role resume must be bound by the owning runtime")
         binding = role_resume if runtime is None else runtime._role_resume
-        unix_only = unix_listener_only(port, ws_port, prebound_socket)
+        # Unix-socket-only serve: no TCP or WebSocket port.
+        unix_only = port is None and ws_port is None and (prebound_socket is None or prebound_socket.family == socket.AF_UNIX)
         if binding is not None and binding.watch_effects is not None and not unix_only:
             raise ValueError("protected role watches require a local Unix listener")
         if socket_path is not None and port is not None:
