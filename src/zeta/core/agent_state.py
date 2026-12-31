@@ -229,11 +229,11 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
     return lifecycle
 
 
-def read_agent_lifecycle_state(directory_fd: int, path: Path) -> AgentLifecycleRead:
-    """Read one lifecycle without collapsing missing or broken evidence."""
+def read_agent_lifecycle_state(directory_fd: int, path: Path, *, read=read_session_file) -> AgentLifecycleRead:
+    """Read one lifecycle without collapsing missing or broken evidence; ``read`` may bound it."""
 
     try:
-        raw = read_session_file(directory_fd, "agent_lifecycle.json")
+        raw = read(directory_fd, "agent_lifecycle.json")
     except FileNotFoundError:
         return MissingAgentLifecycle(path)
     except OSError:

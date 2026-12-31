@@ -42,7 +42,8 @@ class NotificationRetry:
         *,
         wake: Callable[[], None],
         has_notification: Callable[[], bool],
-        schedule_history: Callable[[], None],
+        admit_history: Callable[[], bool],
+        rearm_history: Callable[[], None],
         report_failure: Callable[[str], None],
         report_stopped: Callable[[str], None],
         report_held: Callable[[str], None],
@@ -50,7 +51,8 @@ class NotificationRetry:
     ) -> None:
         self._wake = wake
         self._has_notification = has_notification
-        self._schedule_history = schedule_history
+        self._admit_history = admit_history
+        self._rearm_history = rearm_history
         self._report_failure = report_failure
         self._report_stopped = report_stopped
         self._report_held = report_held
@@ -89,12 +91,9 @@ class NotificationRetry:
             if kind == "wake" and not self._has_notification():
                 self.recovered()
                 return
-            if kind == "history":
-                self._schedule_history()
-                # the account gate may hold the notification this retry was for
-                if not self._has_notification():
-                    self.recovered()
-                    return
+            if kind == "history" and not self._admit_history():
+                self.recovered()
+                return
             self._ready = False
             start_provider()
         except Exception as exc:  # noqa: BLE001
@@ -119,7 +118,7 @@ class NotificationRetry:
         if not self._handle_failure("history", failure):
             return
         try:
-            self._schedule_history()
+            self._rearm_history()
         except Exception:  # noqa: BLE001
             # The timer retries this same preparation without re-reporting it.
             return

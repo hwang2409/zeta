@@ -697,3 +697,65 @@ async def test_config_changed_event_shows_no_assignment_ceiling_only_to_ceiling_
                 writer.close()
                 await writer.wait_closed()
         await server.close()
+
+
+@pytest.mark.parametrize("mode", ["cumulative", "utc-day", "resident-finite"])
+async def test_exhausted_finite_foreground_send_explains_refusal_in_serve_live_and_history(
+    tmp_path, monkeypatch, mode,
+):
+    from zeta.storage_format import writer_epoch
+
+    advance(tmp_path, expected_epoch=0, target_epoch=writer_epoch())
+    now = datetime(2026, 12, 18, 12, tzinfo=UTC)
+    monkeypatch.setattr(budget_module._SystemUtcClock, "utc_now", lambda _: now)
+    backend = _Backend()
+    server = ZetaServer(home=tmp_path, port=0, provider="codex", backend_factory=lambda *_: (backend, "offline"))
+    reader, writer = await _connect(server)
+    try:
+        features = [FEATURE]
+        if mode != "cumulative":
+            features.append(WINDOW_FEATURE)
+        if mode == "resident-finite":
+            features.append(RESIDENT_FEATURE)
+        await _hello(reader, writer, features)
+        if mode == "cumulative":
+            config = {FIELD: LIMITS}
+        elif mode == "utc-day":
+            config = {FIELD: LIMITS, WINDOW: POLICY}
+        else:
+            config = {FIELD: RESIDENT_LIMITS_WIRE, WINDOW: RESIDENT_WINDOW_WIRE}
+        sid = (await _request(reader, writer, 2, "new_session", config))[-1]["result"]["session"]["session_id"]
+        owner = await server.controllers.attached().runtime.loop.prepare_session_tree_budget()
+        turn = await owner.admit_turn(BudgetSource(sid, "foreground"))
+        attempt = await turn.admit_attempt()
+        tokens = 5_000_000 if mode == "resident-finite" else 10
+        await attempt.settle({"input_tokens": tokens, "output_tokens": 0})
+        await turn.retire()
+
+        await _request(reader, writer, 3, "send", {"text": "blocked foreground send"})
+        failure = await _budget_event(reader, "error")
+        assert backend.dispatched == 0 and not backend.opened
+        assert failure["error"]["code"] == "session_tree_budget_exhausted"
+        message = failure["error"]["message"]
+        assert message.startswith("session tree usage budget exhausted")
+        assert "/status" in message
+        if mode == "cumulative":
+            assert "tokens 10/10" in message
+            assert failure["data"][FIELD]["exhausted"] == ["tokens"]
+        else:
+            assert "2026-12-19T00:00:00Z" in message
+            expected_tokens = "tokens 5,000,000/5,000,000" if mode == "resident-finite" else "tokens 10/10"
+            assert expected_tokens in message
+            assert failure["data"][WINDOW]["exhausted"] == ["tokens"]
+
+        history = (await _request(reader, writer, 4, "session_history", {"session_id": sid}))[-1]["result"]["messages"]
+        failed_rows = [row for row in history if row.get("failed_turn") is not None]
+        assert failed_rows
+        failed = failed_rows[-1]["failed_turn"]
+        assert failed["code"] == "session_tree_budget_exhausted"
+        assert failed["provider_error"] is False
+        assert "/status" in failed["message"]
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.close()

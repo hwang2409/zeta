@@ -22,7 +22,7 @@ from zeta.protocol.types import Message, MessageRole, ToolCall, ToolUseContent
 from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 from zeta.tools._action_metadata import ResolvedCapability
-from zeta.tools._shared.sandbox import open_target
+from zeta.tools._shared.sandbox import open_search_root, open_target
 from zeta.tools.agent.approval import ChildApprovalPolicy
 from zeta.tools.registry import ApprovalBinding, ToolAction
 from zeta.tui.cards.approval_card import render_approval_card
@@ -997,11 +997,12 @@ async def test_all_path_binding_tools_consume_execution_binding(tmp_path: Path) 
         for name, definition in registry._tools.items()
         if definition.approval_subject == "path"
     }
-    assert path_tools == {"read", "write", "edit"}
+    assert path_tools == {"read", "write", "edit", "search"}
     for name in path_tools:
         handler = registry._tools[name].handler
         assert "execution_context" in inspect.signature(handler).parameters
-        assert handler.func.__globals__.get("open_target") is open_target
+        opener = open_search_root if name == "search" else open_target
+        assert handler.func.__globals__.get(opener.__name__) is opener
     await registry.close()
 
 

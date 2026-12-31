@@ -174,8 +174,8 @@ cat > "$plist" <<EOF
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ProcessType</key><string>Standard</string>
   <key>Nice</key><integer>10</integer>
-  <key>LowPriorityIO</key><true/>
 </dict>
 </plist>
 EOF

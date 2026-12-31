@@ -80,6 +80,8 @@ def _status(info: TaskSnapshot) -> tuple[str, str]:
 
     if info.running:
         return "running", "running"
+    if info.terminal_phase == "task_timeout":
+        return ("timed out" if info.exit_code is not None else "timed out (exit unobserved)"), "failed"
     if info.terminal_phase in {"task_kill", "session_shutdown"}:
         return "killed", "killed"
     if info.exit_code is None:
