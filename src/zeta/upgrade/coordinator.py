@@ -185,15 +185,14 @@ def _new_backup(home: Path, journal: Journal) -> str | None:
     return str(home.with_name(home.name + ".backups") / new[-1]) if new else None
 
 
-def _home_bytes(home: Path) -> int:
-    total = 0
-    for base, dirs, files in home.walk():
-        if base == home:
-            dirs[:] = [name for name in dirs if name != "run"]
-        for name in files:
-            with suppress(OSError):
-                total += (base / name).lstat().st_size
-    return total
+def _home_problem(home: Path) -> str | None:
+    """Every record read needs a private home: say so instead of failing inside one."""
+    try:
+        with _receipt.home_dir(home):
+            return None
+    except (OSError, ValueError) as exc:
+        return (f"the home {home} must be a directory you own with mode 0700 and no ACL grants "
+                f"({exc}); fix it with `chmod 700 {home}`")
 
 
 @contextmanager
@@ -256,6 +255,11 @@ class _Target:
 
 def _plan(home: Path, install: Install, *, notes: tuple[str, ...] = (), locked: bool = False) -> Plan:
     blockers, notes = [], list(notes)
+    if (problem := _home_problem(home)) is not None:
+        blockers.append(problem)
+        target = _install_checks(install, blockers)
+        return Plan(str(home), str(install.checkout), target.from_sha, target.to_sha, None, target.to_epoch,
+                    target.dependencies_changed, (), 0, 0, tuple(blockers), tuple(notes))
     if not locked and _running(home):
         blockers.append("an upgrade is already running")
     try:
@@ -333,7 +337,15 @@ def _host_checks(home: Path, install: Install, hosts: tuple[Host, ...], from_sha
 
 
 def _disk_checks(home: Path, blockers: list[str]) -> tuple[int, int]:
-    size = _home_bytes(home)
+    # The launch fence imports this module; only a plan needs the backup's walk. It
+    # applies the backup's own scope and refusals, so apply refuses before any host drains.
+    from . import _backup
+
+    try:
+        size = _backup.inventory_bytes(home)
+    except (_backup.BackupError, OSError, ValueError) as exc:
+        size = 0
+        blockers.append(f"the backup would refuse this home: {exc}")
     stat = os.statvfs(home.parent)
     free = stat.f_bavail * stat.f_frsize
     if free < _FREE_FLOOR + (0 if sys.platform == "darwin" else size):
@@ -412,6 +424,8 @@ def apply(home: Path, *, install: Install | None = None, target: str | None = No
     `target` is the SHA a caller reviewed in a plan; without it, `confirm` sees the plan.
     """
     home = _canonical(home)
+    if (problem := _home_problem(home)) is not None:
+        raise UpgradeError(problem)
     install = install or Install.running()
     home_lock = os.open(home / UPGRADE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -737,6 +751,8 @@ def _settle(home: Path, install: Install, say) -> None:
 
 def status(home: Path) -> dict:
     home = _canonical(home)
+    if (problem := _home_problem(home)) is not None:
+        raise UpgradeError(problem)
     journal = _read_journal(home)
     running = _running(home)
     if journal is None:
@@ -764,7 +780,12 @@ def _steps(home: Path, journal: Journal, state: str) -> list[str]:
         copy = "cp -c -R" if sys.platform == "darwin" else "cp -a"
         steps = ["stop every zeta process that uses this home"]
         if journal.backup is not None:
-            steps.append(f"mv {home} {home}.failed-{journal.attempt_id[:8]} && {copy} {journal.backup}/home {home}")
+            from ._backup import WORK_AREAS
+
+            failed = f"{home}.failed-{journal.attempt_id[:8]}"
+            steps.append(f"mv {home} {failed} && {copy} {journal.backup}/home {home}")
+            # The backup holds the store only: agent work areas move back unchanged.
+            steps += [f"mv {failed}/{name} {home}/{name}" for name in WORK_AREAS if (home / name).exists()]
         steps.append(f"git -C {journal.checkout} reset --keep {journal.from_sha}")
         if journal.dependencies_changed:
             steps.append(f"uv tool install --force --editable {journal.checkout}")

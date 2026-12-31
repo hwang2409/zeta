@@ -24,6 +24,7 @@ from zeta import storage_format
 from zeta.upgrade import _launch, coordinator, watch
 from zeta.upgrade import lifecycle as life
 from zeta.upgrade._install import Install
+from zeta.upgrade.report import render_plan
 
 pytestmark = pytest.mark.platform
 
@@ -135,6 +136,7 @@ def test_failure_before_backup_restores_the_old_install(world):
 
 def test_failure_after_backup_fences_launch_until_the_restore_is_verified(world, monkeypatch):
     home, repo = world
+    (home / "scratch").mkdir()
     journal = coordinator.apply(home, install=FixtureInstall(repo.root, setup=FAIL_AFTER_BACKUP),
                                 target=repo.target, timing=FAST)
     (backup,) = backups(home)
@@ -144,6 +146,8 @@ def test_failure_after_backup_fences_launch_until_the_restore_is_verified(world,
     assert status["state"] == "recovery_required"
     assert any(str(backup) in step for step in status["steps"])
     assert any(f"reset --keep {repo.old}" in step for step in status["steps"])
+    failed = f"{home}.failed-{journal.attempt_id[:8]}"
+    assert f"mv {failed}/scratch {home}/scratch" in status["steps"], "a restore moves the work area back"
     monkeypatch.setenv("ZETA_HOME", str(home))
     with pytest.raises(SystemExit, match="needs recovery"):
         _launch.enter(["--resume", "lead"])
@@ -741,3 +745,40 @@ def test_an_install_checkout_off_main_is_refused(world):
     repo.git("checkout", "--quiet", "-b", "feature/x")
     plan = coordinator.plan(home, install=FixtureInstall(repo.root))
     assert any("not main" in item for item in plan.blockers), plan.blockers
+
+
+def test_plan_refuses_what_the_backup_would_refuse_before_any_drain(world):
+    home, repo = world
+    install = FixtureInstall(repo.root)
+    scratch = home / "scratch"
+    scratch.mkdir()
+    os.mkfifo(scratch / "stdin-blocked.fifo")
+    (scratch / "venv").symlink_to("/usr")
+    (scratch / "large").write_bytes(b"x" * 65536)
+    plan = coordinator.plan(home, install=install)
+    assert not plan.blockers, plan.blockers
+    assert 0 < plan.backup_bytes < 65536, "the plan sizes the store, not the agent work area"
+    os.mkfifo(home / "sessions" / "lead" / "stray.fifo")
+    plan = coordinator.plan(home, install=install)
+    assert [b for b in plan.blockers if "backup would refuse" in b and "stray.fifo" in b], plan.blockers
+    with pytest.raises(coordinator.UpgradeError, match="stray.fifo"):
+        coordinator.apply(home, install=install, target=repo.target, timing=FAST)
+    assert coordinator.status(home)["state"] == "none" and backups(home) == []
+    assert repo.head() == repo.old and epoch(home) == OLD_EPOCH
+
+
+def test_a_home_that_is_not_private_is_a_plan_blocker_not_a_traceback(world):
+    home, repo = world
+    install = FixtureInstall(repo.root)
+    home.chmod(0o755)
+    try:
+        plan = coordinator.plan(home, install=install)
+        assert len(plan.blockers) == 1 and "mode 0700" in plan.blockers[0], plan.blockers
+        assert "mode 0700" in render_plan(plan.to_json())
+        for call in (lambda: coordinator.apply(home, install=install, target=repo.target, timing=FAST),
+                     lambda: coordinator.status(home)):
+            with pytest.raises(coordinator.UpgradeError, match="mode 0700"):
+                call()
+        assert not (home / coordinator.UPGRADE_LOCK).exists() and repo.head() == repo.old
+    finally:
+        home.chmod(0o700)

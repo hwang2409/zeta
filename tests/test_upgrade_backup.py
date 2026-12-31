@@ -202,19 +202,47 @@ def test_failure_before_publication_preserves_epoch(home, setup, error):
     assert not (home / 'sessions' / 'generated-root' / SIDECAR).exists()
 
 
-@pytest.mark.parametrize('kind', ['symlink', 'fifo', 'hardlink'])
+@pytest.mark.parametrize('kind', ['fifo', 'group-writable'])
 def test_unsafe_durable_entries_refuse_instead_of_skipping(home, kind):
-    path = home / 'unknown.lock'
-    if kind == 'symlink':
-        path.symlink_to(home / 'unregistered-durable-path')
-    elif kind == 'fifo':
+    path = home / 'sessions' / 'unknown.lock'
+    if kind == 'fifo':
         os.mkfifo(path)
     else:
-        os.link(home / 'unregistered-durable-path', path)
+        path.write_bytes(b'')
+        path.chmod(0o660)
     result = _worker(home)
     assert result.returncode == 2 and 'unknown.lock' in result.stderr
     assert storage_format.verify(home).writer_epoch == 18
     assert not list(_backups(home).iterdir())
+
+
+def test_store_links_copy_as_links_and_independent_files_while_work_areas_stay(home):
+    durable = home / 'unregistered-durable-path'
+    (home / 'sessions' / 'alias.json').hardlink_to(durable)
+    (home / 'skills').mkdir(mode=0o700)
+    (home / 'skills' / 'linked').symlink_to('../not-followed/anywhere')
+    scratch = home / 'scratch'
+    (scratch / 'venv').mkdir(parents=True)
+    (scratch / 'venv' / 'python').symlink_to('/usr/bin/python3')
+    os.mkfifo(scratch / 'stdin-blocked.fifo')
+    (scratch / 'uv.lock').write_text('lock')
+    (scratch / 'uv.lock').chmod(0o664)
+    nested = scratch / 'test-home' / 'run' / 'process-name'
+    nested.mkdir(parents=True)
+    (nested / 'alias').hardlink_to(scratch / 'uv.lock')
+    result = _worker(home)
+    assert result.returncode == 0, result.stderr
+    published = Path(result.stdout.strip())
+    snapshot = published / 'home'
+    assert not (snapshot / 'scratch').exists()
+    assert os.readlink(snapshot / 'skills' / 'linked') == '../not-followed/anywhere'
+    for name in (snapshot / 'unregistered-durable-path', snapshot / 'sessions' / 'alias.json'):
+        assert name.stat().st_nlink == 1 and name.read_bytes() == b'state outside the storage gates'
+    inventory = json.loads((published / 'inventory.json').read_bytes())
+    assert inventory['work_areas'] == ['scratch']
+    assert {'path': ['skills', 'linked'], 'kind': 'symlink', 'mode': 0, 'size': 0, 'sha256': '',
+            'target': '../not-followed/anywhere'} in inventory['entries']
+    assert (scratch / 'stdin-blocked.fifo').exists() and durable.stat().st_nlink == 2
 
 
 def test_code_only_still_requires_backup_and_leaves_manifest_unchanged(home):

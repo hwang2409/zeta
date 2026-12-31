@@ -3,6 +3,8 @@
 Call only after stopping all old owners and disabling their supervisors. Locks
 fence compatible receiver/storage admission, not arbitrary or legacy processes.
 A published sibling contains inventory.json and a restorable home/ directory.
+The backup holds the zeta store, not WORK_AREAS: a restore moves those back from
+the home it replaces.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ import stat
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .. import storage_format as storage
@@ -29,10 +31,18 @@ from ..telemetry.receiver.process import ReceiverBusy, receiver_lock
 _FREE_FLOOR = 20 << 30
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-_RUNTIME_DIRS = {
+# Agent work areas, not the zeta store: every child's sandbox may write there
+# (tools/_shared/sandbox.py), no stored format reads it, and no migration changes
+# it. It holds venvs, FIFOs, group-writable tool locks, and nested test homes with
+# run/ hard-link aliases, so it stays out of the backup and in place on restore.
+WORK_AREAS = ('scratch',)
+_SKIPPED_DIRS = {
     ('run',),  # includes the Darwin process-name alias directory and serve sockets
     ('.domain-locks',),
     ('account-locks',),
+    # Empty flock files keyed by a directory's dev:inode; a restored copy has new inodes.
+    ('.storage-format-shape-locks',),
+    *((name,) for name in WORK_AREAS),
 }
 _RUNTIME_FILES = {
     *((name,) for name in storage._WRITER_RUNTIME_FILES),
@@ -51,7 +61,7 @@ class BackupError(RuntimeError):
 
 def _excluded(path: tuple[str, ...], mode: int) -> bool:
     if stat.S_ISDIR(mode):
-        return path in _RUNTIME_DIRS
+        return path in _SKIPPED_DIRS
     if stat.S_ISREG(mode):
         return path in _RUNTIME_FILES or (
             path[:-1] == ('telemetry', 'producers') and bool(_PRODUCER_MARKER.fullmatch(path[-1]))
@@ -78,6 +88,7 @@ class Entry:
     mode: int
     size: int = 0
     sha256: str = ''
+    target: str = ''  # a symlink's text: copied as a link, never followed
 
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
@@ -108,14 +119,22 @@ def _copy_file(source: int, destination: int, name: str) -> None:
             shutil.copyfileobj(reader, writer)
 
 
-def _file_entry(
-    child: int, before: os.stat_result, rel: tuple[str, ...], *, hashes: bool, destination: int | None,
-) -> Entry:
+def _check_file(before: os.stat_result, rel: tuple[str, ...], *, source: bool) -> int:
     mode = stat.S_IMODE(before.st_mode)
     if before.st_uid != os.getuid() or mode & 0o7022:
         raise BackupError(f'unsafe ownership or mode at {rel!r}')
-    if before.st_nlink != 1:
-        raise BackupError(f'entry has multiple hard links at {rel!r}')
+    # A hard-linked store file becomes an independent copy (zeta's own writers
+    # refuse multi-link files; its only aliases live in run/), so outputs have one link.
+    if not source and before.st_nlink != 1:
+        raise BackupError(f'backup output has multiple hard links at {rel!r}')
+    return mode
+
+
+def _file_entry(
+    child: int, before: os.stat_result, rel: tuple[str, ...], *, source: bool, hashes: bool,
+    destination: int | None,
+) -> Entry:
+    mode = _check_file(before, rel, source=source)
     digest = _digest(child) if hashes else ''
     if destination is not None:
         os.lseek(child, 0, os.SEEK_SET)
@@ -126,11 +145,26 @@ def _file_entry(
     return Entry(rel, 'file', mode, before.st_size, digest)
 
 
+def _link_entry(
+    parent: int, name: str, before: os.stat_result, rel: tuple[str, ...], destination: int | None,
+) -> Entry:
+    if before.st_uid != os.getuid():
+        raise BackupError(f'unsafe ownership or mode at {rel!r}')
+    target = os.readlink(name, dir_fd=parent)
+    if destination is not None:
+        os.symlink(target, name, dir_fd=destination)
+    return Entry(rel, 'symlink', 0, target=target)
+
+
 def _tree(
     fd: int, device: int, *, path: tuple[str, ...] = (), source: bool,
-    hashes: bool = False, destination: int | None = None,
+    hashes: bool = False, destination: int | None = None, live: bool = False,
 ) -> list[Entry]:
-    """Walk pinned directories; reject replacement, mounts and unknown types."""
+    """Walk pinned directories; reject replacement, mounts and unknown types.
+
+    `live` is the plan's preflight beside running owners: the same scope and
+    refusals, but files are not opened and entries that change or vanish are no error.
+    """
     info = os.fstat(fd)
     if info.st_dev != device:
         raise BackupError(f'backup crosses a filesystem at {path!r}')
@@ -139,34 +173,69 @@ def _tree(
     result = [Entry(path, 'directory', stat.S_IMODE(info.st_mode))]
     for name in sorted(os.listdir(fd)):
         rel = (*path, name)
-        before = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if source and _excluded(rel, before.st_mode):
-            continue
-        if before.st_dev != device:
-            raise BackupError(f'backup crosses a filesystem at {rel!r}')
-        is_dir = stat.S_ISDIR(before.st_mode)
-        if not is_dir and not stat.S_ISREG(before.st_mode):
-            raise BackupError(f'cannot safely back up {rel!r}: unsupported file type')
-        with _open(fd, name, _DIR if is_dir else _READ) as child:
-            if _identity(os.fstat(child)) != _identity(before):
-                raise BackupError(f'entry changed while opening {rel!r}')
-            if is_dir:
-                if destination is None:
-                    result.extend(_tree(child, device, path=rel, source=source, hashes=hashes))
-                else:
-                    os.mkdir(name, 0o700, dir_fd=destination)
-                    with _open(destination, name, _DIR) as output:
-                        result.extend(_tree(child, device, path=rel, source=True, hashes=hashes, destination=output))
-            else:
-                result.append(_file_entry(child, before, rel, hashes=hashes, destination=destination))
-            if _identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != _identity(before):
-                raise BackupError(f'entry changed while backing up {rel!r}')
+        try:
+            result.extend(_child(fd, name, rel, device, source=source, hashes=hashes,
+                                 destination=destination, live=live))
+        except (FileNotFoundError, NotADirectoryError):
+            if not live:
+                raise
+    if live:
+        return result
     if _identity(os.fstat(fd)) != _identity(info):
         raise BackupError(f'directory changed while backing up {path!r}')
     if destination is not None:
         os.fchmod(destination, stat.S_IMODE(info.st_mode))
         os.fsync(destination)
     return result
+
+
+def _child(
+    fd: int, name: str, rel: tuple[str, ...], device: int, *, source: bool, hashes: bool,
+    destination: int | None, live: bool,
+) -> list[Entry]:
+    before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if source and _excluded(rel, before.st_mode):
+        return []
+    if before.st_dev != device:
+        raise BackupError(f'backup crosses a filesystem at {rel!r}')
+    is_dir = stat.S_ISDIR(before.st_mode)
+    if stat.S_ISLNK(before.st_mode):
+        entries = [_link_entry(fd, name, before, rel, destination)]
+    elif not is_dir and not stat.S_ISREG(before.st_mode):
+        raise BackupError(f'cannot safely back up {rel!r}: unsupported file type')
+    elif live and not is_dir:
+        return [Entry(rel, 'file', _check_file(before, rel, source=source), before.st_size)]
+    elif live:
+        with _open(fd, name, _DIR) as child:
+            return _tree(child, device, path=rel, source=source, live=True)
+    else:
+        with _open(fd, name, _DIR if is_dir else _READ) as child:
+            if _identity(os.fstat(child)) != _identity(before):
+                raise BackupError(f'entry changed while opening {rel!r}')
+            if not is_dir:
+                entries = [_file_entry(child, before, rel, source=source, hashes=hashes, destination=destination)]
+            elif destination is None:
+                entries = _tree(child, device, path=rel, source=source, hashes=hashes)
+            else:
+                os.mkdir(name, 0o700, dir_fd=destination)
+                with _open(destination, name, _DIR) as output:
+                    entries = _tree(child, device, path=rel, source=True, hashes=hashes, destination=output)
+    if not live and _identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != _identity(before):
+        raise BackupError(f'entry changed while backing up {rel!r}')
+    return entries
+
+
+def inventory_bytes(home: Path) -> int:
+    """Bytes the backup would copy; BackupError for anything it would refuse.
+
+    Read-only and lock-free, so a plan can run it beside the owners it would drain.
+    """
+    directory = private_dir(home, create=False)
+    if isinstance(directory, Absent):
+        raise BackupError('upgrade requires an existing home')
+    with directory:
+        entries = _tree(directory.fd, os.fstat(directory.fd).st_dev, source=True, live=True)
+    return sum(entry.size for entry in entries)
 
 
 def _require_space(fd: int, extra: int) -> None:
@@ -209,10 +278,10 @@ def _publish_backup(home: Path, home_fd: int, expected: int, target: int) -> Pat
                 with _open(staging, 'home', _DIR) as output:
                     copied = _tree(home_fd, device, source=True, hashes=True, destination=output)
                     if _tree(output, device, source=False, hashes=True) != copied or [
-                        Entry(item.path, item.kind, item.mode, item.size) for item in copied
+                        replace(item, sha256='') for item in copied
                     ] != inventory:
                         raise BackupError('backup inventory or digest verification failed')
-                manifest = json.dumps({'version': 1, 'writer_epoch': expected, 'entries': [asdict(e) for e in copied]})
+                manifest = json.dumps({'version': 2, 'work_areas': list(WORK_AREAS), 'writer_epoch': expected, 'entries': [asdict(e) for e in copied]})
                 fd = os.open('inventory.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=staging)
                 with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                     stream.write(manifest + '\n')
