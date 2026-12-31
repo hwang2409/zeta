@@ -18,9 +18,9 @@ nothing takes over a live holder.
 
 Optimistic macOS (ZETA-639): no PR waits for macOS. A 30-day audit found every
 PR and main macOS red to be a test timing flake or a test-environment bug, none a
-macOS-only product bug. PR macOS runs only when someone adds the `macos` label
-(a push starts none) or the red-main hold below asks for it, as advisory signal;
-the gate never reads it except for that hold. Main
+macOS-only product bug. PR macOS runs only when the red-main hold below asks for it (it adds the
+`macos-run` label; a push or a lane's `macos` label starts none, ZETA-643), as
+advisory signal; the gate never reads it except for that hold. Main
 runs the full macOS suite after each merge: `verify` settles it, names the
 suspects of a red, and `repair-macos` reverts a confirmed red range.
 
@@ -101,7 +101,7 @@ result, exclusive) in `suspects`, and until a later main commit has green macOS
 `run` refuses PRs that change a test file the red job failed, unless the PR head
 is green on macOS itself (one read of its `pytest (macos-latest)` check with no
 wait). With no macOS result on that head the gate starts one run (it removes and
-re-adds the `macos` label, once per head, recorded in macos-request-<head>.json)
+re-adds the `macos-run` label, once per head, recorded in macos-request-<head>.json)
 and refuses: re-run once it is green. Every other check is the commit's own
 result, unless its workflow (`CI`, or `CI py3.12` for `pytest (ubuntu-latest)`) never ran jobs
 on the commit: no run 20 min after it landed, or every run ended
@@ -160,7 +160,7 @@ refreshes it for --queue-grace-seconds while queued, or no `take`/`renew` for
 `run <pr>` takes over the hold of the same PR inside one state.lock section:
 the queue place, or the head of the queue when the hold owns the lock, so no
 other waiter can take the lock in between. `release` never stops a `run`.
-A labeled PR's macOS runs the platform subset (tests/support/platform_marks.py)
+A requested PR macOS run covers the platform subset (tests/support/platform_marks.py)
 plus every test file the PR changes, not the full suite (ZETA-470); its
 aggregate check passes only when every shard passed.
 Standard library only, so it runs without the zeta install.
@@ -189,7 +189,9 @@ from pathlib import Path
 REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED, NOT_ADMITTED = 1, 2, 3, 4, 5, 6, 7
 RECEIPT_SCHEMA_VERSION = 1
 RECEIPT_STATES = ("merging", "verifying", "green", "red", "abandoned")
-MACOS_LABEL = "macos"
+# the one label that starts PR macOS (ci-macos-label.yml); only request_macos adds it, so a lane's `macos` label
+# starts nothing and the few macOS slots stay free for main macOS and the required Linux jobs (ZETA-643)
+MACOS_RUN_LABEL = "macos-run"
 MACOS_CHECK = "pytest (macos-latest)"
 MACOS_SHARD_PREFIX = "pytest (macos-latest, shard "
 SHARD_RED = ("failure", "timed_out")  # shard conclusions that are a test result: a failed test or a hang
@@ -967,22 +969,22 @@ def macos_red_tests(gate: Gate) -> tuple[str, set[str]] | None:
 
 
 def request_macos(gate: Gate, pr: int) -> str:
-    """Start one macOS run on PR pr's current head by removing and re-adding the `macos` label (only a `labeled`
-    event runs ci-macos-label.yml), at most once per head: the state record keeps a re-run from asking again. The
-    current head, not the held one: merge_solo holds the reviewed head after its own main merge moved the PR. Never
-    waits. Returns what the refusal tells the caller."""
+    """Start one macOS run on PR pr's current head by removing and re-adding the `macos-run` label (only a
+    `labeled` event for that label runs ci-macos-label.yml), at most once per head: the state record keeps a re-run
+    from asking again. The current head, not the held one: merge_solo holds the reviewed head after its own main
+    merge moved the PR. Never waits. Returns what the refusal tells the caller."""
     head = gate.read_pr(pr)["head"]["sha"]
     again = f"re-run after `{MACOS_CHECK}` is green on head {head[:12]}"
     if gate.state.macos_request(head):
         return f"macOS was already requested on head {head[:12]}; {again}"
-    status, _ = gate.api(f"issues/{pr}/labels/{MACOS_LABEL}", "DELETE")
+    status, _ = gate.api(f"issues/{pr}/labels/{MACOS_RUN_LABEL}", "DELETE")
     if status not in (200, 404):
-        raise GateExit(REFUSED, f"could not remove the `{MACOS_LABEL}` label of #{pr}: HTTP {status}")
-    status, _ = gate.api(f"issues/{pr}/labels", "POST", (f"labels[]={MACOS_LABEL}",))
+        raise GateExit(REFUSED, f"could not remove the `{MACOS_RUN_LABEL}` label of #{pr}: HTTP {status}")
+    status, _ = gate.api(f"issues/{pr}/labels", "POST", (f"labels[]={MACOS_RUN_LABEL}",))
     if status != 200:
-        raise GateExit(REFUSED, f"could not add the `{MACOS_LABEL}` label to #{pr}: HTTP {status}")
+        raise GateExit(REFUSED, f"could not add the `{MACOS_RUN_LABEL}` label to #{pr}: HTTP {status}")
     gate.state.write_macos_request(pr, head)
-    return f"started macOS on head {head[:12]} (re-added the `{MACOS_LABEL}` label of #{pr}); {again}"
+    return f"started macOS on head {head[:12]} (re-added the `{MACOS_RUN_LABEL}` label of #{pr}); {again}"
 
 
 def macos_hold(gate: Gate, pr: int, head: str, red: tuple[str, set[str]] | None | bool = True) -> None:
@@ -1008,7 +1010,7 @@ def macos_hold(gate: Gate, pr: int, head: str, red: tuple[str, set[str]] | None 
     if mac != "success":
         why = (request_macos(gate, pr) if mac == "missing"
                else f"macOS is pending on head {head[:12]}; re-run once it is green" if mac == "pending"
-               else f"macOS is {mac} on head {head[:12]}; remove and re-add the `{MACOS_LABEL}` label for a fresh "
+               else f"macOS is {mac} on head {head[:12]}; remove and re-add the `{MACOS_RUN_LABEL}` label for a fresh "
                     "run, then re-run once it is green")
         raise GateExit(REFUSED, f"{named} fails {', '.join(held)}, which this PR changes; merge after main macOS is "
                                 f"green, or {why}")
