@@ -274,21 +274,11 @@ class ServerSlashSession:
             return "batch must be a JSON array of objects with id and reply"
         return await self._run_decisions_batch(batch, from_session)
 
-    async def _run_decisions_batch(
-        self, batch: list[tuple[str, str]], from_session: str
-    ) -> str:
-        from ..attention_replies import AttentionReplies, ReplyConflict
-
-        validated = [
-            (attention_id, AttentionReplies._validate_reply(reply))
-            for attention_id, reply in batch
-        ]
-        items = await asyncio.to_thread(
-            open_decisions,
-            self._runtime.home,
-            from_session,
-            self._runtime.manager.project_registry_state,
-        )
+    @staticmethod
+    def _group_decisions_batch(
+        validated: list[tuple[str, str]],
+        items: tuple[DecisionItem, ...],
+    ) -> tuple[dict[str, list[tuple[str, str]]], list[str]]:
         by_id = {item.record.id: item for item in items}
         grouped: dict[str, list[tuple[str, str]]] = {}
         refusals: list[str] = []
@@ -304,6 +294,24 @@ class ServerSlashSession:
                 )
                 continue
             grouped.setdefault(item.session_id, []).append((attention_id, reply))
+        return grouped, refusals
+
+    async def _run_decisions_batch(
+        self, batch: list[tuple[str, str]], from_session: str
+    ) -> str:
+        from ..attention_replies import AttentionReplies, ReplyConflict
+
+        validated = [
+            (attention_id, AttentionReplies.validate_reply(reply))
+            for attention_id, reply in batch
+        ]
+        items = await asyncio.to_thread(
+            open_decisions,
+            self._runtime.home,
+            from_session,
+            self._runtime.manager.project_registry_state,
+        )
+        grouped, refusals = self._group_decisions_batch(validated, items)
         replied = 0
         for owner, group in grouped.items():
             try:

@@ -6,7 +6,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -41,6 +41,10 @@ _VALID_AGENT_STATES = NONTERMINAL_AGENT_STATES | TERMINAL_AGENT_STATES
 _MISSING = object()
 _STATUS_REASON_FALLBACK = "child status unavailable"
 _STATUS_REASON_MAX_BYTES = 8192
+
+
+class ChildRunNotFound(LookupError):
+    """Raised when a requested child run does not exist under its root."""
 
 
 def _bounded_text(value: str, max_bytes: int) -> str:
@@ -618,7 +622,7 @@ def stored_child_run_rows(
     No row accepts follow-ups here (a resident owner adds its own write state). A slot
     with no readable lifecycle yet (a child its owner is still creating) is skipped, as in
     `state_agents`. A ``parent_run_id`` that is not a recorded run of this root raises
-    LookupError; a malformed one raises ValueError."""
+    ChildRunNotFound; a malformed one raises ValueError."""
     rows: list[dict[str, StructuredContentValue]] = []
     with ExitStack() as stack:
         parent_fd, parent_dir, parent_id = directory_fd, session_dir, session_id
@@ -631,9 +635,10 @@ def stored_child_run_rows(
                 )
                 verify_child_run_directory(parent_fd, parent_run_id)
             except (OSError, ValueError) as exc:
-                raise LookupError(parent_run_id) from exc
+                raise ChildRunNotFound(parent_run_id) from exc
             parent_id = parent_run_id
-        for run_id, lifecycle, _background, child_fd, _path in child_run_slots(parent_fd, parent_dir, parent_id, session_id):
+        slots = stack.enter_context(closing(child_run_slots(parent_fd, parent_dir, parent_id, session_id)))
+        for run_id, lifecycle, _background, child_fd, _path in slots:
             if lifecycle is None:
                 continue
             try:  # a finished run keeps its bounded final result, so a reader can show it
