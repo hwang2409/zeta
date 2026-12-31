@@ -4533,7 +4533,7 @@ def test_recall_history_limit_alias_exact_sequence_continuation_and_surfaces(
         assert isinstance(folded, Fold)
         assert "recall_history" in render_plain(folded.summary)
         assert "limit=1000" in render_plain(folded.summary)
-        assert "continue with seq_start=" in render_plain(folded.content)
+        assert "continue with seq_start=" in render_plain(folded.full)
 
         # Eviction receipt normalizes `limit` into the existing `max_chars` receipt key.
         evicted = evict_messages(

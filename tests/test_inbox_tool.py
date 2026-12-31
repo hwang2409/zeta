@@ -1381,7 +1381,7 @@ async def test_list_vs_sent_defaults_full_list_unbounded_and_tui_serve_render(
             ToolCall("sent-status", "inbox", {"action": "sent", "status": "new"})
         )
         assert bad_sent["isError"] is True
-        assert "sent action does not accept field(s): status" in bad_sent["content"][0]["text"]
+        assert "inbox action=sent does not allow status" in bad_sent["content"][0]["text"]
 
         # Real TUI + zeta serve render path for paginated inbox list.
         page_call = ToolCall(
@@ -1407,7 +1407,7 @@ async def test_list_vs_sent_defaults_full_list_unbounded_and_tui_serve_render(
         assert isinstance(rendered_end, Fold)
         summary_plain = _render_plain(rendered_end.summary)
         assert "inbox list · new · 2/52 (offset 0, next 2) · 1 invalid" in summary_plain
-        card_plain = _render_plain(rendered_end.content)
+        card_plain = _render_plain(rendered_end.full)
         assert "inbox" in card_plain and "offset=0" in card_plain and "limit=2" in card_plain
 
         wire_start = tool_start(start_event, fidelity=True)
