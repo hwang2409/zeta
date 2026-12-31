@@ -215,6 +215,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("process_status_v1", "process_status"): _N,
     ("resident_health_v1", "resident_health"): _N,
     ("fleet_read_v1", "fleet.list"): _N,
+    ("fleet_read_v1", "fleet.brief"): _N,
     ("fleet_send_v1", "fleet.send"): _N,
     ("session_compact_v1", "session_compact"): _O,
     ("resume_candidates_v1", "resume_candidates"): _N,

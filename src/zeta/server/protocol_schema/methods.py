@@ -1068,6 +1068,68 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "next_cursor": _CURSOR,
         }),
     },
+    "fleet.brief": {
+        "params": _params(
+            {"root": _params({
+                "machine_id": _HEX_ID,
+                "session_id": {"type": "string", "minLength": 1, "maxLength": 240},
+                "activation_id": _HEX_ID,
+                "execution_epoch": _HEX_ID,
+            })},
+            {"limit": {"type": "integer", "minimum": 1, "maximum": 32}, "cursor": _CURSOR},
+        ),
+        "result": _object({
+            "machine_id": _HEX_ID,
+            "root": _object({
+                "machine_id": _HEX_ID, "session_id": _TEXT, "activation_id": _HEX_ID, "execution_epoch": _HEX_ID,
+            }, closed=True),
+            "current_address": _nullable(_object({
+                "machine_id": _HEX_ID, "session_id": _TEXT, "activation_id": _HEX_ID, "execution_epoch": _HEX_ID,
+            }, closed=True)),
+            "stale_address": BOOLEAN,
+            "board_status": _enum("current", "partial", "unavailable"),
+            "incomplete": BOOLEAN,
+            "watermark": _nullable(_object({"sequence": INTEGER, "row_id": _nullable(STRING)}, closed=True)),
+            "attention": _object({"action": INTEGER, "fyi": INTEGER, "broken": INTEGER, "elsewhere": INTEGER}, closed=True),
+            "children": _array(_object({
+                "child_instance_id": _TEXT,
+                "depth": {"type": "integer", "minimum": 1},
+                "state": _TEXT,
+                "live": BOOLEAN,
+                "report_status": _nullable(STRING),
+                "recovery_unknown": BOOLEAN,
+                "agent_type": STRING,
+                "description": STRING,
+                "last_progress_at": _nullable(STRING),
+                "finished_at": _nullable(STRING),
+                "detail_kind": _nullable(_enum("update", "reason", "result", "step")),
+                "detail": _nullable(STRING),
+                "questions": _array(_object({
+                    "question_id": _TEXT, "pending": _nullable({"const": True}),
+                }, closed=True)),
+                "questions_truncated": BOOLEAN,
+                "hold": _nullable(_object({
+                    "kind": _enum("rate_limit", "subscription_limit", "provider_retry", "provider_hold"),
+                    "active": _nullable(BOOLEAN),
+                    "until": _nullable(STRING),
+                    "automatic_recovery": _nullable(BOOLEAN),
+                }, closed=True)),
+                "issue": _nullable(_enum(
+                    "blocked", "blocker", "decision", "stall", "scheduler_stall", "repository_stall",
+                )),
+                "ci": _nullable(_object({
+                    "repository": _TEXT,
+                    "pr_number": {"type": "integer", "minimum": 1},
+                    "expected_head": STRING,
+                    "observed_head": STRING,
+                    "state": _enum("superseded", "unknown", "failed", "pending", "passed"),
+                    "checks": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+                }, closed=True)),
+                "incomplete": _array(_enum("lifecycle", "questions", "hold", "ci")),
+            }, closed=True)),
+            "next_cursor": _CURSOR,
+        }, closed=True),
+    },
     "fleet.send": {
         "params": _params(
             {

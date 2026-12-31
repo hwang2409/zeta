@@ -127,7 +127,7 @@ _EXPECTED_OWNERSHIP = {
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health resume_candidates_v1:resume_candidates
-        fleet_read_v1:fleet.list
+        fleet_read_v1:fleet.list fleet_read_v1:fleet.brief
         fleet_send_v1:fleet.send
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
@@ -290,6 +290,13 @@ _OWNER_FAILURE_CASES = {
         "zeta.server.handlers.resources.fleet.read_fleet_list_page",
         {},
     ),
+    "fleet.brief": (
+        "zeta.server.handlers.resources.fleet.read_fleet_brief_page",
+        {"root": {
+            "machine_id": "0" * 32, "session_id": "0" * 32,
+            "activation_id": "1" * 32, "execution_epoch": "2" * 32,
+        }},
+    ),
     "fleet.send": (
         "zeta.server.handlers.resources.fleet.send.accept_fleet_send",
         {
@@ -402,8 +409,10 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             # test-contract: seam prove denied requests never reached the owner
             owner.assert_not_called()
             client._attention_forms = controller.runtime.loop.tool_registry.mcp_forms
-        if method == "fleet.send":
-            client.role = "fleet_controller"  # fleet.send is served only on fleet_controller connections
+        if method in ("fleet.send", "fleet.brief"):
+            # fleet.send is served only on fleet_controller connections; fleet.brief
+            # checks session visibility first on every other connection.
+            client.role = "fleet_controller"
 
         with pytest.raises(ProtocolError) as caught:
             await handler(client, 7, params, controller)
@@ -1825,6 +1834,12 @@ STRUCTURED_ERROR_FIXTURES = (
         "fleet send spool capacity reached",
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"fleet send spool capacity reached","data":{"code":"fleet_spool_full"}}}\n',
+    ),
+    (
+        ErrorDescriptor.FLEET_REMOTE_ROOT,
+        "the fleet root is on another machine; read it through that machine's serve",
+        None,
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"the fleet root is on another machine; read it through that machine\'s serve","data":{"code":"fleet_remote_root"}}}\n',
     ),
 )
 

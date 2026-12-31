@@ -852,14 +852,14 @@ async def test_real_serve_socket_separate_tui_pty_crash_restart_and_fleet_contro
         )["result"] == {"kind": "client_only", "name": "fleet"}
         await plain.close()
 
-        # 2. Negotiated controller owns serve's root; advertises ONLY implemented fleet method.
+        # 2. Negotiated controller owns serve's root; advertises ONLY implemented fleet methods.
         ctrl = await contract.connect("controller")
         ctrl_hello = await ctrl.request(
             "h-ctrl", "hello", {"protocol_version": "1.2", "features": ["fleet_read_v1"]}
         )
         ctrl_reqs = ctrl_hello["result"]["capabilities"]["requests"]
         assert "fleet.list" in ctrl_reqs
-        assert "fleet.brief" not in ctrl_reqs
+        assert "fleet.brief" in ctrl_reqs
         assert "fleet.send" not in ctrl_reqs
         resumed = await ctrl.request("resume", "resume", {"session_id": serve_sid})
         assert resumed["result"]["session"]["session_id"] == serve_sid
@@ -909,7 +909,7 @@ async def test_real_serve_socket_separate_tui_pty_crash_restart_and_fleet_contro
                 "features": ["fleet_read_v1", "ping"],
             },
         )
-        assert fc_hello["result"]["capabilities"]["requests"] == ["fleet.list", "ping"]
+        assert fc_hello["result"]["capabilities"]["requests"] == ["fleet.brief", "fleet.list", "ping"]
         assert "result" in await fc.request("fc-ping", "ping", {})
         for disallowed in ("send", "steer", "new_session", "resume", "list_sessions", "status"):
             denied = await fc.request(f"fc-{disallowed}", disallowed, {})
@@ -1099,7 +1099,7 @@ async def test_fleet_controller_rejects_observer_bearer_over_loopback_transport(
                 "features": ["fleet_read_v1"],
             },
         )
-        assert ok["result"]["capabilities"]["requests"] == ["fleet.list"]
+        assert ok["result"]["capabilities"]["requests"] == ["fleet.brief", "fleet.list"]
         listed = await fc.request("fc-list", "fleet.list", {})
         assert listed["result"]["items"] == []
         await fc.close()

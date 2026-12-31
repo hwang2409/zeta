@@ -500,7 +500,7 @@ def _pass(root_path: Path, fd: int, deadline: float) -> bool | None:
         return None
 
 
-def advance_board(root_path: Path, fd: int) -> None:
+def advance_board(root_path: Path, fd: int, *, seconds: float = ADVANCE_SECONDS) -> None:
     """Advance the projection within one read's budget; the caller holds ``board_lock``.
 
     ``fd`` pins the root directory without a session lease. A stalled
@@ -508,9 +508,9 @@ def advance_board(root_path: Path, fd: int) -> None:
     held, a resume of that session fails as in use. The full parse runs before
     the lease, so the hold covers only the new log bytes and the index write
     (a whole-index rebuild when the index does not extend). Stops at every
-    tip, on contention or failure, or when the pass or time budget runs out.
+    tip, on contention or failure, or when the pass or ``seconds`` budget runs out.
     """
-    deadline = time.monotonic() + ADVANCE_SECONDS
+    deadline = time.monotonic() + seconds
     for _ in range(ADVANCE_PASSES):
         if _pass(root_path, fd, deadline) is not False or time.monotonic() >= deadline:
             return

@@ -412,12 +412,12 @@ async def test_concurrent_reads_serialize_and_never_read_unavailable(
     entered, release = threading.Event(), threading.Event()
     advance = _projection.advance_board
 
-    def parked_advance(path, fd):
+    def parked_advance(path, fd, **budget):
         if not entered.is_set():
             entered.set()
             if not release.wait(hang_guard()):
                 raise TimeoutError('parked board read was not released')
-        return advance(path, fd)
+        return advance(path, fd, **budget)
 
     # test-contract: seam park the first read inside the board lock.
     monkeypatch.setattr('zeta.fleet_board._read.advance_board', parked_advance)
@@ -635,12 +635,12 @@ async def test_board_read_after_discard_timeout_never_recreates_the_board(
     entered, release = threading.Event(), threading.Event()
     advance = _projection.advance_board
 
-    def parked_advance(path, fd):
+    def parked_advance(path, fd, **budget):
         if not entered.is_set():
             entered.set()
             if not release.wait(hang_guard()):
                 raise TimeoutError('parked board read was not released')
-        return advance(path, fd)
+        return advance(path, fd, **budget)
 
     manager = SessionManager(tmp_path)
     opened = await asyncio.to_thread(manager.create, provider='codex', model='offline', cwd=tmp_path)
