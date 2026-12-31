@@ -6225,9 +6225,11 @@ Live `session_tree_budget_changed` events are routed to the root (`session_id`).
 Each metric emits one warning at 80% and one exhaustion at 100%, in metric order
 and warning before exhaustion for a simultaneous crossing. Use `status` as the
 baseline on reconnect: these events are not replayed. A refused call emits the
-ordinary terminal `error` with code `session_tree_budget_exhausted` and message
-`session tree usage budget exhausted`; negotiated clients also receive the
-snapshot in `data.session_tree_budget`. A budgeted call whose endpoint returns
+ordinary terminal `error` with code `session_tree_budget_exhausted`.
+Clients with the corresponding budget capability receive a snapshot in
+`data.session_tree_budget` and, for a user send, a message with the exhausted
+counters and what to do next. Other clients still receive the message
+`session tree usage budget exhausted`. A budgeted call whose endpoint returns
 no token usage ends with the terminal `error` code
 `session_tree_budget_usage_missing` and message
 `endpoint returned no token usage; session budgets need it`. No budget event or error snapshot carries
@@ -6282,7 +6284,8 @@ snapshot has `root_session_id`, `state`, `kind`, `window_id`, `starts_at`,
 The accounting maps have the same keys as cumulative budgets. The end is
 exclusive and timestamps are UTC. A refused call still emits
 `session_tree_budget_exhausted`; window-aware clients also receive
-`data.session_tree_budget_window`. A client without window support can attach
+`data.session_tree_budget_window` and, for a user send, the UTC reset time in
+`error.message`. A client without window support can attach
 and remains subject to enforcement; it gets no window events or snapshots,
 not even a cumulative substitute. Cumulative roots always use the v1 projection.
 
