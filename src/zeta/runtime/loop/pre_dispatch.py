@@ -193,7 +193,7 @@ async def _prepare_watch(
         scope.close()
         scope.enter_context(loop.tool_registry.delivery_turn(foreground))
     loop._viewed_delivery_binding = foreground
-    await watchdog.wait("MCP setup", "preparing context", loop._ensure_mcp_servers)
+    await watchdog.wait("MCP setup", "preparing context", loop.ensure_mcp_servers_for_dispatch)
     schemas = loop._active_tool_schemas()
     suffix = (watch.message,)
     singleton_tokens = await asyncio.to_thread(assembler.estimate_messages, suffix)
