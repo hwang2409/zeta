@@ -268,6 +268,7 @@ DEFS: dict[str, dict[str, object]] = {
         {
             "agent_instance_id": STRING,
             "label": STRING,
+            "warning": STRING,
             "harness": STRING,
             "approval_action": STRING,
             "approval_display": True,
