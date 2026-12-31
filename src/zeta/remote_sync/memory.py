@@ -1152,7 +1152,7 @@ def _machine_id(home: Path) -> str:
     lock_path = home / f"{_MACHINE_ID}.lock"
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with os.fdopen(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as lock:
+        with open(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as lock:
             lock_path.chmod(0o600)
             fcntl.flock(lock, fcntl.LOCK_EX)
             value = path.read_text(encoding="ascii").strip() if path.exists() else ""

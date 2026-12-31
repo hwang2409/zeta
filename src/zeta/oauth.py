@@ -601,7 +601,7 @@ def credential_file_lock(path: str | Path) -> Iterator[None]:
     credential_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(credential_path.parent, 0o700)
     lock_path = credential_path.with_name(f".{credential_path.name}.lock")
-    with os.fdopen(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as handle:
+    with open(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as handle:
         os.chmod(lock_path, 0o600)
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:

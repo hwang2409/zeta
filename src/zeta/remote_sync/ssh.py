@@ -241,7 +241,7 @@ import fcntl, os, pathlib, secrets, sys, tempfile
 path = pathlib.Path(os.path.expanduser(sys.argv[1])) / ".machine-id"
 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 lock_path = path.with_name(path.name + ".lock")
-with os.fdopen(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as lock:
+with open(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as lock:
     lock_path.chmod(0o600)
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
