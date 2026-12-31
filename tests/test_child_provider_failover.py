@@ -65,8 +65,7 @@ from zeta.providers.completion import owned_completion
 from zeta.runtime._async_close import CloseOutcome
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
-from zeta.skills.agent_catalog import AgentCatalog, build_agent
-from zeta.skills.discovery import MarkdownDocument
+from zeta.skills.agent_catalog import AgentCatalog
 from zeta.storage_format import advance
 
 pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
@@ -125,23 +124,6 @@ def test_default_class_and_single_provider_class_resolution() -> None:
     assert next_model_for_other_provider(
         codex_only, current_model=OPUS, held_provider="anthropic", provider_of=_named_provider,
     ) == "gpt-6.2-sol"
-
-
-def test_model_class_loads_from_profiles_and_external_profiles_reject_it(tmp_path: Path) -> None:
-    def document(metadata: dict[str, object]) -> MarkdownDocument:
-        path = tmp_path / f"{metadata['name']}.md"
-        return MarkdownDocument(path=path, entry_path=path, root=tmp_path, metadata=metadata, body="body", raw=b"")
-
-    notices: list[str] = []
-    worker = build_agent(document({"name": "worker", "description": "w", "model_class": "frontier"}), "home", notices)
-    plain = build_agent(document({"name": "plain", "description": "p", "model": "gpt-6.2-sol"}), "home", notices)
-    assert (worker.model_class, plain.model_class) == ("frontier", None)
-    assert notices == []
-    restored = AgentCatalog.from_snapshot(AgentCatalog((worker, plain)).to_snapshot())
-    assert restored.find("worker").model_class == "frontier"
-    assert "model_class" not in AgentCatalog((plain,)).to_snapshot()[0]
-    with pytest.raises(ValueError, match="model_class"):
-        build_agent(document({"name": "agy", "description": "a", "harness": "agy", "model_class": "frontier"}), "home", [])
 
 
 class ChildBackend(FakeBackend):

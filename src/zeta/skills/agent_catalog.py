@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..agent.budget import HARD_MAX_AGENT_DEPTH
 from ..agent.presets import AGENT_PRESETS, AgentPreset, valid_max_turns
 from ..models.catalog import provider_for_model
+from ..models.classes import PACKAGED_MODEL_CLASSES, is_valid_model_class_name
 from ..protocol.types import bounded_child_harness
 from .discovery import (
+    DiscoveryNotice,
     MarkdownDocument,
     discover_markdown,
     discover_session_items,
-    is_slash_safe_name,
     snapshot_metadata,
     warn_discovery,
 )
 
+_logger = logging.getLogger(__name__)
 AgentMeta = AgentPreset
 
 _REMOVED_FALLBACK_NOTICE = "fallback_model was removed; use model_class"
@@ -202,15 +205,38 @@ def _external_harness(metadata: dict) -> str | None:
     return harness
 
 
+def _warn_agent_notice(path: Path, error: str) -> DiscoveryNotice:
+    message = DiscoveryNotice(f"agent {path}: {error}")
+    message.path, message.error = path, error
+    _logger.warning(message)
+    return message
+
+
+def _known_model_classes(home: str | Path | None) -> frozenset[str]:
+    known = set(PACKAGED_MODEL_CLASSES)
+    if home is not None:
+        from ..config.settings import SettingsError, load_settings
+
+        try:
+            known.update(load_settings(home=home).settings.model_classes)
+        except (OSError, SettingsError):
+            pass
+    return frozenset(known)
+
+
 def build_agent(
-    document: MarkdownDocument, source: str, notices: list[str] | None
+    document: MarkdownDocument,
+    source: str,
+    notices: list[str] | None,
+    *,
+    known_model_classes: Collection[str] | None = None,
 ) -> AgentPreset:
     metadata = document.metadata
     name = metadata["name"]
     description = metadata["description"]
     harness = _external_harness(metadata)
-    if _REMOVED_FALLBACK_NOTICE.split()[0] in metadata:
-        notice = warn_discovery(document.path, _REMOVED_FALLBACK_NOTICE, "agent")
+    if "fallback_model" in metadata:
+        notice = _warn_agent_notice(document.path, _REMOVED_FALLBACK_NOTICE)
         if notices is not None:
             notices.append(notice)
     model = metadata.get("model")
@@ -219,10 +245,19 @@ def build_agent(
         raise ValueError(
             f"agent {document.path} frontmatter cannot declare both model and model_class"
         )
-    if model_class is not None and (type(model_class) is not str or not is_slash_safe_name(model_class)):
+    if model_class is not None and not is_valid_model_class_name(model_class):
         raise ValueError(
             f"agent {document.path} frontmatter model_class must be a nonempty class name"
         )
+    if (
+        model_class is not None
+        and known_model_classes is not None
+        and model_class not in known_model_classes
+    ):
+        notice = _warn_agent_notice(document.path, f"unknown model_class {model_class!r}")
+        notice.error = "unknown model_class"
+        if notices is not None:
+            notices.append(notice)
     if model is not None and (type(model) is not str or not model.strip()):
         raise ValueError(f"agent {document.path} frontmatter model must be a nonempty string")
     if model is not None:
@@ -304,6 +339,7 @@ def discover_agents(
     notices: list[str] | None = None,
     capture: Callable[[AgentPreset, MarkdownDocument], None] | None = None,
     agents_dir: Path | None = None,
+    known_model_classes: Collection[str] | None = None,
 ) -> list[AgentPreset]:
     """Discover one tier of flat agent definitions."""
 
@@ -311,7 +347,9 @@ def discover_agents(
     return discover_markdown(
         agents_dir,
         kind="agent",
-        build=lambda document: build_agent(document, source, notices),
+        build=lambda document: build_agent(
+            document, source, notices, known_model_classes=known_model_classes
+        ),
         notices=notices,
         capture=capture,
     )
@@ -320,9 +358,15 @@ def discover_agents(
 def discover_session_agents(
     *, home: str | Path | None = None, project_dir: str | Path | None = None,
     capture: Callable[[AgentPreset, MarkdownDocument], None] | None = None,
+    known_model_classes: Collection[str] | None = None,
 ) -> AgentCatalog:
     """Discover packaged, home, and project agents for one session."""
 
+    known = (
+        frozenset(known_model_classes)
+        if known_model_classes is not None
+        else _known_model_classes(home)
+    )
     agents, notices = discover_session_items(
         home=home,
         project_dir=project_dir,
@@ -330,7 +374,11 @@ def discover_session_agents(
             replace(preset, source="packaged") for preset in AGENT_PRESETS.values()
         ],
         discover=lambda root, source, notices: discover_agents(
-            root, source=source, notices=notices, capture=capture
+            root,
+            source=source,
+            notices=notices,
+            capture=capture,
+            known_model_classes=known,
         ),
         warn_override=lambda agent: warn_discovery(
             agent.path or Path(agent.name),

@@ -100,24 +100,6 @@ def resolve_model_class(
     return tuple(resolved_models)
 
 
-def resolve_all_model_classes(
-    configured: Mapping[str, Sequence[str]] | None = None,
-    *,
-    notices: list[str] | None = None,
-    on_successor: Callable[[StreamEvent], None] | None = None,
-) -> dict[str, tuple[str, ...]]:
-    """Resolve the packaged ``default`` class and every configured class."""
-    names = [DEFAULT_MODEL_CLASS]
-    if configured is not None:
-        names.extend(name for name in sorted(configured) if name != DEFAULT_MODEL_CLASS)
-    return {
-        name: resolve_model_class(
-            name, configured, notices=notices, on_successor=on_successor
-        )
-        for name in names
-    }
-
-
 def next_model_for_other_provider(
     models: Sequence[str],
     *,
@@ -142,6 +124,5 @@ __all__ = [
     "PACKAGED_MODEL_CLASSES",
     "is_valid_model_class_name",
     "next_model_for_other_provider",
-    "resolve_all_model_classes",
     "resolve_model_class",
 ]

@@ -30,10 +30,10 @@ def valid_child_model(value: object) -> bool:
 
 
 # The writer owns the closed reason set; persisted readers check only types and bounds.
-# "same_provider_headroom" is no longer written (a held child now moves account); stored notices still name it.
+# "same_provider_headroom" and "no_fallback_model" are no longer written; stored notices still name them.
 SWITCH_REASONS = frozenset({
     "subscription_limit", "target_account_held", "no_target_account", "no_target_model",
-    "same_provider_headroom", "already_switched", "pinned", "switch_failed",
+    "same_provider_headroom", "no_fallback_model", "already_switched", "pinned", "switch_failed",
 })
 
 

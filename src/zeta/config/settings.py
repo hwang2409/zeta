@@ -67,6 +67,7 @@ from ..models.catalog import (
     OpenAIModelName,
     provider_for_model,
 )
+from ..models.classes import is_valid_model_class_name
 from ..path_identity import same_physical_path
 from .tool_policy import parse_tool_patterns, validate_tool_patterns
 
@@ -1266,6 +1267,32 @@ def _validated_keybindings(
     return MappingProxyType(entries)
 
 
+def _validated_model_class_entries(
+    name: str, raw: object, notices: list[str]
+) -> tuple[str, ...] | None:
+    if type(raw) is not list or not raw:
+        notices.append(
+            f"settings · ignored key 'model_classes.{name}': "
+            "expected non-empty list of strings"
+        )
+        return None
+    if any(type(item) is not str or not item.strip() for item in raw):
+        notices.append(
+            f"settings · ignored key 'model_classes.{name}': "
+            "every entry must be a non-empty string"
+        )
+        return None
+    deduped: list[str] = []
+    for item in raw:
+        if item in deduped:
+            notices.append(
+                f"settings · ignored duplicate model {item!r} in 'model_classes.{name}'"
+            )
+            continue
+        deduped.append(item)
+    return tuple(deduped)
+
+
 def _validated_model_classes(
     data: Mapping[str, Any], notices: list[str]
 ) -> Mapping[str, tuple[str, ...]]:
@@ -1279,38 +1306,14 @@ def _validated_model_classes(
         return _EMPTY_MAPPING
     classes: dict[str, tuple[str, ...]] = {}
     for name, raw in table.items():
-        if (
-            type(name) is not str
-            or not name
-            or name != name.strip()
-            or "/" in name
-            or any(ch.isspace() for ch in name)
-        ):
+        if not is_valid_model_class_name(name):
             notices.append(
                 f"settings · ignored key 'model_classes.{name}': invalid class name"
             )
             continue
-        if type(raw) is not list or not raw:
-            notices.append(
-                f"settings · ignored key 'model_classes.{name}': "
-                "expected non-empty list of strings"
-            )
-            continue
-        if any(type(item) is not str or not item.strip() for item in raw):
-            notices.append(
-                f"settings · ignored key 'model_classes.{name}': "
-                "every entry must be a non-empty string"
-            )
-            continue
-        deduped: list[str] = []
-        for item in raw:
-            if item in deduped:
-                notices.append(
-                    f"settings · ignored duplicate model {item!r} in 'model_classes.{name}'"
-                )
-                continue
-            deduped.append(item)
-        classes[name] = tuple(deduped)
+        entries = _validated_model_class_entries(name, raw, notices)
+        if entries is not None:
+            classes[name] = entries
     if not classes:
         return _EMPTY_MAPPING
     return MappingProxyType(classes)

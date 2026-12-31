@@ -38,7 +38,7 @@ class AgentListControl(UIControl):
     def _entry_model_class(self, entry: Any) -> str | None:
         if not entry.agent_type:
             return None
-        source = getattr(self.navigator, "agent_catalog", None)
+        source = self.navigator.agent_catalog
         catalog = source() if callable(source) else source
         if catalog is None:
             return None

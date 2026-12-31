@@ -3609,7 +3609,7 @@ once to the next model in its model class on another provider and continues ther
 stays `held` and `to_model` is its model from then on. `not_switched` reasons are
 `target_account_held`, `no_target_account`, `no_target_model`,
 `already_switched`, `pinned`, and `switch_failed` (stored notices may also name
-`same_provider_headroom`). A child on an OpenAI-compatible endpoint account never
+`same_provider_headroom` or `no_fallback_model`). A child on an OpenAI-compatible endpoint account never
 moves account or switches provider: its hold reports `not_switched` with reason
 `pinned`, and no child switches to an OpenAI-compatible model;
 clients must accept a `state` or `reason` they do not know.

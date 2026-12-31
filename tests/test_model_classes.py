@@ -26,7 +26,7 @@ from zeta.models.classes import (
     resolve_model_class,
 )
 from zeta.protocol.types import StreamEvent, ToolCall
-from zeta.skills.agent_catalog import AgentCatalog, build_agent
+from zeta.skills.agent_catalog import AgentCatalog, build_agent, discover_session_agents
 from zeta.skills.discovery import MarkdownDocument
 from zeta.tui.agent_card import AgentNavigation
 
@@ -36,8 +36,9 @@ NOW = 2_000_000_000.0
 
 @pytest.fixture(autouse=True)
 def _isolated_listings(monkeypatch: pytest.MonkeyPatch) -> None:
-    # test-contract: seam isolate process-wide model listings and successor dedupe set
+    # test-contract: seam isolate process-wide model listings
     monkeypatch.setattr(catalog, "_LISTINGS", {})
+    # test-contract: seam isolate process-wide successor dedupe set
     monkeypatch.setattr(model_admission, "_NOTICED", set())
 
 
@@ -139,25 +140,54 @@ def test_frontmatter_model_and_model_class_conflict(tmp_path: Path) -> None:
 
 def test_stale_fallback_model_notice_and_no_behavior(tmp_path: Path) -> None:
     notices: list[str] = []
-    stale_key = "fallback_" + "model"
     doc = _doc(tmp_path, {
         "name": "worker",
         "description": "w",
         "model_class": "frontier",
-        stale_key: "claude-opus-5-5",
+        "fallback_model": "claude-opus-5-5",
     })
     preset = build_agent(doc, "home", notices)
     assert preset.model_class == "frontier"
-    assert not hasattr(preset, stale_key)
+    assert not hasattr(preset, "fallback_model")
     assert len(notices) == 1
+    assert str(notices[0]).startswith("agent ")
     assert "fallback_model was removed; use model_class" in str(notices[0])
     snapshot = AgentCatalog((preset,)).to_snapshot()
     assert snapshot[0]["model_class"] == "frontier"
-    assert stale_key not in snapshot[0]
+    assert "fallback_model" not in snapshot[0]
     # Persisted meta.json snapshots from older builds stay readable.
-    legacy = [{**snapshot[0], stale_key: "claude-opus-5-5"}]
+    legacy = [{**snapshot[0], "fallback_model": "claude-opus-5-5"}]
     restored = AgentCatalog.from_snapshot(legacy)
     assert restored.find("worker").model_class == "frontier"
+
+
+def test_discovery_notices_unknown_model_class(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    agents_dir = home / "agents"
+    agents_dir.mkdir(parents=True)
+    (home / "settings.toml").write_text(
+        '[model_classes]\nfrontier = ["claude-opus-5-5", "gpt-6.2-sol"]\n',
+        encoding="utf-8",
+    )
+    (agents_dir / "known.md").write_text(
+        "---\nname: known\ndescription: k\nmodel_class: frontier\n---\nWork.\n",
+        encoding="utf-8",
+    )
+    (agents_dir / "packaged.md").write_text(
+        "---\nname: packaged\ndescription: p\nmodel_class: default\n---\nWork.\n",
+        encoding="utf-8",
+    )
+    (agents_dir / "typo.md").write_text(
+        "---\nname: typo\ndescription: t\nmodel_class: frontire\n---\nWork.\n",
+        encoding="utf-8",
+    )
+    discovered = discover_session_agents(home=home)
+    assert discovered.find("known").model_class == "frontier"
+    assert discovered.find("packaged").model_class == "default"
+    assert discovered.find("typo").model_class == "frontire"
+    assert len(discovered.notices) == 1
+    assert "unknown model_class 'frontire'" in discovered.notices[0]
+    assert discovered.notices[0].startswith("agent ")
 
 
 def test_external_harness_rejects_model_class(tmp_path: Path) -> None:
