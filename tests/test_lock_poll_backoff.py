@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+import fcntl
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.support.owned import hang_guard
+from zeta.project_locking import ProjectLockingMixin
+
+
+def test_backoff_doubles_from_one_ms_to_cap_and_stops_at_deadline() -> None:
+    from zeta.locking.poll import LockPollBackoff
+
+    now = [100.0]
+    poll = LockPollBackoff(0.2, clock=lambda: now[0])
+    delays = []
+    while (delay := poll.next_delay()) is not None:
+        delays.append(delay)
+        now[0] += delay
+    assert delays[:7] == pytest.approx([0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.05])
+    assert max(delays) == pytest.approx(0.05)
+    # the last sleep is cut so the loop wakes exactly at the deadline, not past it
+    assert now[0] == pytest.approx(100.2)
+    assert sum(delays) == pytest.approx(0.2)
+    assert poll.next_delay() is None
+
+
+def test_backoff_respects_a_smaller_cap_and_zero_timeout() -> None:
+    from zeta.locking.poll import LockPollBackoff
+
+    now = [0.0]
+    poll = LockPollBackoff(1.0, clock=lambda: now[0], cap=0.003)
+    first = [poll.next_delay() for _ in range(4)]
+    assert first == pytest.approx([0.001, 0.002, 0.003, 0.003])
+    assert LockPollBackoff(0, clock=lambda: 5.0).next_delay() is None
+
+
+_HOLDER = """
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("held", flush=True)
+sys.stdin.readline()
+time.sleep(0.005)
+fcntl.flock(fd, fcntl.LOCK_UN)
+print(repr(time.monotonic()), flush=True)
+"""
+
+
+@pytest.mark.platform
+def test_waiter_gets_a_short_held_lock_soon_after_another_process_releases_it(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / ".lock"
+    path.write_bytes(b"")
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLDER, str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    fd = os.open(path, os.O_RDWR)
+    try:
+        assert holder.stdout is not None and holder.stdin is not None
+        assert holder.stdout.readline().strip() == "held"
+        holder.stdin.write("go\n")
+        holder.stdin.flush()
+        ProjectLockingMixin._acquire_lock_with_timeout(
+            fd, fcntl.LOCK_EX, timeout_seconds=5.0
+        )
+        acquired = time.monotonic()
+        released = float(holder.stdout.readline())
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        # monotonic is one system-wide clock on Linux and macOS, so the two
+        # processes' readings compare directly
+        waited_after_release = acquired - released
+        assert waited_after_release < 0.03, (
+            f"waiter took {waited_after_release * 1e3:.1f} ms after a ~5 ms holder released"
+        )
+    finally:
+        os.close(fd)
+        holder.kill()
+        holder.wait(hang_guard())
+        for stream in (holder.stdin, holder.stdout):
+            if stream is not None:
+                stream.close()
