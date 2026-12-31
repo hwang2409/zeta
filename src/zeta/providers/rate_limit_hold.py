@@ -73,16 +73,18 @@ async def _wait_for_hold_change(
     account: Callable[[], object] | None,
     selected_account: object,
 ) -> _HoldWake:
-    while remaining > 0:
-        step = min(remaining, interval)
-        await wait(step)
+    while True:
+        # check before each wait: a switch made at the hold event ends it at once
         credential = None if token_store is None else await asyncio.to_thread(sample, token_store)
         if account is not None and account() != selected_account:
             return _HoldWake.SWITCHED
         if credential != selected_credential:
             return _HoldWake.RELOGIN
+        if remaining <= 0:
+            return _HoldWake.ELAPSED
+        step = min(remaining, interval)
+        await wait(step)
         remaining -= step
-    return _HoldWake.ELAPSED
 
 
 def retry_after_seconds(

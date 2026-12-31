@@ -78,14 +78,15 @@ from ..render import render_event
 from .accounts_picker import AccountsPicker
 from .model_picker import ModelPicker
 from .permissions import publish_permissions
-from .telemetry_panel import TelemetryPanelMixin, version_notes
+from .telemetry_panel import version_notes
+from .usage_panel import UsagePanelMixin
 
 
 def _validate_model_name(provider: str, model: str) -> None:
     validate_model_name(provider, model)
 
 
-class SlashHandlerMixin(TelemetryPanelMixin):
+class SlashHandlerMixin(UsagePanelMixin):
     """Serve the session-state slash commands the registry dispatches."""
 
     @functools.cached_property

@@ -122,10 +122,13 @@ async def publish_budget_event(
         else "session tree usage budget exhausted"
     )
     if snapshot.root_session_id == root:
+        details = {"data": {field: snapshot.to_wire()}}
+        if event.error.code == "session_tree_budget_exhausted":
+            details["error"] = {"code": event.error.code, "message": event.error.message}
         await notify(
             EventDescriptor.ERROR, session_id,
             error={"code": event.error.code, "message": message},
-            feature_fields={feature: {"data": {field: snapshot.to_wire()}}},
+            feature_fields={feature: details},
         )
     return True
 

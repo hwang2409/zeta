@@ -155,7 +155,7 @@ def test_epoch5_home_writes_survive_a_new_writer_epoch(tmp_path, monkeypatch, ca
         try:
             result = asyncio.run(
                 registry_tools.definitions_by_name["request_attention"].handler(
-                    {"title": "answer", "why": "context", "kind": "answer"}
+                    {"ask": "answer", "why": "context", "kind": "answer"}
                 )
             )
         except (StorageFormatError, ValueError):
@@ -196,8 +196,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # SESSION_TREE_BUDGET_MUTATION; epoch 24 (port + 7) owns EVICTION_VIEW_ZLIB;
     # epoch 25 (port + 8) owns OPENAI_ACCOUNTS; epoch 26 (port + 9) owns
     # SESSION_TREE_BUDGET_RESIDENT_CEILINGS; epoch 27 (port + 10) owns MODEL_CATALOG_TERMINAL_ERROR;
-    # epoch 28 (port + 11) owns REPLY_CAUSE; epoch 29 (port + 12) owns CHILD_PARK and WATCH_INPUT.
-    assert storage_format.writer_epoch() == port + 12
+    # epoch 28 (port + 11) owns REPLY_CAUSE; epoch 29 (port + 12) owns ATTENTION_DEFAULT;
+    # epoch 31 (port + 14) owns CHILD_PARK and WATCH_INPUT (30 belongs to another lane's port).
+    assert storage_format.writer_epoch() == port + 14
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -229,8 +230,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS: port + 9,
         feature.MODEL_CATALOG_TERMINAL_ERROR: port + 10,
         feature.REPLY_CAUSE: port + 11,
-        feature.CHILD_PARK: port + 12,
-        feature.WATCH_INPUT: port + 12,
+        feature.ATTENTION_DEFAULT: port + 12,
+        feature.CHILD_PARK: port + 14,
+        feature.WATCH_INPUT: port + 14,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -472,6 +474,7 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.REPLY_CAUSE,
         storage_format.StorageFeature.EVICTION_VIEW_ZLIB,
         storage_format.StorageFeature.OPENAI_ACCOUNTS,
+        storage_format.StorageFeature.ATTENTION_DEFAULT,
         storage_format.StorageFeature.CHILD_PARK,
         storage_format.StorageFeature.WATCH_INPUT,
     } == set(upgrade.features)

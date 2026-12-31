@@ -471,6 +471,7 @@ def _compose_resident_runtime(
             store=opened.store,
             home=target.home,
             repo_root=target.repo_root,
+            project_discovery=target.discovery,
             inbox_enabled=True,
             session_project=projection.session_project,
             cwd_project=target.cwd_project,

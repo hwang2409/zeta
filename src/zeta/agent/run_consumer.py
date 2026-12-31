@@ -368,11 +368,13 @@ async def consume_run(
 
         flow = await child_loop._ensure_step_delivery()
         show_idle()
-        while owner.pending_questions() and (settlement or kwargs.get("_external_turn") or not flow.has_pending_edge):
+        while channel.has_pending_question(owner.run_id) and (
+            settlement or external or not flow.has_pending_edge
+        ):
             action = await idle_lifecycle.wait_for_idle_action(
                 lambda: channel.wait(owner.run_id), owner, display_only=True,
             )
-            if action == "nudge" and owner.pending_questions():
+            if action == "nudge" and channel.has_pending_question(owner.run_id):
                 show_idle()
         owner.finish_waits_for_answer = False
         if not settlement:
@@ -423,7 +425,13 @@ async def consume_run(
             if held_at_limit():
                 result = await wait_for_answers(settlement=True)
                 continue
-            if owner is not None and owner.finish_waits_for_answer:
+            # Without a settlement (handled above), an answer needs a normal turn.
+            # At the limit, keep the runner's turn-limit result instead of waiting.
+            if (
+                owner is not None
+                and owner.finish_waits_for_answer
+                and (control is None or not control.exhausted)
+            ):
                 result = await wait_for_answers()
                 continue
             structured = result.get("structuredContent")
