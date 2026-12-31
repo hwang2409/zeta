@@ -1453,7 +1453,7 @@ _INVALID = object()
 ])
 def test_resolve_role_takes_a_name_or_a_hex_id(value, name):
     if name is _INVALID:
-        expected = r"invalid role: expected a name \(\[a-z\]\[a-z0-9-\], up to 64\) or a 32-hex role id"
+        expected = r"invalid role: expected a name \(\[a-z\]\[a-z0-9-\]\*, up to 64 characters\) or a 32-hex role id"
         with pytest.raises(RoleError, match=expected):
             resolve_role(value)
         return
