@@ -14,6 +14,11 @@
   <header class="masthead">
     <div class="bar"><span class="brand">zeta<span class="mark">/</span><span class="workspace">web client</span></span>
       <span class="masthead-connection">
+        <span class="masthead-meta" id="masthead-meta" hidden>
+          <span class="masthead-endpoint" id="masthead-endpoint"></span>
+          <span class="masthead-sep" aria-hidden="true">·</span>
+          <span class="masthead-role" id="masthead-role"></span>
+        </span>
         <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
         <button type="button" id="masthead-disconnect" class="masthead-disconnect" hidden>Disconnect</button>
       </span>
@@ -113,7 +118,10 @@
         <ul id="inbox-rows" aria-label="Project items"></ul>
         <button type="button" id="inbox-more" hidden>More items</button>
       </details>
-      <p role="status" id="list-status" class="list-status">Connect to load sessions.</p>
+      <div class="list-status-bar">
+        <p role="status" id="list-status" class="list-status">Connect to load sessions.</p>
+        <button type="button" id="list-retry" hidden>Retry</button>
+      </div>
       <p id="scope-legend" class="help scope-legend" hidden>Outside scope: this server cannot open sessions from other projects.</p>
       <ol id="rows" class="rows" aria-label="Sessions on this page" hidden></ol>
       <nav aria-label="Session pages" id="pagination" class="pagination" hidden>

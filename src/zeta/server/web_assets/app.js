@@ -140,9 +140,11 @@ async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
   let shown;
   try {
     if (!route.session) {
+      children.close(false, {fromHistory: true});
       work.showCatalog({fromHistory: true});
     } else if (work.id === route.session) {
-      work.revealSelected();
+      if (route.panel !== "children") children.close(false, {fromHistory: true});
+      if (!work.viewingSession || route.panel !== "children") work.revealSelected();
     } else {
       children.close(false, {fromHistory: true});
       work.select(row, {fromHistory: true});
@@ -151,7 +153,7 @@ async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
   } finally {
     suppressHistory = false;
   }
-  if (shown.panel !== route.panel) pushNav(shown, {replace: true});
+  if (shown.panel !== route.panel || shown.child !== route.child) pushNav(shown, {replace: true});
   return shown;
 }
 
@@ -261,6 +263,8 @@ function offline(message = "", focus = false, keepRows = false) {
   work.offline();
   setConnection("Offline", "offline");
   $("role").textContent = "Not connected";
+  $("masthead-role").textContent = "";
+  $("masthead-meta").hidden = true;
   $("connection-error").textContent = message;
   $("connect-form").hidden = false;
   $("credentials").disabled = false;
@@ -268,6 +272,7 @@ function offline(message = "", focus = false, keepRows = false) {
   $("disconnect").hidden = true;
   $("masthead-disconnect").hidden = true;
   $("refresh").disabled = true;
+  hideRetry();
   $("catalog-filters").hidden = true;
   $("projects").hidden = true;
   $("session-filter").value = "";
@@ -294,6 +299,11 @@ function hidePagination() {
   $("pagination").hidden = true;
 }
 
+function hideRetry() {
+  if (document.activeElement === $("list-retry")) $("refresh").focus();
+  $("list-retry").hidden = true;
+}
+
 function catalogControls(state) {
   $("refresh").setAttribute("aria-disabled", state.loading);
   $("previous").setAttribute("aria-disabled", state.loading || state.offsets.length < 2);
@@ -307,7 +317,7 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
   state.loading = true;
   const offset = offsets.at(-1);
   const project = $("project").value;
-  state.project = project;
+  hideRetry();
   catalogControls(state);
   $("list-status").textContent = "Loading sessions…";
   if ($("rows").childElementCount) $("rows").setAttribute("aria-busy", "true");
@@ -320,7 +330,9 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
         (Number.isSafeInteger(page.next_offset) && page.next_offset > offset))) {
       throw new Error("Invalid catalog page");
     }
+    state.project = project;
     state.offsets = offsets;
+    state.failedOffsets = null;
     state.next = page.next_offset;
     state.pageSessions = page.sessions;
     state.pageOffset = offset;
@@ -344,13 +356,20 @@ async function loadSessions(state, offsets, {scrollTop = false} = {}) {
     if (scrollTop) $("list-status").scrollIntoView({block: "nearest"});
   } catch {
     if (state !== current || seq !== state.loadSeq) return;
-    state.pageSessions = [];
-    delete $("rows").dataset.stale;
-    $("rows").replaceChildren();
-    $("rows").hidden = true;
-    $("scope-legend").hidden = true;
-    hidePagination();
-    $("list-status").textContent = "Could not load sessions. Refresh to try again.";
+    state.failedOffsets = offsets;
+    if ($("rows").childElementCount) {
+      $("rows").dataset.stale = "true";
+      $("list-status").textContent = "Could not load sessions · showing last loaded sessions (stale).";
+    } else {
+      state.pageSessions = [];
+      delete $("rows").dataset.stale;
+      $("rows").replaceChildren();
+      $("rows").hidden = true;
+      $("scope-legend").hidden = true;
+      hidePagination();
+      $("list-status").textContent = "Could not load sessions. Refresh or retry to try again.";
+    }
+    $("list-retry").hidden = false;
   } finally {
     if (state === current && seq === state.loadSeq) {
       state.loading = false;
@@ -480,7 +499,10 @@ async function negotiate(state, role, restoring = false) {
     work.attach(state);
     inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role});
     setConnection("Connected", "online");
-    $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
+    const roleLabel = role === "observer" ? "Observer · read-only" : "Controller";
+    $("role").textContent = roleLabel;
+    $("masthead-role").textContent = roleLabel;
+    $("masthead-meta").hidden = false;
     $("refresh").disabled = false;
     $("catalog-filters").hidden = false;
     await loadSessions(state, [0]);
@@ -522,6 +544,8 @@ async function negotiate(state, role, restoring = false) {
 }
 
 $("endpoint").textContent = location.host;
+$("masthead-endpoint").textContent = location.host;
+$("masthead-endpoint").title = location.host;
 $("credentials").disabled = false;
 $("connect-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -533,6 +557,7 @@ $("session-filter").addEventListener("input", () => {
   if (current && !current.loading) renderLoadedRows(current);
 });
 $("refresh").addEventListener("click", () => { if (current) loadSessions(current, [0]); });
+$("list-retry").addEventListener("click", () => { if (current) loadSessions(current, current.failedOffsets ?? current.offsets); });
 $("project").addEventListener("change", () => {
   if (!current) return;
   loadSessions(current, [0]);
