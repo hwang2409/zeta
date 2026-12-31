@@ -33,7 +33,7 @@ from ..core.store import (
     PendingPromptCommitTimeoutError,
     PendingPromptsClosedError,
 )
-from ..core.store._delivery_fold import staged_notification_ids
+from ..core.store._delivery_fold import is_waking_notification, staged_notification_ids
 from ..core.store._pending_prompts import (
     PENDING_PROMPT_ID_METADATA,
     PendingPromptWriterReloadedError,
@@ -250,7 +250,7 @@ class StepDeliveryFlow:
                 isinstance(item, NotificationInput)
                 and (
                     item.kind in _MUTATION_ONLY_KINDS
-                    or item.data.get("display_only") is True
+                    or not any(is_waking_notification(entry.data) for entry in result.entries)
                 )
             ):
                 # a claim that staged this input in between holds it: no edge,
@@ -318,7 +318,7 @@ class StepDeliveryFlow:
             (
                 entry
                 for entry in self.store.delivery_fold.active_notifications.values()
-                if entry.data.get("display_only") is not True and match(entry)
+                if is_waking_notification(entry.data) and match(entry)
             ),
             key=lambda entry: entry.seq,
         ))
@@ -429,7 +429,7 @@ class StepDeliveryFlow:
             self._drop_edges_staged_by(staged)
             if staged.more_prompts:
                 self._edges.add("prompt")
-            if staged.more_notifications:
+            if staged.more_notifications and self._has_waking_notifications(staged.notification_ids):
                 self._edges.add("notification")
             bounds = {
                 bound for entry in staged.publications.notifications
@@ -502,7 +502,7 @@ class StepDeliveryFlow:
         if steering and staged.prompt_id is not None:
             self._prompt_priority = staged.prompt_id
             self._edges.add("prompt")
-        if staged.notification_ids:
+        if staged.publications.notifications:
             self._edges.add("notification")
         # A notification-only wake without a dispatchable suffix is deferred,
         # not sent as an unrelated request under the foreground policy.
@@ -595,7 +595,7 @@ class StepDeliveryFlow:
             self._low_capacity_notifications = True
             if not self._low_capacity_notice_emitted:
                 count = sum(
-                    entry.data.get("display_only") is not True
+                    is_waking_notification(entry.data)
                     for entry in self.store.delivery_fold.active_notifications.values()
                 )
                 record_path = str(self.store.path)
@@ -698,7 +698,7 @@ class StepDeliveryFlow:
         ids += tuple(
             entry_id
             for entry_id, entry in self.store.delivery_fold.active_notifications.items()
-            if entry.data.get("display_only") is not True
+            if is_waking_notification(entry.data)
         )
         return tuple(item_id for item_id in ids if item_id not in self._suppressed_ids)
 
@@ -744,7 +744,7 @@ class StepDeliveryFlow:
             return
         if staged.prompt_id is not None:
             self._edges.add("prompt")
-        if staged.notification_ids:
+        if staged.publications.notifications:
             self._edges.add("notification")
         if self._prompt_priority is not None:
             self._edges.add("prompt")
@@ -812,7 +812,7 @@ class StepDeliveryFlow:
         prompts = len(fold.active_prompts)
         lines = [f"{prompts} follow-up message(s)"] if prompts else []
         for entry in fold.active_notifications.values():
-            if entry.data.get("display_only") is True:
+            if not is_waking_notification(entry.data):
                 continue
             digest = _notification_digest(entry)
             label = " ".join(
@@ -844,15 +844,24 @@ class StepDeliveryFlow:
         owed, self._owed_wake = self._owed_wake, "none"
         return owed != "none" and self.has_pending_edge
 
+    @property
+    def has_waking_notifications(self) -> bool:
+        return self._has_waking_notifications()
+
+    def _has_waking_notifications(self, excluding: tuple[str, ...] = ()) -> bool:
+        return any(
+            entry.id not in excluding
+            and entry.id not in self._suppressed_ids
+            and is_waking_notification(entry.data)
+            for entry in self.store.delivery_fold.active_notifications.values()
+        )
+
     def initialize_resident_edges(self) -> None:
         """Seed level state from the already-loaded resident store."""
 
         if self.store.pending_prompt_queue._pending_unlocked():
             self._edges.add("prompt")
-        if any(
-            entry.data.get("display_only") is not True
-            for entry in self.store.delivery_fold.active_notifications.values()
-        ):
+        if self.has_waking_notifications:
             self._edges.add("notification")
 
     def wake_inputs(self) -> WakeInputs:
@@ -864,7 +873,7 @@ class StepDeliveryFlow:
         }
         if not self._low_capacity_notifications:
             for item_id, entry in fold.active_notifications.items():
-                if item_id in self._suppressed_ids or entry.data.get("display_only") is True:
+                if item_id in self._suppressed_ids or not is_waking_notification(entry.data):
                     continue
                 messages = entry.data.get("message_ids") if entry.data.get("kind") == "project_inbox" else None
                 if messages:
@@ -913,10 +922,7 @@ class StepDeliveryFlow:
         self._last_inbox_wake = None
         self._low_capacity_notifications = False
         self._low_capacity_notice_emitted = False
-        if any(
-            entry.data.get("display_only") is not True
-            for entry in self.store.delivery_fold.active_notifications.values()
-        ):
+        if self.has_waking_notifications:
             self._arm_edge("notification")
 
     @property
@@ -931,7 +937,9 @@ class StepDeliveryFlow:
     @property
     def has_pending_edge(self) -> bool:
         edge = "prompt" in self._edges or (
-            "notification" in self._edges and not self._low_capacity_notifications
+            "notification" in self._edges
+            and not self._low_capacity_notifications
+            and self.has_waking_notifications
         )
         # suppressed input stays durable but must not re-arm a wake on its own
         return edge and (not self._suppressed_ids or bool(self.pending_ids()))
@@ -946,6 +954,8 @@ class StepDeliveryFlow:
             })
         if "notification" in self._edges and not self._low_capacity_notifications:
             for entry in self.store.agent_notifications():
+                if not is_waking_notification(entry.data):
+                    continue
                 kind = entry.data.get("kind", "agent_completion")
                 item = {"kind": kind, "notification_id": entry.id}
                 if kind == "project_inbox":
@@ -1001,11 +1011,7 @@ class StepDeliveryFlow:
         fold = self.store.delivery_fold
         if not any(prompt_id != staged.prompt_id for prompt_id in fold.active_prompts):
             self._edges.discard("prompt")
-        if not any(
-            notification_id not in staged.notification_ids
-            and entry.data.get("display_only") is not True
-            for notification_id, entry in fold.active_notifications.items()
-        ):
+        if not self._has_waking_notifications(staged.notification_ids):
             self._edges.discard("notification")
 
     def _arm_edge(self, source: DeliverySource) -> None:
