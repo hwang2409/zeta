@@ -398,3 +398,22 @@ async def test_a_paused_tick_opens_nothing_and_resume_reuses_the_one_worker(role
         assert reopen._task is worker and target.admitted == [env.root]
     finally:
         await reopen.close()
+
+
+async def test_serve_state_lanes_and_lane_mutate_over_the_unix_socket(role_home):
+    env = role_home
+    lane_id = "e" * 32
+    async with AsyncExitStack() as stack:
+        server = await _serve(stack, env)
+        await _until_hosted(server, env.root)
+        client = await _client(stack, server)
+        rows = (await await_or_fail(client.request(2, "state_lanes", {}), what="state_lanes"))["result"]["lanes"]
+        assert [(row["lane_id"], row["role_id"], row["queue"]) for row in rows] == [(lane_id, ROLE, ["ZETA-1"])]
+        reply = await await_or_fail(client.request(3, "lane_mutate", {
+            "action": "queue", "lane_id": lane_id, "tickets": ["ZETA-1", "ZETA-2"],
+        }), what="lane_mutate queue")
+        assert reply["result"]["lane"]["queue"] == ["ZETA-1", "ZETA-2"], reply
+        bad = await await_or_fail(client.request(4, "lane_mutate", {"action": "explode", "lane_id": lane_id}), what="bad")
+        assert bad["error"]["code"] == -32602, bad
+        rows = (await await_or_fail(client.request(5, "state_lanes", {}), what="state_lanes"))["result"]["lanes"]
+        assert rows[0]["queue"] == ["ZETA-1", "ZETA-2"]
