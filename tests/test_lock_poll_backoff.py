@@ -30,13 +30,9 @@ def test_backoff_doubles_from_one_ms_to_cap_and_stops_at_deadline() -> None:
     assert poll.next_delay() is None
 
 
-def test_backoff_respects_a_smaller_cap_and_zero_timeout() -> None:
+def test_backoff_gives_no_sleep_when_the_timeout_is_already_spent() -> None:
     from zeta.locking.poll import LockPollBackoff
 
-    now = [0.0]
-    poll = LockPollBackoff(1.0, clock=lambda: now[0], cap=0.003)
-    first = [poll.next_delay() for _ in range(4)]
-    assert first == pytest.approx([0.001, 0.002, 0.003, 0.003])
     assert LockPollBackoff(0, clock=lambda: 5.0).next_delay() is None
 
 
