@@ -520,12 +520,16 @@ class ChildRunTransitionOwner:
         """The first requested reason; an interrupted caller with no request aborted it."""
         return self._cancel_reason or "caller_aborted"
 
+    def record_cancel_reason(self, reason: str) -> None:
+        """Keep the first requested reason; a later request cannot rename the cancellation."""
+        if self._cancel_reason is None:
+            self._cancel_reason = reason
+
     def request_cancel(self, reason: str) -> CancellationRequest:
         from .background_owner import CancellationRequest
 
         assert self._tree is not None
-        if self._cancel_reason is None:
-            self._cancel_reason = reason
+        self.record_cancel_reason(reason)
         setup = self._setup_task
         if setup is not None and not setup.done() and not setup.cancelling():
             # Stop the setup before it can attach execution. Its cancellation

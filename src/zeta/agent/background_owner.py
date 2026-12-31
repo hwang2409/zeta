@@ -268,8 +268,9 @@ class BackgroundAgentOwner:
         if instance_id not in self._cancel_requested:
             self._cancel_requested.add(instance_id)
             if confirmation is None:
-                run = self._runs.get(instance_id)
-                result = run.request_cancel(reason) if run is not None else self._cancellers[instance_id]()
+                if (run := self._runs.get(instance_id)) is not None:
+                    run.record_cancel_reason(reason)
+                result = self._cancellers[instance_id]()
                 if isinstance(result, CancellationRequest):
                     confirmation = result.confirmation
                 elif isinstance(result, asyncio.Task):
@@ -417,7 +418,7 @@ class BackgroundAgentOwner:
         )
         owner.attach_setup(self, setup_task, prepare_cancel)
         owner.run_id = instance_id
-        # Before register: a child of an ended parent is canceled there, through its run owner.
+        # Before register: a child of an ended parent is canceled there and records its reason.
         self._runs[instance_id] = owner
         self.register(
             instance_id, partial(owner.request_cancel, "parent_cancelled"), setup_task,
