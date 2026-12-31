@@ -354,51 +354,98 @@ def diff_from_structured(result: Any, path: str) -> tuple[list[str], str, int] |
     return None
 
 
-def edit_argument_diff(arguments: dict[str, Any]) -> tuple[list[str], str, int] | None:
+def _valid_edit(edit: Any) -> bool:
+    return (
+        isinstance(edit, dict)
+        and isinstance(edit.get("old_string"), str)
+        and isinstance(edit.get("new_string"), str)
+    )
+
+
+def _count_valid_edits(edits: Any) -> int:
+    if not isinstance(edits, list):
+        return 0
+    return sum(1 for edit in edits if _valid_edit(edit))
+
+
+def _trailing_removed_run(lines: list[str]) -> bool:
+    return len(lines) >= MAX_CARD_LINES and all(
+        line.startswith("-") for line in lines[MAX_CARD_LINES - 1 :]
+    )
+
+
+def _edits_argument_diff(
+    edits: list[Any], *, row_limit: int = MAX_CARD_LINES
+) -> tuple[list[str], int, int]:
+    """Diff ``edits`` until ``row_limit`` rows are collected, counting un-diffed replacements."""
+
+    lines: list[str] = []
+    omitted = 0
+    omitted_edits = 0
+    for index, edit in enumerate(edits, start=1):
+        if len(lines) >= row_limit and (
+            len(lines) >= MAX_CARD_LINES or not lines[-1].startswith("-")
+        ):
+            omitted_edits = _count_valid_edits(edits[index - 1 :])
+            break
+        if not _valid_edit(edit):
+            continue
+        snippet, skipped = bounded_unified_diff(edit["old_string"], edit["new_string"])
+        if snippet:
+            body = unnumbered_hunks(snippet)
+            if body[:1] == ["@@"]:
+                body = body[1:]
+            lines.extend((f"@@ replacement {index} @@", *body))
+            omitted += skipped
+    visible, hidden = cap_diff_lines(lines)
+    return visible, omitted + hidden, omitted_edits
+
+
+def edit_argument_diff(arguments: dict[str, Any]) -> tuple[list[str], str, int, int] | None:
     """The diff an edit call's arguments describe, or None when they hold no edit."""
 
     if isinstance(files := arguments.get("files"), list):
         lines: list[str] = []
         omitted = 0
-        for file in files[:16]:
+        omitted_edits = 0
+        capped_files = files[:16]
+        for file_index, file in enumerate(capped_files):
+            if len(lines) >= MAX_CARD_LINES and not _trailing_removed_run(lines):
+                omitted_edits += sum(
+                    _count_valid_edits(rest.get("edits"))
+                    for rest in capped_files[file_index:]
+                    if isinstance(rest, dict) and isinstance(rest.get("path"), str)
+                )
+                break
             if not isinstance(file, dict) or not isinstance(file.get("path"), str):
                 continue
-            diff = edit_argument_diff({"edits": file.get("edits")})
-            if diff is not None and diff[0]:
+            edits = file.get("edits")
+            if not isinstance(edits, list):
+                continue
+            row_limit = max(1, MAX_CARD_LINES - len(lines) - 2)
+            diff_body, diff_omitted, diff_omitted_edits = _edits_argument_diff(
+                edits, row_limit=row_limit
+            )
+            if diff_body:
                 path = strip_terminal_controls(file["path"])[:MAX_CARD_COLUMNS]
-                lines.extend((f"--- {path}", f"+++ {path}", *diff[0]))
-                omitted += diff[2]
+                lines.extend((f"--- {path}", f"+++ {path}", *diff_body))
+                omitted += diff_omitted
+                omitted_edits += diff_omitted_edits
         visible, hidden = cap_diff_lines(lines)
-        return visible, f"{len(files)} files", omitted + hidden
+        return visible, f"{len(files)} files", omitted + hidden, omitted_edits
     old = arguments.get("old_string")
     new = arguments.get("new_string")
     if isinstance(old, str) and isinstance(new, str):
         visible, omitted = bounded_unified_diff(old, new)
-        return unnumbered_hunks(visible), "", omitted
+        return unnumbered_hunks(visible), "", omitted, 0
     edits = arguments.get("edits")
     if isinstance(edits, list):
-        lines: list[str] = []
-        omitted = 0
-        for index, edit in enumerate(edits, start=1):
-            if not isinstance(edit, dict):
-                continue
-            old = edit.get("old_string")
-            new = edit.get("new_string")
-            if not isinstance(old, str) or not isinstance(new, str):
-                continue
-            snippet, skipped = bounded_unified_diff(old, new)
-            if snippet:
-                body = unnumbered_hunks(snippet)
-                if body[:1] == ["@@"]:
-                    body = body[1:]
-                lines.extend((f"@@ replacement {index} @@", *body))
-                omitted += skipped
-        visible, hidden = cap_diff_lines(lines)
-        return visible, f"{len(edits)} replacements", omitted + hidden
+        visible, omitted, omitted_edits = _edits_argument_diff(edits)
+        return visible, f"{len(edits)} replacements", omitted, omitted_edits
     return None
 
 
-def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
+def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int, int]:
     call = event.tool_call
     result = event.tool_result
     assert call is not None and result is not None
@@ -408,13 +455,13 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
             return edit_diff
     structured_diff = diff_from_structured(result, path)
     if structured_diff is not None:
-        return structured_diff
+        return (*structured_diff, 0)
     content = call.arguments.get("content")
     if not isinstance(content, str):
-        return [], "", 0
+        return [], "", 0, 0
     content_lines, content_omitted = bounded_card_lines(content)
     if not content_lines:
-        return [], "", 0
+        return [], "", 0, 0
     total = len(content_lines) + content_omitted
     structured = result.structured_content
     if isinstance(structured, dict) and structured.get("was_overwritten") is True:
@@ -426,10 +473,21 @@ def diff_lines(event: StreamEvent, path: str) -> tuple[list[str], str, int]:
     lines = [*header, *(f"+{line}" for line in content_lines)]
     visible = [line[:MAX_CARD_COLUMNS] for line in lines[:MAX_CARD_LINES]]
     omitted = total + len(header) - len(visible)
-    return visible, note, omitted
+    return visible, note, omitted, 0
 
 
-def render_diff(lines: list[str], note: str, omitted: int = 0) -> Text:
+def _omitted_label(count: int, unit: str, omitted_edits: int) -> str:
+    more = "1 more edit" if omitted_edits == 1 else f"{omitted_edits} more edits"
+    if count > 0 and omitted_edits > 0:
+        return f"… +{count} {unit} and {more}"
+    if count > 0:
+        return f"… +{count} {unit}"
+    return f"… +{more}"
+
+
+def render_diff(
+    lines: list[str], note: str, omitted: int = 0, omitted_edits: int = 0
+) -> Text:
     rendered = Text(overflow="ellipsis", no_wrap=True)
     for index, line in enumerate(lines):
         if index:
@@ -443,10 +501,13 @@ def render_diff(lines: list[str], note: str, omitted: int = 0) -> Text:
         else:
             style = theme.DIM
         rendered.append(strip_terminal_controls(line)[:MAX_CARD_COLUMNS], style=style)
-    if omitted > 0:
+    if omitted > 0 or omitted_edits > 0:
         if rendered:
             rendered.append("\n")
-        rendered.append(f"… +{omitted} diff lines", style=theme.AFFORDANCE)
+        rendered.append(
+            _omitted_label(omitted, "diff lines", omitted_edits),
+            style=theme.AFFORDANCE,
+        )
     if note:
         if rendered:
             rendered.append("\n")
@@ -500,7 +561,12 @@ def short_diff(lines: list[str]) -> list[str]:
 
 
 def diff_preview(
-    lines: list[str], note: str, omitted: int, *, hint_style: str = theme.AFFORDANCE
+    lines: list[str],
+    note: str,
+    omitted: int,
+    omitted_edits: int = 0,
+    *,
+    hint_style: str = theme.AFFORDANCE,
 ) -> tuple[Text, bool]:
     """The folded view of a diff, and whether it hides any of the diff's rows.
 
@@ -510,8 +576,8 @@ def diff_preview(
     preview = short_diff(lines)
     hidden = len(lines) + omitted - len(preview)
     short = render_diff(preview, "")
-    if hidden > 0:
-        short.append(f"\n… +{hidden} lines", style=hint_style)
+    if hidden > 0 or omitted_edits > 0:
+        short.append(f"\n{_omitted_label(hidden, 'lines', omitted_edits)}", style=hint_style)
     if note:
         short.append(f"\n{note}", style=theme.DIM)
     return short, hidden > 0
@@ -531,7 +597,7 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
     warnings = structured.get("cleanup_warnings")
     has_cleanup = structured.get("outcome") == "committed" and isinstance(warnings, list) and bool(warnings)
     path = card_path(call, result)
-    lines, note, omitted = diff_lines(event, path)
+    lines, note, omitted, omitted_edits = diff_lines(event, path)
     if not lines and not has_cleanup:
         return tool_card(event)
     header = Text.assemble(
@@ -539,8 +605,10 @@ def write_edit_tool_card(event: StreamEvent, running: bool) -> RenderableType:
         (f" {path}{edit_line_range(call, result)}", theme.BODY),
         (" · diff" if lines else "", theme.DIM),
     )
-    body = render_diff(lines, note, omitted) if lines else None
-    short, diff_folds = diff_preview(lines, note, omitted) if lines else (None, False)
+    body = render_diff(lines, note, omitted, omitted_edits) if lines else None
+    short, diff_folds = (
+        diff_preview(lines, note, omitted, omitted_edits) if lines else (None, False)
+    )
     if not has_cleanup:
         card = tool_panel(call, body, header=header)
         if not diff_folds:
