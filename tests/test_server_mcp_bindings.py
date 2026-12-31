@@ -1698,7 +1698,9 @@ async def test_session_mcp_binding_disconnect_closes_authenticated_stream(
         request_count = len(mcp.headers)
         mcp.send_tool_change.set()
         mcp.drop_notification.set()
-        request_wait = asyncio.create_task(mcp.request_after_detach.wait())
+        request_wait = asyncio.create_task(
+            asyncio.wait_for(mcp.request_after_detach.wait(), TIMEOUT)
+        )
         try:
             done, _ = await asyncio.wait_for(
                 asyncio.wait(
@@ -1710,7 +1712,10 @@ async def test_session_mcp_binding_disconnect_closes_authenticated_stream(
             assert request_wait not in done, "MCP client sent a request after detach"
         finally:
             request_wait.cancel()
-            await asyncio.gather(request_wait, return_exceptions=True)
+            await await_or_fail(
+                asyncio.gather(request_wait, return_exceptions=True),
+                what="cancelled request-after-detach waiter",
+            )
         await asyncio.wait_for(mount.wait_for_tool_refreshes(), TIMEOUT)
         assert notification_task.done()
         assert page_client._notification_task is None
