@@ -146,7 +146,7 @@ class Install:
     def worker(self, home: Path, *, expected_epoch: int, target_epoch: int) -> list[str]:
         """The checkout's current build runs the backup-required storage transaction."""
         entry = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
-                 "from zeta._upgrade_backup import main; raise SystemExit(main(sys.argv[1:]))")
+                 "from zeta.upgrade._backup import main; raise SystemExit(main(sys.argv[1:]))")
         return [self.python, "-I", "-c", entry, str(self.checkout / "src"), "--home", str(home),
                 "--expected-epoch", str(expected_epoch), "--target-epoch", str(target_epoch)]
 

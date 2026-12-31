@@ -59,7 +59,7 @@ _DURABILITY_CALLBACKS = {
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
     # Verified backup publication in the sibling repository, under both fences.
-    ("_upgrade_backup.py", "_publish_backup", "os.rename"),
+    ("upgrade/_backup.py", "_publish_backup", "os.rename"),
     # Private upgrade receipts under run/upgrade, fsynced and renamed in one directory fd.
     ("upgrade/_receipt.py", "_write", "os.rename"),
     # Sanitized replacement only, under exclusive home maintenance and session leases.

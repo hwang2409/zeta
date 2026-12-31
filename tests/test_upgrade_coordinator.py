@@ -51,7 +51,7 @@ class FixtureInstall(Install):
         pass  # the fixture's origin/main is a local ref
 
     def worker(self, home, *, expected_epoch, target_epoch):
-        entry = f"from zeta import _upgrade_backup as backup\n{self.setup}\nraise SystemExit(backup.main(__import__('sys').argv[1:]))"
+        entry = f"from zeta.upgrade import _backup as backup\n{self.setup}\nraise SystemExit(backup.main(__import__('sys').argv[1:]))"
         return [sys.executable, "-c", entry, "--home", str(home), "--expected-epoch", str(expected_epoch),
                 "--target-epoch", str(target_epoch)]
 

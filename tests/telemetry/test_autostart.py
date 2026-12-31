@@ -113,11 +113,12 @@ def test_first_start_waits_for_owner_to_publish_home_id(tmp_path: Path, monkeypa
 def test_receiver_io_failure_after_acquisition_is_not_contention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     (tmp_path / "settings.toml").write_text(f'[otel]\nendpoint = "{OTLP_URL}"\n')
 
-    def fail(*args) -> int:
+    def fail(*args) -> str:
         raise BlockingIOError("injected receiver I/O failure")
 
-    # test-contract: seam inject a transient I/O failure after receiver lock acquisition
-    monkeypatch.setattr(process, "_serve", fail)
+    # test-contract: seam inject a transient I/O failure after receiver lock acquisition,
+    # before the write guard arms (an unclean exit after it arms is the guard's stop)
+    monkeypatch.setattr(process, "_home_id", fail)
     with socket.create_server(("127.0.0.1", 0)) as listener:
         assert process.run_receiver(tmp_path, listener=listener) == 1
     assert capsys.readouterr().err == "zeta otel receiver: injected receiver I/O failure\n"
