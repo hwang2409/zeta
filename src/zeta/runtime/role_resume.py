@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from ..core.session import SessionManager, SessionMetadata
     from ..core.session_execution import SessionExecutionLease
     from ..durable_roles import RoleRecord, RoleRef
+    from ..durable_roles.host import TookOver
     from ..project_registry import ProjectRegistry
     from ..watch.effects import WatchEffects
 
@@ -114,6 +115,8 @@ class RoleOpenedSession(OpenedSession):
     watches: RoleWatches | None = field(repr=False, compare=False)
     owned_homes: AccountHomes | None = field(repr=False, compare=False)
     _lifetime: ExitStack = field(repr=False, compare=False)
+    # Set by `open_root` when this open took the role over from another host.
+    took_over: TookOver | None = field(default=None, compare=False)
 
     async def watch_receipts(self) -> tuple[dict[str, str], ...]:
         return () if self.watches is None else await run_must_complete_thread_call(self.watches.receipts)
