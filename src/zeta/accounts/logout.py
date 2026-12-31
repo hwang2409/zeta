@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 
@@ -81,7 +82,14 @@ def remove_account_lock_directory(
             allowed = set(ACCOUNT_LOCK_FILES)
             if remove:
                 _remove_directory_files(account_fd, allowed)
-                os.rmdir(account.name, dir_fd=provider_fd)
+                try:
+                    os.rmdir(account.name, dir_fd=provider_fd)
+                except OSError as exc:
+                    # A waiter opened a lock by name after the unlink and created it again.
+                    # The account is already gone; the directory holds only locks.
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+                    return
                 _fsync_directory(provider_fd)
             else:
                 _validate_directory(account_fd, allowed)

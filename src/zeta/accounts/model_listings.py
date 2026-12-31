@@ -121,8 +121,9 @@ def listing_lock(store: AccountStore, account: AccountId) -> Iterator[None]:
 def write_cached_listing(store: AccountStore, cached: CachedListing, *, locked: bool = False) -> bool:
     """Replace the account's ``models.json``; False when nothing was written.
 
-    Never waits: another writer holding ``models.lock`` means this one skips;
-    ``locked`` means the caller already holds it through ``listing_lock``.
+    Never waits for ``models.lock``: another writer holding it means this one skips;
+    ``locked`` means the caller already holds it through ``listing_lock``. Waits briefly
+    for the registry lock, so it runs off the event loop.
     Writes nothing below MODEL_LISTING's epoch, for a logged-out account, or for
     a login that is no longer current.
     """
@@ -136,6 +137,8 @@ def write_cached_listing(store: AccountStore, cached: CachedListing, *, locked: 
             if not locked:
                 stack.enter_context(listing_lock(store, account))
             home_fd = stack.enter_context(store._home())
+            # logout removes the directory under this guard: check and publish as one step
+            stack.enter_context(store._registry_guard(home_fd))
             if store._catalog_home(home_fd) != route.home or (
                 store._read_registry(home_fd)["catalog_login_ids"].get(str(account)) != route.login_id
             ):
