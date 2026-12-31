@@ -50,6 +50,7 @@ from ..telemetry.recorder import Activity, ObservationRecorder
 from ..tools._shared.tool_process_record import (
     ExternalLaunch,
     ExternalProcessRecord,
+    ExternalTreeUnproven,
     clear_external_record,
 )
 from ..tools.agent.approval import offered_option_id
@@ -96,6 +97,7 @@ class ACPSession:
         self._mixed_output = False
         self.record: ExternalProcessRecord | None = None
         self.process: ToolProcess | None = None
+        self._close_task: asyncio.Task[None] | None = None
         self.connection: acp.ClientSideConnection | None = None
         self._output = PromptOutput()
         self._idle: asyncio.Timeout | None = None
@@ -468,10 +470,17 @@ class ACPSession:
     terminal_output = release_terminal = wait_for_terminal_exit = kill_terminal = create_terminal
 
     async def close(self) -> None:
-        process = self.process
-        if process is None:
-            return
-        self.process = None
+        task = self._close_task
+        if task is None:
+            process = self.process
+            if process is None:
+                return
+            self.process = None
+            task = self._close_task = asyncio.create_task(self._close_process(process))
+        if await _complete_despite_cancellation(task):
+            raise asyncio.CancelledError
+
+    async def _close_process(self, process: ToolProcess) -> None:
         try:
             await self._settle_permissions()
             for task in self.tasks:
@@ -490,8 +499,8 @@ class ACPSession:
                 except TimeoutError:
                     pass
                 finally:
-                    # Also reached on cancellation; SIGTERM is sent before stop's first await.
-                    await process.stop(_STOP_GRACE_SECONDS)
+                    if not await process.stop(_STOP_GRACE_SECONDS):
+                        raise ExternalTreeUnproven
             finally:
                 process.close_pipes()
                 self._finish_process("closing", process)

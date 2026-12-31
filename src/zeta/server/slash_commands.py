@@ -41,6 +41,7 @@ from ..core.slash import (
     create_slash_registry,
 )
 from ..core.transcript_recovery.runtime import transcript_repair_available
+from ..fleet.slash import run_fleet_slash
 from ..fleet_brief import read_fleet_brief, render_brief
 from ..mcp.prompt_commands import SlashPromptError
 from ..memory.user_authorization import MemoryMutationAuthorization
@@ -304,8 +305,7 @@ class ServerSlashSession:
             return f"attention record {item.record.id} is broken ({item.record.reason}); repair {item.record.path} before replying"
         replies = self._attention_replies(item.session_id)
         if command == "dismiss":
-            await self._run_attention_operation(replies.dismiss, item.record.id)
-            text = f"dismissed {item.record.id}"
+            text = await self._run_attention_operation(replies.dismiss_item, item.record)
         else:
             if not separator or not reply.strip():
                 return "reply text must be nonempty"
@@ -579,6 +579,19 @@ class ServerSlashSession:
 
     async def slash_resident_health(self, args: str) -> str:
         return await asyncio.to_thread(run_resident_health_slash, self._runtime.home, args)
+
+    async def slash_fleet(self, args: str) -> str:
+        current_session_id = (
+            self._runtime.opened.metadata.session_id
+            if self._runtime.opened is not None
+            else None
+        )
+        return await asyncio.to_thread(
+            run_fleet_slash,
+            self._runtime.home,
+            args,
+            current_session_id=current_session_id,
+        )
 
     async def slash_usage(self, args: str) -> str:
         """The same scoped read as ``usage_query``: the attached session, or ``fleet`` for the read scope."""

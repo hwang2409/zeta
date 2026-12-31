@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -16,15 +17,17 @@ from ..protocol.types import Message, MessageRole
 IMAGE_TOKEN_ESTIMATE = 1024
 _JSON_STRING_CHUNK = 65_536
 _TOKEN_YIELD_INTERVAL = 8
-_PAUSE_WORK_CAP = 0.001
 _token_count_state = threading.local()
 
 
 def cooperative_pause() -> None:
     """Yield the GIL only while work runs in cooperative mode.
 
-    After a pause that cost X, skip pauses until min(X, 1 ms) of work has run,
-    so slow sleeps (loaded macOS CI) cannot take more than about half the time.
+    After a pause that cost X, skip pauses until min(X, switch interval) of
+    work has run, so slow sleeps (a loaded runner, or the GIL held by a busy
+    loop) cannot take more than about half the time. A cap below X let pauses
+    take X/(X+cap) of a job: at 5 ms pauses, a 0.2 s job took over 1 s. The
+    loop never waits longer than the switch interval, CPython's own bound.
     """
 
     if not getattr(_token_count_state, "cooperative", False):
@@ -34,7 +37,7 @@ def cooperative_pause() -> None:
         return
     time.sleep(0.0001)
     end = time.perf_counter()
-    _token_count_state.pause_due = end + min(end - start, _PAUSE_WORK_CAP)
+    _token_count_state.pause_due = end + min(end - start, sys.getswitchinterval())
 
 
 def cooperative_call(function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:

@@ -48,7 +48,7 @@ def repo(tmp_path: Path) -> Path:
     remote, root = tmp_path / "remote.git", tmp_path / "repo"
     git(tmp_path, "init", "-q", "--bare", str(remote))
     git(tmp_path, "init", "-q", "-b", "main", str(root))
-    (root / ".gitignore").write_text(".worktrees/\n")
+    (root / ".gitignore").write_text(".worktrees/\n.venv/\n.env\n")
     (root / "README").write_text("base\n")
     git(root, "add", ".")
     git(root, "commit", "-qm", "base")
@@ -96,6 +96,49 @@ def test_release_removes_only_worktrees_with_nothing_to_lose(repo: Path, case: s
     assert path.exists() == (expected != "removed"), line
     assert bool(receipts(repo)) == (expected != "removed")
     assert "w1" in git(repo, "branch", "--list", "w1"), "the branch always stays"
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("case", ["leaf-link", "parent-link", "gone"])
+def test_release_cleans_receipt_only_for_a_truly_gone_checkout(repo: Path, case: str) -> None:
+    record = child_worktree.create_worktree(child_worktree.WorktreeRequest("w1", "main", "w1"), repo, "parent:1")
+    path = Path(record["path"])
+    receipt, = receipts(repo)
+    original = receipt.read_bytes()
+    git(repo, "worktree", "remove", str(path))
+    target = repo / "absent"
+    link = None
+    if case == "leaf-link":
+        link = path
+    elif case == "parent-link":
+        path.parent.rename(repo / "former-worktrees")
+        link = path.parent
+    if link is not None:
+        link.symlink_to(target, target_is_directory=True)
+
+    state, line = child_worktree.release(record, "parent:1", ())
+
+    if link is None:
+        assert state == "removed", line
+        assert not receipt.exists()
+    else:
+        assert state.startswith("kept: "), line
+        assert link.readlink() == target
+        assert receipt.read_bytes() == original
+
+
+@pytest.mark.parametrize("relative", [".env", ".venv/private.txt", ".worktrees/unregistered/notes"])
+def test_release_preserves_ignored_data(repo: Path, relative: str) -> None:
+    record = child_worktree.create_worktree(child_worktree.WorktreeRequest("w1", "main", "w1"), repo, "parent:1")
+    private = Path(record["path"]) / relative
+    private.parent.mkdir(parents=True, exist_ok=True)
+    private.write_text("fixture data")
+
+    state, _ = child_worktree.release(record, "parent:1", ())
+
+    assert private.is_file(), f"release deleted ignored fixture data: {relative} ({state})"
+    assert private.read_text() == "fixture data" and receipts(repo)
+    assert state.startswith("kept: ") and "ignored paths" in state
 
 
 def test_release_keeps_a_worktree_of_another_owner_or_in_use(repo: Path) -> None:

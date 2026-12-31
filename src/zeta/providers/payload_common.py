@@ -9,6 +9,7 @@ from ..context_eviction.receipt_constructors import (
     RECEIPT_FIELDS_METADATA,
     RECEIPT_KIND_METADATA,
     _valid_persisted_reasoning_receipt_metadata,
+    eviction_notice,
     is_receipt_echo,
     reasoning_marker,
     receipt_tokens,
@@ -23,7 +24,6 @@ from ..protocol.types import (
     MessageRole,
     TextContent,
     ToolUseContent,
-    harness_notice,
 )
 
 
@@ -96,9 +96,7 @@ def _provider_message(message: Message) -> Message | None:
             tokens and all(token == reasoning_marker(seq) for token in tokens)
         ):
             return None
-        return harness_notice(
-            "context eviction", text, event="eviction_receipt", visible=False
-        )
+        return eviction_notice(text)
     last = message.content[-1] if message.content else None
     if (
         legacy
