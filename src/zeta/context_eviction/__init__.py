@@ -636,23 +636,6 @@ def active_compacted_ranges(
     ]
 
 
-def _resolve_recall_budget(max_chars: int | None, limit: int | None) -> int:
-    if max_chars is not None and (type(max_chars) is not int or max_chars < 1):
-        raise ValueError("max_chars must be a positive integer")
-    if limit is not None and (type(limit) is not int or limit < 1):
-        raise ValueError("limit must be a positive integer")
-    if max_chars is not None and limit is not None and max_chars != limit:
-        raise ValueError("max_chars and limit cannot both be set to different values")
-    budget = (
-        max_chars
-        if max_chars is not None
-        else limit
-        if limit is not None
-        else RECALL_DEFAULT_MAX_CHARS
-    )
-    return min(budget, RECALL_HARD_MAX_CHARS)
-
-
 def recall_history(
     store: ConversationStore,
     *,
@@ -660,14 +643,15 @@ def recall_history(
     seq_start: int | None = None,
     seq_end: int | None = None,
     offset: int = 0,
-    max_chars: int | None = None,
-    limit: int | None = None,
+    max_chars: int = RECALL_DEFAULT_MAX_CHARS,
 ) -> str:
     """Read exact branch messages by seq range, or search hidden ones, without mutation."""
 
-    resolved_max_chars = _resolve_recall_budget(max_chars, limit)
+    if type(max_chars) is not int or max_chars < 1:
+        raise ValueError("max_chars must be a positive integer")
     if type(offset) is not int or offset < 0:
         raise ValueError("offset must be a nonnegative integer")
+    max_chars = min(max_chars, RECALL_HARD_MAX_CHARS)
     branch = tuple(store.stream_rows(store.branch_refs()))
     ranges = active_compacted_ranges(branch)
     # A later eviction can receipt a summary marker's record at the marker's
@@ -700,7 +684,7 @@ def recall_history(
         return _render_range(
             selected,
             offset=offset,
-            max_chars=resolved_max_chars,
+            max_chars=max_chars,
             requested_start=seq_start,
             requested_end=seq_end,
         )
@@ -724,7 +708,7 @@ def recall_history(
     body = "\n".join(item[2] for item in matches[:20])
     if not body:
         body = RECALL_NO_QUERY_MATCH
-    return _bounded_with_hint(body, resolved_max_chars, "refine the query for more matches")
+    return _bounded_with_hint(body, max_chars, "refine the query for more matches")
 
 
 def _eviction_eligibility(
@@ -1032,8 +1016,6 @@ def _recall_receipt_payload(call: ToolCall, content: str) -> dict[str, object]:
         value = arguments.get(key)
         if type(value) is int:
             payload[key] = value
-    if "max_chars" not in payload and type(limit := arguments.get("limit")) is int:
-        payload["max_chars"] = limit
     if query := _one_line(arguments.get("query")):
         payload["query"] = query
     return payload

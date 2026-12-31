@@ -293,7 +293,6 @@ def _run_inbox(
             "limit": limit,
             "next_offset": next_offset,
             "total": len(records),
-            "truncated": next_offset is not None,
         }
         return _result("list", project_id, page)
     if action == "sent":

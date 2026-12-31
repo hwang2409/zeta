@@ -374,13 +374,11 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
         ),
         "recall_history": (
             (
-                "limit=integer max_chars=integer offset=integer query=string "
-                "seq_end=integer seq_start=integer"
+                "max_chars=integer offset=integer query=string seq_end=integer "
+                "seq_start=integer"
             ),
             "",
             {
-                "limit.maximum": 20000,
-                "limit.minimum": 1,
                 "max_chars.maximum": 20000,
                 "max_chars.minimum": 1,
                 "offset.minimum": 0,

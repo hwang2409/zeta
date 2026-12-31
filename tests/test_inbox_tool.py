@@ -1216,7 +1216,7 @@ async def test_list_pages_after_visibility_filter(tmp_path: Path) -> None:
         assert s1["limit"] == 2
         assert s1["total"] == 3
         assert s1["next_offset"] == 2
-        assert s1["truncated"] is True
+        assert "truncated" not in s1
         assert [item["id"] for item in s1["messages"]] == [vis_1, vis_2]
         assert [item["trust"] for item in s1["messages"]] == [
             "trusted_assignment",
@@ -1244,7 +1244,6 @@ async def test_list_pages_after_visibility_filter(tmp_path: Path) -> None:
         assert s2["limit"] == 2
         assert s2["total"] == 3
         assert s2["next_offset"] is None
-        assert s2["truncated"] is False
         assert [item["id"] for item in s2["messages"]] == [vis_3]
         assert [item["trust"] for item in s2["messages"]] == ["trusted_assignment"]
         assert "LOCAL PROJECT INBOX" in page2["content"][0]["text"]
@@ -1258,7 +1257,6 @@ async def test_list_pages_after_visibility_filter(tmp_path: Path) -> None:
         assert s3["messages"] == []
         assert s3["total"] == 3
         assert s3["next_offset"] is None
-        assert s3["truncated"] is False
         assert s3["invalid"] == s1["invalid"]
 
         # Claimed status pages independently and hides new/ invalid.
@@ -1271,7 +1269,6 @@ async def test_list_pages_after_visibility_filter(tmp_path: Path) -> None:
         assert [item["id"] for item in cs1["messages"]] == [claimed_id]
         assert cs1["total"] == 1
         assert cs1["next_offset"] is None
-        assert cs1["truncated"] is False
         assert cs1["invalid"] == []
 
         # Done status pages independently in deterministic reverse done_at order and hides new/ invalid.
@@ -1283,7 +1280,6 @@ async def test_list_pages_after_visibility_filter(tmp_path: Path) -> None:
         assert ds1["status"] == "done"
         assert ds1["total"] == 2
         assert ds1["next_offset"] == 1
-        assert ds1["truncated"] is True
         assert ds1["invalid"] == []
         done_p2 = await registry.execute(
             ToolCall(
@@ -1294,7 +1290,6 @@ async def test_list_pages_after_visibility_filter(tmp_path: Path) -> None:
         )
         ds2 = done_p2["structuredContent"]
         assert ds2["next_offset"] is None
-        assert ds2["truncated"] is False
         assert [ds1["messages"][0]["id"], ds2["messages"][0]["id"]] == [done_2, done_1]
 
         # Legacy full-list consumers keep returning every record unpaged.
@@ -1365,7 +1360,6 @@ async def test_list_vs_sent_defaults_full_list_unbounded_and_tui_serve_render(
         assert listed["limit"] == 50
         assert listed["total"] == 52
         assert listed["next_offset"] == 50
-        assert listed["truncated"] is True
         assert len(listed["messages"]) == 50
 
         full = await asyncio.to_thread(inbox.list, project_id)
@@ -1424,7 +1418,6 @@ async def test_list_vs_sent_defaults_full_list_unbounded_and_tui_serve_render(
         assert wire_structured["limit"] == 2
         assert wire_structured["next_offset"] == 2
         assert wire_structured["total"] == 52
-        assert wire_structured["truncated"] is True
         assert len(wire_structured["messages"]) == 2
         assert len(wire_structured["invalid"]) == 1
     finally:
