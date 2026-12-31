@@ -98,11 +98,7 @@ def _event_tool_lifecycle_key(event: StreamEvent) -> ToolLifecycleKey | None:
 
 @dataclass(frozen=True, eq=False)
 class DeferredRender:
-    """An update's own render, built only when search reads it.
-
-    The running card shows the bounded output tail, so a pipe chunk is not
-    rendered on the event loop unless something reads that chunk's view.
-    """
+    """An update's render, built only when search reads it (the card shows the tail)."""
 
     render: Callable[[], RenderableType]
 
