@@ -26,13 +26,16 @@ from ._path import (
     ApprovedCwdExecution,
     ApprovedExecution,
     ApprovedPathExecution,
+    ApprovedPathsExecution,
     _bind_approved_cwd,
     _bind_approved_path,
     _canonical_path,
     _match_path_pattern,
+    restrictive_search_overlap,
 )
 from ._poll import _poll_approval_resolution
 from ._rule import ApprovalRule, exact_pattern, parse_approval_rule
+from ._serve_control import ServeApprovalControl
 from ._sessions_guard import (
     SESSIONS_PROTECTED,
     capability_mutates_sessions,
@@ -62,6 +65,7 @@ __all__ = [
     "ApprovedCwdExecution",
     "ApprovedExecution",
     "ApprovedPathExecution",
+    "ApprovedPathsExecution",
     "Authorization",
     "BashApprovalBatch",
     "PermissionSnapshot",
@@ -103,6 +107,7 @@ class ApprovalRequest:
     capability_resolved: bool = True
     harness: str | None = None
     subject: str | None = None
+    warning: str | None = None  # Live-only, never included in audit_display().
 
     @property
     def key(self) -> str | tuple[str, str]:
@@ -162,6 +167,15 @@ class ApprovalCapability(Protocol):
     path_cwd: str | None
 
 
+def _path_decision(paths: list[tuple[object, ApprovalDecision, str | None, bool]]) -> ApprovalDecision:
+    decisions = {decision for _, decision, _, _ in paths}
+    if ApprovalDecision.DENY in decisions or not decisions:
+        return ApprovalDecision.DENY
+    if ApprovalDecision.ASK in decisions:
+        return ApprovalDecision.ASK
+    return ApprovalDecision.ALLOW
+
+
 class _AbortSignal(Protocol):
     def is_set(self) -> bool: ...
 
@@ -187,29 +201,6 @@ class ApprovalAbortPolicy(Protocol):
         execution_token: str | None = None,
         capability: ApprovalCapability,
     ) -> ApprovalDecision | None: ...
-
-
-class _ServeApprovalControl(Protocol):
-    def request_approval_abort_gate(
-        self,
-        request_id: str,
-        *,
-        child_instance_id: str | None = None,
-        reason: str = "turn_canceled",
-    ) -> Awaitable[dict[str, str] | None]: ...
-
-    def register_delegated(
-        self,
-        request: ApprovalRequest,
-        store: ConversationStore,
-        child_instance_id: str,
-    ) -> None: ...
-
-    def cleanup_delegated(
-        self, child_instance_id: str
-    ) -> Awaitable[object] | None: ...
-
-    def request_rule_allow(self, request_id: str) -> Awaitable[dict[str, str] | None]: ...
 
 
 class ApprovalPolicy(ApprovalAbortPolicy):
@@ -247,13 +238,16 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         self._ephemeral: dict[str, tuple[ApprovalRequest, str | None]] = {}
         self._label_resolver: Callable[[ToolCall], Awaitable[str | None]] | None = None
         self._capability_resolver: Callable[[ToolCall], ApprovalCapability] | None = None
-        self._serve_control: _ServeApprovalControl | None = None
+        self._serve_control: ServeApprovalControl | None = None
         self._approval_slots = asyncio.Semaphore(PENDING_APPROVAL_LIMIT)
         self._pending: dict[ApprovalKey, tuple[ToolCall, asyncio.Future[Authorization]]] = {}
         self._authorizing: dict[ApprovalKey, ToolCall] = {}
+        self._live_warnings: dict[str, tuple[ToolCall, str]] = {}
         self._execution: dict[str, ApprovedExecution] = {}
         self._denial_reasons: dict[ApprovalKey, str] = {}
         self.capture_recorder = None
+        # Set by the root loop: called once each time an ask starts waiting for the operator.
+        self.on_operator_wait: Callable[[], None] | None = None
     def bind_store(self, store: ConversationStore) -> None:
         self._store = store
 
@@ -278,7 +272,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 isinstance(key, tuple) and child_instance_in_subtree(key[0], child)):
                 self.discard_authorization(key)
 
-    def bind_serve_control(self, control: _ServeApprovalControl) -> None:
+    def bind_serve_control(self, control: ServeApprovalControl) -> None:
         """Permanently route this serve policy's delegated lifetime to control."""
         if self._serve_control is not None and self._serve_control is not control:
             raise RuntimeError("approval policy is already bound to serve control")
@@ -316,9 +310,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 resolved = True
             except (KeyError, TypeError, ValueError):
                 resolved = False
-        return self._bound_request(
+        request = self._bound_request(
             request_id, tool_call, label=label, action=action, capability_resolved=resolved,
         )
+        live = self._live_warnings.get(request_id)
+        return replace(request, warning=live[1]) if live is not None and live[0] == tool_call else request
 
     def bind_label_resolver(
         self, resolver: Callable[[ToolCall], Awaitable[str | None]]
@@ -483,10 +479,10 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return decision
         if str(capability.binding) == "path":
             cwd = capability.path_cwd
-            decision, _, _ = self._decide_path(
+            decisions = self._decide_paths(
                 capability, rule_cwd=cwd, target_cwd=cwd, preserve_raw_restrictions=True
             )
-            return decision
+            return _path_decision(decisions)
         return self._decide_rule(capability)
 
     def _decide_rule(self, capability: ApprovalCapability) -> ApprovalDecision:
@@ -500,6 +496,29 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if rule := self._matching_rule(rules, capability, unreadable=value is not ApprovalDecision.ALLOW):
                 return self._observed_decision(trigger, value, binding=binding, scoped=rule.pattern is not None)
         return self._observed_decision("default_policy", self.default, binding=binding)
+
+    def search_root_refused(self, target: str, recursive: bool, rule_cwd: str) -> bool:
+        """Refuse scopes that could disclose a separately restricted path."""
+        for rule in self._always_deny | self._always_ask:
+            if rule.tool not in {"search", "read"} or rule.action is not None:
+                continue
+            if rule.pattern is None:
+                # Search's own tool-wide rules are handled by the approval gate.
+                if rule.tool == "read":
+                    return True
+                continue
+            if recursive and restrictive_search_overlap(rule.pattern, target, rule_cwd):
+                # A restriction matching exactly the root is handled by search's
+                # own gate; it does not cover descendants unless it is a glob.
+                if (rule.tool == "search" and not any(c in rule.pattern for c in "*?[")
+                        and _match_path_pattern(rule.pattern, target, rule_cwd, None, True) is True):
+                    continue
+                return True
+            if not recursive and rule.tool == "read" and _match_path_pattern(
+                rule.pattern, target, rule_cwd, None, True,
+            ) is not False:
+                return True
+        return False
 
     async def explicit_deny(
         self, capability: ApprovalCapability, *,
@@ -529,11 +548,11 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                     (capability.path_cwd, capability.path_cwd) if delegated_cwd is None
                     else (delegated_cwd[0], delegated_cwd[1]())
                 )
-                decision, _, _ = self._decide_path(
+                decisions = self._decide_paths(
                     capability, rule_cwd=rule_cwd, target_cwd=target_cwd,
                     preserve_raw_restrictions=delegated_cwd is None, deny_only=True,
                 )
-                return decision is ApprovalDecision.DENY
+                return _path_decision(decisions) is ApprovalDecision.DENY
 
             return await asyncio.to_thread(match_path)
         return self._matching_rule(self._always_deny, capability, unreadable=True) is not None
@@ -550,11 +569,29 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return Authorization(self._observed_decision("sessions_protected", ApprovalDecision.DENY, binding=kind),
                                  reason=SESSIONS_PROTECTED)
         if kind == "path":
-            decision, target, scoped = self._decide_path(
+            paths = self._decide_paths(
                 capability, rule_cwd=rule_cwd, target_cwd=target_cwd,
                 preserve_raw_restrictions=not delegated,
             )
-            bind = _bind_approved_path
+            decision = _path_decision(paths)
+            if force_ask and decision is ApprovalDecision.ALLOW:
+                decision = ApprovalDecision.ASK
+            if decision is ApprovalDecision.ASK or (
+                decision is ApprovalDecision.ALLOW and (
+                    capability.tool == "search" or any(scoped for _, _, _, scoped in paths)
+                )
+            ):
+                bindings = []
+                for raw, _, target, _ in paths:
+                    binding = (_bind_approved_path(target, pin_target=True) if capability.tool == "search"
+                               else _bind_approved_path(target)) if target is not None else None
+                    if binding is None or not isinstance(raw, str):
+                        return Authorization(ApprovalDecision.DENY, reason="path cannot be resolved")
+                    bindings.append((raw, binding))
+                execution = (ApprovedPathsExecution(tuple(bindings))
+                             if isinstance(capability.subject_value, tuple) else bindings[0][1])
+                return Authorization(decision, execution)
+            return Authorization(decision)
         elif kind == "cwd" and delegated:
             same_cwd = (rule_cwd is not None and target_cwd is not None
                         and same_physical_path(rule_cwd, target_cwd))
@@ -691,9 +728,15 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             self, command, deny, ask, allow, allow_scoped=allow_scoped, fallback=fallback, binding=binding, deny_only=deny_only,
         )
 
+    def _decide_paths(self, capability: ApprovalCapability, **kwargs):
+        value = capability.subject_value
+        values = value if isinstance(value, tuple) else (value,)
+        return [(raw, *self._decide_path(capability, raw, **kwargs)) for raw in values]
+
     def _decide_path(
         self,
         capability: ApprovalCapability,
+        value: object,
         *,
         rule_cwd: str | None,
         target_cwd: str | None,
@@ -702,7 +745,6 @@ class ApprovalPolicy(ApprovalAbortPolicy):
     ) -> tuple[ApprovalDecision, str | None, bool]:
         """Keep the canonical target for both scoped and manual approval."""
 
-        value = capability.subject_value
         try:
             target = _canonical_path(value, target_cwd) if isinstance(value, str) else None
         except (OSError, ValueError, RecursionError):
@@ -1171,13 +1213,14 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         capability: ApprovalCapability, on_pending: Callable[[], None] | None = None,
         on_resolved: Callable[[], None] | None = None,
         force_ask: bool = False, check: ApprovalCheck | None = None,
+        warning: str | None = None,
     ) -> ApprovalDecision | None:
         cwd = capability.path_cwd
         return await self.authorize_request(
             self._require_store(), tool_call, capability, abort_signal,
             key=tool_call.id, rule_cwd=cwd, target_cwd=lambda: cwd,
             persist_request=persist_request, execution_token=execution_token,
-            on_pending=on_pending, on_resolved=on_resolved, force_ask=force_ask, check=check,
+            on_pending=on_pending, on_resolved=on_resolved, force_ask=force_ask, check=check, warning=warning,
             abort_or_winner=lambda: self._resolve_abort_or_winner(tool_call.id),
         )
 
@@ -1190,6 +1233,7 @@ class ApprovalPolicy(ApprovalAbortPolicy):
         abort_or_winner: Callable[[], Awaitable[ApprovalDecision | None]],
         label: str | None = None, abort_child: Callable[[], None] | None = None,
         force_ask: bool = False, check: ApprovalCheck | None = None,
+        warning: str | None = None,
     ) -> ApprovalDecision | None:
         def current_decision(value: str) -> ApprovalDecision | None:
             if value == "abort" and abort_child is not None and not abort_signal.is_set():
@@ -1252,7 +1296,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if slot:
                 await self._approval_slots.acquire()
             try:
-                request = self._bound_request(key, tool_call, action=capability.action, label=label)
+                request = replace(
+                    self._bound_request(key, tool_call, action=capability.action, label=label), warning=warning,
+                )
                 decision = await self._settle_ask(
                     store, request, abort_signal, key=key, new_request=state is None,
                     persist_request=persist_request, on_pending=on_pending,
@@ -1345,6 +1391,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             return ApprovalDecision.DENY
         request_id = request.request_id
         delegated = isinstance(key, tuple)
+        if not delegated and request.warning is not None:
+            self._live_warnings[request_id] = (request.tool_call, request.warning)
 
         async def current() -> tuple[bool, ApprovalDecision | None]:
             ephemeral = self._ephemeral.get(request_id) if not delegated else None
@@ -1383,6 +1431,8 @@ class ApprovalPolicy(ApprovalAbortPolicy):
                 self.register_delegated(request, store, child_instance_id=key[0])
             if on_pending is not None:
                 on_pending()
+            if self.on_operator_wait is not None:
+                self.on_operator_wait()
             from ._facts import observe_wait
 
             return await observe_wait(
@@ -1395,6 +1445,9 @@ class ApprovalPolicy(ApprovalAbortPolicy):
             if persist_request and not store.closed:
                 store.resolve_approval(request_id, "abort", reason="turn_canceled")
             raise
+        finally:
+            if not delegated:
+                self._live_warnings.pop(request_id, None)
 
     @staticmethod
     def _binding_required(key: ApprovalKey, capability: ApprovalCapability) -> bool:

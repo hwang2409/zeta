@@ -13,6 +13,17 @@ not a supported user configuration surface.
 
 Run `uv run python scripts/bench/session_cost_report.py --since <iso-time> --until <iso-time>` once a week. Add `--json` for machine-readable output; the script reads sessions only and makes no model calls.
 
+## macOS on PRs
+
+macOS is optimistic (ZETA-639): `scripts/merge_gate.py run` merges on the required checks and `merge resolution`
+and never waits for PR macOS, whatever the PR's labels. PR macOS (`ci-macos-label.yml`: the platform subset plus
+the PR's changed test files) runs only on request, as advisory signal: adding the `macos` label runs it on the
+current head, and removing and re-adding it runs it again on a new head. A push starts nothing, so the few hosted
+macOS slots stay free for main macOS. Main runs the full macOS suite after each merge; a red main macOS names the
+PRs in its range and holds PRs that change a failing test file until main is green again, unless the PR head's own
+macOS check is green at that moment. When that head has no macOS result, the gate starts one (it re-adds the
+label, once per head) and exits 1; re-run it after macOS is green.
+
 ## self-hosted macOS runner
 
 Both shards of each macOS run can run sequentially on a self-hosted runner (ZETA-583, ZETA-639): one runner, `neenmachine-mini`,
@@ -56,11 +67,16 @@ main also target the self-hosted runner in attempt 1 and execute sequentially on
 | any rerun (attempt 2 or later) | `macos-latest` | `macos-latest` |
 
 ```
-launchd (system) -- dev.zeta.ghrunner --> /Users/ghrunner/runner/run.sh   (user ghrunner, nice 10, low-priority IO)
+launchd (system) -- dev.zeta.ghrunner --> /Users/ghrunner/runner/run.sh   (user ghrunner, nice 10, normal IO priority)
                                             HOME=/Users/ghrunner/home, TMPDIR=/Users/ghrunner/tmp/, jobs in runner/_work
                                             hooks: /usr/local/libexec/zeta-ghrunner/job_started.sh, job_completed.sh (root-owned)
 cron (admin)   -- every minute ----------> /usr/local/libexec/zeta-ghrunner/supervise.sh -> gh variable set MACOS_RUNNER
 ```
+
+The daemon keeps normal IO priority and QoS (`ProcessType Standard`, no `LowPriorityIO`): with
+throttled IO a job's cold Python startups stall behind any sustained disk writer on the host, and
+timing tests then fail that pass on hosted runners (2026-12-30, ZETA-583). `Nice 10` and the
+supervisor's load check keep the host usable.
 
 The LaunchDaemon starts at boot without a login (FileVault is off on the Mac mini) and restarts the
 runner when it exits. `ghrunner` has its own group, no password, no shell, and is hidden; it is not
@@ -84,7 +100,7 @@ on its branch or a closed PR is only cancelled): if no job has failed or timed o
 `failure` or `timed_out` conclusion, it reruns only the cancelled queued shard job
 (`actions/jobs/{id}/rerun`, never `rerun-failed-jobs`), so the red shard keeps its result and the
 aggregate check reruns red. Stranded cancelled runs are repaired the same way.
-The merge gate waits on a run the fallback cancelled (it never reruns it itself) and reads its rerun's result.
+Main verification in the merge gate waits on a run the fallback cancelled (it never reruns it itself) and reads its rerun's result.
 
 Fork safety does not rest on the workflow: a fork PR runs its own copy of the workflow files and
 can change `runs-on`. The runner's job-started hook (`scripts/ci_runner/job_started.sh`, root-owned

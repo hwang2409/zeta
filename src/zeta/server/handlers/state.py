@@ -23,12 +23,19 @@ async def state_catalog(client, request_id, params, controller):
         raise ProtocolError(ErrorDescriptor.RESULT_TOO_LARGE, "result exceeds frame limit") from None
 
 
+def _attention_card(client) -> bool:
+    # options, default, and why are item context: controllers only, like inbox bodies
+    return "attention_card_v1" in client.features and client.role != "observer"
+
+
 def _project_state_handler(collection):
     async def read(client, request_id, params, controller):
         try:
             return await client.connections.state_reader.project_state(
                 client.server.home, collection, params, lambda result: client.codec.response_fits(request_id, result),
                 profile_kinds="memory_profile_kinds" in client.features,
+                attention_card=_attention_card(client),
+                reply_cause="inbox_reply_cause_v1" in client.features,
             )
         except InvalidParams:
             raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None
@@ -58,6 +65,7 @@ async def _session_read(client, request_id, params, method, *, collection=None, 
             server.home, method, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
             collection=collection, detail=detail, read_scope=read_scope,
             registry=server.manager.project_registry, in_scope=in_scope,
+            attention_card=_attention_card(client),
         ))
     except InvalidParams:
         raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None
