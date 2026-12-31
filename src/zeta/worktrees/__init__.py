@@ -915,6 +915,15 @@ def _move_to_trash(repo: Repo, path: Path, name: str) -> Path | None:
     return trash
 
 
+# The deferred delete process: <src> <repo root> <new trash> <leftover trash>... It imports this
+# package from the parent's own checkout (-I ignores PYTHONPATH and the cwd; zeta/__init__ is lazy).
+_SRC = Path(__file__).resolve().parents[2]
+_DELETE_TRASH_CHILD = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from zeta.worktrees import _delete_trash_main; sys.exit(_delete_trash_main(sys.argv[2:]))"
+)
+
+
 def _delete_trash_later(repo: Repo, paths: list[Path]) -> None:
     """Delete trash worktrees in a process of its own session; a thread logs its failure.
 
@@ -922,7 +931,7 @@ def _delete_trash_later(repo: Repo, paths: list[Path]) -> None:
     """
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-B", __file__, str(repo.root), *map(str, paths)],
+            [sys.executable, "-I", "-B", "-c", _DELETE_TRASH_CHILD, str(_SRC), str(repo.root), *map(str, paths)],
             cwd=repo.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             start_new_session=True,
         )
@@ -1011,7 +1020,3 @@ def remove_finished(repo: Repo, name: str, owner: str) -> None:
 
     remove(repo, name, True, finished, automatic_release=True, defer_delete=True)
 
-
-if __name__ == "__main__":
-    # the deferred delete process started by _delete_trash_later: <repo root> <new trash> <leftover trash>...
-    sys.exit(_delete_trash_main(sys.argv[1:]))
