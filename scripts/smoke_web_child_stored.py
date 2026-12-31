@@ -168,7 +168,7 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
             f"child={sid}%3A1" in page.url or f"child={sid}:1" in page.url
         ), f"N2: Forward 2 failed: {page.url!r}"
         assert not errors, errors
-    check_tree_scale(browser, base, tokens, home, artifacts)
+    check_tree_scale(browser, base, tokens, home, artifacts, other_sid=sid)
     check_open_branch_rotation(browser, base, tokens, home)
     print("child-stored smoke: stored child tree and transcript passed")
 
@@ -229,7 +229,7 @@ def _connect(page, base: str, tokens: dict, url: str) -> None:
     expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
 
-def check_tree_scale(browser, base: str, tokens: dict, home: Path, artifacts: Path) -> None:
+def check_tree_scale(browser, base: str, tokens: dict, home: Path, artifacts: Path, *, other_sid: str) -> None:
     """N1/N4: a root with more runs than the old cap reaches every direct child; deep links
     load their branch; one-line rows, collapsed branches, filter, and arrow keys."""
     from playwright.sync_api import expect
@@ -324,32 +324,32 @@ def check_tree_scale(browser, base: str, tokens: dict, home: Path, artifacts: Pa
             expect(page.locator("#child-detail")).to_be_hidden()
             assert "child=" not in page.url, page.url
             assert not errors, errors
-    # N2: after a reload, Forward replays the panel, then a nested child whose branches this page has not read
+    # N2: Forward replays the panel, then a nested child whose branches this root has not read
+    # (Back to another session cleared the level cache)
     with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
         page = ctx.new_page()
         errors = []
         page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
-        _connect(page, base, tokens, f"{base}#session={sid}")
+        _connect(page, base, tokens, f"{base}#session={other_sid}")
+        expect(page.locator("#session-title")).to_have_text("Stored parent fixture", timeout=15000)
+        page.locator(f'.session-select[data-session="{sid}"]').click()
         expect(page.locator("#session-title")).to_have_text("Large tree fixture", timeout=15000)
         page.get_by_role("button", name="Child agents").click()
         tree = page.locator("#child-tree")
-        tree.get_by_role("button", name="Nested runs under Done branch").click()
+        tree.get_by_role("button", name="Nested runs under Done branch").click(timeout=15000)
         tree.get_by_role("button", name="Nested runs under Done reviewer").click(timeout=15000)
         tree.get_by_role("button", name="Deep target", exact=True).click(timeout=15000)
         expect(page.locator("#child-entries")).to_contain_text("deep child answer", timeout=15000)
-        page.go_back()
-        expect(page.locator("#child-detail")).to_be_hidden(timeout=15000)
-        page.go_back()
-        expect(page.locator("#children")).to_be_hidden(timeout=15000)
-        page.reload()
-        field = page.get_by_label("Serve token")
-        field.fill(tokens["controller_token"])
-        field.press("Enter")
-        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        for _ in range(3):
+            page.go_back()
+        expect(page.locator("#session-title")).to_have_text("Stored parent fixture", timeout=15000)
+        expect(page.locator("#children")).to_be_hidden()
+        page.go_forward()
         expect(page.locator("#session-title")).to_have_text("Large tree fixture", timeout=15000)
         page.go_forward()
         expect(tree.get_by_role("button", name="Done branch", exact=True)).to_be_visible(timeout=15000)
-        assert "panel=children" in page.url and "child=" not in page.url, f"N2: Forward 1 failed: {page.url!r}"
+        assert "panel=children" in page.url and "child=" not in page.url, f"N2: Forward to the panel failed: {page.url!r}"
+        expect(tree.get_by_role("button", name="Deep target", exact=True)).to_have_count(0)
         page.go_forward()
         expect(page.locator("#child-entries")).to_contain_text("deep child answer", timeout=15000)
         expect(page.locator("#child-title")).to_have_text("Deep target")
