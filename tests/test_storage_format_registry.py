@@ -2224,7 +2224,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 33  # 30 CATALOG_LOGIN_ID and MODEL_LISTING, dev 32 WEB_DEVICES, dev 33 ACCOUNT_POOL
+    assert current["writer_epoch"] == 34  # 30 CATALOG_LOGIN_ID and MODEL_LISTING, dev 32 WEB_DEVICES, dev 33 ACCOUNT_POOL, dev 34 ACCOUNT_FAILOVER
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2272,7 +2272,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 33  # 30 CATALOG_LOGIN_ID and MODEL_LISTING, dev 32 WEB_DEVICES, dev 33 ACCOUNT_POOL
+    assert current["writer_epoch"] == 34  # 30 CATALOG_LOGIN_ID and MODEL_LISTING, dev 32 WEB_DEVICES, dev 33 ACCOUNT_POOL, dev 34 ACCOUNT_FAILOVER
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,
