@@ -37,6 +37,7 @@ from ..core.session_files import (
     require_off_loop_lock,
 )
 from ..core.thread_call import run_must_complete_thread_call, run_owned_thread_call
+from ..locking.poll import LockPollBackoff
 from ..models.catalog import forget_account_listings
 from ..oauth import (
     ACCOUNT_LOCK_TURN_WAIT_SECONDS,
@@ -1206,18 +1207,17 @@ class AccountCredentials(CatalogRouteSnapshot):
             stack = ExitStack()
             return stack, stack.enter_context(guard(self.account, wait=False))
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
+        poll = LockPollBackoff(timeout, clock=asyncio.get_running_loop().time)
         while True:
             try:
                 stack, home_fd = await run_owned_thread_call(
                     acquire, lambda result: result[0].close(), close_is_thread_safe=True,
                 )
             except AccountLockBusyError as exc:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
+                delay = poll.next_delay()
+                if delay is None:
                     raise AccountCredentialLockTimeoutError(self.account) from exc
-                await asyncio.sleep(min(0.05, remaining))
+                await asyncio.sleep(delay)
             else:
                 break
         lease = CredentialGuardLease(stack, home_fd)
@@ -1232,17 +1232,17 @@ def _bounded_guard(
     guard: Callable[[], AbstractContextManager[int]], timeout: float
 ) -> Iterator[int]:
     require_off_loop_lock("bounded account", AccountLoopThreadLockError)
-    deadline = time.monotonic() + timeout
+    poll = LockPollBackoff(timeout, clock=time.monotonic)
     while True:
         stack = ExitStack()
         try:
             home_fd = stack.enter_context(guard())
         except AccountLockBusyError as exc:
             stack.close()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            delay = poll.next_delay()
+            if delay is None:
                 raise AccountCredentialLockTimeoutError() from exc
-            time.sleep(min(0.05, remaining))
+            time.sleep(delay)
         except BaseException:
             stack.close()
             raise
