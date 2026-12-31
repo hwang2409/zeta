@@ -1420,11 +1420,14 @@ def wait_turn(gate: Gate, head: str) -> int | None:
             record = gate.state.admission(gate.admission_key) or {}
             in_flight = record.get("merge_sha") or gate.admission_key in gate.state.committed_keys()
             waiting = None if record.get("state") != "active" or in_flight else turn_once(gate)
-            if in_flight or leaves_queue(record):  # a train merges or dropped this admission: its run takes it out
+            if leaves_queue(record):  # a train merged or dropped this admission: its run takes it out. A merge in
+                # flight keeps it (waits() keeps it off trains): one that fails ends the admission with a kept place
                 queue = gate.state.queue()
-                rest = [e for e in queue if e.get("admission_key") != gate.admission_key]
-                if len(rest) != len(queue):
-                    gate.state.write_queue(rest)
+                mine = [e for e in queue if e.get("admission_key") == gate.admission_key]
+                for entry in mine:
+                    gate.state.removed(entry, gate.actor(), "a gate train merged or dropped its admission")
+                if mine:
+                    gate.state.write_queue([e for e in queue if e not in mine])
         if record.get("state") != "active" or record.get("merge_sha"):
             return admission_result(gate, record)
         if waiting is None and not in_flight:
@@ -2566,7 +2569,11 @@ def keep_hold(gate: Gate) -> int:
             gate.sleep(gate.args.poll_seconds)
             with gate.state.locked():
                 if idle() > gate.args.queue_grace_seconds:
-                    gate.state.write_queue([e for e in gate.state.queue() if e["pr"] != gate.pr])
+                    queue = gate.state.queue()
+                    for entry in queue:
+                        if entry["pr"] == gate.pr:
+                            gate.state.removed(entry, gate.actor(), "its hold was not refreshed by take")
+                    gate.state.write_queue([e for e in queue if e["pr"] != gate.pr])
                     say(f"#{gate.pr} not refreshed by take; left the queue")
                     return 0
                 waiting = turn_once(gate)
