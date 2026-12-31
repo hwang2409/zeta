@@ -1250,6 +1250,8 @@ async def _run_installed_child(
                     error_message=error_message,
                 )
         finally:
+            # the owner outlives the run; the failover must not keep the finished child reachable
+            run_owner.hold_wake = None
             for watcher in filter(None, (progress_saver, stall_wake)):
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
