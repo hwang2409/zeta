@@ -78,6 +78,10 @@ class Main:
         self.good = land(gate, 21, {"pr21.txt": "x"})
         self.red = land(gate, 22, {"tests/test_x.py": "def test_a():\n    assert False\n"})
         self.tip = land(gate, 23, {"pr23.txt": "x"})
+        self.stub(gate)
+
+    def stub(self, gate: Harness) -> None:
+        """github for good (macOS green), red (push macOS red on NODE), and tip (no macOS yet)."""
         self.confirm = f"repair/macos-confirm-{self.red}"
         self.branch = f"repair/macos-revert-{self.red[:12]}-{self.good[:12]}"
         gate.set(f"GET commits/{self.good}/check-runs", checks(self.good, mac_check(10, self.good, 400, "success")))
@@ -388,3 +392,109 @@ def test_newer_green_closes_the_open_pr_of_a_blocked_intent_and_deletes_its_bran
     assert intent(gate, main.red)["phase"] == "superseded", output
     assert count(gate, f"PATCH pulls/{REVERT}") == 1
     assert git(gate.repo.origin, "branch", "--list", "repair/*") == "", output
+
+
+def land_train(gate: Harness, train: int, members: dict[int, dict[str, str]]) -> str:
+    """A gate train merged as one main merge: each member merged into train/gate-1 by its own merge commit."""
+    repo, start = gate.repo, gate.repo.main
+    heads = {pr: repo.pull(pr, files, base=start) for pr, files in members.items()}
+    git(repo.work, "checkout", "-q", "--detach", start)
+    for pr, head in heads.items():
+        git(repo.work, "merge", "-q", "--no-ff", "-m", f"Merge pull request #{pr} ({head[:12]}) into train/gate-1", head)
+    side = git(repo.work, "rev-parse", "HEAD")
+    git(repo.work, "checkout", "-q", "main")
+    git(repo.work, "merge", "-q", "--no-ff", "-m", f"Merge pull request #{train} from o/train/gate-1", side)
+    git(repo.work, "push", "-q", "origin", "main")
+    repo.main = git(repo.work, "rev-parse", "HEAD")
+    return repo.main
+
+
+class Reach(Main):
+    """Main: base (src/zeta/lock.py, src/zeta/other.py, tests/test_x.py importing zeta.lock), #20 (the test file's
+    last change), G = #21 (macOS green), then the range: #22 and #23 (red: push macOS red on NODE), unless members
+    names a gate train #30 of those members as the whole range."""
+
+    def __init__(self, gate: Harness, pr22: dict[str, str], pr23: dict[str, str],
+                 test: str = "from zeta.lock import poll\n\n\ndef test_a():\n    assert poll()\n",
+                 train: bool = False) -> None:
+        for folder in ("tests", "src/zeta"):
+            (gate.repo.work / folder).mkdir(parents=True, exist_ok=True)
+        gate.repo.advance_main({"tests/__init__.py": "", "tests/conftest.py": "import pytest\n", "tests/test_x.py": "",
+                                "src/zeta/__init__.py": "", "src/zeta/lock.py": "def poll():\n    return True\n",
+                                "src/zeta/other.py": "X = 1\n", "src/zeta/broken.py": "def (:\n"})
+        self.base = gate.repo.main
+        land(gate, 20, {"tests/test_x.py": test})
+        self.good = land(gate, 21, {"pr21.txt": "x"})
+        if train:
+            self.red = self.tip = land_train(gate, 30, {22: pr22, 23: pr23})
+        else:
+            middle = land(gate, 22, pr22)
+            gate.set(f"GET commits/{middle}/check-runs", checks(middle))
+            self.red = self.tip = land(gate, 23, pr23)
+        self.stub(gate)
+
+
+def confirmed(gate: Harness, main: Main) -> str:
+    """Run the controller through one confirmed red (its gate run held off by the revert PR's lock)."""
+    lock = held_lock(gate, f"pr-{REVERT}.lock")
+    try:
+        repair(gate)
+        main.confirm_done(gate, "failure")
+        return repair(gate)
+    finally:
+        lock.close()
+
+
+def reverted(gate: Harness, main: Main) -> list[str]:
+    tip = git(gate.repo.origin, "rev-parse", main.branch)
+    assert git(gate.repo.origin, "rev-parse", f"{tip}^") == main.tip
+    return git(gate.repo.origin, "diff", "--name-only", main.tip, tip).split()
+
+
+def test_red_no_member_reaches_reverts_nothing_and_tells_the_test_owner(gate: Harness) -> None:
+    # main macOS red on efe1e69ea: a timing test of earlier locking PRs, in a range whose PRs touch none of it
+    main = Reach(gate, {"src/zeta/other.py": "X = 2\n"}, {"pr23.txt": "x"})
+    output = confirmed(gate, main)
+    state = intent(gate, main.red)
+    assert state["phase"] == "unattributed", output
+    assert count(gate, "POST pulls") == 0 and "revert" not in git(gate.repo.origin, "branch", "--list", "repair/*")
+    assert [m["matched"] for m in state["attribution"]["members"]] == [[], []]
+    assert [(t["pr"], t["test"]) for t in state["attribution"]["tell"]] == [(20, "tests/test_x.py")]
+    posted = [c for c in gate.calls() if c["key"].startswith("POST issues/")]
+    assert [c["key"] for c in posted] == ["POST issues/20/comments"], posted
+    body = next(arg for arg in posted[0]["argv"] if arg.startswith("body="))
+    assert main.red in body and str(PUSH_RUN) in body and NODE in body and "#22, #23" in body, body
+    repair(gate)  # marker-checked: one comment
+    assert count(gate, "POST issues/20/comments") == 1
+
+
+def test_train_red_reverts_only_the_member_the_test_reaches(gate: Harness) -> None:
+    main = Reach(gate, {"src/zeta/lock.py": "def poll():\n    return False\n"}, {"src/zeta/other.py": "X = 2\n"},
+                 train=True)
+    output = confirmed(gate, main)
+    state = intent(gate, main.red)
+    assert state["phase"] == "proposed", output
+    assert reverted(gate, main) == ["src/zeta/lock.py"]
+    assert [(m["pr"], m["matched"]) for m in state["attribution"]["members"]] == [
+        (22, ["src/zeta/lock.py"]), (23, [])]
+    assert count(gate, "POST issues/22/comments") == 1
+    assert count(gate, "POST issues/23/comments") == count(gate, "POST issues/30/comments") == 0
+
+
+def test_red_member_changing_conftest_reaches_every_test(gate: Harness) -> None:
+    main = Reach(gate, {"tests/conftest.py": "import pytest\nimport os\n"}, {"src/zeta/other.py": "X = 2\n"})
+    output = confirmed(gate, main)
+    assert intent(gate, main.red)["phase"] == "proposed", output
+    assert reverted(gate, main) == ["tests/conftest.py"]
+
+
+def test_red_with_unknown_reach_reverts_the_whole_range(gate: Harness) -> None:
+    main = Reach(gate, {"src/zeta/other.py": "X = 2\n"}, {"pr23.txt": "x"},
+                 test="from zeta import broken\n\n\ndef test_a():\n    assert broken\n")
+    output = confirmed(gate, main)
+    state = intent(gate, main.red)
+    assert state["phase"] == "proposed", output
+    assert reverted(gate, main) == ["pr23.txt", "src/zeta/other.py"]
+    body = next(arg for c in gate.calls() if c["key"] == "POST pulls" for arg in c["argv"] if arg.startswith("body="))
+    assert "reach unknown (cannot parse src/zeta/broken.py" in body, body
+    assert any(arg.endswith("(#22, #23)") for c in gate.calls() if c["key"] == "POST pulls" for arg in c["argv"])
