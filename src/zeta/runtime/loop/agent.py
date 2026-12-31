@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from ...accounts import AccountCredentials
+from ...accounts.model_admission import wake_on_provider_refusal
 from ...accounts.static import StaticCredentials
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
@@ -270,6 +271,7 @@ class AgentLoop(
         self._background_child_cancellers: dict[str, Callable[[], None]] = {}
         self._background_child_watchers: dict[str, asyncio.Task[Any]] = {}
         self._background_event_sink: Callable[[StreamEvent], None] | None = None
+        self._model_notices: list[StreamEvent] = []
         self._mcp_notice_sink: Callable[[str], None] | None = None
         self._mcp_prompt_refresh: Callable[[MCPMount], None] | None = None
         self._activated = False
@@ -586,7 +588,7 @@ class AgentLoop(
                     )
                     self.step_delivery = None
                 await self.store._to_thread_store(
-                    self._background_owner.store_leases.close
+                    self._background_owner.close_leases
                 )
         return killed
     async def close(
@@ -806,6 +808,10 @@ class AgentLoop(
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
+        async for event in self._model_gate(step_delivery):
+            yield event
+            if event.type is StreamEventType.AGENT_END:
+                return  # the serving account cannot use the model
         foreground = self.tool_registry.delivery_policy
         self._viewed_delivery_binding = foreground
         cause = step_delivery.wake_turn_cause() if notification_turn else None
@@ -1183,6 +1189,8 @@ class AgentLoop(
                     provider_error = _error_info(cleanup_error, provider_error=True)
                     provider_error_source = cleanup_error
                 inference.error = None if provider_error is None else provider_error_source or provider_error
+                if provider_error is not None:
+                    wake_on_provider_refusal(self.backend, provider_error, provider_error_source)
             if provider_error is not None and can_retry_context(
                 provider_error, retrying_context, partial_blocks, assistant_message
             ):

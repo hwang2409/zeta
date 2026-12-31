@@ -20,9 +20,9 @@ from ..runtime.cleanup import CloseOnce
 from .registry import AccountError, AccountId
 
 if TYPE_CHECKING:
+    from .refresher import AccountRefresher
     from .static import StaticCredentials
     from .store import AccountCredentials, AccountStore, ExistingCredentialAttempt
-    from .usage import UsageRefresher
 
 logger = logging.getLogger(__name__)
 
@@ -322,14 +322,14 @@ class _RefreshTasks:
 class AccountHome:
     """Borrow credential access for one verified home, without shutdown authority."""
 
-    def __init__(self, store: AccountStore, usage: UsageRefresher | None = None) -> None:
+    def __init__(self, store: AccountStore, refreshers: tuple[AccountRefresher, ...] = ()) -> None:
         self.store = store
-        self._usage = usage
+        self._refreshers = refreshers
 
-    def start_usage_refresh(self) -> None:
-        """Start the owning root's periodic usage refresh; a standalone home has none."""
-        if self._usage is not None:
-            self._usage.start()
+    def start_refresh(self) -> None:
+        """Start the owning root's usage and model listing refreshers; a standalone home has none."""
+        for refresher in self._refreshers:
+            refresher.start()
 
     def credentials(self, provider: str, account: AccountId | None) -> AccountCredentials:
         from ..codex import CodexCredentialDriver
@@ -365,8 +365,9 @@ class AccountHomes:
 
     def open(self, home: str | Path) -> AccountHome:
         """Bind off-loop using the store's checked directory open, not a leaf resolve."""
+        from .model_fetch import listing_refresher
         from .store import AccountStore
-        from .usage import UsageRefresher
+        from .usage import usage_refresher
 
         with self._lock:
             if self._refreshes.stopping:
@@ -383,15 +384,17 @@ class AccountHomes:
                 candidate._expected_identity = identity
                 # Prevent a deleted inode from being reused while it is an owner key.
                 self._pins.append(weakref.finalize(candidate, os.close, os.dup(fd)))
-                bound = self._homes[identity] = AccountHome(candidate, UsageRefresher(candidate))
+                listings = listing_refresher(candidate)
+                candidate.wake_listing = lambda account, min_age: listings.wake(account, min_age=min_age)
+                bound = self._homes[identity] = AccountHome(candidate, (usage_refresher(candidate), listings))
                 return bound
 
     def begin_stop(self, *, close_request_admission: Callable[[], None]) -> RefreshStopSnapshot:
         with self._lock:
             homes = tuple(self._homes.values())
-        for home in homes:  # cancel usage first, so it does not fail on closed admission
-            if home._usage is not None:
-                home._usage.stop()
+        for home in homes:  # cancel refreshers first, so they do not fail on closed admission
+            for refresher in home._refreshers:
+                refresher.stop()
         return self._refreshes.begin_stop(close_request_admission)
 
     def refresh_publication_state(self, snapshot: RefreshStopSnapshot) -> RefreshStopSnapshot:
@@ -409,9 +412,9 @@ class AccountHomes:
 
     async def _close(self, snapshot: RefreshStopSnapshot) -> None:
         for home in tuple(self._homes.values()):
-            if home._usage is not None:
-                home._usage.stop()  # a home bound during begin_stop missed its stop
-                await home._usage.join()
+            for refresher in home._refreshers:
+                refresher.stop()  # a home bound during begin_stop missed its stop
+            await asyncio.gather(*(refresher.join() for refresher in home._refreshers))
         await asyncio.gather(*(asyncio.wrap_future(receipt) for receipt in self._refreshes.receipts(snapshot)))
         for pin in self._pins:
             pin()
