@@ -692,9 +692,8 @@ def recall_history(
         raise ValueError("provide query or both seq_start and seq_end")
     folded = query.casefold().strip()
     tokens = re.findall(r"\w+", folded)
-    matches: list[tuple[int, int, str]] = []
+    matches: list[tuple[int, int, ConversationEntry]] = []
     for entry in hidden:
-        rendered = _render_entry(entry)
         # Search the unescaped text so non-ASCII queries (CJK, emoji, accents)
         # match; the returned snippet keeps the stable escaped rendering.
         searchable = _searchable_entry(entry).casefold()
@@ -702,10 +701,13 @@ def recall_history(
             searchable.count(token) for token in tokens
         )
         if score:
-            snippet = rendered if len(rendered) <= 400 else f"{rendered[:397]}..."
-            matches.append((score, entry.seq, snippet))
+            matches.append((score, entry.seq, entry))
     matches.sort(key=lambda item: (-item[0], item[1]))
-    body = "\n".join(item[2] for item in matches[:20])
+    snippets: list[str] = []
+    for _, _, entry in matches[:20]:
+        rendered = _render_entry(entry)
+        snippets.append(rendered if len(rendered) <= 400 else f"{rendered[:397]}...")
+    body = "\n".join(snippets)
     if not body:
         body = RECALL_NO_QUERY_MATCH
     return _bounded_with_hint(body, max_chars, "refine the query for more matches")
