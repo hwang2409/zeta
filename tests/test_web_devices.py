@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import fcntl
 import json
 import logging
 import os
@@ -23,6 +25,7 @@ from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
 from tests.support.serve_contract import ServeClient, ServeContract
 from tests.support.tui_render import render_full_screen
+from zeta import web_devices
 from zeta.cli.main import main
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
@@ -98,6 +101,16 @@ async def test_pairing_flow_rate_limit_revoke_and_restart(tmp_path, monkeypatch)
         assert await _status(home, ["zeta.v1", "zeta.pair.ZZZZ-ZZZZ"]) == 401
         assert await _status(home, ["zeta.v1", f"zeta.pair.{code}"]) == 401
 
+        # concurrent wrong codes do not escape the limit: the right code sent behind them is refused too
+        code, _expires = await asyncio.to_thread(store.pair_start)
+        secrets_seen.append(code)
+        statuses = await await_or_fail(asyncio.gather(
+            *[_status(home, ["zeta.v1", "zeta.pair.ZZZZ-ZZZZ"]) for _ in range(20)],
+            _status(home, ["zeta.v1", f"zeta.pair.{code}"]),
+        ), what="concurrent pairing guesses")
+        assert statuses[-1] == 401, "the right code was accepted after 20 concurrent failures"
+        assert statuses[:-1] == [401] * 20
+
         # handshake table: one credential kind with a value, beside zeta.v1; Origin is still enforced
         code, _expires = await asyncio.to_thread(store.pair_start)
         secrets_seen.append(code)
@@ -107,6 +120,9 @@ async def test_pairing_flow_rate_limit_revoke_and_restart(tmp_path, monkeypatch)
         assert await _status(home, [f"zeta.pair.{code}"]) == 401
         assert await _status(home, ["zeta.v1", f"zeta.pair.{code}"], origin="http://evil.example:80") == 403
         assert await _status(home, ["zeta.v1", f"zeta.bearer.{bearer}"]) == 101
+        host = await _client(home, ["zeta.v1", f"zeta.bearer.{bearer}"])
+        assert "device_pair_complete" not in host.hello["capabilities"]["requests"]
+        await host.close()
 
         # the pairing role: hello, then only device_pair_complete; lower case without the dash is accepted
         pairing = await _client(home, ["zeta.v1", f"zeta.pair.{code.replace('-', '').lower()}"])
@@ -172,6 +188,19 @@ async def test_pairing_flow_rate_limit_revoke_and_restart(tmp_path, monkeypatch)
         stored = await asyncio.to_thread((home / "run" / "web-devices.json").read_text)
         assert all(value not in stored and value.replace("-", "") not in stored for value in secrets_seen)
         assert [device["label"] for device in json.loads(stored)["devices"]] == ["tablet"]
+
+        # a transient read error in the revoke poll keeps device sockets open (only a refused file closes them)
+        kept = await _client(home, ["zeta.v1", f"zeta.device.{kept_token}"])
+        run_dir, path = home / "run", home / "run" / "web-devices.json"
+        await asyncio.to_thread(os.chmod, run_dir, 0o100)  # stat works, opening run/ fails with EACCES
+        try:
+            await asyncio.to_thread(os.utime, path, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+            # test-contract: latency two revoke polls (1 s each) must run against the unreadable run/
+            await asyncio.sleep(2.5)
+        finally:
+            await asyncio.to_thread(os.chmod, run_dir, 0o700)
+        assert "result" in await kept.request("l", "device_list", {})
+        await kept.close()
     finally:
         await contract.close()
     output = contract.output.decode(errors="replace")
@@ -211,7 +240,7 @@ async def test_below_epoch_refuses_device_auth_and_pairing_commands(tmp_path, ca
     assert not (home / "run" / "web-devices.json").exists()
 
 
-def test_store_refuses_bad_files_expires_codes_and_bounds_devices(tmp_path, caplog):
+def test_store_refuses_bad_files_expires_codes_and_bounds_devices(tmp_path, caplog, monkeypatch):
     home = tmp_path / "home"
     store = WebDevices(home)
     code, _expires = store.pair_start()
@@ -225,6 +254,22 @@ def test_store_refuses_bad_files_expires_codes_and_bounds_devices(tmp_path, capl
     assert expired.value.reason == "pairing_code_consumed"
     device_id, token = store.pair_complete(digest, "phone")
     assert store.authenticate(token) == device_id
+
+    # a matched token stays authenticated when the last_seen_at touch cannot be written
+    def no_space(*_args):
+        raise OSError(errno.ENOSPC, "no space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(web_devices, "_publish", no_space)
+        assert store.authenticate(token, now=later) == device_id
+    lock_fd = os.open(home / "run" / "web-devices.lock", os.O_RDWR)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)  # another writer holds the lock past the timeout
+        with monkeypatch.context() as patch:
+            patch.setattr(web_devices, "_LOCK_TIMEOUT", 0.0)
+            assert store.authenticate(token, now=later) == device_id
+    finally:
+        os.close(lock_fd)
 
     path = home / "run" / "web-devices.json"
     good = path.read_bytes()

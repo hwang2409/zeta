@@ -336,7 +336,10 @@ class WebSocketServer:
         self._device_stamp: object = object()
         self._device_closes: set[asyncio.Task[None]] = set()
         self._device_watch: asyncio.Task[None] | None = None
+        self._device_watch_logged = False
         self._pairing_failures: collections.deque[float] = collections.deque()
+        # one pairing handshake at a time, so concurrent guesses cannot all read a code before the limit voids it
+        self._pairing_lock = asyncio.Lock()
 
     async def start(self) -> None:
         self._lock_fd = await asyncio.to_thread(
@@ -443,18 +446,19 @@ class WebSocketServer:
             self._device_admissions += 1
             self._device_connections[connection] = (device_id, self._device_admissions)
             return None
-        code = await asyncio.to_thread(devices.pending_code, credential)
-        if code is None:
-            now = time.monotonic()
-            failures = self._pairing_failures
-            while failures and now - failures[0] > PAIRING_FAILURE_WINDOW:
-                failures.popleft()
-            failures.append(now)
-            if len(failures) >= PAIRING_FAILURE_LIMIT:
-                failures.clear()
-                with contextlib.suppress(WebDevicesError, OSError, ValueError):
-                    await asyncio.to_thread(devices.void_codes)
-            return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        async with self._pairing_lock:
+            code = await asyncio.to_thread(devices.pending_code, credential)
+            if code is None:
+                now = time.monotonic()
+                failures = self._pairing_failures
+                while failures and now - failures[0] > PAIRING_FAILURE_WINDOW:
+                    failures.popleft()
+                failures.append(now)
+                if len(failures) >= PAIRING_FAILURE_LIMIT:
+                    failures.clear()
+                    with contextlib.suppress(WebDevicesError, OSError, ValueError):
+                        await asyncio.to_thread(devices.void_codes)
+                return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
         connection.max_role = "pairing"
         connection.pairing_code = code
         return None
@@ -470,7 +474,11 @@ class WebSocketServer:
         self._device_stamp = stamp
         # a socket admitted after this read began was checked against a file at least this new
         admitted = self._device_admissions
-        ids = await asyncio.to_thread(devices.device_ids)  # None: device auth is off, close them all
+        try:
+            ids = await asyncio.to_thread(devices.device_ids)  # None: device auth is off, close them all
+        except OSError:
+            self._device_stamp = object()  # a transient read error: keep the sockets, read again on the next poll
+            return
         for connection, (device_id, order) in list(self._device_connections.items()):
             if ids is not None and device_id in ids:
                 continue
@@ -488,8 +496,14 @@ class WebSocketServer:
     async def _watch_devices(self) -> None:
         while True:
             await asyncio.sleep(DEVICE_CHECK_SECONDS)
-            with contextlib.suppress(OSError):
+            try:
                 await self.check_devices()
+            except Exception:  # noqa: BLE001 - the watch must outlive a refused or replaced home
+                if not self._device_watch_logged:
+                    self._device_watch_logged = True
+                    _LOGGER.warning("web-device revoke check failed; retrying every second")
+            else:
+                self._device_watch_logged = False
 
     async def _handle(self, connection: ServerConnection) -> None:
         adapter = WebSocketConnection(connection)

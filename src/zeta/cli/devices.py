@@ -17,9 +17,7 @@ def add_subcommand(serve_parser: argparse.ArgumentParser) -> None:
     actions = serve_parser.add_subparsers(dest="serve_devices", metavar="devices")
     devices = actions.add_parser("devices", help="pair, list, or revoke web devices for this zeta home")
     commands = devices.add_subparsers(dest="devices_action", required=True)
-    pair = commands.add_parser("pair", help="print a one-time pairing code (10 minutes, single use)")
-    # accepted for the fixed interface; the code has no stored label, the device names itself on completion
-    pair.add_argument("--label", help="unused: the device sends its own label when it completes pairing")
+    commands.add_parser("pair", help="print a one-time pairing code (10 minutes, single use)")
     commands.add_parser("list", help="list paired devices")
     revoke = commands.add_parser("revoke", help="revoke one device, or --all")
     target = revoke.add_mutually_exclusive_group(required=True)
@@ -62,6 +60,9 @@ def run(args: argparse.Namespace) -> int:
         lines = devices_action(env_home(), args.devices_action, target)
     except WebDevicesError as exc:
         print(f"zeta serve devices: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"zeta serve devices: cannot use run/web-devices.json ({exc.strerror or 'error'})", file=sys.stderr)
         return 1
     print("\n".join(lines))
     return 0

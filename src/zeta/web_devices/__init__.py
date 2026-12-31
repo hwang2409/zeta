@@ -163,10 +163,10 @@ class WebDevices:
         return info.st_ino, info.st_mtime_ns, info.st_size
 
     def device_ids(self) -> frozenset[str] | None:
-        """The paired device ids, or None while device auth is off."""
+        """The paired device ids, or None while device auth is off; a transient OSError propagates."""
         try:
             return frozenset(device["device_id"] for device in self.read()["devices"])
-        except (WebDevicesError, OSError, ValueError):
+        except (WebDevicesError, ValueError):
             return None
 
     def devices(self) -> list[dict[str, str]]:
@@ -194,16 +194,23 @@ class WebDevices:
         try:
             state = self.read()
             device = next((item for item in state["devices"] if hmac.compare_digest(item["token_sha256"], digest)), None)
-            if device is None or now - _time(device["last_seen_at"]) < SEEN_INTERVAL:
-                return None if device is None else device["device_id"]
+        except (WebDevicesError, OSError, ValueError):
+            return None
+        if device is None or now - _time(device["last_seen_at"]) < SEEN_INTERVAL:
+            return None if device is None else device["device_id"]
+        # the token matched: a failed last_seen_at write (busy lock, ENOSPC) must not unpair the device
+        try:
             with self._locked() as fresh:
                 current = next((item for item in fresh["devices"] if item["device_id"] == device["device_id"]), None)
                 if current is None:
-                    return None
+                    return None  # revoked between the read and the lock
                 current["last_seen_at"] = _stamp(now)
-            return device["device_id"]
-        except (WebDevicesError, OSError, ValueError):
-            return None
+        except WebDevicesError as exc:
+            if exc.reason != "busy":
+                return None  # the file was refused between the read and the lock
+        except OSError:
+            pass
+        return device["device_id"]
 
     # writes ----------------------------------------------------------------
 
