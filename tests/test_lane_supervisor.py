@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.account_homes import build_account_home
-from tests.support.fake_backend import FakeBackend
+from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail, owned_app
 from tests.support.storage_homes import initialize_storage_home
 from zeta.accounts import AccountId
@@ -45,7 +45,6 @@ from zeta.protocol.types import (
     ToolCall,
     ToolResult,
 )
-from zeta.tools.finish import submit_report
 from zeta.tui.bootstrap import create_app
 from zeta.tui.render import tool_summary
 from zeta.worktrees import Repo
@@ -535,7 +534,11 @@ async def test_tui_lane_command_lists_and_steers_through_the_role_root(lanes, mo
 
 
 async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lanes, monkeypatch):
-    """Root A starts the lead; `zeta --role --new` moves the role to B; the lead finishes on A's store."""
+    """Root A starts the lead; `zeta --role --new` moves the role to B; the lead finishes on A's store.
+
+    The recovered lead runs real tool calls through its source registry and approval path:
+    a gated write still denies, and `finish` reports done so the lane starts its next ticket.
+    """
     env = lanes
     home = env.registry.root.parent
     monkeypatch.setenv("ZETA_HOME", str(home))
@@ -564,25 +567,23 @@ async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lan
     recovering = {"lead": False}
     running = asyncio.Event()
 
+    real_consume = run_consumer.consume_run
+    denied = env.tmp_path / "denied.txt"
+
     async def consume(consume_child, child, prompt, **kwargs):
         if child.agent_instance_id == first and recovering["lead"]:
-            # The recovered lead calls finish with status done: its durable report, then the explicit-finish result.
-            report = {"status": "done", "summary": "ZETA-1 complete"}
-            refusal = await await_or_fail(submit_report(child, report), what="lead reports done")
-            assert refusal is None, refusal
-            kwargs["finish_lifecycle"]("completed", "done: ZETA-1 complete")
-            return {
-                "content": [{"type": "text", "text": "done: ZETA-1 complete"}], "isError": False,
-                "structuredContent": {"turns_used": kwargs["child_turns"](), "child_session_path": kwargs["child_path"]},
-                "explicitFinishReport": report,
-            }
+            # The recovered lead's provider turns are scripted; its tool calls run for real.
+            return await real_consume(consume_child, child, prompt, **kwargs)
         parked.setdefault(child.agent_instance_id, asyncio.Event())
         running.set()
         await await_or_fail(parked[child.agent_instance_id].wait(), what="lead parked until the host closes")
 
     # test-contract: seam park leads; only the provider turn is scripted.
     monkeypatch.setattr(run_consumer, "consume_run", consume)
-    recovered = FakeBackend([])
+    recovered = FakeBackend([
+        ScriptedTurn(tool_calls=[ToolCall("gated", "write", {"path": str(denied), "content": "x"})]),
+        ScriptedTurn(tool_calls=[ToolCall("done", "finish", {"status": "done", "summary": "ZETA-1 complete"})]),
+    ])
     recovered.model, recovered.provider = MODEL, "codex"
     monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda *a, **kw: (recovered, None))
 
@@ -619,5 +620,14 @@ async def test_a_lead_started_before_a_role_switch_is_folded_by_the_new_root(lan
         assert lane.lead.reservation.source_root == successor and lane.lead.run_id == f"{successor}:1"
         # Exactly once: one new attempt, one lead on B.
         assert (lane.last_attempt, list(app.loop.store.agent_children())) == (2, [f"{successor}:1"])
+        results = {
+            message.tool_result.tool_call_id: message.tool_result
+            for messages, _ in recovered.calls for message in messages if message.tool_result is not None
+        }
+        # The gated write has no operator path from a recovered source: it still denies.
+        gated = results["gated"]
+        assert (gated.is_error, gated.content, denied.exists()) == (True, "tool execution denied", False), gated
+        # `finish` ended the run: no third provider turn was needed.
+        assert len(recovered.calls) == 2, results
         for event in parked.values():
             event.set()
