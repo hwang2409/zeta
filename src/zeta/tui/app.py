@@ -45,6 +45,7 @@ from ..runtime.loop.persistence import DraftPersistence
 from ..submission.pipeline import SubmissionPipeline
 from ..telemetry import Telemetry
 from ..tools._shared.user_discovery import ExternalToolDiscovery
+from ..upgrade.hooks import tui_input_admission
 from . import overlay, render, theme
 from .agent_card import (
     AgentNavigation,
@@ -67,11 +68,7 @@ from .composer import (
 )
 from .fork_session import ForkRuntimeMixin, OwnedApproval, own_approvals
 from .hyperlinks import link_wrapped
-from .layout import (
-    CONTENT_MARGIN,
-    content_width,
-    status_toolbar,
-)
+from .layout import CONTENT_MARGIN, content_width, status_toolbar
 from .models import MODEL_CATALOGS
 from .models import load_model_catalog as _load_model_catalog
 from .overlay import OverlayControl
@@ -1174,6 +1171,8 @@ class TUIApp(
             self._submit_input(f"/{verb} {key}", internal=True)
 
     def _submit_input(self, value: str, *, internal: bool = False, steer: bool = False) -> bool:
+        if not tui_input_admission(self):
+            return False
         if not internal and self._open_panel_command(value):
             return True
         if self._startup_replay_active and self._input_loop_active:

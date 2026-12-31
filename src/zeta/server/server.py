@@ -35,6 +35,7 @@ from ..storage_format import (
 )
 from ..telemetry import Telemetry, TelemetryError
 from ..tools.code._guest import missing_runtime_notice
+from ..upgrade.hooks import serve_request_admission, serve_startup
 from . import (
     accounts,
     login,
@@ -67,6 +68,7 @@ from .protocol import (
     negotiate_protocol_version,
     negotiated_features,
     resource_error,
+    settles_admitted_work,
     storage_gated_off,
     storage_upgrade_signal,
 )
@@ -81,6 +83,7 @@ from .session_controllers import (
 from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
+from .upgrade_host import reopen_root
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +157,8 @@ class ZetaServer:
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
         self.home = Path(home).expanduser() if home is not None else _home()
+        # set by a signal or an upgrade drain; `run_server` then takes the ordinary close
+        self.stop_requested = asyncio.Event()
         self.socket_path = (
             Path(socket_path).expanduser().resolve()
             if socket_path is not None
@@ -466,6 +471,7 @@ class ZetaServer:
         )
         if (await self.refresh_home_settings())["settings_malformed"]:
             raise SessionError("settings.toml is malformed")
+        await serve_startup(self.home, lambda session_id: reopen_root(self, session_id))
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(
@@ -925,6 +931,7 @@ class _Client:
         request_id = request["id"]
         await self.connections.wait_until_settled(self)
         try:
+            await serve_request_admission(self, settles=settles_admitted_work(request["method"], self.features))
             with self._traced(request):
                 result = await self._dispatch(
                     request_id, request["method"], request["params"]

@@ -66,6 +66,8 @@ _MODULES = {
     "zeta.acp.quota": PROCESSES,
     "zeta.remote.transport": PROCESSES,
     "zeta.remote.update": PROCESSES,
+    "zeta.upgrade._provenance": PROCESSES,
+    "zeta.upgrade.lifecycle": PROCESSES,
     "zeta.remote_sync.ssh": PROCESSES,
     "scripts.bench.telemetry_capture_gate": PROCESSES,
     "zeta.telemetry.receiver.autostart": PROCESSES,

@@ -111,6 +111,17 @@ class SubmissionPipeline(ApprovalPipelineMixin):
         return self._provider_task
 
     @property
+    def quiet(self) -> bool:
+        """Nothing queued, deferred, consuming, or running, wakes included."""
+        return (
+            not self.active
+            and self._messages.empty()
+            and not self._deferred
+            and (self._consumer is None or self._consumer.done())
+            and (self._provider_task is None or self._provider_task.done())
+        )
+
+    @property
     def active_submission_id(self) -> int | None:
         return (
             None
