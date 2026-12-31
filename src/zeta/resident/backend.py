@@ -30,7 +30,7 @@ from ..core.session import SessionManager, SessionMetadata, account_home
 from ..core.thread_call import run_must_complete_thread_call
 from ..models.catalog import provider_for_model, validate_provider
 from ..oauth import CredentialReadError, ProviderLoginRequiredError
-from ..protocol.terminal_error import ProviderCause, provider_cause
+from ..protocol.terminal_error import MODEL_NOT_FOUND, ProviderCause, provider_cause
 from ..protocol.types import (
     CompletionBackend,
     ContextWindowBackend,
@@ -182,7 +182,8 @@ def provider_failure_cause(
         reason = classify_provider_failure(error)
         if reason == "provider_auth_failed":
             return LOGGED_OUT
-        return PROVIDER_ERROR if reason is not None or error.provider_error else None
+        # MODEL_NOT_FOUND without provider_error is the runtime's local listing refusal: still the provider's cause
+        return PROVIDER_ERROR if reason is not None or error.provider_error or error.code == MODEL_NOT_FOUND else None
     limit = getattr(error, "subscription_limit", None)
     if limit is not None:
         reset = getattr(limit, "resets_at", None)
