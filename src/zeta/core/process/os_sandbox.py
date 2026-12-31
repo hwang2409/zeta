@@ -1,6 +1,6 @@
 """The OS write sandbox for child-agent tool processes.
 
-The scope builder (``tools/_shared/sandbox.py``) decides which paths a child may write and
+The scope builder (``tools/_shared/write_scope.py``) decides which paths a child may write and
 hands this module an ``OsSandbox``; ``launch`` turns a tool argv into what the launcher
 (``core/process/shell.py``) runs, so pid, session, and process group stay the same.
 

@@ -22,6 +22,7 @@ from ....project_inbox import (
     InboxBusyError,
     InboxConflictError,
     InboxDeliveryPendingError,
+    InboxDeliveryRetiredError,
     InboxInvalidError,
     InboxReplyCloseError,
     is_message_id,
@@ -287,6 +288,9 @@ async def project_inbox_send(client, request_id, params, controller):
         except InboxDeliveryPendingError:
             # Saved as a durable intent: the sender republishes it, so the client must not resend.
             return {"data": {"message_id": message_id, "pending": True}}
+        except InboxDeliveryRetiredError as exc:
+            # The operator retired this delivery: not delivered, and nobody wakes for it.
+            raise invalid_resource_params(reason="delivery_retired", detail=str(exc)) from None
         except InboxReplyCloseError as exc:
             loop.notify_project_inbox_publication()
             return {"data": {

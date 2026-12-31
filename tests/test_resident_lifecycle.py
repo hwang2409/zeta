@@ -575,7 +575,7 @@ async def test_idle_relay_restore_zero_provider_calls_memory_off_and_detached_wa
             registry = ProjectRegistry(home / "projects")
             try:
                 inbox = ProjectInbox(registry, sessions_root=home / "sessions")
-                return inbox.read(project_id)["new"]
+                return inbox.snapshot(project_id)["new"]
             finally:
                 registry._storage_lease.close()
 
