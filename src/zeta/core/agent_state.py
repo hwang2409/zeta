@@ -1297,6 +1297,7 @@ class AgentStateMixin:
         killed_task_count: int | None,
         killed_task_ids_truncated: bool,
         canceled_tool_call_id: str | None = None,
+        cancel_reason: str | None = None,
         current_step: str | None = None,
         terminal_error: TerminalError | None = None,
     ) -> tuple[str, ...]:
@@ -1313,7 +1314,9 @@ class AgentStateMixin:
 
         if canceled_tool_call_id is not None:
             await self._commit_storage_command(
-                _MarkAgentCanceledCommand(tool_call_id=canceled_tool_call_id, current_step=current_step)
+                _MarkAgentCanceledCommand(
+                    tool_call_id=canceled_tool_call_id, reason=cancel_reason, current_step=current_step,
+                )
             )
         transferred: list[str] = []
         for marker_key, marker in self.agent_children().items():

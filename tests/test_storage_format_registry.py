@@ -998,6 +998,12 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset({"action"}),
         ),
         ShapeCase(
+            "response_action_reason",
+            validate_terminal_transition_data,
+            {"action": "cancel", "reason": "superseded"},
+            frozenset({"action"}),
+        ),
+        ShapeCase(
             "response_action_report",
             validate_terminal_transition_data,
             {"action": "finish", "report": {"status": "done", "summary": "ok"}},
@@ -2180,7 +2186,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         {"name", "path", "branch", "base", "base_sha"}
     )
     assert ACCEPTED_KEY_SETS["agent_lifecycle.worktree"] == frozenset(
-        {"name", "path", "branch", "base", "base_sha", "state"}
+        {"name", "path", "branch", "base", "base_sha", "state", "head", "dirty"}  # head, dirty: epoch 30
     )
     assert {
         storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS: 21,

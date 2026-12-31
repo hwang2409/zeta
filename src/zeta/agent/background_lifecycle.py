@@ -682,6 +682,7 @@ async def finish_background_child(
                 canceled_tool_call_id=(
                     tool_call.id if lifecycle_state == "canceled" else None
                 ),
+                cancel_reason=run_owner.cancel_reason,
             )
             child_terminal(getattr(child_loop, 'capture_recorder', None), child_instance_id, lifecycle_state, turns_used)
             for transferred_id in transferred:
