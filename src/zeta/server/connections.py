@@ -140,6 +140,7 @@ class _Connection:
     paused: bool = False
     # set when the run loop sees the peer gone while a request still runs
     lost: bool = False
+    gone: asyncio.Event = field(default_factory=asyncio.Event)  # set with ``lost``
     # set when a controller hello starts waiting for this lost holder to release
     contended: asyncio.Event = field(default_factory=asyncio.Event)
     # set when the slot is released, so a waiting controller hello can proceed
@@ -384,7 +385,11 @@ class ConnectionRegistry(ReplayOutput):
         if state is None:
             return None
         state.lost = True
+        state.gone.set()
         return state.contended
+
+    async def peer_gone(self, connection: Any) -> None:  # a read nobody will receive can stop
+        await (state.gone.wait() if (state := self._connections.get(connection)) else asyncio.sleep(0))
 
     async def wait_for_lost_controller(self, deadline: float) -> None:
         """If the controller slot is held by a lost holder, signal contention

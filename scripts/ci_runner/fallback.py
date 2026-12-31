@@ -1,12 +1,19 @@
-"""Fallback from the self-hosted macOS runner to GitHub-hosted runners (ZETA-583).
+"""Fallback from the self-hosted macOS runner to GitHub-hosted runners (ZETA-583, ZETA-639).
 
 GitHub keeps a job for an offline or busy self-hosted runner queued for up to 24 hours; it has no
 fallback of its own. ci-macos-fallback.yml runs this every few minutes. It finds runs of the two
 macOS workflows whose job for the self-hosted runner has waited longer than WAIT_SECONDS, cancels
 each such run, and reruns its failed jobs unless a newer commit of its branch or a PR close
 superseded it (such a run is only cancelled: on main its rerun would replace the newer pending run
-in the workflow's per-ref concurrency group). The macOS workflows send attempt 2 and later to
-macos-latest, so the rerun runs hosted. Jobs that already passed keep their result. A manual
+in the workflow's per-ref concurrency group). Because the single self-hosted runner runs both shards
+sequentially, a queued sibling never cancels a run while another self-hosted shard of the same run
+is in_progress, and once a self-hosted sibling completes, remaining wait is measured from
+max(job.created_at, sibling.completed_at). If any job of the run already failed or timed out,
+fallback cancels the run and reruns only the cancelled queued shard job (`actions/jobs/{id}/rerun`,
+never `rerun-failed-jobs`), so the red shard keeps its result and the aggregate reruns red;
+`stranded_runs` repairs cancelled red runs the same way. Otherwise it reruns failed jobs. The macOS
+workflows send attempt 2 and later to macos-latest, so the rerun runs hosted. Jobs that already
+passed keep their result. A manual
 dispatch (the self-hosted proof run, which waits for the one runner on purpose) never falls back.
 It also reruns a run it cancelled but could not rerun (a GitHub error or a timeout between the
 two), from the last 24 hours, unless it was superseded the same way.
@@ -26,6 +33,8 @@ import urllib.parse
 
 LABEL = "zeta-mini"
 WORKFLOWS = ("ci-macos-label.yml", "ci-macos-main.yml")
+SHARD_RED = ("failure", "timed_out")
+QUEUED_STATUSES = ("queued", "waiting", "pending")
 WAIT_SECONDS = 15 * 60
 CANCEL_WAIT_SECONDS = 180
 REPAIR_SECONDS = 24 * 60 * 60
@@ -51,16 +60,46 @@ def api(path: str, method: str = "GET") -> dict:
     return gh_api(path, method)
 
 
-def age(stamp: str, now: datetime.datetime) -> float:
-    return (now - datetime.datetime.fromisoformat(stamp)).total_seconds()
+def parse_time(stamp: str) -> datetime.datetime:
+    return datetime.datetime.fromisoformat(stamp)
+
+
+def has_red_job(jobs: list[dict]) -> bool:
+    """Whether any job of the run already completed with a real failure or timeout."""
+    return any(job.get("conclusion") in SHARD_RED for job in jobs)
+
+
+def wait_since(job: dict, latest_sibling_done: datetime.datetime | None) -> datetime.datetime:
+    """Effective queue start time for a queued self-hosted shard."""
+    created = parse_time(job["created_at"])
+    return max(created, latest_sibling_done) if latest_sibling_done else created
 
 
 def waiting_jobs(run_id: int, now: datetime.datetime) -> list[dict]:
-    """Jobs of the run's latest attempt that ask for the self-hosted runner and have waited too long."""
+    """Jobs of the run's latest attempt that ask for the self-hosted runner and have waited too long.
+
+    On a single sequential self-hosted runner, a queued sibling waits behind its own running shard:
+    never cancel a run while a self-hosted shard of the same run is in_progress. Once a self-hosted
+    sibling has completed, measure remaining wait from max(job.created_at, sibling.completed_at).
+    """
     jobs = api(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
-    return [job for job in jobs
-            if LABEL in job.get("labels", []) and job.get("status") in ("queued", "waiting", "pending")
-            and age(job["created_at"], now) > WAIT_SECONDS]
+    self_hosted = [job for job in jobs if LABEL in (job.get("labels") or [])]
+    if any(job.get("status") == "in_progress" for job in self_hosted):
+        return []
+    latest_sibling_done = max(
+        (
+            parse_time(job["completed_at"])
+            for job in self_hosted
+            if job.get("status") == "completed" and job.get("completed_at")
+        ),
+        default=None,
+    )
+    return [
+        job
+        for job in self_hosted
+        if job.get("status") in QUEUED_STATUSES
+        and (now - wait_since(job, latest_sibling_done)).total_seconds() > WAIT_SECONDS
+    ]
 
 
 def fell_back(job: dict) -> bool:
@@ -97,11 +136,11 @@ def superseded(run: dict) -> bool:
     return False
 
 
-def stranded_runs(now: datetime.datetime) -> list[dict]:
+def stranded_runs(now: datetime.datetime) -> list[tuple[dict, list[dict]]]:
     """Cancelled attempt-1 runs of the last REPAIR_SECONDS with a job this cancelled that no newer commit or PR
-    close superseded; the newest such run per branch."""
+    close superseded; the newest such run per branch, paired with its latest-attempt jobs."""
     since = (now - datetime.timedelta(seconds=REPAIR_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    runs = []
+    runs: list[tuple[dict, list[dict]]] = []
     for workflow in WORKFLOWS:
         seen: set = set()
         # every status, newest first
@@ -114,11 +153,25 @@ def stranded_runs(now: datetime.datetime) -> list[dict]:
             if any(fell_back(job) for job in jobs):
                 seen.add(run.get("head_branch"))
                 if not superseded(run):
-                    runs.append(run)
+                    runs.append((run, jobs))
     return runs
 
 
-def rerun(run_id: int) -> None:
+def rerun_job(run_id: int, job: dict) -> None:
+    api(f"actions/jobs/{job['id']}/rerun", "POST")
+    print(f"run {run_id}: reran job {job['id']} ({job['name']}) to preserve red sibling")
+
+
+def rerun(run_id: int, jobs: list[dict] | None = None, *, rerun_candidates: list[dict] | None = None) -> None:
+    if jobs is not None and has_red_job(jobs):
+        candidates = rerun_candidates if rerun_candidates is not None else [job for job in jobs if fell_back(job)]
+        if len(candidates) != 1:
+            msg = (f"expected 1 job to rerun on red run, found {len(candidates)}; rerunning first only"
+                   if candidates else "red run has no cancelled self-hosted job to rerun; skipped")
+            print(f"::warning title=macOS fallback::run {run_id}: {msg}")
+        if candidates:
+            rerun_job(run_id, candidates[0])
+        return
     api(f"actions/runs/{run_id}/rerun-failed-jobs", "POST")
     print(f"run {run_id}: reran its failed jobs")
 
@@ -146,7 +199,8 @@ def fall_back(run: dict, jobs: list[dict]) -> None:
     if superseded(run):
         print(f"run {run_id}: a newer commit of its branch or a PR close superseded it; cancelled only")
     else:
-        rerun(run_id)
+        run_jobs = api(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
+        rerun(run_id, run_jobs, rerun_candidates=jobs)
 
 
 def main() -> int:
@@ -158,11 +212,11 @@ def main() -> int:
     except subprocess.CalledProcessError as error:
         failed, stranded = 1, []
         print(f"::error title=macOS fallback::listing cancelled runs: {error.stderr.strip()}")
-    for run in stranded:
+    for run, jobs in stranded:
         print(f"::warning title=macOS fallback::run {run['id']} was cancelled for the self-hosted runner "
               "and not rerun; rerun it")
         try:
-            rerun(run["id"])
+            rerun(run["id"], jobs)
         except subprocess.CalledProcessError as error:
             failed += 1
             print(f"::error title=macOS fallback::run {run['id']}: {error.stderr.strip()}")

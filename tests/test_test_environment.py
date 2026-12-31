@@ -76,7 +76,7 @@ def test_root_pytest_refuses_bootstrap_home_inside_passwd_home(
         env=os.environ | {"PYTHONPATH": str(repo), "PYTEST_ADDOPTS": ""},
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=hang_guard(30),
         check=False,
     )
     output = result.stdout + result.stderr
@@ -140,7 +140,7 @@ def test_source_only_session_guards_the_collection_home(tmp_path: Path, mode: st
         env=environment,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=hang_guard(30),
         check=False,
     )
     output = result.stdout + result.stderr
@@ -192,7 +192,7 @@ def test_fd_guard_attributes_outer_hook_teardown_to_the_test(tmp_path: Path) -> 
         cwd=probe,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=hang_guard(30),
         check=False,
     )
     output = result.stdout + result.stderr
@@ -239,7 +239,7 @@ def test_fd_guard_rejects_cumulative_small_leaks(
         cwd=probe,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=hang_guard(30),
         check=False,
     )
     output = result.stdout + result.stderr
@@ -290,7 +290,7 @@ def test_fd_guard_counts_only_reachable_owners(tmp_path: Path, reachable: bool) 
         cwd=probe,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=hang_guard(30),
         check=False,
     )
     output = result.stdout + result.stderr
@@ -331,7 +331,7 @@ def test_fd_guard_skips_collection_when_fd_count_is_stable(tmp_path: Path) -> No
         cwd=probe,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=hang_guard(30),
         check=False,
     )
 
@@ -386,7 +386,7 @@ def test_fd_guard_propagates_worker_breach_to_xdist_controller(
         cwd=probe,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=hang_guard(30),
         check=False,
     )
     output = result.stdout + result.stderr
@@ -860,7 +860,7 @@ def test_fd_guard_tolerates_crashed_xdist_worker(tmp_path: Path) -> None:
         cwd=probe,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=hang_guard(60),
         check=False,
     )
     output = result.stdout + result.stderr

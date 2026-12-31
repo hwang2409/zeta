@@ -37,6 +37,7 @@ from zeta.session_retention import (
 )
 from zeta.storage_format import open_writer
 from zeta.tui.cards.retention import render_retention_card
+from zeta.tui.runtime.resume_choices import ResumeChoices
 
 VISIBLE_MODES = (
     ("preview", False, "retention · preview"),
@@ -505,6 +506,7 @@ def test_tui_resume_entry_survives_retention_owner(
     class _App:
         new_session_requested = False
         ephemeral_root = None
+        resume_choices = ResumeChoices()
 
         def __init__(self, opened: object) -> None:
             self.loop = type("Loop", (), {})()

@@ -34,6 +34,7 @@ class ApprovalRecord:
     phase: Literal["starting", "pending", "settling"] = "starting"
     disposition: str = "active"
     request: ApprovalRequest | None = None
+    code_parent_id: str | None = None
     grant: ApprovalRequest | None = None
     grant_committed: bool = False
     grant_event_published: bool = False

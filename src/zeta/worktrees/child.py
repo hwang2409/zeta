@@ -137,6 +137,7 @@ def reserve_or_recover(
         path=Path(target.path),
         branch=target.branch,
         base_sha=target.base_sha,
+        base=target.base,
     )
     with track_child_spawn_lock(ChildSpawnLockKind.WORKTREE_NAME, enter_shape_rank=True):
         result = reserve_or_recover_worktree(
@@ -198,6 +199,7 @@ def verify_adopted(
         path=Path(target.path),
         branch=target.branch,
         base_sha=target.base_sha,
+        base=target.base,
     )
     with track_child_spawn_lock(ChildSpawnLockKind.WORKTREE_NAME, enter_shape_rank=True):
         return verify_existing_worktree(
