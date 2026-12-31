@@ -915,6 +915,8 @@ async def test_external_frame_failure_preserves_partial_work(tmp_path):
             assert "acp_limit: inbound frame" in projected
             assert "[secret omitted]" in projected
             assert "fixturecredentialcanary1234" not in projected
+            assert "[OAuth callback redacted]" in projected
+            assert "oauthcallbackcanary5678" not in projected
             assert "reply-tail-canary" not in projected
             assert "raw-wire-canary" not in projected
         assert len(child["final_result"].encode()) < 2_000

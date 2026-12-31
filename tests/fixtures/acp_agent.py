@@ -295,6 +295,7 @@ def run():
         Path("inspection.txt").write_text("fixture artifact")
         update("tool_call", content=[], toolCallId="inspect", title="Inspect artifact", status="completed")
         update(text="Inspection reached the artifact.\n")
+        update(text="Login at http://localhost:1455/auth/callback?code=oauthcallbackcanary5678&state=s\n")
         update(text="Authorization: Bearer ")
         update(text="fixturecredentialcanary1234\n" + "é" * 900 + "\n")
         update(text="reply-tail-canary\n" + "x" * 12_000)
