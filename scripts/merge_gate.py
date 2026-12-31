@@ -1699,10 +1699,14 @@ def not_ready(gate: Gate, entry: dict, required: list[str], red: tuple[str, set[
         pr = gate.read_pr(entry["pr"])
         if merged_sha(pr):
             return "merged by hand; its own run settles that merge", False
-        if pr["head"]["sha"] != entry["head"] or pr.get("state") != "open" or pr.get("draft"):
+        if pr["head"]["sha"] != entry["head"]:
+            return f"head moved to {pr['head']['sha'][:12]}, expected {entry['head'][:12]}", True
+        if pr.get("state") != "open" or pr.get("draft"):
             return f"not open at its reviewed head {entry['head'][:12]}", True
         runs = gate.check_runs(entry["head"])
         states = {name: outcome(runs.get(name)) for name in required}
+        with gate.state.locked():
+            gate.state.observe(entry.get("admission_key"), entry["head"], states)
         verdict = classify(states)
         if verdict == "fail":
             failed = ", ".join(name for name, state in states.items() if state == "failure")
@@ -2528,6 +2532,8 @@ def refuse_red_head(gate: Gate, head: str) -> None:
     """Before the queue: a `run --head` whose head already failed a required check exits 1, so it never costs a
     train round. A pending head joins and rides once green."""
     runs = gate.check_runs(head)
+    if not any(outcome(run) == "failure" for run in runs.values()):
+        return
     failed = [name for name in required_checks(gate) if outcome(runs.get(name)) == "failure"]
     if failed:
         raise GateExit(REFUSED, f"required check failed on head {head[:12]}: {', '.join(failed)}; fix it and re-run "
