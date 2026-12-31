@@ -12,6 +12,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from tests.support.login import isolated_logins
+from tests.support.owned import hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.serve_contract import ServeContract, validate_frame
 from tests.support.server_client import open_serve_tcp, request
@@ -130,7 +131,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_session_detail
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
-        resident_health_v1:resident_health
+        resident_health_v1:resident_health resume_candidates_v1:resume_candidates
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
     """,
 }
@@ -310,6 +311,7 @@ _OWNER_FAILURE_CASES = {
         "zeta.runtime.loop.idle_compaction.IdleCompaction.request", {"session_id": "test-session"},
     ),
     "watch": ("zeta.watch.reader.list_watches", {"session_id": "test-session", "action": "list"}),
+    "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
 }
 
 
@@ -335,13 +337,16 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
     manager = SimpleNamespace(project_registry=registry)
     client = SimpleNamespace(
         features=frozenset(),
-        connections=SimpleNamespace(run_blocking=run_blocking, run_read=run_read),
+        connections=SimpleNamespace(
+            run_blocking=run_blocking, run_read=run_read, peer_gone=lambda _client: asyncio.sleep(hang_guard()),
+        ),
         logins=isolated_logins(tmp_path),
         mcp_auth_owner=None,
         server=SimpleNamespace(
             home=tmp_path, _mcp_auth=MCPAuth(),
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
+            manager=manager, read_scope=lambda: ReadScope("test-project"),
         ),
     )
     controller = SimpleNamespace(
@@ -1997,6 +2002,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WATCH_INPUT,
         StorageFeature.CHILD_PARK,
         StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
         StorageFeature.EVICTION_VIEW_ZLIB,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
@@ -2011,7 +2017,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_24 = storage_upgrade(24)
     assert upgrade_24 is not None and upgrade_24.features == (
         StorageFeature.OPENAI_ACCOUNTS, StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK,
-        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
         "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1",
@@ -2020,19 +2026,21 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_25 is not None
     assert upgrade_25.features == (
         StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
+        StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == ["resident_budget_ceiling_v1", "watch_v1"]
-    # feature-branch dev epochs (renumbered to main+1 at port): CHILD_PARK gates watch_v1, and the
-    # next epoch's WATCH_INPUT changes no serve feature
-    park, watch_input = FEATURE_EPOCHS[StorageFeature.CHILD_PARK], FEATURE_EPOCHS[StorageFeature.WATCH_INPUT]
+    upgrade_26 = storage_upgrade(26)
+    assert upgrade_26 is not None and upgrade_26.features == (
+        StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK, StorageFeature.MODEL_CATALOG_TERMINAL_ERROR,
+    )
+    assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["watch_v1"]
+    # epoch 28 (main+1) owns both CHILD_PARK, which gates watch_v1, and WATCH_INPUT, which gates no serve feature
+    assert FEATURE_EPOCHS[StorageFeature.CHILD_PARK] == FEATURE_EPOCHS[StorageFeature.WATCH_INPUT] == 28
     assert STORAGE_GATED_FEATURES[FeatureDescriptor.WATCH_V1] is StorageFeature.CHILD_PARK
-    before_park = storage_upgrade(park - 1)
-    assert before_park is not None and before_park.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
-    assert storage_upgrade_signal(before_park)["unavailable_features"] == ["watch_v1"]
-    before_input = storage_upgrade(park)
-    assert before_input is not None and before_input.features == (StorageFeature.WATCH_INPUT,)
-    assert storage_upgrade_signal(before_input)["unavailable_features"] == []
-    assert storage_upgrade(watch_input) is None
+    upgrade_27 = storage_upgrade(27)
+    assert upgrade_27 is not None and upgrade_27.features == (StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK)
+    assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == ["watch_v1"]
+    assert storage_upgrade(28) is None
 
 
 @pytest.mark.asyncio

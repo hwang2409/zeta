@@ -10,11 +10,10 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial, wraps
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol
 
 import httpx
 
@@ -26,7 +25,11 @@ from ..accounts._credential_identity import (
 from ..core.abort import AbortSignal
 from ..core.checkpoints import ConversationEntry
 from ..core.http_privacy import response_from_error
-from ..core.session_tree_budget import AttemptLease, BudgetUsageError, TurnLease
+from ..core.session_tree_budget import (
+    AttemptLease,
+    BudgetUsageError,
+    TurnLease,
+)
 from ..core.thread_call import run_must_complete_thread_call
 from ..oauth import ProviderLoginRequiredError
 from ..protocol.types import (
@@ -52,12 +55,7 @@ from ..telemetry.facts import (
     open_provider_code,
 )
 from ..telemetry.final_body import current_logical_call, use_logical_call
-from .must_complete_close import (
-    DeadlineClock,
-    MonotonicDeadlineClock,
-    MustCompleteClose,
-    task_is_cancelling,
-)
+from .must_complete_close import DeadlineClock, MonotonicDeadlineClock
 from .rate_limit_hold import (
     RATE_LIMIT_CREDENTIAL_POLL_SECONDS,
     RATE_LIMIT_PROBE_SECONDS,
@@ -70,6 +68,14 @@ from .rate_limit_hold import (
     rate_limit_hold_text,
     retry_after_seconds,
     subscription_limit_wait,
+)
+from .stream_attempt import (
+    AttemptSignal,
+    AuthCapableProviderAttempt,
+    IteratorProviderAttempt,
+    ProviderAttempt,
+    TransportActivity,
+    _AttemptUsage,
 )
 
 MAX_PROVIDER_ATTEMPTS = 5
@@ -93,21 +99,13 @@ _TERMINAL_ERROR_CODES = {
 }
 
 
+class CompletionClock(DeadlineClock, Protocol):
+    def call_at(self, deadline: float, callback: Callable[[], None]) -> Callable[[], None]: ...
+
+
 class ResetPolicy(Enum):
     ALLOW_ASSISTANT_RESET = auto()
     NO_RESET = auto()
-
-
-class TransportActivity(Enum):
-    TRANSPORT_ONLY = auto()
-    MODEL_PROGRESS = auto()
-
-
-@dataclass(frozen=True, slots=True)
-class AttemptSignal:
-    activity: TransportActivity
-    event: StreamEvent | None = None
-
 
 
 def _first_provider_error(*errors: BaseException | None) -> BaseException | None:
@@ -379,215 +377,12 @@ class CompletionControl:
     session_tree_turn: TurnLease | None = None
 
 
-class ProviderAttempt(Protocol):
-    def __aiter__(self) -> ProviderAttempt: ...
-
-    async def __anext__(self) -> AttemptSignal: ...
-
-    async def aclose(self) -> None: ...
-
-
-@runtime_checkable
-class AuthCapableProviderAttempt(ProviderAttempt, Protocol):
-    async def refresh_auth(self) -> str: ...
-
-
-_ACTIVITY_REPORTER: ContextVar[Callable[[TransportActivity], None] | None] = (
-    ContextVar("provider_activity_reporter", default=None)
-)
-
-
-def report_transport_activity(
-    activity: TransportActivity = TransportActivity.TRANSPORT_ONLY,
-) -> None:
-    reporter = _ACTIVITY_REPORTER.get()
-    if reporter is not None:
-        reporter(activity)
-
-
-def report_provider_record(event_type: str) -> None:
-    activity = (
-        TransportActivity.TRANSPORT_ONLY
-        if event_type
-        in {"keepalive", "ping", "response.in_progress", "response.metadata"}
-        else TransportActivity.MODEL_PROGRESS
-    )
-    report_transport_activity(activity)
-
-
 def is_completion_sentinel(event: StreamEvent) -> bool:
     """Return whether ``event`` ends a completion; a truncated end is a salvage."""
     return (
         event.type is StreamEventType.MESSAGE_END
         and event.data.get("truncated") is not True
     )
-
-
-_ATTEMPT_END = object()
-
-
-# how long an attempt close may run before its owner stops it; below the
-# lease drain bound, so a stuck close releases its borrow before the lease
-# close names it.
-ATTEMPT_CLOSE_BOUND = 20.0
-
-
-class IteratorProviderAttempt:
-    """Expose decoder activity and output through one owned attempt handle."""
-
-    def __init__(self, source: AsyncIterator[StreamEvent]) -> None:
-        self._source = source
-        self._close = MustCompleteClose("provider attempt", ATTEMPT_CLOSE_BOUND)
-        self._producer: asyncio.Task[None] | None = None
-        self._queue: asyncio.Queue[AttemptSignal | BaseException | object] = (
-            asyncio.Queue()
-        )
-        self._resume = asyncio.Event()
-        self._resume.set()
-        self._resume_after_event = False
-        self._producer_error: BaseException | None = None
-        self._error_delivered = False
-
-    def __aiter__(self) -> IteratorProviderAttempt:
-        return self
-
-    def _report(self, activity: TransportActivity) -> None:
-        self._queue.put_nowait(AttemptSignal(activity))
-
-    async def _produce(self) -> None:
-        try:
-            while True:
-                # test-contract: seam the owner cancels the attempt producer
-                await self._resume.wait()
-                self._resume.clear()
-                event = await self._source.__anext__()
-                await self._queue.put(
-                    AttemptSignal(TransportActivity.MODEL_PROGRESS, event)
-                )
-        except BaseException as error:  # forward control exceptions too
-            if isinstance(error, GeneratorExit) and not self._in_producer_task():
-                # the task was destroyed pending because its owner dropped the
-                # attempt unclosed: nobody reads the queue, and a close never waits.
-                raise
-            self._producer_error = error
-            await self._queue.put(error)
-        await self._queue.put(_ATTEMPT_END)
-
-    def _in_producer_task(self) -> bool:
-        try:
-            return asyncio.current_task() is self._producer
-        except RuntimeError:  # a garbage-collected close runs with no loop
-            return False
-
-    async def __anext__(self) -> AttemptSignal:
-        if self._producer is None:
-            # the reporter lives only in the producer's own context, so no
-            # exit path (not even a garbage-collected close) has to reset it.
-            context = copy_context()
-            context.run(_ACTIVITY_REPORTER.set, self._report)
-            self._producer = asyncio.create_task(self._produce(), context=context)
-        if self._resume_after_event:
-            self._resume_after_event = False
-            self._resume.set()
-        item = await self._queue.get()
-        if item is _ATTEMPT_END:
-            raise StopAsyncIteration
-        if isinstance(item, BaseException):
-            self._error_delivered = True
-            raise item
-        assert isinstance(item, AttemptSignal)
-        if item.event is not None:
-            self._resume_after_event = True
-        return item
-
-    async def aclose(self) -> None:
-        # the close runs as one owned task: a cancelled caller (task deadline,
-        # client disconnect, server close) cannot stop it before the source
-        # closes and releases what it holds (an HTTP lease borrow); it only
-        # tells the close not to wait on slow transport closes.
-        self._close.start(self._close_source)
-        if task_is_cancelling():
-            self._close.abort()
-        try:
-            await self._close.wait()
-        except asyncio.CancelledError:
-            self._close.abort()
-            raise
-
-    async def _close_source(self) -> None:
-        producer = self._producer
-        if producer is not None:
-            if producer.cancel():
-                await _drain_cancelled(producer)
-                # this close cancelled the producer; a bare cancellation is not
-                # a source outcome (a chained one still carries the source error).
-                if (
-                    isinstance(self._producer_error, asyncio.CancelledError)
-                    and self._producer_error.__cause__ is None
-                ):
-                    self._producer_error = None
-            else:
-                # test-contract: seam producer completion must drain fully
-                await asyncio.gather(producer, return_exceptions=True)
-        close = getattr(self._source, "aclose", None)
-        if close is not None:
-            try:
-                # test-contract: seam the owner abort or bound ends this source close
-                await close()
-            except asyncio.CancelledError as error:
-                if self._producer_error is not None:
-                    raise error from self._producer_error
-                raise
-        if self._undelivered_error is not None:
-            raise self._undelivered_error
-
-    @property
-    def _undelivered_error(self) -> BaseException | None:
-        error = self._producer_error
-        if error is None or self._error_delivered:
-            return None
-        if isinstance(error, asyncio.CancelledError) and error.__cause__ is None:
-            return None
-        return error
-
-
-async def _drain_cancelled(producer: asyncio.Task[None]) -> None:
-    """Wait for a cancelled producer to unwind; an owner abort does not skip it."""
-    try:
-        # test-contract: seam producer cancellation must drain fully
-        await asyncio.gather(producer, return_exceptions=True)
-    except asyncio.CancelledError:
-        # abort: the gather passed the cancellation on to the producer, and the
-        # close keeps waiting for it to release what it holds. this wait is not
-        # bounded here: the owner's terminal bound cancels it and stops waiting.
-        # test-contract: seam the owner bound ends this drain
-        await asyncio.gather(producer, return_exceptions=True)
-
-
-class AuthIteratorProviderAttempt(IteratorProviderAttempt):
-    def __init__(
-        self,
-        source: AsyncIterator[StreamEvent],
-        refresh: Callable[[], Awaitable[str]],
-        map_error: Callable[[BaseException], BaseException] | None = None,
-    ) -> None:
-        super().__init__(source)
-        self._refresh = refresh
-        self._map_error = map_error
-
-    async def __anext__(self) -> AttemptSignal:
-        try:
-            return await super().__anext__()
-        except BaseException as error:
-            if self._map_error is None:
-                raise
-            mapped = self._map_error(error)
-            if mapped is error:
-                raise
-            raise mapped from error
-
-    async def refresh_auth(self) -> str:
-        return await self._refresh()
 
 
 class _MethodAdapter:
@@ -637,7 +432,9 @@ class ProviderAdapter(Protocol):
         messages: Sequence[Message],
         tool_schemas: Sequence[ToolSchema],
         token: str | None = None,
-    ) -> ProviderAttempt: ...
+    ) -> ProviderAttempt:
+        """Leased decoders run in an IteratorProviderAttempt and report usage there."""
+        ...
 
 
 class PrematureCompletionError(RuntimeError):
@@ -692,7 +489,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         tool_schemas: Sequence[ToolSchema],
         control: CompletionControl,
         *,
-        clock: DeadlineClock | None = None,
+        clock: CompletionClock | None = None,
         wait: Callable[[float], Awaitable[None]] | None = None,
         transport_idle: float = TRANSPORT_IDLE_SECONDS,
         model_idle: float = MODEL_PROGRESS_IDLE_SECONDS,
@@ -707,7 +504,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._model_idle = model_idle
         self._attempt: ProviderAttempt | None = None
         self._lease: AttemptLease | None = None
-        self._observed_usage: Mapping[str, Any] | None = None
+        self._usage: _AttemptUsage | None = None
         self._token: str | None = None
         self._refreshed = False
         self._committed = False
@@ -755,7 +552,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 raise RuntimeError("provider retry budget exhausted")
             assert self._attempt is not None
             try:
-                signal = await self._read_signal(self._attempt)
+                signal = await self._read_progress(self._attempt)
             except StopAsyncIteration:
                 if self._attempt_salvaged:
                     await self._terminate()
@@ -818,6 +615,20 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 await self._terminate(event.error)
             self._observe(event)
             if terminal_event:
+                if (
+                    (usage := self._usage) is not None
+                    and usage.latest is None
+                    and usage.read_observed is None
+                    and usage.success_usage_error is None
+                ):
+                    event_usage = event.data.get("usage")
+                    if (
+                        isinstance(event_usage, Mapping)
+                        and {"input_tokens", "output_tokens"} <= event_usage.keys()
+                    ):
+                        usage.read_observed = dict(event_usage)
+                    else:
+                        usage.success_usage_error = {}
                 await self._terminate()
             return event
 
@@ -842,6 +653,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if turn is not None:
                 self._check_auth_replay_control()
                 self._lease = await turn.admit_attempt()
+                self._usage = _AttemptUsage()
                 self._check_auth_replay_control()
             if (call := self._logical_call) is not None:
                 self._fact(Decision.PROBE_OPENED if self._rate_limit_hold else Decision.ATTEMPT_OPENED,
@@ -850,14 +662,58 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             self._attempt_salvaged = False
             self._attempt_credential = await _attempt_selection(self._adapter, self._token_credential)
             with use_logical_call(self._logical_call), _observe_selection(self._attempt_credential):
-                self._attempt = self._adapter.create_attempt(
+                attempt = self._adapter.create_attempt(
                     self._messages, self._tool_schemas, self._token
                 )
+                if isinstance(attempt, IteratorProviderAttempt):
+                    attempt._usage = self._usage
+                    attempt._coalesce_wire = self._control.task_deadline is None
+                self._attempt = attempt
         except BaseException as error:
             await self._terminate(error)
             raise
         self._transport_deadline = None
         return True
+
+    async def _read_progress(self, attempt: ProviderAttempt) -> AttemptSignal:
+        signal = await self._read_signal(attempt)
+        if (
+            self._control.task_deadline is not None
+            or signal.activity is not TransportActivity.TRANSPORT_ONLY
+            or self._clock.now() < self._model_deadline
+        ):
+            return signal
+        # The wire wake already satisfied the transport watchdog. The grace
+        # arbitrates only against the still-expired model progress watchdog.
+        stalled = ProviderStallError("model progress", self._model_idle)
+        # The coalesced fast read cannot resolve a model-expiry tie. Replay
+        # the queued wire wakes using the old arbitration, but do not grant
+        # another window for wire arriving during grace.
+        if isinstance(attempt, IteratorProviderAttempt):
+            # Recreate the first reader's deferred handoff. Await a future,
+            # not a bare yield: cancellation must wake the owner at the time
+            # of the request rather than on a previously scheduled turn.
+            loop = asyncio.get_running_loop()
+            wake = loop.create_future()
+            def complete_handoff() -> None:
+                if not wake.done():
+                    wake.set_result(None)
+
+            handoff = loop.call_soon(complete_handoff)
+            try:
+                await wake
+            finally:
+                handoff.cancel()
+            for replays in range(attempt._wire_replays, -1, -1):
+                ready = await self._await_step(
+                    attempt.read_during_model_expiry(replays),
+                    deadline=self._model_deadline,
+                    deadline_error=stalled,
+                    deadline_wins_tie=False,
+                )
+                if ready.activity is not TransportActivity.TRANSPORT_ONLY:
+                    return ready
+        raise stalled
 
     async def _read_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
         if self._transport_deadline is None:
@@ -871,44 +727,77 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             self._model_deadline,
             float("inf") if task_deadline is None else task_deadline,
         )
-        if task_deadline is not None and task_deadline <= min(
-            self._transport_deadline, self._model_deadline
-        ):
-            deadline_error: BaseException = TaskDeadlineExceeded(
-                "finish-gate task safety bound expired"
-            )
-        else:
-            kind = (
-                "model progress"
-                if self._model_deadline < self._transport_deadline
-                else "transport"
-            )
-            seconds = (
-                self._model_idle
-                if kind == "model progress"
-                else self._transport_idle
-            )
-            deadline_error = ProviderStallError(kind, seconds)
         with use_logical_call(self._logical_call), _observe_selection(self._attempt_credential):
-            return await self._await_step(
-                self._read_observed_signal(attempt) if self._lease is not None else attempt.__anext__(),
-                deadline=deadline,
-                deadline_error=deadline_error,
-                deadline_wins_tie=(
-                    task_deadline is not None and task_deadline == deadline
-                ),
-            )
+            if task_deadline is not None:
+                # A wire wake at model expiry can be followed by a read at
+                # turn expiry. Re-arbitrate every read in that case, preserving
+                # the old task race and queued wire order for the whole turn.
+                turn_wins = task_deadline == deadline
+                return await self._await_step(
+                    self._read_turn_signal(attempt) if self._usage is not None else anext(attempt),
+                    deadline=deadline,
+                    deadline_error=(
+                        TaskDeadlineExceeded("finish-gate task safety bound expired")
+                        if turn_wins else self._idle_error()
+                    ),
+                    deadline_wins_tie=turn_wins,
+                )
+            loop = asyncio.get_running_loop()
+            timeout = asyncio.timeout_at(None)
+            deferred: asyncio.Handle | None = None
 
-    async def _read_observed_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
+            def arm_cancel() -> None:
+                nonlocal deferred
+                deferred = loop.call_soon(timeout.reschedule, loop.time())
+
+            def expire() -> None:
+                nonlocal deferred
+                # A timer wake, its completion callback, and arbitration
+                # were separate turns in the old race. A ready read can win.
+                deferred = loop.call_soon(arm_cancel)
+
+            provider_timeout = None
+            try:
+                async with timeout:
+                    disarm = self._clock.call_at(deadline, expire)
+                    try:
+                        # test-contract: seam the idle deadline bounds the queue read
+                        return await anext(attempt)
+                    except TimeoutError as error:
+                        provider_timeout = error
+                        raise
+                    finally:
+                        disarm()
+                        if deferred is not None:
+                            deferred.cancel()
+            except TimeoutError as error:
+                if error is provider_timeout or not timeout.expired():
+                    raise
+
+        # The base wait drained its losing reader before finishing the attempt.
+        # Give already-scheduled producer and caller callbacks the same chance
+        # to run before selecting the cleanup outcome.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        raise self._idle_error()
+
+    def _idle_error(self) -> ProviderStallError:
+        if self._model_deadline < self._transport_deadline:
+            return ProviderStallError("model progress", self._model_idle)
+        return ProviderStallError("transport", self._transport_idle)
+
+    async def _read_turn_signal(self, attempt: ProviderAttempt) -> AttemptSignal:
+        observation = self._usage
+        assert observation is not None
         signal = await anext(attempt)
-        event = signal.event
-        if event is not None:
+        # Match the old step task: observe the consumed record before the
+        # timer can discard the step's result. This is not a decoder report.
+        if (event := signal.event) is not None:
             usage = event.data.get("usage")
             if isinstance(usage, Mapping) and {"input_tokens", "output_tokens"} <= usage.keys():
-                self._observed_usage = dict(usage)
-            elif is_completion_sentinel(event) and self._observed_usage is None:
-                # A successful completion must have a complete observation.
-                self._observed_usage = {}
+                observation.read_observed = dict(usage)
+            elif is_completion_sentinel(event) and observation.read_observed is None:
+                observation.read_observed = {}
         return signal
 
     def _observe(self, event: StreamEvent) -> None:
@@ -1280,7 +1169,9 @@ class CompletionRun(AsyncIterator[StreamEvent]):
 
     async def _finish_attempt(self, primary: BaseException | object | None = None) -> None:
         lease, self._lease = self._lease, None
-        usage, self._observed_usage = self._observed_usage, None
+        # Read the per-attempt observation after teardown, before settlement.
+        # The producer cannot update a later attempt's observation.
+        usage, self._usage = self._usage, None
         try:
             await self._finish_transport(primary)
         except BaseException as error:
@@ -1289,7 +1180,14 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         finally:
             if lease is not None:
                 try:
-                    await lease.settle(usage)
+                    settled_usage = None
+                    if usage is not None:
+                        settled_usage = usage.latest
+                        if settled_usage is None:
+                            settled_usage = usage.read_observed
+                        if primary is None and usage.success_usage_error is not None:
+                            settled_usage = usage.success_usage_error
+                    await lease.settle(settled_usage)
                 except BudgetUsageError:
                     # An invalid observation must not replace a provider failure
                     # or cancellation that already owns the outcome.
@@ -1393,7 +1291,7 @@ def complete(
     tool_schemas: Sequence[ToolSchema],
     *,
     control: CompletionControl,
-    clock: DeadlineClock | None = None,
+    clock: CompletionClock | None = None,
     wait: Callable[[float], Awaitable[None]] | None = None,
     transport_idle: float = TRANSPORT_IDLE_SECONDS,
     max_stall_retries: int = MAX_STALL_RETRIES,

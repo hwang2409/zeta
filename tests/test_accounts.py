@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from io import StringIO
 from pathlib import Path
@@ -455,6 +455,9 @@ def _run_virtual_clock_codex_turn(
     class VirtualClock:
         def now(self) -> float:
             return now[0]
+
+        def call_at(self, _deadline: float, _callback: Callable[[], None]) -> Callable[[], None]:
+            return lambda: None
 
         async def wait_until(self, _deadline: float) -> None:
             await await_or_fail(
