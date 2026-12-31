@@ -333,6 +333,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .inbox-question { padding: .45rem .55rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); display: grid; gap: .3rem; min-width: 0; }
 #inbox-rows #inbox-compose .inbox-question { background: var(--canvas); }
 .question-options { margin: 0; padding-inline-start: 1.25rem; font-size: .875rem; display: grid; gap: .2rem; max-height: 7rem; overflow: auto; }
+.question-default { margin-inline-start: .4rem; background: var(--tint); color: var(--accent); }
 .question-recommendation { font-size: .875rem; overflow-wrap: anywhere; max-height: 5rem; overflow: auto; }
 @media (min-width: 44.01rem) {
   #project-inbox .question-why { max-height: min(34rem, 50dvh); }

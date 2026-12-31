@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from hashlib import sha256
 from unittest.mock import patch
 
@@ -379,5 +380,65 @@ async def test_state_attention_card_rows_need_feature_and_controller(tmp_path):
             rows = json.loads(raw)["result"]["items"]
             assert rows and all(set(row) == set(ATTENTION_KEYS.split()) for row in rows)
             assert MARKER not in raw, "an observer or unnegotiated client must not get the item context"
+    finally:
+        await contract.close()
+
+
+async def test_state_attention_card_legacy_long_why_and_bad_recommendation(tmp_path):
+    """Legacy >64 KiB why arrives intact on card rows; non-string recommendation is corrupt_state."""
+    home = tmp_path / "home"
+    project_id, _ = await await_or_fail(asyncio.to_thread(seed, home), what="seed state")
+    long_why = "界" * 30_000  # 90,000 UTF-8 bytes, over the 64 KiB detail body cap
+
+    def seed_legacy():
+        manager = SessionManager(home)
+        try:
+            session = manager.create(provider="codex", model="gpt-5.6-luna", cwd=str(home), project_id=project_id)
+            sid = session.metadata.session_id
+            session.store.close()
+        finally:
+            manager._storage_lease.close()
+        store = attention_records.AttentionStore(home / "sessions" / sid, writer_epoch=WRITER_EPOCH)
+        rec = replace(
+            store.request(
+                session_id=sid, project_id=project_id, entry_id=None, entry_seq=None,
+                title="Long legacy decision", why="Short until rewritten as an old-writer record.",
+                options=["a", "b"], recommendation="a",
+            ),
+            why=long_why,
+        )
+        (home / "sessions" / sid / "attention" / f"{rec.id}.json").write_bytes(attention_records.encode_record(rec))
+        return sid, rec
+
+    sid, rec = await await_or_fail(asyncio.to_thread(seed_legacy), what="seed legacy attention")
+    contract = await ServeContract.start(tmp_path, "websocket")
+    try:
+        card = await contract.connect()
+        assert "result" in await card.request("hello", "hello", {
+            "protocol_version": "1.2", "features": ["state_read_v1", "attention_card_v1", "multi_controller"],
+        })
+        listed = (await card.request("list", "state_attention", {"project_id": project_id}))["result"]["items"]
+        long_row = next(row for row in listed if row["attention_id"] == rec.id)
+        assert long_row["why"] == long_why
+        assert (long_row["options"], long_row["default"], long_row["recommendation"]) == (["a", "b"], None, "a")
+
+        observer = await contract.connect("observer")
+        assert "result" in await observer.request("hello", "hello", {
+            "protocol_version": "1.2", "role": "observer",
+            "features": ["state_read_v1", "attention_card_v1", "serve_observers"],
+        })
+        raw = await observer.request_raw("list", "state_attention", {"project_id": project_id})
+        assert long_why[:64] not in raw
+        assert all(set(row) == set(ATTENTION_KEYS.split()) for row in json.loads(raw)["result"]["items"])
+
+        # Corrupt stored recommendation type (regression guard for AttentionRecord.from_dict).
+        bad_id = "d" * 32
+        bad_payload = {**rec.to_dict(), "id": bad_id, "why": "short", "recommendation": 123}
+        (home / "sessions" / sid / "attention" / f"{bad_id}.json").write_text(json.dumps(bad_payload))
+        corrupt = await card.request("corrupt", "state_attention", {"project_id": project_id})
+        assert corrupt["error"] == {
+            "code": -32000, "message": "stored state is invalid",
+            "data": {"code": "corrupt_state", "resource": "attention"},
+        }
     finally:
         await contract.close()

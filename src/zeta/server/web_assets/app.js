@@ -286,7 +286,7 @@ async function negotiate(state, role, restoring = false) {
     }
     state.connected = true;
     work.attach(state);
-    inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features});
+    inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role});
     setConnection("Connected", "online");
     $("role").textContent = role === "observer" ? "Observer · read-only" : "Controller";
     $("refresh").disabled = false;
