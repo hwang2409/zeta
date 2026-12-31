@@ -464,7 +464,14 @@ class TurnConsumerMixin:
         return None
 
     def _present_unstored_notification(self, event: StreamEvent, *, blank_before: bool) -> bool:
-        """Print a card the store does not hold, as a notice; return whether it showed."""
+        """Print a card the store does not hold, as a notice; return whether it showed.
+
+        A harness notice names its own stored row: when history already shows that
+        row (a startup rebuild ran before the deferred notice), it does not print again.
+        """
+        row = event.data.get("notification_id")
+        if isinstance(row, str) and self._root_pager.holds(row):
+            return False
         projected = self._presenter.project_agent_notification(event)
         if projected is None or projected is NotificationDisposition.SUPPRESSED:
             return False
