@@ -559,9 +559,9 @@ async def test_held_child_that_cannot_switch_stays_held_and_says_why(
     checks: list[str] = []
     original = ChildFailover._target_account
 
-    def counted(self, provider):
+    def counted(self, provider, target):
         checks.append(provider)
-        return original(self, provider)
+        return original(self, provider, target)
 
     # test-contract: seam count S1 account checks of the one attempt
     monkeypatch.setattr(ChildFailover, "_target_account", counted)
@@ -779,9 +779,9 @@ def _gate(monkeypatch, step: str, tree: Tree, targets: list[ChildBackend]) -> tu
     if step == "S1":
         original = ChildFailover._target_account
 
-        def target_account(self, provider):
+        def target_account(self, provider, target):
             wait_in_thread()
-            return original(self, provider)
+            return original(self, provider, target)
 
         # test-contract: seam hold the attempt inside the S1 account read
         monkeypatch.setattr(ChildFailover, "_target_account", target_account)
@@ -863,7 +863,7 @@ async def test_failed_switch_step_keeps_the_hold(tmp_path: Path, monkeypatch, st
     tree = await asyncio.to_thread(Tree, tmp_path, parent_provider="codex", parent_model="gpt-6.2-sol", call={})
     loop = asyncio.get_running_loop()
     if step == "S1":
-        def broken(self, provider):
+        def broken(self, provider, target):
             raise RuntimeError("usage file unreadable")
 
         # test-contract: seam fail the S1 account read
