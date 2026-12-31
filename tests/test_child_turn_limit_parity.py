@@ -97,7 +97,7 @@ async def _unset_child_snapshot(
         return await real_run_finish_gate(*args, **kwargs)
 
     monkeypatch.setattr(agent_runner_module, "run_finish_gate", run_finish_gate)
-    # The baseline predates the child write sandbox, whose state differs by host OS.
+    # test-contract: seam the baseline predates the child write sandbox, whose state differs by host OS.
     monkeypatch.setattr(child_context_module, "_build_write_scope", lambda cwd, key: None)
 
     # Release the nested child only after the finish-gate notice turn has run, so
