@@ -409,6 +409,17 @@ class SlashCommandRegistry:
 
         return self._commands.get(name)
 
+    def reads_only(self, text: str) -> bool:
+        """Whether ``text`` is a built-in's read form: one that runs beside a busy turn and mutates nothing."""
+
+        if not text.startswith("/") or text.startswith("//"):
+            return False
+        parts = text.split("\n", 1)[0][1:].split(maxsplit=1)
+        command = self._commands.get(parts[0]) if parts else None
+        return command is not None and command.serve is not None and (
+            command.serve.can_run_while_busy(parts[1] if len(parts) == 2 else "")
+        )
+
     def available(self, command: SlashCommand) -> bool:
         """Return whether a builtin is available on this registry's surface."""
 

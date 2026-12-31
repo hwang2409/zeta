@@ -48,9 +48,9 @@ def park(command):
 
 @pytest.mark.asyncio
 async def test_relaunch_gate_refuses_input_and_holds_new_work_until_reopen():
-    assert hooks.tui_input_admission(None)
+    assert hooks.tui_input_admission(None, settles=False)
     hooks._close_for_reopen()  # as a relaunch does until its proven roots are back
-    assert not hooks.tui_input_admission(None)
+    assert not hooks.tui_input_admission(None, settles=False)
     await hooks.serve_request_admission(None, settles=True)
     request = asyncio.create_task(hooks.serve_request_admission(None, settles=False))
     turn = asyncio.create_task(hooks.runtime_admission(None, notification_turn=True))
@@ -60,7 +60,7 @@ async def test_relaunch_gate_refuses_input_and_holds_new_work_until_reopen():
         assert hooks.admission_held() == 2 and not request.done() and not turn.done()
         hooks.reopen_admission()
         await await_or_fail(asyncio.gather(request, turn), what="held admission after reopen")
-        assert hooks.admission_held() == 0 and hooks.tui_input_admission(None)
+        assert hooks.admission_held() == 0 and hooks.tui_input_admission(None, settles=False)
     finally:
         request.cancel()
         turn.cancel()
@@ -74,7 +74,7 @@ async def test_new_work_during_a_drain_declines_it_and_runs(arrival, reason):
     await hooks.serve_request_admission(None, settles=True)  # a settlement does not decline it
     assert hooks.admission_closed()
     if arrival == "input":
-        assert hooks.tui_input_admission(None)
+        assert hooks.tui_input_admission(None, settles=False)
     elif arrival == "request":
         await await_or_fail(hooks.serve_request_admission(None, settles=False), what="request during a drain")
     else:
@@ -152,10 +152,10 @@ async def test_tui_drain_closes_and_parks_only_a_quiet_root(upgrade_home, fresh_
         )
         if case not in {"idle", "parked-lead"}:
             assert not finished and app._fork_controller.restarts == 0
-            assert hooks.tui_input_admission(app) and not fixture.terminal.parent.exists()
+            assert hooks.tui_input_admission(app, settles=False) and not fixture.terminal.parent.exists()
             return
         assert finished and app._fork_controller.restarts == 1
-        assert not hooks.tui_input_admission(app)  # stays closed through the ordinary close
+        assert not hooks.tui_input_admission(app, settles=False)  # stays closed through the ordinary close
         assert check.calls == ([] if case == "idle" else [check.calls[0]])
         (record,) = fixture.terminal.parent.glob("*.finish.json")
         assert ('"parked_recoverable"' in record.read_text()) == (case == "parked-lead")
@@ -185,7 +185,7 @@ async def test_failed_close_request_reopens_the_finished_host(upgrade_home, fres
             await drain_tui(app, home=fixture.home, attempt=fixture.attempt,
                             drain_deadline=time.monotonic() + hang_guard(10),
                             park_deadline=time.monotonic() + hang_guard(10))
-        assert hooks.tui_input_admission(app), "a host whose close never started must admit input again"
+        assert hooks.tui_input_admission(app, settles=False), "a host whose close never started must admit input again"
         host.park_finished(command=("/installed/zeta",))
         assert fresh_host == []
     finally:
@@ -257,31 +257,31 @@ def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp
             (home / "sessions" / session_id / SIDECAR).write_text("3" * 32 + "\n", encoding="utf-8")
         with pytest.raises(life.RecoveryRequired, match=session_id):
             create_app(_args("--resume", session_id))
-        assert not hooks.tui_input_admission(None), "input must stay held while recovery is required"
+        assert not hooks.tui_input_admission(None, settles=False), "input must stay held while recovery is required"
         assert [claim.root for claim in life.pending_reopens(home=home, surface="tui")] == [root]
         return
     app = create_app(_args("--resume", session_id))
     try:
-        assert not hooks.tui_input_admission(app), "input must wait for the restore"
+        assert not hooks.tui_input_admission(app, settles=False), "input must wait for the restore"
 
         async def observer_then_restore():
             # The TUI's observer starts beside first paint; the TUI host owns the restore.
             await app.observer_host.start()
             try:
-                assert not hooks.tui_input_admission(app), "the observer must not restore or reopen input"
+                assert not hooks.tui_input_admission(app, settles=False), "the observer must not restore or reopen input"
                 await hooks.tui_startup()
             finally:
                 await app.observer_host.close()
 
         asyncio.run(observer_then_restore())
-        assert hooks.tui_input_admission(app)
+        assert hooks.tui_input_admission(app, settles=False)
         assert life.pending_reopens(home=home, surface="tui") == ()
         # Restored: a later open in this process (a discussion fork resumes its own id)
         # and a later startup are ordinary, not claimed roots.
         with hooks.tui_root_opening(home, "discussion-fork"):
             pass
         asyncio.run(hooks.tui_startup())
-        assert hooks.tui_input_admission(app)
+        assert hooks.tui_input_admission(app, settles=False)
     finally:
         asyncio.run(close_owned_app(app))
 

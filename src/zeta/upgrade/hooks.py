@@ -134,10 +134,13 @@ async def tui_startup() -> None:
         await _startup.reopen_tui()
 
 
-def tui_input_admission(app: object) -> bool:
-    """Admit TUI input before any side effect; a refusal keeps the composer draft."""
+def tui_input_admission(app: object, *, settles: bool) -> bool:
+    """Admit TUI input before any side effect; a refusal keeps the composer draft.
+
+    ``settles``: an approval answer or a read-only command, which passes like a serve read.
+    """
     del app
-    return not _gate.closed or _decline("new input arrived")
+    return settles or not _gate.closed or _decline("new input arrived")
 
 
 async def serve_startup(home: Path, reopen_root: ReopenRoot) -> None:
