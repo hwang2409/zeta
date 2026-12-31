@@ -6,8 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import ExitStack
 from dataclasses import dataclass
-from functools import partial
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..context_eviction.notification_lanes import PendingQuestionSnapshot
 from ..core.delivery_tool_policy import DeliveryPolicyBinding
@@ -19,6 +18,9 @@ from ..providers.recovery_schedule import ProviderRecoveryCoordinator
 from .child_run_owner import ChildRunTransitionOwner
 from .conversation_channel import ConversationChannel
 from .finish_gate import CausalEpisodeRegistry
+
+if TYPE_CHECKING:
+    from ..tools._shared.process import BackgroundTaskRegistry
 
 # The confirm makes two child store writes; on a loaded host it took up to 2.4 s.
 AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS = 10.0
@@ -47,19 +49,18 @@ class _CancellationConfirmation:
     task: asyncio.Task[bool] | asyncio.Task[None]
 
 
+@dataclass
+class _ChildLeases:
+    visible: bool
+    task_registry: BackgroundTaskRegistry | None = None
+    store_closed: bool = False
+
+
 def _close_stacks(stacks: list[ExitStack]) -> None:
     """Close every stack, newest first; a failure is raised after all ran."""
     with ExitStack() as all_stacks:
         for stack in stacks:
             all_stacks.push(stack)
-
-
-async def _close_store(store: ConversationStore, deliveries: tuple[asyncio.Future[Any], ...]) -> None:
-    """Close a released store after every delivery still producing into it."""
-    if deliveries:
-        # wait, not gather: canceling the close must not cancel the producer.
-        await asyncio.wait(deliveries)
-    await store._to_thread_store(store.close)
 
 
 class BackgroundAgentOwner:
@@ -99,8 +100,8 @@ class BackgroundAgentOwner:
         # Receipts and adopted descendants can outlive their immediate loop.
         # Each child's leases are released once its store closes; root
         # shutdown releases any left after all watchers joined.
+        self._stores: dict[ConversationStore, _ChildLeases] = {}
         self._leases: dict[ConversationStore, ExitStack] = {}
-        self._stores: list[ConversationStore] = []
         self._pending_stores: set[ConversationStore] = set()
         self._store_close_tasks: set[asyncio.Task[Any]] = set()
         self._store_close_stores: dict[asyncio.Task[Any], ConversationStore] = {}
@@ -322,8 +323,22 @@ class BackgroundAgentOwner:
         return self._descriptions.get(instance_id, "background task")
 
     def conversation_stores(self) -> tuple[ConversationStore, ...]:
-        stores = [self.notification_store, *self._stores, *self._parent_stores.values()]
+        live = (
+            store for store, leases in self._stores.items()
+            if leases.visible and not leases.store_closed
+        )
+        stores = [self.notification_store, *live, *self._parent_stores.values()]
         return tuple(dict.fromkeys(stores))
+
+    def track_store(self, store: ConversationStore, *, visible: bool = True) -> None:
+        """Own a store's cleanup; recovery can defer broadcast admission to attach_loop."""
+        self._stores[store] = _ChildLeases(visible)
+        self.leases(store).enter_context(store)
+
+    def track_task_directory(self, store: ConversationStore, registry: BackgroundTaskRegistry) -> None:
+        """Install construction's task-directory fallback before the loop can start."""
+        self._stores[store].task_registry = registry
+        self.leases(store).callback(registry.release_directory)
 
     def leases(self, store: ConversationStore) -> ExitStack:
         """Return the stack of objects released after ``store`` closes.
@@ -339,12 +354,9 @@ class BackgroundAgentOwner:
 
         stacks = list(self._leases.values())
         self._leases.clear()
+        self._stores.clear()
+        self._pending_stores.clear()
         _close_stacks(stacks)
-
-    def track_store(self, store: ConversationStore) -> None:
-        """Track a child store so completed trees can release its directory fd."""
-
-        self._stores.append(store)
 
     def finish_store(self, store: ConversationStore) -> None:
         """Schedule a finished child store; close it once nothing references it."""
@@ -358,7 +370,7 @@ class BackgroundAgentOwner:
     def release_unused_stores(self) -> None:
         """Close stores no longer needed by an active adopted descendant.
 
-        The owner ExitStack remains the final safety net for shutdown. Normally,
+        The remaining leases are a final safety net for shutdown. Normally,
         however, completed children must release their descriptor immediately;
         a nested descendant keeps its ancestor store pinned until adoption or
         that descendant's own completion.
@@ -385,11 +397,37 @@ class BackgroundAgentOwner:
                 self._store_close_tasks.discard(existing)
                 self._store_close_stores.pop(existing, None)
             close_task = asyncio.create_task(
-                _close_store(store, self.conversation_channel.released_deliveries(store)),
+                self._close_released_store(store, self.conversation_channel.released_deliveries(store)),
                 name=f"close child store {store.session_id}",
             )
             self._store_close_tasks.add(close_task)
             self._store_close_stores[close_task] = store
+
+    async def _close_released_store(
+        self, store: ConversationStore, deliveries: tuple[asyncio.Future[Any], ...],
+    ) -> None:
+        if deliveries:
+            # wait, not gather: canceling the close must not cancel the producer.
+            await asyncio.wait(deliveries)
+        await store._to_thread_store(store.close)
+        leases = self._stores[store]
+        leases.store_closed = True
+        stack = None
+        # The registry joins its process and task-exit producers before releasing
+        # this directory. If runtime close failed, keep the shutdown fallback.
+        if leases.task_registry is None or leases.task_registry.directory_released:
+            del self._stores[store]
+            stack = self._leases.pop(store, None)
+        self._pending_stores.discard(store)
+        task = asyncio.current_task()
+        assert task is not None
+        try:
+            if stack is not None:
+                # The store is closed; this drops what pins the child's runtime.
+                await self.notification_store._to_thread_store(stack.close)
+        finally:
+            self._store_close_stores.pop(task, None)
+            self._store_close_tasks.discard(task)
 
     def notification_lifecycle_changed(self) -> None:
         self.notification_store._assert_owner_thread()
@@ -489,6 +527,8 @@ class BackgroundAgentOwner:
 
     def attach_loop(self, loop: Any) -> None:
         """Record a built child loop for project-context reads; ``unregister`` drops it."""
+        if (leases := self._stores.get(loop.store)) is not None:
+            leases.visible = True
         self.project_context_loops[loop.store.session_id] = loop
         if loop.agent_instance_id is not None:
             self._loops_by_run[loop.agent_instance_id] = loop
@@ -665,20 +705,9 @@ class BackgroundAgentOwner:
                     if task.done() and not task.cancelled() and task.exception() is not None
                 )
                 raise
-            released: list[ExitStack] = []
-            for task in close_tasks:
-                store = self._store_close_stores.pop(task, None)
-                self._store_close_tasks.discard(task)
-                if store is not None:
-                    self._pending_stores.discard(store)
-                    self._stores.remove(store)
-                    if (stack := self._leases.pop(store, None)) is not None:
-                        released.append(stack)
-            if released:
-                # The stores are closed; this drops what pins each child's runtime.
-                await self.notification_store._to_thread_store(
-                    partial(_close_stacks, released)
-                )
+            # A completed task can still be registered when its done callbacks
+            # have not run. Do not loop on a gather that returns synchronously.
+            self._store_close_tasks.difference_update(close_tasks)
 
     async def wait(self) -> None:
         current = asyncio.current_task()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import gc
 import sys
 from collections.abc import Iterator
@@ -16,6 +17,26 @@ RESCAN_GROWTH = 1.5
 # bytes or str payload adds almost none. Rescanning on every Nth growth check
 # anyway bounds that garbage too, at a fraction of the old rescan rate.
 RESCAN_EVERY_CHECKS = 4
+
+_exit_freeze_registered = False
+
+
+def freeze_heap_at_exit() -> None:
+    """Keep interpreter finalization from scanning the whole heap for cycles.
+
+    Py_Finalize runs cyclic collections over every survivor; on a long session
+    that is most of the exit time. Freezing at atexit time leaves module
+    teardown, refcount deallocation, atexit handlers, weakref.finalize hooks and
+    the std stream flush unchanged. Only cycles still alive at exit are not
+    collected, so nothing at exit may rely on a cycle's finalizer: close and
+    flush explicitly. Registered once per process; a later atexit handler still
+    runs after the freeze, and its own new garbage is still collected.
+    """
+
+    global _exit_freeze_registered
+    if not _exit_freeze_registered:
+        atexit.register(gc.freeze)
+        _exit_freeze_registered = True
 
 
 class _FreezeAfterFullCollection:

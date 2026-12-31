@@ -314,6 +314,7 @@ async def test_child_registry_clone_gets_its_own_backend_owner(
         lambda *_args, **_kwargs: (child, child.model),
     )
     child_store = ConversationStore(tmp_path / "child")
+    parent_loop._background_owner.track_store(child_store)
     child_loop = None
     try:
         resolved, error = child_context.resolve_child_backend(parent_loop, parent.model)
