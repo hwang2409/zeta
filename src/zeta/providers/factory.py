@@ -21,7 +21,12 @@ from ..accounts.home import AccountHome
 from ..config.settings import load_settings
 from ..core.session import account_home, env_home
 from ..core.slash import context_window
-from ..models.catalog import OpenAIModelName, openai_model_metadata, provider_for_model
+from ..models.catalog import (
+    EndpointSource,
+    OpenAIModelName,
+    openai_model_metadata,
+    provider_for_model,
+)
 from ..protocol.types import CompletionBackend
 from .anthropic import (
     AnthropicApiKeyCredential,
@@ -147,6 +152,8 @@ def build_backend(
             else _anthropic_credential(runtime_home, account, account_runtime)
         )
         assert credential is not None
+        if isinstance(credential, AccountCredentials):
+            credential.capture_catalog_route()
         selected_model = model or DEFAULT_CLAUDE_MODEL
         if require_credentials:
             _require_credentials(credential)
@@ -167,6 +174,7 @@ def build_backend(
             "codex", home=runtime_home, account=account, account_runtime=account_runtime
         )
         assert credential is not None
+        credential.capture_catalog_route()
         if require_credentials:
             _require_credentials(credential)
         selected_model = model or DEFAULT_CODEX_MODEL
@@ -187,6 +195,7 @@ def build_backend(
         if endpoint.auth == "key":
             account_runtime = account_runtime or AccountHome(AccountStore(account_home(runtime_home)))
             credential = account_runtime.static_credentials(account, reference=endpoint.account)
+            credential.capture_catalog_route(EndpointSource(name.profile, endpoint.catalog, endpoint.base_url))
             if require_credentials and credential.read() is None:
                 raise credential.login_required_error()
         return OpenAICompatBackend(

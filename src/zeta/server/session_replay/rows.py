@@ -215,6 +215,7 @@ _LIVE_KINDS = (
     EventDescriptor.CHILD_MESSAGE_DELIVERED,
     EventDescriptor.ACCOUNT_LIMIT,
     EventDescriptor.ACCOUNT_STATE_UNKNOWN,
+    EventDescriptor.MODEL_SUCCESSOR,
     EventDescriptor.TURN_END,
     EventDescriptor.AGENT_END,
     EventDescriptor.ERROR,

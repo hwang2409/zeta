@@ -27,7 +27,8 @@ def _string(params: dict[str, Any], key: str, max_bytes: int) -> str:
     return value
 
 
-def _owner_error(code: str, *, detail: str | None = None):
+def _owner_error(exc, client=None):
+    from ...model_selection import unavailable_error
     from ...protocol import (
         ErrorDescriptor,
         closed_error,
@@ -35,17 +36,22 @@ def _owner_error(code: str, *, detail: str | None = None):
         resource_error,
     )
 
-    if code == "invalid_params":
-        return invalid_resource_params(detail=detail)
-    if code == "session_tree_budget_external_harness":
+    if exc.code == "invalid_params":
+        return invalid_resource_params(detail=exc.detail)
+    if exc.code == "session_tree_budget_external_harness":
         return closed_error(ErrorDescriptor.SESSION_TREE_BUDGET_EXTERNAL_HARNESS)
+    if exc.refusal is not None:
+        return unavailable_error(
+            exc.refusal, typed=client is not None and "model_availability_v1" in client.features,
+            legacy=resource_error(ErrorDescriptor.STATE_UNAVAILABLE),
+        )
+    # an owner code without its own wire error reads as unavailable state, never a server fault
     return resource_error({
         "child_run_not_found": ErrorDescriptor.CHILD_RUN_NOT_FOUND,
         "child_run_spawn_operation_conflict": ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CONFLICT,
         "child_run_spawn_operation_capacity": ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CAPACITY,
         "operation_busy": ErrorDescriptor.OPERATION_BUSY,
-        "state_unavailable": ErrorDescriptor.STATE_UNAVAILABLE,
-    }[code])
+    }.get(exc.code, ErrorDescriptor.STATE_UNAVAILABLE))
 
 
 def _active(runtime, params):
@@ -117,7 +123,7 @@ async def child_run_spawn(client, request_id, params, controller):
                 loop, agent_type=agent_type, task=task, cwd=cwd, model=model
             )
         except ChildControlError as exc:
-            raise _owner_error(exc.code, detail=exc.detail) from None
+            raise _owner_error(exc, client) from None
         return {"data": {"accepted": True, "run_id": run_id}}
     try:
         outcome = await spawn_child(
@@ -132,7 +138,7 @@ async def child_run_spawn(client, request_id, params, controller):
             return_outcome=True,
         )
     except ChildControlError as exc:
-        raise _owner_error(exc.code, detail=exc.detail) from None
+        raise _owner_error(exc, client) from None
     data: dict[str, object] = {"accepted": True, "run_id": outcome.run_id}
     if outcome.duplicate is not None:
         data["duplicate"] = outcome.duplicate
@@ -153,7 +159,7 @@ async def child_run_cancel(client, request_id, params, controller):
     try:
         state = await cancel_child_run(loop, run_id)
     except ChildControlError as exc:
-        raise _owner_error(exc.code) from None
+        raise _owner_error(exc) from None
     return {"data": {"accepted": True, "run_id": run_id, "state": state}}
 
 

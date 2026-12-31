@@ -42,8 +42,7 @@ def _account_pressure(
             previous.lane if previous else "main", "message", data,
         ))
     items = assembler._visible_items(projected, active_source_seqs=source_seqs, pinned_source_seqs=pinned)
-    system = assembler._system_prompt_message(system_prompt=prompt)
-    system_messages = [] if system is None else [system]
+    system_messages = assembler._system_messages(system_prompt=prompt)
     minimum = assembler._minimum_tail_boundary(items)
     while minimum > 0 and not assembler._is_valid_tail_boundary(items, minimum):
         minimum -= 1
