@@ -4626,7 +4626,7 @@ def _durable_not_delivered_texts(store: ConversationStore) -> list[str]:
         entry.data["text"]
         for entry in store.agent_notifications(pending_only=False)
         if entry.data.get("display_only") is True
-        and "not delivered" in entry.data["text"]
+        and "not delivered" in entry.data.get("text", "")  # a compact completion mirror has no text
     ]
 
 
