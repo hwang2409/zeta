@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.processes import wait_ready
 from zeta.diagnostics.tui_stalls import (
     TUIStallWatchdog,
@@ -50,36 +51,31 @@ def _append_records(path: str, attempts: int, result) -> None:
     result.put(errors)
 
 
-async def test_blocked_loop_records_gc_across_probe_boundary(
+async def test_blocked_loop_records_gc_across_stall_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "tui-stalls.jsonl"
-    probe_ready = threading.Event()
-    release_probe = threading.Event()
     loop_blocked = threading.Event()
     sampled = threading.Event()
     release_loop: queue.SimpleQueue[None] = queue.SimpleQueue()
     record_written = threading.Event()
-    clock_values = iter((0.0, 0.05, 0.05))
-
-    def before_probe() -> None:
-        probe_ready.set()
-        if not release_probe.wait(timeout=10):
-            raise TimeoutError("probe release was not signaled")
+    now = [0.0]
 
     def after_sample() -> None:
         if loop_blocked.is_set():
             sampled.set()
 
     def block_loop() -> None:
-        # SimpleQueue.get waits in C, so block_loop stays the innermost Python
-        # frame; stack trimming keeps only Zeta, stdlib and innermost frames.
+        # The loop left select at clock 0.0; moving the clock makes the
+        # watchdog see a stall without timing this test.
+        now[0] = 1.0
         loop_blocked.set()
         if not sampled.wait(timeout=10):
             raise TimeoutError("stall sample was not signaled")
         watchdog._gc_callback("stop", {"generation": 2, "collected": 1, "uncollectable": 0})
         watchdog._gc_callback("start", {"generation": 2})
         watchdog._gc_callback("stop", {"generation": 2, "collected": 1, "uncollectable": 0})
+        now[0] = 1.5
         release_loop.put(None)
         try:
             release_loop.get(timeout=10)
@@ -89,12 +85,10 @@ async def test_blocked_loop_records_gc_across_probe_boundary(
     watchdog = TUIStallWatchdog(
         path,
         session_id="session-123",
-        probe_interval=0.01,
         stall_threshold=0.05,
         sample_interval=0.02,
-        clock=lambda: next(clock_values),
+        clock=lambda: now[0],
         utc_now=lambda: datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
-        before_probe=before_probe,
         after_sample=after_sample,
     )
     append = watchdog._append_record
@@ -108,26 +102,25 @@ async def test_blocked_loop_records_gc_across_probe_boundary(
     watchdog._gc_callback("start", {"generation": 2})
     watchdog.start(asyncio.get_running_loop())
     try:
-        assert await asyncio.to_thread(probe_ready.wait, 10)
         asyncio.get_running_loop().call_soon(block_loop)
-        release_probe.set()
         assert await asyncio.to_thread(record_written.wait, 10)
     finally:
-        release_probe.set()
+        sampled.set()
         release_loop.put(None)
         await watchdog.close()
 
     records = [json.loads(line) for line in path.read_text().splitlines()]
     # test-contract: durability one stall episode emits one diagnostic record
     assert len(records) == 1
-    assert records[0]["start_time"] == "2026-01-02T03:04:05Z"
-    assert records[0]["duration_ms"] == 50
+    assert records[0]["start_time"] == "2026-01-02T03:04:04Z"
+    assert records[0]["duration_ms"] == 1500
     assert records[0]["session_id"] == "session-123"
     assert records[0]["gc"]["ms"] > 0
     assert records[0]["gc"]["ms"] <= records[0]["duration_ms"]
     assert records[0]["gc"]["by_gen"]["2"] > 0
     assert records[0]["gc"]["count"] == 2
     assert len(watchdog._gc_totals) == 7
+    assert "select" not in vars(asyncio.get_running_loop()._selector)
     failed = TUIStallWatchdog(tmp_path / "failed.jsonl", session_id="failed")
     callbacks_before = tuple(gc.callbacks)
 
@@ -146,14 +139,14 @@ async def test_watchdog_close_leaves_no_default_executor_worker(tmp_path: Path) 
     entered = threading.Event()
     release = threading.Event()
 
-    def before_probe() -> None:
+    def before_poll() -> None:
         entered.set()
         release.wait(timeout=5)
 
     watchdog = TUIStallWatchdog(
         tmp_path / "tui-stalls.jsonl",
         session_id="shutdown",
-        before_probe=before_probe,
+        before_poll=before_poll,
     )
     loop = asyncio.get_running_loop()
     watchdog.start(loop)
@@ -162,7 +155,9 @@ async def test_watchdog_close_leaves_no_default_executor_worker(tmp_path: Path) 
         closing = asyncio.create_task(watchdog.close())
         await asyncio.sleep(0)
         closing.cancel()
-        await asyncio.gather(closing, return_exceptions=True)
+        await await_or_fail(
+            asyncio.gather(closing, return_exceptions=True), what="cancelled close"
+        )
         executor = getattr(loop, "_default_executor", None)
         assert executor is None or not any(
             thread.is_alive() for thread in executor._threads
@@ -290,7 +285,6 @@ def test_logging_failure_does_not_stop_watchdog(tmp_path: Path) -> None:
         path,
         session_id="retry",
         stall_threshold=0.25,
-        clock=lambda: 1.0,
     )
     append = watchdog._append_record
     attempts = 0
@@ -304,17 +298,17 @@ def test_logging_failure_does_not_stop_watchdog(tmp_path: Path) -> None:
 
     watchdog._append_record = fail_once  # type: ignore[method-assign]
     stacks, other_threads = _empty_samples()
-    watchdog._finish_probe(
-        0.5,
+    watchdog._finish_stall(
         datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+        0.5,
         stacks,
         other_threads,
         0,
     )
     assert not watchdog._stop.is_set()
-    watchdog._finish_probe(
-        0.5,
+    watchdog._finish_stall(
         datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+        0.5,
         stacks,
         other_threads,
         0,
@@ -330,13 +324,12 @@ def test_responsive_loop_writes_no_record(tmp_path: Path) -> None:
         path,
         session_id="responsive",
         stall_threshold=1.0,
-        clock=lambda: 10.0,
     )
     stacks, other_threads = _empty_samples()
 
-    watchdog._finish_probe(
-        9.5,
+    watchdog._finish_stall(
         datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+        0.5,
         stacks,
         other_threads,
         0,
@@ -444,7 +437,7 @@ async def test_close_stops_watchdog_thread(tmp_path: Path) -> None:
     probe_ready = threading.Event()
     release_probe = threading.Event()
 
-    def before_probe() -> None:
+    def before_poll() -> None:
         probe_ready.set()
         if not release_probe.wait(timeout=5):
             raise TimeoutError("probe release was not signaled")
@@ -452,8 +445,8 @@ async def test_close_stops_watchdog_thread(tmp_path: Path) -> None:
     watchdog = TUIStallWatchdog(
         tmp_path / "tui-stalls.jsonl",
         session_id="closing",
-        probe_interval=0.001,
-        before_probe=before_probe,
+        stall_threshold=0.001,
+        before_poll=before_poll,
     )
     watchdog.start(asyncio.get_running_loop())
     assert await asyncio.to_thread(probe_ready.wait, 5)
@@ -464,3 +457,43 @@ async def test_close_stops_watchdog_thread(tmp_path: Path) -> None:
     await watchdog.close()
 
     assert not thread.is_alive()
+
+
+async def test_idle_loop_gets_no_watchdog_wakeups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    watchdog_wakeups: list[None] = []
+    write_to_self = loop._write_to_self
+    polls = 0
+    polled = threading.Event()
+
+    def counting_write_to_self() -> None:
+        thread = watchdog._thread
+        if thread is not None and threading.get_ident() == thread.ident:
+            watchdog_wakeups.append(None)
+        write_to_self()
+
+    def before_poll() -> None:
+        nonlocal polls
+        polls += 1
+        if polls >= 5:
+            polled.set()
+
+    # test-contract: seam call_soon_threadsafe wakes a parked loop only here
+    monkeypatch.setattr(loop, "_write_to_self", counting_write_to_self)
+    watchdog = TUIStallWatchdog(
+        tmp_path / "tui-stalls.jsonl",
+        session_id="idle",
+        stall_threshold=0.01,
+        before_poll=before_poll,
+    )
+    watchdog.start(loop)
+    try:
+        assert await await_or_fail(
+            asyncio.to_thread(polled.wait, hang_guard()), what="watchdog polls"
+        )
+    finally:
+        await await_or_fail(watchdog.close(), what="watchdog close")
+
+    assert watchdog_wakeups == []
