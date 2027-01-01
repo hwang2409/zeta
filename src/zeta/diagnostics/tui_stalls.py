@@ -20,6 +20,7 @@ from types import FrameType
 from typing import Any
 
 from ..core.fsio import write_all
+from ..locking import open_created
 
 logger = logging.getLogger(__name__)
 
@@ -405,7 +406,7 @@ def _append_bounded_record(path: Path, encoded: bytes, max_bytes: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(path.parent, 0o700)
     lock_path = path.with_suffix(".lock")
-    with lock_path.open("a+b") as lock:
+    with open(open_created(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+b") as lock:
         os.chmod(lock_path, 0o600)
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:

@@ -28,6 +28,7 @@ def discovery(path: Path, server: subprocess.Popen) -> dict:
     raise TimeoutError("serve did not publish discovery")
 
 
+DELTA_PAINT = runpy.run_path(str(Path(__file__).with_name("smoke_web_delta_paint.py")))
 _DIFF_BIG_PAD = "pad_line_0123456789\n" * 410
 
 
@@ -325,6 +326,9 @@ def offline_model():
                         "done": True, "done_reason": "stop",
                     }
                     self.wfile.write((json.dumps(payload) + "\n").encode())
+                    return
+                if DELTA_PAINT["DELTA_BURST_PROMPT"] in utext:
+                    DELTA_PAINT["delta_burst_reply"](self.frame)
                     return
                 if "ABORT_MULTI_CHUNK" in utext:
                     self.frame({"content": "Fixture reply"}, False)
@@ -2415,7 +2419,11 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 def check_diffs(browser, base, tokens, home, release, artifacts):
     from playwright.sync_api import expect
 
-    from zeta.tui.cards.tool import bounded_unified_diff, edit_argument_diff
+    from zeta.tui.cards.tool import (
+        bounded_unified_diff,
+        edit_argument_diff,
+        render_diff,
+    )
 
     release.set()
     (home / "big_diff.txt").write_text("header_old\n" + _DIFF_BIG_PAD, encoding="utf-8")
@@ -2561,12 +2569,34 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
                     for i in range(18)
                 ],
             },
+            # Capped batches: generation stops at the card's row limit and counts the un-diffed edits.
+            {"edits": [{"old_string": f"e{i}\n", "new_string": f"E{i}\n"} for i in range(12)]},
+            {
+                "files": [
+                    {"path": "src/long.py", "edits": [{"old_string": "".join(f"r{i}\n" for i in range(14)), "new_string": "w\n"}]},
+                    *({"path": f"src/g_{i}.py", "edits": [{"old_string": "a\n", "new_string": "b\n"}] * 2} for i in range(20)),
+                ],
+            },
         ]
         js_parity = page.evaluate(
             """async (cases) => {
               const mod = await import("/web/diff.js");
               return cases.map((arg) => ({
                 edit: mod.editArgumentDiff(arg),
+                omittedNote: (() => {
+                  const diff = mod.buildToolDiff({
+                    name: "edit", args: arg, structured: {},
+                    hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+                  });
+                  if (!diff) return null;
+                  const details = document.createElement("details");
+                  details.open = true;
+                  document.body.append(details);
+                  mod.renderToolCard(details, {name: "edit", state: "Done", diff, text: ""});
+                  const note = details.querySelector(".diff-omitted")?.textContent ?? "";
+                  details.remove();
+                  return note;
+                })(),
                 bounded: typeof arg.old_string === "string" && typeof arg.new_string === "string"
                   ? mod.boundedUnifiedDiff(arg.old_string, arg.new_string)
                   : null,
@@ -2577,8 +2607,12 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
         for index, (arg, js_out) in enumerate(zip(tui_parity_cases, js_parity, strict=True)):
             py_edit = edit_argument_diff(arg)
             assert py_edit is not None
-            assert js_out["edit"] == [py_edit[0], py_edit[1], py_edit[2]], (
+            assert js_out["edit"] == list(py_edit), (
                 f"TUI parity mismatch on edit_argument_diff case {index}:\nJS={js_out['edit']!r}\nPY={py_edit!r}"
+            )
+            py_notes = [row for row in render_diff(*py_edit).plain.split("\n") if row.startswith("… +")]
+            assert [js_out["omittedNote"]] == (py_notes or [""]), (
+                f"TUI parity mismatch on omitted note case {index}:\nJS={js_out['omittedNote']!r}\nPY={py_notes!r}"
             )
             if "old_string" in arg and "new_string" in arg:
                 py_bounded = bounded_unified_diff(arg["old_string"], arg["new_string"])
@@ -3370,7 +3404,10 @@ def check_browser(
         expect(page.locator("#connection")).to_have_text("Offline")
         expect(token).to_have_value("")
         page.close()
+        runpy.run_path(str(Path(__file__).with_name("smoke_web_setup.py")))["check_setup"](browser, artifacts)
         check_replay(browser, base, tokens, release, artifacts)
+        retire_resident_sessions(base, tokens)
+        DELTA_PAINT["check_delta_paint"](browser, base, tokens)
         retire_resident_sessions(base, tokens)
         check_ux_regressions(browser, base, tokens, release)
         retire_resident_sessions(base, tokens)
@@ -3405,6 +3442,7 @@ def check_browser(
         retire_resident_sessions(base, tokens, keep_ids=(aborted_root,))
         notify = runpy.run_path(str(Path(__file__).with_name("smoke_web_notify.py")))
         notify["check_notifications"](browser, base, tokens, artifacts, live_sid=aborted_root)
+        runpy.run_path(str(Path(__file__).with_name("smoke_web_turn_error.py")))["check_turn_error"](browser, base, tokens, artifacts, live_sid=aborted_root)
         retire_resident_sessions(base, tokens)
 
 

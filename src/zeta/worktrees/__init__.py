@@ -10,8 +10,8 @@ A deferred removal moves the checked worktree to `.worktrees/.trash-<name>-<hex>
 (a rename: the name is free at once) and deletes it in a separate process, so the
 caller does not wait for every file to be unlinked. `.trash-*` is never a valid name.
 
-Standard library only: `scripts/worktree.py` loads this file by path, so it runs
-without the zeta install. `child` holds the agent tool's side (create for a child, release at its end).
+Depends only on the stdlib and `zeta.locking`: `scripts/worktree.py` imports it from
+the checkout's `src/`, so it runs without the zeta install. `child` holds the agent tool's side (create for a child, release at its end).
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
+
+from ..locking import open_created
 
 REFUSED, USAGE = 1, 2
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -375,7 +377,7 @@ class Repo:
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
         )
         try:
-            fd = os.open(
+            fd = open_created(
                 f"{name}.lock",
                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
                 0o644,
@@ -913,6 +915,15 @@ def _move_to_trash(repo: Repo, path: Path, name: str) -> Path | None:
     return trash
 
 
+# The deferred delete process: <src> <repo root> <new trash> <leftover trash>... It imports this
+# package from the parent's own checkout (-I ignores PYTHONPATH and the cwd; zeta/__init__ is lazy).
+_SRC = Path(__file__).resolve().parents[2]
+_DELETE_TRASH_CHILD = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from zeta.worktrees import _delete_trash_main; sys.exit(_delete_trash_main(sys.argv[2:]))"
+)
+
+
 def _delete_trash_later(repo: Repo, paths: list[Path]) -> None:
     """Delete trash worktrees in a process of its own session; a thread logs its failure.
 
@@ -920,7 +931,7 @@ def _delete_trash_later(repo: Repo, paths: list[Path]) -> None:
     """
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-B", __file__, str(repo.root), *map(str, paths)],
+            [sys.executable, "-I", "-B", "-c", _DELETE_TRASH_CHILD, str(_SRC), str(repo.root), *map(str, paths)],
             cwd=repo.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             start_new_session=True,
         )
@@ -1009,7 +1020,3 @@ def remove_finished(repo: Repo, name: str, owner: str) -> None:
 
     remove(repo, name, True, finished, automatic_release=True, defer_delete=True)
 
-
-if __name__ == "__main__":
-    # the deferred delete process started by _delete_trash_later: <repo root> <new trash> <leftover trash>...
-    sys.exit(_delete_trash_main(sys.argv[1:]))

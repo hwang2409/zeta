@@ -1614,3 +1614,92 @@ async def test_pre_dispatch_stall_is_visible_while_durable_stage_is_shielded(
     finally:
         release.set()
         await close_serve(server, writer)
+
+
+class _HeldTurnsBackend(CompletionBackend):
+    """Every provider call waits until its turn is cancelled."""
+
+    def __init__(self) -> None:
+        self.entered = [asyncio.Event(), asyncio.Event()]
+        self.calls = 0
+
+    @owned_completion
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[ToolSchema],
+    ) -> AsyncIterator[StreamEvent]:
+        del messages, tool_schemas
+        self.entered[min(self.calls, 1)].set()
+        self.calls += 1
+        await await_or_fail(asyncio.Event().wait(), what="held provider call cancelled")
+        yield StreamEvent(StreamEventType.MESSAGE_START)
+
+
+def _live_serve_turns() -> list[asyncio.Task[Any]]:
+    names = {"ServeControl._run_turn", "ServeControl._run_notification_turn"}
+    return [
+        task for task in asyncio.all_tasks()
+        if not task.done() and getattr(task.get_coro(), "__qualname__", "") in names
+    ]
+
+
+@pytest.mark.asyncio
+async def test_serve_close_awaits_wake_turn_started_by_cancelled_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ZETA-650: a wake queued behind a running turn starts when close cancels
+    that turn; close must still own it, so no turn outlives the session store."""
+    caplog.set_level(logging.ERROR, logger="zeta.server.delivery")
+    backend = _HeldTurnsBackend()
+    server = ZetaServer(
+        home=tmp_path,
+        socket_path=_socket_path(tmp_path),
+        provider="codex",
+        backend_factory=lambda provider, model, home: (backend, model or "offline"),
+    )
+    reader, writer = await _connect(server)
+    try:
+        await _request(reader, writer, 1, "hello", {"protocol_version": "1.2"})
+        created = await _request(reader, writer, 2, "new_session", {})
+        session_id = created[-1]["result"]["session"]["session_id"]
+        record = server.controllers.attached()
+        store = record.runtime.opened.store
+        assert store is not None
+        await _request(reader, writer, 3, "send", {"text": "go"})
+        await await_or_fail(backend.entered[0].wait(), what="user turn reached the provider")
+        seed_completion(
+            store, "wake-650", child_session_path="/wake-650",
+            description="child", status="completed", text="child done",
+        )
+        record.control._schedule_background_wake(session_id)
+        assert record.control._background_wake_pending == session_id
+        close_records = server.controllers.close
+
+        async def close_records_after_wake(*args: Any) -> None:
+            # the release step cancelled the user turn and its done callback
+            # started the wake; close the records only once that wake is mid-flight.
+            await await_or_fail(backend.entered[1].wait(), what="wake turn reached the provider")
+            await close_records(*args)
+
+        # test-contract: order the record close after the wake reached the provider
+        monkeypatch.setattr(server.controllers, "close", close_records_after_wake)
+        await close_serve(server, writer)
+
+        assert _live_serve_turns() == [], "a serve turn outlived the closed session store"
+        transcript = tmp_path / "sessions" / session_id / "conversation.jsonl"
+        rows = [json.loads(line) for line in transcript.read_bytes().splitlines()]
+        wake_ids = {
+            row["id"] for row in rows
+            if row["type"] == "warning" and row["data"].get("kind") == "wake_start"
+        }
+        ended = {row["data"]["turn_id"] for row in rows if row["type"] == "turn_end"}
+        assert len(wake_ids) == 1
+        assert wake_ids <= ended, "the wake turn lost its turn_end row at serve close"
+        assert not [r for r in caplog.records if "finalization failed" in r.getMessage()]
+    finally:
+        leaked = _live_serve_turns()
+        for task in leaked:
+            task.cancel()
+        await await_or_fail(asyncio.gather(*leaked, return_exceptions=True), what="leaked serve turns cancelled")
+        await close_serve(server, writer)

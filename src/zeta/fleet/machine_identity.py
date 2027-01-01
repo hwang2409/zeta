@@ -9,8 +9,7 @@ import stat
 from contextlib import suppress
 from pathlib import Path
 
-_LOCK_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-_LOCK_OPEN_ATTEMPTS = 16
+from ..locking import open_created
 
 
 class MachineIdError(OSError):
@@ -66,16 +65,6 @@ def _publish_id(home_fd: int, value: str) -> None:
             os.unlink(stage, dir_fd=home_fd)
 
 
-def _open_lock(home_fd: int) -> int:
-    # macOS openat(O_CREAT) can fail with ENOENT while another process creates
-    # the same name; the lock is then present, so a retry opens it. A missing
-    # home keeps failing and the last error propagates.
-    for _ in range(_LOCK_OPEN_ATTEMPTS - 1):
-        with suppress(FileNotFoundError):
-            return os.open(".machine-id.lock", _LOCK_FLAGS, 0o600, dir_fd=home_fd)
-    return os.open(".machine-id.lock", _LOCK_FLAGS, 0o600, dir_fd=home_fd)
-
-
 def ensure_machine_id(home: Path) -> str:
     """Read or install the home ID, preserving usable identities with old modes."""
     home = home.expanduser().absolute()
@@ -85,7 +74,8 @@ def ensure_machine_id(home: Path) -> str:
         try:
             if (value := _read_id(home_fd)) is not None:
                 return value
-            lock = _open_lock(home_fd)
+            lock = open_created(".machine-id.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                0o600, dir_fd=home_fd)
             try:
                 if _owned_regular(lock) != 0o600:
                     os.fchmod(lock, 0o600)

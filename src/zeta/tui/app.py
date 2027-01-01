@@ -43,6 +43,7 @@ from ..runtime.loop.persistence import DraftPersistence
 from ..submission.pipeline import SubmissionPipeline
 from ..telemetry import Telemetry
 from ..tools._shared.user_discovery import ExternalToolDiscovery
+from ..upgrade.hooks import tui_input_admission
 from . import overlay, render, theme
 from .agent_card import (
     AgentNavigation,
@@ -1141,6 +1142,9 @@ class TUIApp(
             self._submit_input(f"/{verb} {key}", internal=True)
 
     def _submit_input(self, value: str, *, internal: bool = False, steer: bool = False) -> bool:
+        settles = internal or self._slash_commands.reads_only(value.strip())
+        if not tui_input_admission(self, settles=settles):
+            return False
         if not internal:  # an accepted submission retires the first-screen resume keys
             self.resume_choices.dismiss()
         if not internal and self._open_panel_command(value):

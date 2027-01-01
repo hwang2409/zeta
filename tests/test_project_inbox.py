@@ -1691,11 +1691,20 @@ def test_installed_cli_names_the_process_only_on_a_writing_route(
     registry._storage_lease.close()
     monkeypatch.setenv("ZETA_HOME", str(home))
     named: list[str] = []
-    assert cli_main(["inbox", "--project", "beta"], name_process=lambda: named.append("inbox")) == 0
-    assert named == []
+    entered: list[str] = []
+
+    def launch(route: str) -> dict[str, object]:
+        def name_process() -> None:
+            assert route not in entered, "naming (and its alias exec) runs before the upgrade handoff entry"
+            named.append(route)
+
+        return {"name_process": name_process, "enter": lambda: entered.append(route)}
+
+    assert cli_main(["inbox", "--project", "beta"], **launch("inbox")) == 0
+    assert named == [] and entered == ["inbox"], "a read-only route still consumes an upgrade handoff"
     monkeypatch.setattr(decisions, "run", lambda _args: 0)
-    assert cli_main(["decisions", "--question", "{}"], name_process=lambda: named.append("decisions")) == 0
-    assert named == ["decisions"]
+    assert cli_main(["decisions", "--question", "{}"], **launch("decisions")) == 0
+    assert named == ["decisions"] and entered == ["inbox", "decisions"]
 
 
 def test_unknown_optional_fields_survive_claim_and_done(tmp_path: Path) -> None:

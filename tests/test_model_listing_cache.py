@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import pytest
@@ -15,16 +18,19 @@ from tests.support.credentials import (
     named_account_credentials,
 )
 from tests.support.owned import hang_guard
-from zeta.accounts import AccountId, AccountStore
+from zeta.accounts import AccountId, AccountStore, model_listings
+from zeta.accounts import logout as logout_files
 from zeta.accounts.model_listings import (
     MAX_LISTING_BYTES,
     CachedListing,
     ListedModel,
     hydrate_listing,
+    listing_lock,
     read_cached_listing,
     sync_current_logins,
     write_cached_listing,
 )
+from zeta.accounts.registry import MODEL_LISTING_LOCK
 from zeta.accounts.static import StaticCredentials
 from zeta.codex import CodexCredentialDriver
 from zeta.models import catalog
@@ -206,6 +212,61 @@ def test_logout_removes_models_files(tmp_path: Path) -> None:
     store.logout(ACCOUNT, sessions_root=tmp_path / "sessions")
 
     assert not listing_file(tmp_path).parent.exists()
+    assert not locks.exists()
+
+
+def test_logout_waits_for_a_listing_publish_in_flight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # ZETA-648: serve starts the listing refresher, which writes a failed attempt for every
+    # registered account while a client may already log one of them out.
+    store, route = logged_in(tmp_path)
+    parked, release = threading.Event(), threading.Event()
+    publish = model_listings.atomic_publish
+
+    def parked_publish(directory_fd: int, name: str, data: bytes) -> None:
+        # test-contract: seam hold the refresher's publish while its temporary file exists
+        temporary = f".{name}.parked.tmp"
+        os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd))
+        parked.set()
+        release.wait(hang_guard())
+        os.unlink(temporary, dir_fd=directory_fd)
+        publish(directory_fd, name, data)
+
+    monkeypatch.setattr(model_listings, "atomic_publish", parked_publish)
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            writer = pool.submit(write_cached_listing, store, cached(route, "gpt-a"))
+            assert parked.wait(hang_guard()), "the listing publish never started"
+            logout = pool.submit(store.logout, ACCOUNT, sessions_root=tmp_path / "sessions")
+            wait((logout,), timeout=0.5)  # a logout that does not wait fails here, during the publish
+        finally:
+            release.set()
+        assert writer.result(hang_guard()), "the publish that held the registry lock first completes"
+        logout_error = logout.exception(hang_guard())
+    assert logout_error is None, f"logout must wait for the publish, not fail on it: {logout_error!r}"
+    assert not listing_file(tmp_path).parent.exists()
+    assert not (tmp_path / "account-locks" / "codex" / "work1").exists()
+
+
+def test_logout_removes_a_lock_file_opened_during_its_removal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, _ = logged_in(tmp_path)
+    locks = tmp_path / "account-locks" / "codex" / "work1"
+    remove_files = logout_files._remove_directory_files
+    opened: list[str] = []
+
+    def refresher_opens_lock(directory_fd: int, allowed: set[str]) -> None:
+        remove_files(directory_fd, allowed)
+        if MODEL_LISTING_LOCK in allowed and not opened:
+            with listing_lock(store, ACCOUNT):
+                opened.append(MODEL_LISTING_LOCK)
+
+    # test-contract: seam a listing refresher takes models.lock after the unlink, before the rmdir
+    monkeypatch.setattr(logout_files, "_remove_directory_files", refresher_opens_lock)
+    try:
+        store.logout(ACCOUNT, sessions_root=tmp_path / "sessions")
+    except OSError as exc:
+        raise AssertionError(f"a lock file opened during logout must not fail it: {exc!r}") from exc
+
+    assert opened == [MODEL_LISTING_LOCK], "the refresher must have opened its lock mid-removal"
     assert not locks.exists()
 
 
