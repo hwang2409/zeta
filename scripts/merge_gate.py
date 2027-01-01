@@ -249,6 +249,25 @@ import time
 from pathlib import Path
 
 REFUSED, USAGE, REQUEUE, NEEDS_MERGE, PENDING, MAIN_RED, NOT_ADMITTED = 1, 2, 3, 4, 5, 6, 7
+
+
+def _load_ci_facts():
+    name = "_merge_gate_ci_facts"
+    module = sys.modules.get(name)
+    if module is None:
+        path = Path(__file__).resolve().parents[1] / "src/zeta/fleet_board/_ci_facts.py"
+        spec = importlib.util.spec_from_file_location(name, path) if path.is_file() else None
+        if spec is None or spec.loader is None:
+            print(f"merge-gate: missing {path}; merge main into this checkout before running merge_gate.py",
+                  file=sys.stderr, flush=True)
+            raise SystemExit(USAGE)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+_CI_FACTS = _load_ci_facts()
 RECEIPT_SCHEMA_VERSION = 1
 RECEIPT_STATES = ("merging", "verifying", "green", "red", "abandoned")
 ADMISSION_SCHEMA_VERSION = 1
@@ -257,8 +276,8 @@ ADMISSION_KEY = re.compile(r"[0-9a-f]{32}")
 # the one label that starts PR macOS (ci-macos-label.yml); only request_macos adds it, so a lane's `macos` label
 # starts nothing and the few macOS slots stay free for main macOS and the required Linux jobs (ZETA-643)
 MACOS_RUN_LABEL = "macos-run"
-MACOS_CHECK = "pytest (macos-latest)"
-MACOS_SHARD_PREFIX = "pytest (macos-latest, shard "
+MACOS_CHECK = _CI_FACTS.MACOS_CHECK
+MACOS_SHARD_PREFIX = _CI_FACTS.MACOS_SHARD_PREFIX
 SHARD_RED = ("failure", "timed_out")  # shard conclusions that are a test result: a failed test or a hang
 # GitHub's exact annotation on a job no hosted runner took; a loose match would rerun other cancels
 NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
@@ -859,17 +878,14 @@ class Gate:
         return self.run_events[number] == "workflow_dispatch"
 
     def check_runs(self, sha: str) -> dict[str, dict]:
-        latest: dict[str, dict] = {}
-        for run in self.check_run_list(sha):
+        def keep(run: dict) -> bool:
             name = run.get("name")
-            # duplicate label events add skipped macOS runs; a skipped run is never a macOS result
+            # duplicate label events add skipped macOS runs; skip before dispatched() so it makes no API read
             if name == MACOS_CHECK and run.get("conclusion") == "skipped":
-                continue
-            if (name == MACOS_CHECK or str(name).startswith(MACOS_SHARD_PREFIX)) and self.dispatched(run):
-                continue
-            if name not in latest or run.get("id", 0) > latest[name].get("id", 0):
-                latest[name] = run
-        return latest
+                return False
+            return not ((name == MACOS_CHECK or str(name).startswith(MACOS_SHARD_PREFIX)) and self.dispatched(run))
+
+        return _CI_FACTS.latest_check_runs([run for run in self.check_run_list(sha) if keep(run)])
 
     # merge lock
 
@@ -912,14 +928,7 @@ class Gate:
             self.hold_deadline = None
 
 
-def outcome(run: dict | None) -> str:
-    if run is None:
-        return "missing"
-    if run.get("status") != "completed":
-        return "pending"
-    if run.get("conclusion") == "success":
-        return "success"
-    return "cancelled" if run.get("conclusion") == "cancelled" else "failure"
+outcome = _CI_FACTS.check_outcome
 
 
 # run steps
@@ -1617,10 +1626,10 @@ def bring_up_to_date(gate: Gate, head: str) -> str:
 
 
 def required_checks(gate: Gate) -> list[str]:
-    contexts = gate.get("branches/main/protection/required_status_checks").get("contexts")
-    if not isinstance(contexts, list) or not contexts or not all(isinstance(c, str) for c in contexts):
-        raise GateExit(REFUSED, "cannot read the required checks of main")
-    return contexts
+    try:
+        return _CI_FACTS.required_contexts(gate.get(_CI_FACTS.REQUIRED_CHECKS_PATH))
+    except ValueError as error:
+        raise GateExit(REFUSED, str(error)) from None
 
 
 def rerun_cancelled(gate: Gate, head: str, runs: list[dict], attempt: int, number: int | None = None) -> None:
