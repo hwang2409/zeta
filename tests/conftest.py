@@ -722,6 +722,11 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
                     await loop_close(loop)
                 except Exception:  # noqa: BLE001,S110 - test cleanup is best effort
                     pass
+                except BaseException as exc:  # noqa: BLE001 - close every owner
+                    # A task stranded on a finished event loop re-raises its
+                    # CancelledError here; report it as the test's leak.
+                    if first_error is None:
+                        first_error = exc
         for registry in reversed(registries):
             if not registry._closed:
                 try:
@@ -743,6 +748,10 @@ async def close_direct_test_runtime_owners(monkeypatch: pytest.MonkeyPatch):
             manager._release_storage_lease()
         for lease in test_home_leases.values():
             lease.close()
+        if isinstance(first_error, asyncio.CancelledError):
+            # pytest's teardown stops at a BaseException and skips the later
+            # finalizers (monkeypatch undo), so one leak would fail the worker.
+            raise RuntimeError("a test owner close was cancelled") from first_error  # noqa: TRY004 - an owner failure, not a type error
         if first_error is not None:
             raise first_error
     finally:
