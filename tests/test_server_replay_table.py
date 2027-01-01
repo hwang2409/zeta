@@ -535,6 +535,7 @@ async def _scope_cap(
     # test-contract: seam retain real wire frames until the scope limit is crossed
     monkeypatch.setattr(_Client, "_write_physical", gated)
     monkeypatch.setattr("zeta.server.session_replay.REPLAY_STREAM_MAX_RECORDS", 2)
+    monkeypatch.setattr("zeta.server.session_replay.REPLAY_BURST_STREAM_RECORDS", 2)
     unrelated = _scope("unrelated")
     assert server.connections.replay.reserve(unrelated, 1) is None
     try:
@@ -1321,6 +1322,7 @@ async def _global_cap_self_eviction(
     # test-contract: seam retain real wire frames until the global limit is crossed
     monkeypatch.setattr(_Client, "_write_physical", gated)
     monkeypatch.setattr("zeta.server.session_replay.REPLAY_MAX_RECORDS", 2)
+    monkeypatch.setattr("zeta.server.session_replay.REPLAY_BURST_RECORDS", 2)
     try:
         _admit(server, session_id)
         await await_or_fail(entered.wait(), what="first global-cap frame")

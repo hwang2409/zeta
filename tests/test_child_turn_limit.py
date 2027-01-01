@@ -1271,7 +1271,8 @@ async def test_turn_limit_recovery_after_lifecycle_commit_publishes_once(
     owner = BackgroundAgentOwner(parent)
     loop = SimpleNamespace(store=parent, _background_owner=owner)
     try:
-        recover_agent_children(loop, WRITER_EPOCH)
+        # Recovery is off-loop in production (bootstrap and the recovery worker).
+        await asyncio.to_thread(recover_agent_children, loop, WRITER_EPOCH)
         notifications = parent.agent_notifications(pending_only=False)
         assert len(notifications) == 1
         from zeta.agent.turn_limit import project_notification_data
@@ -1288,7 +1289,7 @@ async def test_turn_limit_recovery_after_lifecycle_commit_publishes_once(
             child.session_dir / "turn-limit-handoff.md"
         ).read_bytes() == handoff_bytes
 
-        recover_agent_children(loop, WRITER_EPOCH)
+        await asyncio.to_thread(recover_agent_children, loop, WRITER_EPOCH)
         assert len(parent.agent_notifications(pending_only=False)) == 1
         assert (
             child.session_dir / "turn-limit-handoff.md"
@@ -1348,7 +1349,10 @@ def test_nested_turn_limit_recovery_matches_existing_mid_publication_behavior(
         root_notice, = root.agent_notifications(pending_only=False)
         parent_notice, = parent.agent_notifications(pending_only=False)
         expected = None if legacy_mirror else "agy"
-        assert (root_notice.data.get("harness"), parent_notice.data.get("harness")) == (expected, expected)
+        # a recovered compact root mirror carries the identity through its receipt
+        shown = root.completion_mirror_payload(root_notice.data)
+        assert (shown.get("harness"), parent_notice.data.get("harness")) == (expected, expected)
+        assert ("mirror_of" in root_notice.data) == (not legacy_mirror)
         assert not parent.agent_children()
         assert child.agent_lifecycle()["state"] == "completed"
         assert "[zeta:turn-limit:v1]" in child.agent_lifecycle()["final_result"]

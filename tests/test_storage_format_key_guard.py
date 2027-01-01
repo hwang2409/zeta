@@ -19,6 +19,7 @@ _ALLOWED_REASONS = {
     "rpc params",
     "model output",
     "in-memory value",
+    "upgrade receipt",
 }
 
 # Each row is (module, function, reason). Persisted payloads must not be allowlisted.
@@ -44,6 +45,8 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.core.hooks", "_trust_pins", "settings"),
     ("zeta.core.session_files", "copy_session_tree", "in-memory value"),
     ("zeta.core.transcript_recovery.__init__", "reconcile_pending", "in-memory value"),
+    # The one decoder of the fleet.list address that fleet.send and fleet.brief params carry.
+    ("zeta.fleet.provenance", "address_from_wire", "rpc params"),
     ("zeta.mcp.forms.__init__", "dispatch", "rpc params"),
     ("zeta.mcp.forms.schema", "form_answer", "in-memory value"),
     ("zeta.memory.entry_history", "set_memory_profile", "in-memory value"),
@@ -77,6 +80,12 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.server.resource_protocol", "require_params", "rpc params"),
 
     ("zeta.server.session_replay.__init__", "join_history_and_subscribe", "rpc params"),
+    # Private run/upgrade receipts sit outside the stored home format and are read by
+    # the stdlib-only upgrade waiter, which cannot import the storage registry. Each
+    # check is an exact key set; the manifest read matches the storage_manifest shape.
+    ("zeta.upgrade._receipt", "epoch", "upgrade receipt"),
+    ("zeta.upgrade.lifecycle", "_decode_finish", "upgrade receipt"),
+    ("zeta.upgrade.lifecycle", "_terminal_outcome", "upgrade receipt"),
     ("zeta.subscription_proxy.anthropic", "_object", "rpc params"),
     # The byte keys are inbound HTTP headers; they are never persisted.
     ("zeta.subscription_proxy.request", "_responses_length", "rpc params"),

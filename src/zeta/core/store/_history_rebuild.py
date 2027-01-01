@@ -4,16 +4,22 @@ catch-up, and the one background owner that rebuilds a lost sidecar."""
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
 import threading
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ...agent.receipt import encode_json
 from ...protocol.types import ToolCall
 from ...storage_format import StorageFeature, feature_enabled
-from ..checkpoints import ConversationEntry
+from .. import session_files
+from ..checkpoints import ConversationEntry, ConversationIntegrityError
+from ..session_execution import RUNTIME_LEASE_NAME, OwnerHint, SessionExecutionLease
+from ..session_files import SessionError, SessionInUseError
 from ..transcript_recovery import recovery_status
 from . import _row_history
 from ._history_index import (
@@ -35,21 +41,6 @@ if TYPE_CHECKING:
 
 def rebuild_history_index(store: ConversationStore) -> None:
     """Rebuild the sidecar from resident rows; runs only on the rebuild thread."""
-    if store._read_only:
-        observer = type(store)(
-            store.root_dir,
-            session_id=store.session_id,
-            _must_exist=True,
-            _read_only=True,
-            _history_index=store._history_index,
-        )
-        try:
-            with observer._append_lock(observer=True):
-                rows = observer._resident_rows
-                observer._sync_history_index(rows.stream_rows(rows.rows))
-        finally:
-            observer.close()
-        return
     writer = store._new_persistent_durable_writer()
     try:
         with writer._append_lock():
@@ -57,6 +48,76 @@ def rebuild_history_index(store: ConversationStore) -> None:
             writer._sync_history_index(rows.stream_rows(rows.rows))
     finally:
         writer.close()
+
+
+def catch_up_history(path: Path, directory_fd: int) -> bool | None:
+    """Catch a store's lagging index up to its committed log, without opening a runtime.
+
+    None means temporary lock contention: an append or snapshot holder is
+    active. False means the source is unavailable or corrupt. The read-only
+    observer parses the whole log before any lock, as observers always may,
+    so the locks are held only to read and validate the bytes appended since
+    and to write the index. Lock order is the runtime lease, then ``.lock``,
+    both non-blocking. A finished store (free runtime lease) gets the missing
+    suffix, or a revalidating rebuild when its index does not extend; only
+    that rebuild holds the lease for O(transcript) SQLite work. A live store's
+    runtime keeps its lease: then ``.lock`` alone stops its appends, and only
+    the rows its existing index is missing are added, so the owner's own
+    update finds a contiguous index or one already at its facts. Hold the
+    locks through validation and publication; a momentary observation that a
+    writer is absent is not sufficient.
+    """
+    from ._store import ConversationStore
+
+    session_files.require_off_loop_lock("history catch-up")
+    directory = os.fstat(directory_fd)
+    try:
+        observer = ConversationStore(
+            path.parent, session_id=path.name, _read_only=True, _must_exist=True,
+            _expected_directory=directory,
+        )
+    except (HistoryIndexError, OSError, ValueError, KeyError, TypeError):
+        return False
+    with observer, ExitStack() as locks:
+        finished = True
+        for name in (RUNTIME_LEASE_NAME, ".lock"):
+            try:
+                fd = session_files.open_session_file(directory_fd, name, os.O_RDWR)
+            except (OSError, ValueError):
+                return False
+            locks.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if name != RUNTIME_LEASE_NAME:
+                    return None
+                finished = False  # A live runtime: suffix only, under .lock.
+            except OSError:
+                return False
+        if not finished and not session_files.regular_file_exists(directory_fd, HistoryIndex._NAME):
+            return None  # A live owner rebuilds its own lost index.
+        try:
+            observer._load()  # Loaded: reads and validates only the new bytes.
+            index = HistoryIndex(path, observer.directory_fd)
+            try:
+                caught_up = index.catch_up_validated(
+                    observer._history_index_facts(), observer._resident_rows.lazy_branch()
+                )
+                if finished and not caught_up:
+                    _sync_validated_history(observer, index)
+                return index.available
+            finally:
+                index.close()
+        except (HistoryIndexError, OSError, ValueError, KeyError, TypeError):
+            return False
+
+
+def _sync_validated_history(store: ConversationStore, index: HistoryIndex) -> None:
+    refs = store._resident_rows.resident_refs()
+    index.sync_validated(
+        store._history_index_facts(), refs,
+        lambda: store._resident_rows.stream_validated_rows(refs),
+    )
 
 
 def _run(store: ConversationStore) -> None:
@@ -114,7 +175,9 @@ def history_index_ready(
         settled = store._history_index_owner and not store._history_rebuild_open
         if store._history_rebuild is not None or settled or store._closing or store._closed:
             return False
-        if not store._read_only and _catch_up_after_unlock(store, index, cancel):
+        if store._read_only:
+            return False  # an observer never schedules a rebuild
+        if _catch_up_after_unlock(store, index, cancel):
             return True
         if store._history_rebuild_open and not index._rebuilds_cancelled:
             store._history_rebuild = threading.Thread(
@@ -139,6 +202,51 @@ def join_history_index(
             return False
         rebuild.join(0.05)
     return history_index_ready(store, cancel)
+
+
+def refill_observer_index(store: ConversationStore) -> bool:
+    """Refill a missing or stale sidecar for an index-only observer read.
+
+    The refill is a short-lived normal owner: it takes ``runtime.lease`` the
+    way a writable open does, refusing any owner (this process's included),
+    and the writable open rebuilds the sidecar under ``.lock`` from the log it
+    reads itself, exactly like every other owner open. It runs only when the
+    observer's snapshot is the whole current log, so a stale snapshot or a
+    torn tail never sends it to a writer. A refused lease or a failed open
+    leaves the read retryable. Its owner record is marked ``refill``: an
+    off-loop opener of the closed session waits it out instead of refusing,
+    and it never makes a retention planner yield. Plain observer opens never call this.
+    """
+    try:
+        if not store._facts_describe_resident_log(store._history_index_facts()):
+            return False
+        lease = SessionExecutionLease.acquire(
+            store.directory_fd,
+            session_id=store.session_id,
+            owner=OwnerHint("serve", refill=True),
+            require_unowned=True,
+            home=store._storage_lease.home,
+        )
+    except (SessionInUseError, OSError):
+        return False
+    try:
+        owner = type(store)(
+            store.root_dir,
+            session_id=store.session_id,
+            _must_exist=True,
+            _storage_lease=store._storage_lease,
+            _execution_lease=lease,
+            _mutation_target=True,
+        )
+    except (SessionError, ConversationIntegrityError, OSError):
+        return False
+    else:
+        try:
+            return owner._history_index.available
+        finally:
+            owner.close()
+    finally:
+        lease.close()
 
 
 def settle_history_rebuild(store: ConversationStore) -> None:
@@ -267,6 +375,16 @@ class HistoryPageStoreMixin:
             "repair_generation": self._repair_generation,
         }
 
+    def _facts_describe_resident_log(
+        self: ConversationStore, facts: Mapping[str, object]
+    ) -> bool:
+        """Whether ``facts`` read live from disk name the log the resident rows came from."""
+        return (
+            (facts["st_dev"], facts["st_ino"], facts["ctime_ns"]) == self._log_identity
+            and facts["byte_boundary"] == self._log_offset
+            and facts["mtime_ns"] == self._log_mtime_ns
+        )
+
     def _sync_history_index(
         self: ConversationStore, entries: Iterable[ConversationEntry]
     ) -> None:
@@ -275,12 +393,7 @@ class HistoryPageStoreMixin:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            refs = self._resident_rows.resident_refs()
-            self._history_index.sync_validated(
-                self._history_index_facts(),
-                refs,
-                lambda: self._resident_rows.stream_validated_rows(refs),
-            )
+            _sync_validated_history(self, self._history_index)
         else:
             self._history_index._mark_unavailable()
 
@@ -509,10 +622,22 @@ class HistoryPageStoreMixin:
             before_seq,
         )
 
+    def fleet_notification_dependency(
+        self: ConversationStore, notification_id: str, before_seq: int
+    ) -> ConversationEntry | None:
+        """A branch-local delivery marker can refer to a root-scoped admission."""
+        if notification_id in self._delivery_fold.fleet_notification_ids:
+            ref = self._resident_rows.row_by_id(notification_id)
+            if ref is not None and ref.seq < before_seq:
+                return self.entry(ref)
+        return None
+
     def tui_notification_dependency(
         self: ConversationStore, notification_id: str, before_seq: int
     ) -> ConversationEntry | None:
         """The notification a delivery marker row settles, for its card."""
+        if fleet := self.fleet_notification_dependency(notification_id, before_seq):
+            return fleet
         return self._tui_dependency(
             lambda index, facts: index.notification_dependency(notification_id, before_seq, facts),
             lambda entry: entry if entry.id == notification_id else None,
@@ -587,7 +712,8 @@ class HistoryPageStoreMixin:
         """Read one stable derived page, or defer to the resident projection.
 
         Serve groups are numbered over the whole branch, so no resident page is
-        bounded: this read joins the store's background rebuild.
+        bounded: this read joins the store's background rebuild. An observer
+        of a session with no owner refills a missing or stale sidecar.
         """
         index = self._history_index
         if self._closed:
@@ -597,6 +723,10 @@ class HistoryPageStoreMixin:
         page = _read_stable_page(
             self, index, request, index.page, join_history_index
         )
+        if page is None and self._read_only and refill_observer_index(self):
+            page = _read_stable_page(
+                self, index, request, index.page, join_history_index
+            )
         return (
             _row_history.overlay_resident_entries(self, page)
             if page is not None

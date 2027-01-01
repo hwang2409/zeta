@@ -13,7 +13,7 @@ from tests.support.account_homes import build_account_home
 from tests.support.branch_reads import branch_messages
 from tests.support.completion import ManualDeadlineClock, completion_control
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.accounts import AccountId
 from zeta.agent.durable import durable_message
 from zeta.config.settings import load_settings, resolve
@@ -35,6 +35,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import TRANSPORT_IDLE_SECONDS
 from zeta.providers.factory import build_backend
 from zeta.providers.ollama import DEFAULT_OLLAMA_MODEL, OllamaBackend, OllamaError
+from zeta.providers.transport import cleanup_transport
 from zeta.runtime.cleanup import close_session
 from zeta.runtime.composition import compose_runtime
 from zeta.runtime.loop import AgentLoop
@@ -112,8 +113,8 @@ class _ClosingStream(httpx.AsyncByteStream):
 class _LoopbackAsyncHTTPTransport(httpx.AsyncHTTPTransport):
     """Use the captured real transport only for this test server."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
         self.closed_streams = 0
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -1663,6 +1664,314 @@ async def test_ollama_cancelled_real_transport_does_not_leak_fds(
             task.cancel()
         if handlers:
             await await_or_fail(asyncio.gather(*handlers, return_exceptions=True), what="asyncio.gather(*handlers, return_exceptions=True)")
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["cancel", "complete"])
+async def test_cancelled_root_turn_closes_its_real_stream_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """A cancelled turn closes its socket; it does not wait for the client to close."""
+    streaming = asyncio.Event()
+    finish: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    closed = asyncio.Event()
+    handlers: set[asyncio.Task[None]] = set()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.add(task)
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = next(
+                (int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n")
+                 if line.lower().startswith(b"content-length:")),
+                0,
+            )
+            await reader.readexactly(length)
+            writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+
+            def chunk(done: bool) -> bytes:
+                line = json.dumps({"message": {"content": "."}, "done": done}).encode() + b"\n"
+                return b"%x\r\n%s\r\n" % (len(line), line)
+
+            writer.write(chunk(False))
+            await writer.drain()
+            streaming.set()
+            eof = asyncio.ensure_future(reader.read())
+            try:
+                # keep the reply open until the client closes, as a provider does
+                await asyncio.wait(
+                    (eof, finish), timeout=hang_guard(30), return_when=asyncio.FIRST_COMPLETED
+                )
+                if not eof.done():
+                    writer.write(chunk(True) + b"0\r\n\r\n")
+                    await await_or_fail(writer.drain(), what="final frame")
+                await await_or_fail(eof, timeout=30, what="client close")
+            finally:
+                eof.cancel()
+            closed.set()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            closed.set()
+        finally:
+            writer.close()
+            handlers.discard(task)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "zeta.providers.ollama.httpx.AsyncClient",
+        lambda **kwargs: original_client(transport=_LoopbackAsyncHTTPTransport(), **kwargs),
+    )
+    backend = OllamaBackend(base_url=f"http://127.0.0.1:{port}")
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+
+    shown = asyncio.Event()
+
+    async def consume() -> None:
+        async for event in loop.run_turn("stream", origin=MessageOrigin.USER):
+            if event.type is StreamEventType.MESSAGE_UPDATE:
+                shown.set()
+
+    turn = asyncio.create_task(consume())
+    try:
+        await await_or_fail(streaming.wait(), what="first streamed frame")
+        await await_or_fail(shown.wait(), what="first shown text")
+        for _ in range(20):  # let the provider read on: it waits in the socket read
+            await asyncio.sleep(0)
+        if ending == "cancel":
+            turn.cancel()  # the TUI's Ctrl-C cancels the task that runs the turn
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(turn, what="cancelled turn")
+        else:
+            finish.set_result(None)
+            await await_or_fail(turn, what="completed turn")
+            assistant = branch_messages(store)[-1]
+            assert assistant.role is MessageRole.ASSISTANT
+            assert assistant.content == [TextContent("..")]
+        # the backend and its client stay open, as the root's do until quit:
+        # only the turn's own close may end the connection.
+        done, _ = await asyncio.wait(
+            (asyncio.ensure_future(closed.wait()),), timeout=hang_guard(10)
+        )
+        assert done, f"connection still open {hang_guard(10)} s after the turn ended ({ending})"
+    finally:
+        turn.cancel()
+        await await_or_fail(asyncio.gather(turn, return_exceptions=True), what="turn")
+        await await_or_fail(loop.close(), what="loop.close()")
+        store.close()
+        await backend.aclose()
+        server.close()
+        for task in tuple(handlers):
+            task.cancel()
+        if handlers:
+            await await_or_fail(
+                asyncio.gather(*handlers, return_exceptions=True), what="stream handlers"
+            )
+        await server.wait_closed()
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_cancelled_root_turns_release_their_pool_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each cancelled turn frees its pool slot: a one-slot client still serves turns."""
+    cancels = 3
+    streaming = [asyncio.Event() for _ in range(cancels + 1)]
+    closed = [asyncio.Event() for _ in range(cancels + 1)]
+    handlers: set[asyncio.Task[None]] = set()
+    accepted = 0
+
+    def chunk(done: bool) -> bytes:
+        line = json.dumps({"message": {"content": "."}, "done": done}).encode() + b"\n"
+        return b"%x\r\n%s\r\n" % (len(line), line)
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal accepted
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.add(task)
+        index, accepted = accepted, accepted + 1
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = next(
+                (int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n")
+                 if line.lower().startswith(b"content-length:")),
+                0,
+            )
+            await reader.readexactly(length)
+            writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk(False))
+            if index == cancels:
+                writer.write(chunk(True) + b"0\r\n\r\n")
+            await await_or_fail(writer.drain(), what="reply frames")
+            streaming[index].set()
+            # keep the reply open until the client closes, as a provider does
+            await await_or_fail(reader.read(), timeout=30, what="client close")
+            closed[index].set()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            closed[index].set()
+        finally:
+            writer.close()
+            handlers.discard(task)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    original_client = httpx.AsyncClient
+    one_slot = httpx.Limits(max_connections=1)
+    monkeypatch.setattr(
+        "zeta.providers.ollama.httpx.AsyncClient",
+        lambda **kwargs: original_client(
+            transport=_LoopbackAsyncHTTPTransport(limits=one_slot), **kwargs
+        ),
+    )
+    backend = OllamaBackend(base_url=f"http://127.0.0.1:{port}")
+    store = ConversationStore(tmp_path)
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+    turn: asyncio.Task[None] | None = None
+
+    async def consume(shown: asyncio.Event) -> None:
+        async for event in loop.run_turn("stream", origin=MessageOrigin.USER):
+            if event.type is StreamEventType.MESSAGE_UPDATE:
+                shown.set()
+
+    try:
+        for index in range(cancels):
+            shown = asyncio.Event()
+            turn = asyncio.create_task(consume(shown))
+            await await_or_fail(streaming[index].wait(), what=f"turn {index} first frame")
+            await await_or_fail(shown.wait(), what=f"turn {index} first shown text")
+            for _ in range(20):  # let the provider read on: it waits in the socket read
+                await asyncio.sleep(0)
+            turn.cancel()  # the TUI's Ctrl-C cancels the task that runs the turn
+            with pytest.raises(asyncio.CancelledError):
+                await await_or_fail(turn, what=f"cancelled turn {index}")
+            await asyncio.wait(
+                (asyncio.ensure_future(closed[index].wait()),), timeout=hang_guard(10)
+            )
+            # the backend's client stays open, as the root's does until quit
+            assert _held_connections(backend._lease.client) == [], (
+                f"cancelled turn {index} kept its pool slot"
+            )
+        turn = asyncio.create_task(consume(asyncio.Event()))
+        await await_or_fail(turn, what=f"turn after {cancels} cancels on a one-slot client")
+        assistant = branch_messages(store)[-1]
+        assert assistant.role is MessageRole.ASSISTANT
+        assert assistant.content == [TextContent("..")]
+    finally:
+        if turn is not None:
+            turn.cancel()
+            await await_or_fail(asyncio.gather(turn, return_exceptions=True), what="turn")
+        await await_or_fail(loop.close(), what="loop.close()")
+        store.close()
+        await backend.aclose()
+        server.close()
+        for task in tuple(handlers):
+            task.cancel()
+        if handlers:
+            await await_or_fail(
+                asyncio.gather(*handlers, return_exceptions=True), what="stream handlers"
+            )
+        await server.wait_closed()
+
+
+def _held_connections(client: httpx.AsyncClient) -> list[str]:
+    """The client's pool connections that hold a slot for an in-flight request.
+
+    httpx has no public view of its pool: ``_transport._pool`` is the httpcore
+    pool, and ``connections`` is httpcore's documented pool status.
+    """
+    pool = client._transport._pool  # type: ignore[attr-defined]
+    return [c.info() for c in pool.connections if not (c.is_idle() or c.is_closed())]
+
+
+@pytest.mark.platform
+@pytest.mark.asyncio
+async def test_cut_response_close_releases_its_pool_slot() -> None:
+    """A response close cut by the cancelling path frees the response's pool slot."""
+    closed = asyncio.Event()
+    handlers: set[asyncio.Task[None]] = set()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.add(task)
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            if head.startswith(b"GET /ok "):
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                await await_or_fail(writer.drain(), what="ok reply")
+                return
+            # an open reply, as a provider keeps generating until the client closes
+            writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n.\n\r\n")
+            await await_or_fail(writer.drain(), what="first frame")
+            await await_or_fail(reader.read(), timeout=30, what="client close")
+            closed.set()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            closed.set()
+        finally:
+            writer.close()
+            handlers.discard(task)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(None),
+        transport=_LoopbackAsyncHTTPTransport(limits=httpx.Limits(max_connections=1)),
+    )
+    hold = asyncio.Event()
+    owner = None
+    try:
+        context = client.stream("GET", f"http://127.0.0.1:{port}/stream")
+        response = await context.__aenter__()
+        await anext(response.aiter_bytes())
+
+        async def turn_cleanup() -> BaseException | None:
+            try:
+                # the turn waits here when its task is cancelled
+                await asyncio.wait_for(hold.wait(), hang_guard(30))
+            except asyncio.CancelledError:
+                pass  # the task stays cancelling, as a provider's finally does
+            return await cleanup_transport(
+                stream_context=context,
+                response=response,
+                client=client,
+                owns_client=False,
+                primary_exception=None,
+                http_error_type=RuntimeError,
+            )
+
+        owner = asyncio.create_task(turn_cleanup())
+        await asyncio.sleep(0)
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            # the cancelling cleanup gives the response close one step, then cuts it
+            await await_or_fail(owner, what="cancelling cleanup")
+        await asyncio.wait((asyncio.ensure_future(closed.wait()),), timeout=hang_guard(10))
+        assert _held_connections(client) == [], "the cut close kept its pool slot"
+        assert closed.is_set(), "the cut close left its socket open"
+        # one slot: the next request needs the slot the cut close held
+        reply = await await_or_fail(
+            client.get(f"http://127.0.0.1:{port}/ok"), what="request after the cut close"
+        )
+        assert reply.text == "ok"
+    finally:
+        hold.set()
+        if owner is not None:
+            owner.cancel()
+            await await_or_fail(asyncio.gather(owner, return_exceptions=True), what="owner")
+        await await_or_fail(client.aclose(), what="client close")
+        server.close()
+        for task in tuple(handlers):
+            task.cancel()
+        if handlers:
+            await await_or_fail(
+                asyncio.gather(*handlers, return_exceptions=True), what="server handlers"
+            )
+        await server.wait_closed()
 
 
 @pytest.mark.asyncio

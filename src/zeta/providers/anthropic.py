@@ -650,7 +650,7 @@ class AnthropicBackend(CompletionBackend):
         remember_access: Callable[[str], None] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         stream_context = None
-        entered = False
+        response: httpx.Response | None = None
         completed = False
         observation: AttemptOutput | None = None
         status = None
@@ -723,7 +723,6 @@ class AnthropicBackend(CompletionBackend):
                     content=compressed if gzip_body else body,
                 )
                 response = await stream_context.__aenter__()
-                entered = True
                 status = response.status_code
                 if not gzip_body or status not in (400, 415):
                     break
@@ -731,7 +730,8 @@ class AnthropicBackend(CompletionBackend):
                 if not rejects_gzip:
                     raise error
                 _reject_request_gzip()
-                entered = False
+                # cleanup_transport closes only a live response; this one is closed here.
+                response = None
                 await stream_context.__aexit__(None, None, None)
                 gzip_body = False
             try:
@@ -777,7 +777,7 @@ class AnthropicBackend(CompletionBackend):
             try:
                 primary_exception = await cleanup_transport(
                     stream_context=stream_context,
-                    entered=entered,
+                    response=response,
                     client=client,
                     owns_client=False,
                     primary_exception=primary_exception,

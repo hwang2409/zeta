@@ -161,7 +161,7 @@ async def test_live_config_adds_profile_to_next_agent_schema_and_spawn(
     )
 
     try:
-        ensure_mcp_servers = loop._ensure_mcp_servers
+        ensure_mcp_servers = loop.ensure_mcp_servers_for_dispatch
         before_mcp: list[list[tuple[MessageRole, str]]] = []
 
         async def observe_mcp_setup() -> None:
@@ -171,7 +171,7 @@ async def test_live_config_adds_profile_to_next_agent_schema_and_spawn(
             await ensure_mcp_servers()
 
         # test-contract: seam no public event exposes the transcript at MCP setup entry
-        monkeypatch.setattr(loop, "_ensure_mcp_servers", observe_mcp_setup)
+        monkeypatch.setattr(loop, "ensure_mcp_servers_for_dispatch", observe_mcp_setup)
         await _refresh(loop)
         _ = [event async for event in loop.run_turn("start", origin=MessageOrigin.USER)]
 

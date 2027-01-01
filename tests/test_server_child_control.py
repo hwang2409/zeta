@@ -8,7 +8,7 @@ import shlex
 import sys
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 
@@ -211,10 +211,10 @@ async def test_serve_spawn_lifecycle_and_cancel_race(tmp_path, monkeypatch, winn
             # test-contract: seam force finish to complete while cancellation is at the run owner
             original_cancel = ChildRunTransitionOwner.cancel
 
-            async def finish_before_cancel(owner):
+            async def finish_before_cancel(owner, reason):
                 backend.release.set()
                 await await_or_fail(loop._background_owner.wait(), what="finish wins")
-                return await original_cancel(owner)
+                return await original_cancel(owner, reason)
 
             if winner == "completed":
                 monkeypatch.setattr(ChildRunTransitionOwner, "cancel", finish_before_cancel)
@@ -1594,13 +1594,13 @@ async def test_external_repeated_resume(tmp_path, monkeypatch, restriction):
                         StreamEventType.AGENT_NOTIFICATION, data=completion,
                     )))
                     assert rendered.getvalue().count(args['model']) == 1
-                    # the canceled child's completion is a durable notification: it wakes the parent once
-                    await await_or_fail(fake.answered.wait(), what="completion wake reaches the model")
-                    if (turn := app._active_task) is not None:
-                        await await_or_fail(turn, what="parent wake turn ends")
-                    _, (messages, _) = fake.calls
-                    assert any(completion['text'] in block.text for message in messages
-                               for block in message.content if isinstance(block, TextContent))
+                    # the canceled child's completion is a durable board-only root fact: it owes no parent wake
+                    assert completion['child_category'] == 'canceled'
+                    assert completion['child_disposition'] == 'board_only'
+                    assert not loop.store.agent_notifications(), "a board-only completion must not stay pending"
+                    (messages, _), = fake.calls
+                    assert not any(completion['text'] in block.text for message in messages
+                                   for block in message.content if isinstance(block, TextContent))
                 if attempt < 2:
                     assert log.read_bytes() == source
                 assert 0 < units <= pager.max_segment_rows and len(pager.pages) == 1
@@ -1691,3 +1691,49 @@ def _normalize_external_rows(rows, home):
         if row.get("parent_id") in ids:
             row["parent_id"] = ids[row["parent_id"]]
     return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("held", [False, True])
+async def test_socket_delivers_decision_but_never_stages_board_note(tmp_path, monkeypatch, held):
+    from zeta.agent.pending_delivery import NotificationInput
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+    backend = FakeBackend([ScriptedTurn([TextContent("decision read")])])
+    async with _session(tmp_path, backend) as (server, controller, session_id):
+        loop = server.controllers.attached().runtime.loop
+        flow = await loop._ensure_step_delivery()
+        channel = loop._background_owner.conversation_channel
+        common = {
+            "child_instance_id": f"{session_id}:1", "child_session_path": str(tmp_path / "child"),
+            "description": "worker", "status": "child_idle",
+        }
+        note = await channel.produce_to(None, NotificationInput(
+            "child_idle", {**common, "child_category": "note", "text": "board marker only"},
+        ))
+        assert not flow.has_pending_edge
+        assert not backend.calls
+        with monkeypatch.context() as mp:
+            if held:
+                until = datetime.now(UTC) + timedelta(hours=1)
+                # test-contract: seam hold the root account without provider credentials.
+                mp.setattr(type(loop._notification_hold), "_held_until", staticmethod(lambda _: until))
+            decision = await channel.produce_to(None, NotificationInput(
+                "child_idle", {**common, "child_category": "decision", "text": "urgent decision marker"},
+            ))
+            if held:
+                # test-contract: seam the real hold gate must defer the persisted edge.
+                assert loop.notification_gated
+                assert [row.id for row in loop.store.agent_notifications()] == [decision.entries[0].id]
+                assert not backend.calls
+        if held:
+            loop._wake_consumer()  # account release retries the existing pending wake, not publication
+        shown = await controller.event("child_idle", {"data.notification_id": decision.entries[0].id})
+        assert shown["data"]["text"] == "urgent decision marker"
+        await controller.event("agent_end", {"session_id": session_id})
+        (messages, _), = backend.calls
+        assert "urgent decision marker" in repr(messages)
+        assert "board marker only" not in repr(messages)
+        assert note.entries[0].id in {row.id for row in loop.store.agent_notifications(pending_only=False)}
+        assert not loop.store.agent_notifications()

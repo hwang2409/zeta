@@ -22,6 +22,7 @@ from rich.console import Console
 import zeta.agent.pending_delivery as pending_delivery_module
 import zeta.project_inbox as project_inbox_module
 import zeta.project_inbox_sent as sent_ledger
+import zeta.project_inbox_view as inbox_view
 import zeta.storage_format as storage_format_module
 from tests.support.branch_reads import branch_entries, branch_messages, resident_entries
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
@@ -32,6 +33,7 @@ from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.project_errors import ProjectRegistryBusyError, ProjectRegistryError
 from zeta.project_inbox import (
+    InboxBusyError,
     InboxError,
     ProjectInbox,
     ProjectInboxScanner,
@@ -1620,6 +1622,65 @@ def test_snapshot_reads_while_a_writer_holds_the_inbox(tmp_path: Path) -> None:
         assert [row["id"] for row in inbox.snapshot(project_b.project_id)["new"]] == [message_id]
 
 
+def _writer_during_reads(
+    monkeypatch: pytest.MonkeyPatch, inbox: ProjectInbox, project_a, project_b, steps: int | None
+) -> tuple[list[str], list[float]]:
+    """A writer that lands one message inside each of the first ``steps`` reads (all of
+    them when ``None``), so the stamp changes under every one of those attempts. The
+    clock is fake and advances only by the read's backoff sleeps."""
+    sent: list[str] = []
+    now = [0.0]
+    read_once = inbox_view._read_once
+
+    def racing_read(*args, **kwargs):
+        result = read_once(*args, **kwargs)
+        if steps is None or len(sent) < steps:
+            sent.append(inbox.send_user(
+                from_project=project_a.project_id, from_session="a" * 32,
+                to_project=project_b.project_id, kind="info", title=f"step {len(sent)}",
+                body="body",
+            ))
+        return result
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    # test-contract: seam the writer lands between the read's stamp checks
+    monkeypatch.setattr(inbox_view, "_read_once", racing_read)
+    # test-contract: seam the backoff runs on an injected clock, not wall time
+    monkeypatch.setattr(inbox_view, "_clock", lambda: now[0], raising=False)
+    # test-contract: seam the backoff runs on an injected clock, not wall time
+    monkeypatch.setattr(inbox_view, "_sleep", sleep, raising=False)
+    return sent, now
+
+
+def test_snapshot_outlasts_a_multi_step_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, registry, project_a, project_b = _projects(tmp_path)
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    sent, _now = _writer_during_reads(monkeypatch, inbox, project_a, project_b, steps=6)
+
+    state = inbox.snapshot(project_b.project_id)
+
+    assert len(sent) == 6
+    assert sorted(row["id"] for row in state["new"]) == sorted(sent)
+
+
+def test_snapshot_reports_busy_after_the_budget_when_the_writer_never_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, registry, project_a, project_b = _projects(tmp_path)
+    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
+    sent, now = _writer_during_reads(monkeypatch, inbox, project_a, project_b, steps=None)
+
+    with pytest.raises(InboxBusyError, match="inbox changed during read"):
+        inbox.snapshot(project_b.project_id)
+
+    assert len(sent) > 3
+    assert now[0] <= inbox_view._BUDGET_S < 1
+
+
 def test_installed_cli_names_the_process_only_on_a_writing_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1630,11 +1691,20 @@ def test_installed_cli_names_the_process_only_on_a_writing_route(
     registry._storage_lease.close()
     monkeypatch.setenv("ZETA_HOME", str(home))
     named: list[str] = []
-    assert cli_main(["inbox", "--project", "beta"], name_process=lambda: named.append("inbox")) == 0
-    assert named == []
+    entered: list[str] = []
+
+    def launch(route: str) -> dict[str, object]:
+        def name_process() -> None:
+            assert route not in entered, "naming (and its alias exec) runs before the upgrade handoff entry"
+            named.append(route)
+
+        return {"name_process": name_process, "enter": lambda: entered.append(route)}
+
+    assert cli_main(["inbox", "--project", "beta"], **launch("inbox")) == 0
+    assert named == [] and entered == ["inbox"], "a read-only route still consumes an upgrade handoff"
     monkeypatch.setattr(decisions, "run", lambda _args: 0)
-    assert cli_main(["decisions", "--question", "{}"], name_process=lambda: named.append("decisions")) == 0
-    assert named == ["decisions"]
+    assert cli_main(["decisions", "--question", "{}"], **launch("decisions")) == 0
+    assert named == ["decisions"] and entered == ["inbox", "decisions"]
 
 
 def test_unknown_optional_fields_survive_claim_and_done(tmp_path: Path) -> None:

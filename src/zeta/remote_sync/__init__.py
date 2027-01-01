@@ -25,7 +25,7 @@ from typing import Protocol
 
 from ..core.process_env import subprocess_env
 from ..core.session import SessionManager
-from ..core.session_execution import RUNTIME_LEASE_NAME
+from ..core.session_execution import RUNTIME_FILES
 from ..core.session_files import (
     SessionError,
     SessionInUseError,
@@ -59,7 +59,7 @@ from .memory import (
 
 _SCHEMA = "zeta.session-transfer.v1"
 _MAX_CONVERSATION_HEADER_BYTES = 1024 * 1024
-_EXCLUDED_NAMES = frozenset({".lock", ".spill.lock", RUNTIME_LEASE_NAME}) | LOCAL_NAMES
+_EXCLUDED_NAMES = frozenset({".lock", ".spill.lock", *RUNTIME_FILES}) | LOCAL_NAMES
 _CREDENTIAL_NAMES = frozenset(
     {"oauth.json", "credentials.json", "tokens.json", "auth.json"}
 )

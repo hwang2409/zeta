@@ -372,9 +372,14 @@ def make_child_progress_callbacks(
     from ..core.store._async_writes import _ChildActivityCommand, _ChildTurnsCommand
 
     async def persist_turns(turns: int) -> None:
-        await child_store._commit_storage_command(_ChildActivityCommand(turns=turns))
+        # Recovery reads the larger of the lifecycle and marker counts, so a count the
+        # lifecycle holds needs no rewrite of the parent's whole marker file.
+        recorded = await child_store._commit_storage_command(_ChildActivityCommand(turns=turns))
         parent = loop._background_owner.parent_store(child_marker_key, loop.store)
-        await parent._commit_storage_command(_ChildTurnsCommand(run_id=child_marker_key, turns=turns))
+        if recorded:
+            parent.update_agent_child_turns(child_marker_key, turns)
+        else:
+            await parent._commit_storage_command(_ChildTurnsCommand(run_id=child_marker_key, turns=turns))
 
     def update_turns(turns: int) -> Awaitable[None] | None:
         loop._agent_child_turns[child_tool_call_id] = turns

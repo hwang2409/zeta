@@ -25,7 +25,6 @@ supervisor that launched it kill it (its own child only) and count a failed laun
 
 from __future__ import annotations
 
-import fcntl
 import importlib.util
 import os
 import signal
@@ -44,7 +43,7 @@ from ..capture_client import retire_receiver
 from ..health import receiver_health
 from . import process, write_guard
 from .paths import STARTUP_PROGRESS, startup_progress_mark
-from .process import MISMATCH, _home_id, open_receiver_lock
+from .process import MISMATCH, ReceiverBusy, _home_id, _read_home_id, receiver_lock
 
 POLL_SECONDS = 10.0
 STARTUP_SECONDS = 15.0
@@ -66,13 +65,26 @@ def supervisor_for(home: Path, endpoint: str) -> ReceiverSupervisor | None:
     if importlib.util.find_spec("uvicorn") is None or importlib.util.find_spec("starlette") is None:
         raise TelemetryError("OpenTelemetry support is not installed; install zeta[otel]")
     directory = home / "telemetry"
+    deadline = time.monotonic() + STARTUP_SECONDS
     try:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with write_guard.open_directory(directory):
-            home_id = _home_id(directory)
+        while True:
+            try:
+                with write_guard.open_directory(directory):  # refuse an unsafe directory before reading
+                    home_id = _read_home_id(directory / "home-id")
+            except FileNotFoundError:
+                try:
+                    with receiver_lock(directory, create_directory=True):
+                        home_id = _home_id(directory)
+                except ReceiverBusy:
+                    # A first starter may hold EX but not yet have published the id.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError("receiver lock is busy") from None
+                    time.sleep(min(STARTUP_POLL_SECONDS, remaining))
+                    continue
+            return ReceiverSupervisor(home, home_id)
     except (OSError, RuntimeError) as exc:
         raise TelemetryError(f"cannot read the telemetry home id: {exc}") from None
-    return ReceiverSupervisor(home, home_id)
 
 
 def _health() -> dict[str, Any] | None:
@@ -242,16 +254,10 @@ class ReceiverSupervisor:
     def _receiver_exited(self) -> bool:
         """The old receiver released the home's receiver lock (this probe frees it at once)."""
         try:
-            lock = open_receiver_lock(self._home / "telemetry")
+            with receiver_lock(self._home / "telemetry"):
+                return True
         except (OSError, RuntimeError):
             return False
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False
-        finally:
-            os.close(lock)  # closing the descriptor releases the lock
-        return True
 
     def _launch_once(self) -> _Launch:
         """Launch one receiver and wait until some receiver of this home answers."""

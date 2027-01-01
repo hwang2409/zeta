@@ -81,6 +81,7 @@ class ChildRunTransitionOwner:
         self._delivery_policy = delivery_policy
         self._background = background
         self._cancellation: CancellationRequest | None = None
+        self._cancel_reason: str | None = None
         self._winner: str | None = None
         self.quiescing = False
         self._shutdown_suspended = False
@@ -515,10 +516,21 @@ class ChildRunTransitionOwner:
                 await self._prepare_cancel()
             return await self._store._commit_storage_command(_ChildSuspensionCommand(reason=reason))
 
-    def request_cancel(self) -> CancellationRequest:
+    @property
+    def cancel_reason(self) -> str:
+        """The first requested reason; an interrupted caller with no request aborted it."""
+        return self._cancel_reason or "caller_aborted"
+
+    def record_cancel_reason(self, reason: str) -> None:
+        """Keep the first requested reason; a later request cannot rename the cancellation."""
+        if self._cancel_reason is None:
+            self._cancel_reason = reason
+
+    def request_cancel(self, reason: str) -> CancellationRequest:
         from .background_owner import CancellationRequest
 
         assert self._tree is not None
+        self.record_cancel_reason(reason)
         setup = self._setup_task
         if setup is not None and not setup.done() and not setup.cancelling():
             # Stop the setup before it can attach execution. Its cancellation
@@ -540,7 +552,7 @@ class ChildRunTransitionOwner:
                     if not setup.cancelled():
                         raise
                 return self._winner == "cancel"
-            return await self.cancel()
+            return await self.cancel(self.cancel_reason)
 
         async def cleanup(confirmation: asyncio.Task[bool]) -> None:
             try:
@@ -562,7 +574,7 @@ class ChildRunTransitionOwner:
     async def cancel_and_join(self) -> None:
         request = self._cancellation
         if request is None or request.cleanup.done():
-            request = self.request_cancel()
+            request = self.request_cancel("caller_aborted")
         await asyncio.shield(request.cleanup)
         # A foreground cancellation must not return a receipt on write failure.
         await asyncio.shield(request.confirmation)
@@ -612,7 +624,7 @@ class ChildRunTransitionOwner:
                 )
             return reason
 
-    async def cancel(self) -> bool:
+    async def cancel(self, reason: str) -> bool:
         """Confirm cancellation before interrupting runtime execution."""
         async with self._lock:
             if self._phase_action("cancel") != "cancel" or (
@@ -622,13 +634,13 @@ class ChildRunTransitionOwner:
             if (
                 self._explicit_finish
                 and self._prepare_cancel is None
-                and not await self._store.cancel_explicit_child()
+                and not await self._store.cancel_explicit_child(reason)
                 and await self._store.terminal_transition() != "cancel"
             ):
                 return False
             if self._prepare_cancel is not None:
                 await self._prepare_cancel()
-            await self._store.mark_agent_canceled_async(self._tool_call_id, current_step="canceled")
+            await self._store.mark_agent_canceled_async(self._tool_call_id, reason=reason, current_step="canceled")
             self._winner = "cancel"
             if self._abort_runtime is not None:
                 self._abort_runtime()
@@ -693,12 +705,18 @@ class ChildRunTransitionOwner:
     def recovered_report(self) -> dict[str, object] | None:
         return self._store.pending_prompt_queue.explicit_finish_report_snapshot()
 
-    def repair_terminal(self, status: str, text: str) -> None:
-        """Settle a recovered run while the caller holds its subtree lease off-loop."""
+    def repair_terminal(self, status: str, text: str, *, lost: bool = False) -> None:
+        """Settle a recovered run while the caller holds its subtree lease off-loop.
+
+        ``lost`` records that recovery, not the run, ended a canceled lifecycle.
+        """
         lifecycle = self._store.agent_lifecycle()
         running = lifecycle is not None and lifecycle.get("finished_at") is None
         if status == "canceled" and (lifecycle is None or running):
-            self._store.mark_agent_canceled(self._tool_call_id, current_step="canceled")
+            self._store.mark_agent_canceled(
+                self._tool_call_id, reason=self._store.pending_prompt_queue.cancel_reason_snapshot(),
+                current_step="canceled", lost=lost,
+            )
             return
         if running:
             state = "failed" if status == "error" else "completed"
@@ -736,7 +754,7 @@ class ChildControlError(Exception):
         self.refusal = refusal
 
 
-async def cancel_child_run(loop: AgentLoop, run_id: str) -> str:
+async def cancel_child_run(loop: AgentLoop, run_id: str, reason: str) -> str:
     store = loop.store
     try:
         segments = child_run_segments(store.session_id, run_id)
@@ -763,11 +781,11 @@ async def cancel_child_run(loop: AgentLoop, run_id: str) -> str:
         current = await await_joined_offload(state)
     except asyncio.CancelledError:
         # An interrupted reply must not withdraw cancellation of a live child.
-        loop._background_owner.cancel(run_id)
+        loop._background_owner.cancel(run_id, reason)
         raise
     if current in TERMINAL_AGENT_STATES:
         return current
-    outcome = await loop._background_owner.cancel_and_wait(run_id)
+    outcome = await loop._background_owner.cancel_and_wait(run_id, reason)
     if outcome.status == "confirmed":
         return "cancelling"
     current = await await_joined_offload(state)

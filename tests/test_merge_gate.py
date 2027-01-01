@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import fcntl
 import importlib.util
 import inspect
+import itertools
 import json
+import math
 import os
 import queue
 import re
@@ -16,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -446,8 +450,7 @@ def test_two_live_contenders_merge_one_at_a_time_in_queue_order(gate: Harness) -
 def test_queue_entry_keeps_the_reviewed_head_and_the_receipt_times_queue_lock_and_merge(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     h13 = gate.repo.pull(13, {"c.txt": "c"})
-    gate.set("GET pulls/12", pr_reply(h12))
-    gate.set("GET pulls/13", pr_reply(h13))
+    train_scenario(gate, {12: h12, 13: h13})
     go = hold_pending(gate, 12, h12)
     a = gate.start("run", "12", "--lane", "a")
     a.wait_for("#12 took the merge lock")
@@ -458,7 +461,7 @@ def test_queue_entry_keeps_the_reviewed_head_and_the_receipt_times_queue_lock_an
     assert a.finish() == 0, a.output
     assert b.finish() == 0, b.output
     assert [(e["pr"], e.get("head")) for e in queued] == [(13, h13)]
-    first, second = gate.receipt(merge_sha(12)), gate.receipt(merge_sha(13))
+    first, second = gate.receipt(merge_sha(12)), gate.receipt(merge_sha(TRAIN))  # #13 alone is a train of one
     assert second["queued_at"] <= first["merged_at"] <= second["lock_at"] <= second["merged_at"], (first, second)
     assert first["queued_at"] <= first["lock_at"] <= first["merged_at"], first
     assert second["queued_at"] == queued[0]["joined_at"]
@@ -469,14 +472,20 @@ TRAIN_GREEN = runs_reply(*[(name, "completed", "success") for name in [*REQUIRED
 TRAIN = 900  # the train PR the fake github opens
 
 
-def train_scenario(gate: Harness, heads: dict[int, str]) -> None:
-    """PRs 11 (no --head: never a member) and heads, a train PR that follows train/gate-1, and green checks."""
-    for pr, head in heads.items():
-        gate.set(f"GET pulls/{pr}", pr_reply(head))
-    gate.set("POST pulls", {"status": 201, "body": {"number": TRAIN}})
-    gate.set(f"GET pulls/{TRAIN}", {**pr_reply(""), "branch": "train/gate-1"})
+def train_prs(gate: Harness, count: int = 8) -> None:
+    """The fake github opens train PRs TRAIN, TRAIN + 1, ... in order; train PR TRAIN + i follows train/gate-<i+1>."""
+    gate.set("POST pulls", *({"status": 201, "body": {"number": TRAIN + i}} for i in range(count)))
+    for i in range(count):
+        gate.set(f"GET pulls/{TRAIN + i}", {**pr_reply(""), "branch": f"train/gate-{i + 1}"})
     gate.set("PATCH pulls/*", {})
     gate.set("POST issues/*/comments", {"status": 201, "body": {}})
+
+
+def train_scenario(gate: Harness, heads: dict[int, str]) -> None:
+    """PRs 11 (no --head: never a member) and heads, train PRs that follow train/gate-<n>, and green checks."""
+    for pr, head in heads.items():
+        gate.set(f"GET pulls/{pr}", pr_reply(head))
+    train_prs(gate)
     gate.set("GET commits/*/check-runs", TRAIN_GREEN)
 
 
@@ -492,9 +501,9 @@ def queue_behind_11(gate: Harness, heads: dict[int, str], **flags: list[str]) ->
     return first, go, runs
 
 
-def train_parents(gate: Harness) -> list[list[str]]:
-    """Parents of each commit on train/gate-1's first-parent chain, newest first, down to main."""
-    chain = git(gate.repo.origin, "rev-list", "--first-parent", "--parents", f"{gate.repo.main}..train/gate-1")
+def train_parents(gate: Harness, number: int = 1) -> list[list[str]]:
+    """Parents of each commit on train/gate-<number>'s first-parent chain, newest first, down to main."""
+    chain = git(gate.repo.origin, "rev-list", "--first-parent", "--parents", f"{gate.repo.main}..train/gate-{number}")
     return [line.split()[1:] for line in chain.splitlines()]
 
 
@@ -554,35 +563,28 @@ def test_a_member_that_needs_a_hand_merge_is_dropped_and_the_rest_ride(gate: Har
     assert [parents[1] for parents in train_parents(gate)] == [heads[14], heads[12]]
 
 
-@pytest.mark.parametrize("failure", ["moved", "red"])
-def test_a_train_fails_closed_and_merges_nothing(gate: Harness, failure: str) -> None:
+def test_a_member_whose_head_moved_withdraws_and_the_rest_merge_in_a_rebuilt_train(gate: Harness) -> None:
     heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13)}
     train_scenario(gate, heads)
     go_train = gate.tmp / "go-train"
     for pr in (12, 13):  # the members' own heads are green; the train's checks wait for go_train
         gate.set(f"GET commits/{heads[pr]}/check-runs", TRAIN_GREEN)
-    red = runs_reply(("ruff", "completed", "failure"), ("pytest (ubuntu-latest, py3.14)", "completed", "success"))
-    gate.set("GET commits/*/check-runs", {**PENDING, "until": str(go_train)}, red if failure == "red" else TRAIN_GREEN)
-    if failure == "moved":
-        moved = gate.repo.pull(13, {"13.txt": "pushed during the train"})
-        gate.repo.publish(13, heads[13])
-        gate.set("GET pulls/13", {**pr_reply(heads[13]), "until": str(go_train)}, pr_reply(moved))
+    gate.set("GET commits/*/check-runs", {**PENDING, "until": str(go_train)}, TRAIN_GREEN)
+    moved = gate.repo.pull(13, {"13.txt": "pushed during the train"})
+    gate.repo.publish(13, heads[13])
+    gate.set("GET pulls/13", {**pr_reply(heads[13]), "until": str(go_train)}, pr_reply(moved))
     first, go, (a, b) = queue_behind_11(gate, heads)
     go.touch()
     a.wait_for(f"gate train #{TRAIN}")
     go_train.touch()
-    assert a.finish() == 3, a.output
-    assert b.finish() == (1 if failure == "moved" else 3), b.output
-    assert first.finish() == (0 if failure == "moved" else 6), first.output
-    assert [argv[2] for argv in gate.merges()] == ["11"]
+    assert a.finish() == 0, a.output
+    assert b.finish() == 1, b.output
+    assert first.finish() == 0, first.output
+    # the moved member withdrew: its train closed unmerged, and the rest merged in a rebuilt train with its own CI
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN + 1)]
     assert f"PATCH pulls/{TRAIN}" in gate.call_keys()
-    assert not git(gate.repo.origin, "branch", "--list", "train/*")
-    queued = json.loads((gate.state / "queue.json").read_text())
-    if failure == "moved":  # the captain keeps its place; the moved member goes back to its lane
-        assert [(e["pr"], "solo" in e) for e in queued] == [(12, False)]
-    else:  # every member gets a solo turn
-        assert [(e["pr"], "solo" in e) for e in queued] == [(12, True), (13, True)]
-        assert "gate train refused: required check failed: ruff" in queued[0]["solo"]
+    assert [parents[1] for parents in train_parents(gate, 2)] == [heads[12]]
+    assert json.loads((gate.state / "queue.json").read_text()) == []
 
 
 def merging_receipts(gate: Harness) -> list[str]:
@@ -606,11 +608,12 @@ def test_a_refused_train_merge_call_merges_nothing_and_blocks_no_rerun(gate: Har
                                                                                         (13, "abandoned")}
     code, output = gate.run("run", "13", "--lane", "l13", "--head", heads[13], queue_grace_seconds=0)
     assert code == 0, output
-    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN), "13"]
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN), str(TRAIN + 1)]
 
 
-@pytest.mark.parametrize("rerun", [False, True])
-def test_a_train_member_killed_during_the_train_checks_still_rides_its_train(gate: Harness, rerun: bool) -> None:
+@pytest.mark.parametrize("stop, rerun", [("kill", False), ("kill", True), ("term", False), ("term", True)])
+def test_a_train_member_whose_run_stops_during_the_train_checks_still_rides_its_train(
+        gate: Harness, stop: str, rerun: bool) -> None:
     heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13, 14)}
     train_scenario(gate, heads)
     go_train = gate.tmp / "go-train"
@@ -620,8 +623,12 @@ def test_a_train_member_killed_during_the_train_checks_still_rides_its_train(gat
     first, go, (a, b, c) = queue_behind_11(gate, heads)
     go.touch()
     a.wait_for(f"gate train #{TRAIN}")
-    b.proc.kill()
-    b.proc.wait(timeout=GUARD)
+    if stop == "term":  # its lane stops it: the signal is not a withdrawal, and its train keeps its admission
+        b.proc.terminate()
+        assert b.finish() == 128 + signal.SIGTERM, b.output
+    else:
+        b.proc.kill()
+        b.proc.wait(timeout=GUARD)
     again = None
     if rerun:  # its caller re-runs with the same reviewed head while the train waits
         again = gate.start("run", "13", "--lane", "l13", "--head", heads[13])
@@ -637,9 +644,99 @@ def test_a_train_member_killed_during_the_train_checks_still_rides_its_train(gat
     assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
     members = gate.receipt(merge_sha(TRAIN))["members"]
     assert [json.loads(admission_path(gate, m["admission_key"]).read_text())["state"] for m in members] == ["green"] * 3
+    assert stop == "kill" or "gate train keeps its admission" in b.output, b.output
+    stopped = json.loads(admission_path(gate, members[1]["admission_key"]).read_text()).get("run_stopped")
+    assert bool(stopped) == (stop == "term" and not rerun), stopped  # a re-run that follows it clears the mark
 
 
-def test_a_member_whose_checks_are_not_done_stays_queued_and_no_train_forms(gate: Harness) -> None:
+def pause_outside_state_lock(gate: Harness, proc: subprocess.Popen) -> None:
+    """SIGSTOP proc at a moment it does not hold state.lock, so the other gate processes keep going."""
+    for _ in range(200):
+        proc.send_signal(signal.SIGSTOP)
+        _, status = os.waitpid(proc.pid, os.WUNTRACED)  # returns once the child is stopped
+        assert os.WIFSTOPPED(status), status
+        fd = os.open(gate.state / "state.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            proc.send_signal(signal.SIGCONT)
+        finally:
+            os.close(fd)
+    pytest.fail("state.lock never free while the run was stopped")
+
+
+def test_a_train_member_whose_queue_bound_passes_while_its_train_runs_still_merges(gate: Harness) -> None:
+    heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13)}
+    train_scenario(gate, heads)
+    go_train = gate.tmp / "go-train"
+    for pr in (12, 13):
+        gate.set(f"GET commits/{heads[pr]}/check-runs", TRAIN_GREEN)
+    gate.set("GET commits/*/check-runs", {**PENDING, "until": str(go_train)}, TRAIN_GREEN)
+    started = time.monotonic()
+    first, go, (a, b) = queue_behind_11(gate, heads, **{"13": ["--queue-max-min", "0.1"]})
+    pause_outside_state_lock(gate, b.proc)  # a stalled host: #13's 6 s queue bound passes while its train runs
+    go.touch()
+    a.wait_for(f"gate train #{TRAIN}")
+    time.sleep(max(0.0, 7 - (time.monotonic() - started)))
+    b.proc.send_signal(signal.SIGCONT)
+    assert b.finish() == 3, b.output
+    go_train.touch()
+    assert a.finish() == 0, a.output
+    assert first.finish() == 0, first.output
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
+    members = gate.receipt(merge_sha(TRAIN))["members"]
+    records = [json.loads(admission_path(gate, m["admission_key"]).read_text()) for m in members]
+    assert [(r["pr"], r["state"]) for r in records] == [(12, "green"), (13, "green")]
+    assert "queue bound reached" in records[1]["run_stopped"]["reason"]
+    assert "queue bound reached" in b.output and "gate train keeps its admission" in b.output, b.output
+
+
+def test_a_stopped_member_of_a_train_that_failed_closed_keeps_its_queue_place(gate: Harness) -> None:
+    heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13)}
+    train_scenario(gate, heads)
+    go_train = gate.tmp / "go-train"
+    for pr in (12, 13):
+        gate.set(f"GET commits/{heads[pr]}/check-runs", TRAIN_GREEN)
+    gate.set("GET commits/*/check-runs", {**PENDING, "until": str(go_train)}, TRAIN_GREEN)
+    gate.set(f"merge {TRAIN}", {"exit": 1, "stderr": "GraphQL: Base branch was modified."})
+    first, go, (a, b) = queue_behind_11(gate, heads)
+    go.touch()
+    a.wait_for(f"gate train #{TRAIN}")
+    b.proc.terminate()
+    assert b.finish() == 128 + signal.SIGTERM, b.output
+    go_train.touch()
+    assert a.finish() == 3, a.output
+    assert first.finish() == 0, first.output
+    # no run of #13 is left to take its exit 3: the driver keeps its FIFO place for a re-run
+    places = json.loads((gate.state / "places.json").read_text())
+    assert "13" in places, places
+    assert [e["pr"] for e in json.loads((gate.state / "queue.json").read_text())] == [12]
+
+
+def test_a_member_that_leaves_mid_train_is_dropped_and_the_rest_merge_after_a_rebuilt_ci_round(gate: Harness) -> None:
+    heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13, 14)}
+    train_scenario(gate, heads)
+    go_train = gate.tmp / "go-train"
+    for pr in (12, 13, 14):
+        gate.set(f"GET commits/{heads[pr]}/check-runs", TRAIN_GREEN)
+    gate.set("GET commits/*/check-runs", {**PENDING, "until": str(go_train)}, TRAIN_GREEN)
+    first, go, (a, b, c) = queue_behind_11(gate, heads)
+    go.touch()
+    a.wait_for(f"gate train #{TRAIN}")
+    assert gate.run("leave", "13")[0] == 0
+    assert b.finish() == 3, b.output
+    go_train.touch()  # the driver's next poll sees the ended admission before it reads a verdict
+    assert a.finish() == 0, a.output
+    assert c.finish() == 0, c.output
+    assert first.finish() == 0, first.output
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN + 1)]
+    assert f"PATCH pulls/{TRAIN}" in gate.call_keys()  # the train with #13 closed unmerged
+    assert [parents[1] for parents in train_parents(gate, 2)] == [heads[14], heads[12]]
+    assert json.loads((gate.state / "queue.json").read_text()) == []
+
+
+def test_a_member_whose_checks_are_not_done_stays_queued_and_rides_once_green(gate: Harness) -> None:
     heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13)}
     train_scenario(gate, heads)
     go13 = hold_pending(gate, 13, heads[13])
@@ -650,9 +747,9 @@ def test_a_member_whose_checks_are_not_done_stays_queued_and_no_train_forms(gate
     assert "#13 stays queued: required checks not green on its head" in a.output
     go13.touch()
     assert b.finish() == 0, b.output
-    assert [argv[2] for argv in gate.merges()] == ["11", "12", "13"]
-    assert not [key for key in gate.call_keys() if key in ("POST pulls", "PATCH pulls/12", "POST issues/12/comments")]
-    assert not git(gate.repo.origin, "branch", "--list", "train/*")
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN), str(TRAIN + 1)]
+    assert [m["pr"] for m in gate.receipt(merge_sha(TRAIN))["members"]] == [12]
+    assert [m["pr"] for m in gate.receipt(merge_sha(TRAIN + 1))["members"]] == [13]
 
 
 def test_a_hold_never_rides_a_train_even_on_the_entry_of_a_run_that_left_a_head(gate: Harness) -> None:
@@ -671,8 +768,8 @@ def test_a_hold_never_rides_a_train_even_on_the_entry_of_a_run_that_left_a_head(
     assert first.finish() == 0, first.output
     assert a.finish() == 0, a.output
     gate.until("take", "12", "l12", done=lambda out: "taken by #12" in out)
-    assert [argv[2] for argv in gate.merges()] == ["11", "13"]
-    assert "POST pulls" not in gate.call_keys()
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
+    assert [m["pr"] for m in gate.receipt(merge_sha(TRAIN))["members"]] == [13]
     assert gate.run("release", "12")[0] == 0
 
 
@@ -685,13 +782,25 @@ def test_two_writer_epoch_bumpers_never_share_a_train(gate: Harness) -> None:
     train_scenario(gate, heads)
     first, go, (a, b, c) = queue_behind_11(gate, heads)
     go.touch()
+    a.wait_for(f"gate train #{TRAIN}")
+    pause(gate, c)  # live member #14 never polls between the train's merge and #13's turn: its entry lingers
     assert first.finish() == 0, first.output
     assert a.finish() == 0, a.output
     assert "#13 stays queued: #12 in this train already bumps WRITER_EPOCH" in a.output
-    assert c.finish() == 0, c.output
     assert b.finish() == 0, b.output
-    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN), "13"]
+    c.proc.send_signal(signal.SIGCONT)
+    assert c.finish() == 0, c.output
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN), str(TRAIN + 1)]
     assert [parents[1] for parents in train_parents(gate)] == [heads[14], heads[12]]
+    assert [parents[1] for parents in train_parents(gate, 2)] == [heads[13]], "#13 rode with a merged member"
+
+
+def pause(gate: Harness, run: Run) -> None:
+    """Stop run while this test holds the state lock, so the stopped run never holds it and the others never wait."""
+    with open(gate.state / "state.lock", "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        run.proc.send_signal(signal.SIGSTOP)
+        os.waitpid(run.proc.pid, os.WUNTRACED)  # stopped before the lock is free again
 
 
 def test_killed_owner_frees_the_lock_without_an_age_wait(gate: Harness) -> None:
@@ -763,10 +872,13 @@ def test_sigterm_while_holding_and_while_queued_merges_nothing_and_frees_locks(g
     assert gate.queue_prs() == [13]
     code, output = gate.run("status")
     assert code == 0 and "held: free" in output and "#13 (b) dead" in output
-    # owner.json still names #12, but a waiter must not report a holder that is gone
-    gate.set("GET pulls/14", pr_reply(gate.repo.pull(14, {"d.txt": "d"})))
+    # owner.json still names #12, a holder that is gone; dead #13 keeps its place without blocking the lock
+    h14 = gate.repo.pull(14, {"d.txt": "d"})
+    gate.set("GET pulls/14", pr_reply(h14))
+    hold_pending(gate, 14, h14)
     c = gate.start("run", "14", "--lane", "c")
-    c.wait_for("#14 is #2 in the queue; lock free")
+    c.wait_for("#14 took the merge lock")
+    assert gate.queue_prs() == [13]
     c.proc.send_signal(signal.SIGTERM)
     assert c.finish() == 128 + signal.SIGTERM, c.output
 
@@ -1003,7 +1115,7 @@ def test_a_labeled_pr_merges_on_required_checks_and_merge_resolution_while_macos
                                                             (MAC, "queued", None)), "until": str(resolution)},
              runs_reply(*green, ("merge resolution", "completed", "success"),
                         ("pytest (macos-latest, shard 1/2)", "queued", None), (MAC, "queued", None)))
-    a = gate.start("run", "12", "--lane", "a", "--head", h12)
+    a = gate.start("run", "12", "--lane", "a")  # a solo turn: the PR's own checks
     a.wait_for("merge resolution=missing")  # merge resolution is waited for, like a required check
     assert gate.merges() == []
     resolution.touch()
@@ -1288,15 +1400,14 @@ def test_take_waits_behind_a_run_and_a_run_takes_over_a_queued_hold(gate: Harnes
 def test_run_takes_over_its_own_held_take_with_no_window_for_a_queued_run(gate: Harness) -> None:
     h12 = gate.repo.pull(12, {"b.txt": "b"})
     h14 = gate.repo.pull(14, {"d.txt": "d"})
-    gate.set("GET pulls/12", pr_reply(h12))
-    gate.set("GET pulls/14", pr_reply(h14))
+    train_scenario(gate, {12: h12, 14: h14})
     assert gate.run("take", "12", "a")[0] == 0
     c = gate.start("run", "14", "--lane", "c")
     c.wait_for("#14 is #1 in the queue; lock owner #12")
     a = gate.start("run", "12", "--head", h12)
     assert [a.finish(), c.finish()] == [0, 0], a.output + c.output
     assert "#12 took over its hold" in a.output
-    assert [argv[2] for argv in gate.merges()] == ["12", "14"]
+    assert [argv[2] for argv in gate.merges()] == [str(TRAIN), "14"]
 
 
 def test_killed_hold_frees_the_lock(gate: Harness) -> None:
@@ -2169,7 +2280,7 @@ def test_red_main_fix_goes_ahead_of_the_queue_behind_the_lock_holder_and_earlier
     go = hold_pending(gate, 12, heads[12])
     runs = {12: gate.start("run", "12", "--lane", "a")}
     runs[12].wait_for("#12 took the merge lock")
-    runs[13] = gate.start("run", "13", "--lane", "b", "--head", heads[13])
+    runs[13] = gate.start("run", "13", "--lane", "b")
     runs[13].wait_for("#13 is #1 in the queue; lock owner #12")
     for pr, place in ((30, 1), (31, 2)):  # two fixes keep FIFO between themselves
         runs[pr] = gate.start("run", str(pr), "--lane", "c", "--head", heads[pr], "--red-main-fix")
@@ -2238,6 +2349,7 @@ def test_red_main_fix_priority_lasts_only_while_its_admission_holds(gate: Harnes
     go = hold_pending(gate, 12, heads[12])  # the case's change lands with go, before #30's turn
     for pr, head in heads.items():
         gate.set(f"GET pulls/{pr}", pr_reply(head, ("macos",) if pr == 30 else ()))
+    train_prs(gate)  # a demoted #30 is a `run --head`: its normal turn is a gate train
     if case == "head moved":
         moved = gate.repo.pull(30, {"tests/test_x.py": "other\n"})
         gate.set("GET pulls/30", {**pr_reply(heads[30], ("macos",)), "until": str(go)}, pr_reply(moved, ("macos",)))
@@ -2261,11 +2373,11 @@ def test_red_main_fix_priority_lasts_only_while_its_admission_holds(gate: Harnes
     codes = {pr: runs[pr].finish() for pr in order}
     assert codes == {12: 0, 13: 0, 30: 1 if case == "head moved" else 0}, {pr: r.output for pr, r in runs.items()}
     merged = [argv[2] for argv in gate.merges()]
-    receipt = gate.receipt(merge_sha(30)) or {}
+    receipt = gate.receipt(merge_sha(30 if case == "still valid" else TRAIN)) or {}
     if case == "still valid":
         assert merged == ["12", "30", "13"] and receipt["priority"] == "red-main-fix", (merged, receipt)
         return
-    assert merged == (["12", "13"] if case == "head moved" else ["12", "13", "30"]), merged
+    assert merged == (["12", "13"] if case == "head moved" else ["12", "13", str(TRAIN)]), merged
     assert "lock owner #13" in fix.output, fix.output  # it waited behind #13 after losing the front
     if case == "head moved":  # refused at its normal turn; the demotion names the moved head
         assert f"#30 lost its red-main-fix priority (head moved to {moved[:12]}" in fix.output, fix.output
@@ -2293,22 +2405,23 @@ def test_gate_fetch_writes_no_fetch_head(gate: Harness) -> None:
 
 def test_a_readmission_of_the_same_pr_keeps_the_earlier_admission_outcome(gate: Harness) -> None:
     head = gate.repo.pull(12, {"b.txt": "b"})
-    sha = merge_sha(12)
-    gate.set("GET pulls/12", pr_reply(head))
-    gate.set(f"GET commits/{head}/check-runs", runs_reply(("ruff", "completed", "failure")), GREEN)
+    sha = merge_sha(TRAIN)
+    train_scenario(gate, {12: head})
+    # pending when it joins, red at its turn, green again for the re-run (a rerun on GitHub)
+    gate.set(f"GET commits/{head}/check-runs", PENDING, runs_reply(("ruff", "completed", "failure")), GREEN)
     gate.set(f"GET commits/{sha}/check-runs", GREEN)
     code, output = gate.run("run", "12", "--head", head)
-    assert code == 1 and "required check failed: ruff" in output, output
+    assert code == 1 and "required check failed on its head" in output and "ruff" in output, output
     [first] = admissions(gate)
     old = admission_path(gate, first["admission_key"]).read_bytes()
     assert (first["state"], first["exit_code"], first["head"], first["merge_sha"]) == ("abandoned", 1, head, None)
     assert first["required_check_conclusions"]["ruff"] == "failure" and first["checks_sha"] == head
     code, output = gate.run("run", "12", "--head", head)  # same PR, same reviewed head: a new admission
     assert code == 0, output
-    canonical = gate.receipt(sha)
-    assert canonical["admission_key"] != first["admission_key"]
+    [member] = gate.receipt(sha)["members"]
+    assert member["admission_key"] != first["admission_key"]
     assert admission_path(gate, first["admission_key"]).read_bytes() == old
-    second = json.loads(admission_path(gate, canonical["admission_key"]).read_text())
+    second = json.loads(admission_path(gate, member["admission_key"]).read_text())
     assert (second["state"], second["head"], second["merge_sha"]) == ("green", head, sha)
     assert second["required_check_conclusions"] == {name: "success" for name in [*REQUIRED, MAC, PY312]}
     assert gate.run("run", "12", "--head", head)[0] == 0  # a re-run reports the merge, admits nothing new
@@ -2377,12 +2490,13 @@ def test_a_settled_admission_outlives_its_pruned_receipt_for_14_days(gate: Harne
 
 def test_an_admission_keeps_its_first_terminal_result_when_its_receipt_turns_green(gate: Harness) -> None:
     head = gate.repo.pull(12, {"b.txt": "b"})
-    main = merge_sha(12)
-    gate.set("GET pulls/12", pr_reply(head))
+    main = merge_sha(TRAIN)
+    train_scenario(gate, {12: head})
     gate.set(f"GET commits/{main}/check-runs", RED_MAC)
     code, output = gate.run("run", "12", "--head", head)
     assert code == 6, output
-    key = gate.receipt(main)["admission_key"]
+    [member] = gate.receipt(main)["members"]
+    key = member["admission_key"]
     red = admission_path(gate, key).read_bytes()
     assert json.loads(red)["state"] == "red"
     gate.set(f"GET commits/{main}/check-runs", GREEN)  # a newer macOS attempt passed
@@ -2422,3 +2536,837 @@ def test_prune_drops_leftover_outcome_files(gate: Harness) -> None:
     os.utime(old, (0, 0))
     assert gate.run("status")[0] == 0
     assert not old.exists() and new.exists()
+
+
+# ZETA-643: queue places, in process on a tmp state dir with a fake clock. Every gate is this pid, so a live run is
+# a test-held flock on its pr lock (flock locks are per open file, so the gate's own try_flock sees them held).
+
+
+class GateClock:
+    """time for the module under test: time() and monotonic() are one virtual clock that only sleep moves."""
+
+    def __init__(self, now: float, on_sleep: Callable[[], None] = lambda: None) -> None:
+        self.now, self.on_sleep = now, on_sleep
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+    def time(self) -> float:
+        return self.now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.on_sleep()
+
+
+class QueueGates:
+    def __init__(self, tmp_path: Path) -> None:
+        self.module = load_gate_module()
+        self.clock = self.module.time = GateClock(1_000_000.0)
+        self.state = tmp_path / "state"
+        self.fds: list[int] = []
+
+    def gate(self, *argv: str):
+        gate = self.module.Gate(self.module.parse_args(["--state-dir", str(self.state), *argv]))
+        gate.read_pr = lambda number=None: {"head": {"sha": argv[argv.index("--head") + 1]}, "state": "open"}
+        gate.check_runs = lambda sha: {}  # no check failed on any head
+        return gate
+
+    def hold(self, name: str) -> None:
+        """Hold a pr lock (a live run of that PR) or the merge lock (another PR holds it) until the test ends."""
+        fd = self.module.try_flock(self.state / name)
+        assert fd is not None, name
+        self.fds.append(fd)
+
+    def join(self, gate) -> None:
+        with gate.state.locked():
+            self.module.join_queue(gate, None, gate.args.head)
+
+    def queue(self) -> list[int]:
+        return [e["pr"] for e in json.loads((self.state / "queue.json").read_text())]
+
+    def entries(self) -> list[dict]:
+        return json.loads((self.state / "queue.json").read_text())
+
+    def admissions(self) -> list[dict]:
+        return [json.loads(p.read_text()) for p in sorted((self.state / "receipts/admissions").glob("*.json"))]
+
+    def close(self) -> None:
+        for fd in self.fds:
+            os.close(fd)
+
+
+@pytest.fixture
+def gates(tmp_path: Path):
+    gates = QueueGates(tmp_path)
+    try:
+        yield gates
+    finally:
+        gates.close()
+
+
+def test_a_malformed_or_foreign_version_entry_does_not_erase_the_other_queue_entries(gates: QueueGates) -> None:
+    gates.gate("run", "15", "--head", "f" * 40)  # creates the state dir
+    now = gates.clock.now
+    gates.hold("pr-12.lock")
+    gates.hold("pr-13.lock")
+    gates.hold("pr-15.lock")
+    gates.hold("merge.lock")
+    (gates.state / "queue.json").write_text(json.dumps([
+        {"pr": 12, "lane": "a", "joined_at": now - 300, "seen_at": now - 5000},  # live, not seen for long
+        {"pr": 13, "joined_at": now - 200},  # a foreign gate version's entry: no seen_at, no admission_key
+        {"lane": "torn"},  # no pr: unusable
+        {"pr": 14, "lane": "c", "joined_at": now - 100, "seen_at": now - 5000},  # its run is gone
+    ]))
+    gate = gates.gate("run", "15", "--head", "f" * 40)
+    gates.join(gate)
+    assert gates.queue() == [12, 13, 14, 15], "one malformed entry erased the queue"
+    with gate.state.locked():
+        waiting = gates.module.turn_once(gate)
+    assert waiting == "#15 is #3 in the queue; lock owner #?"
+    assert gates.queue() == [12, 13, 15], "a turn dropped a live run's entry, or kept a gone one"
+    assert (gates.state / "queue.json").exists() and not list(gates.state.glob("queue.json.corrupt-*"))
+
+
+def test_a_live_member_dropped_from_a_train_leaves_the_queue_only_by_its_own_run(gates: QueueGates) -> None:
+    gates.gate("run", "12", "--head", "a" * 40)
+    gates.hold("pr-13.lock")
+    gates.hold("merge.lock")
+    member = gates.gate("run", "13", "--head", "b" * 40)
+    gates.join(member)
+    captain = gates.gate("run", "12", "--head", "a" * 40)
+    gates.join(captain)
+    captain.git = lambda *args: (1, "") if args[0] == "merge-tree" else (0, "")
+    entry = next(e for e in captain.state.queue() if e["pr"] == 13)
+    gates.module.drop_conflict(captain, entry, [])
+    assert gates.queue() == [13, 12], "the captain removed a live member's queue entry"
+    with pytest.raises(gates.module.GateExit) as exit_:
+        gates.module.wait_turn(member, "b" * 40)
+    assert exit_.value.code == 4 and "conflicts with main" in str(exit_.value)
+    assert gates.queue() == [12]
+    [record] = [r for r in gates.admissions() if r["pr"] == 13]
+    assert (record["state"], record["exit_code"]) == ("abandoned", 4)
+    assert {k: record["queue_removed"][k] for k in ("pr", "command")} == {"pr": 13, "command": "run"}
+
+
+def test_an_entry_of_a_gate_before_admissions_never_rides_a_train(gates: QueueGates) -> None:
+    module = gates.module
+    captain = gates.gate("run", "12", "--head", "a" * 40)
+    gates.hold("pr-13.lock")
+    gates.join(captain)
+    queue = captain.state.queue()
+    queue.append({"pr": 13, "lane": "b", "joined_at": gates.clock.now, "seen_at": gates.clock.now, "head": "b" * 40})
+    captain.state.write_queue(queue)
+    captain.entry = next(e for e in queue if e["pr"] == 12)
+    module.required_checks = lambda gate: []
+    module.macos_red_tests = lambda gate: None
+    module.not_ready = lambda gate, entry, required, red: None
+    assert module.ready_batch(captain) == [captain.entry], "a keyless entry rode a train nobody could tell it about"
+
+
+def test_a_rerun_after_a_queue_bound_exit_3_takes_back_its_original_place(gates: QueueGates) -> None:
+    module = gates.module
+    module.macos_hold = lambda *args, **kwargs: None
+    gates.gate("run", "13", "--head", "c" * 40)
+    gates.hold("merge.lock")
+    later = [gates.gate("run", str(pr), "--head", str(pr % 10) * 40) for pr in (14, 15)]
+
+    def others_join() -> None:  # 14 and 15 queue behind 13 while it waits
+        gates.clock.on_sleep = lambda: None
+        for gate in later:
+            gates.hold(f"pr-{gate.pr}.lock")
+            gates.join(gate)
+
+    gates.clock.on_sleep = others_join
+    first = gates.gate("run", "13", "--head", "c" * 40, "--queue-max-min", "1")
+    with pytest.raises(module.GateExit) as exit_:
+        module.run(first)
+    assert exit_.value.code == 3 and "queue bound reached" in str(exit_.value)
+    assert gates.queue() == [13, 14, 15]
+    joined_at = gates.entries()[0]["joined_at"]
+    gates.clock.now += 3600  # past --queue-grace-seconds, inside the kept-place window
+    with later[0].state.locked():
+        module.turn_once(later[0])
+    assert gates.queue() == [14, 15]
+    rerun = gates.gate("run", "13", "--head", "c" * 40)
+    gates.join(rerun)
+    assert gates.queue() == [13, 14, 15], "a re-run after a non-fault exit 3 lost its queue place"
+    assert gates.entries()[0]["joined_at"] == joined_at
+    with rerun.state.locked():
+        assert rerun.state.take_place(13) is None  # one use
+    [gone] = [r for r in gates.admissions() if r["pr"] == 13 and r["state"] == "abandoned" and "queue_removed" in r]
+    assert gone["queue_removed"]["pr"] == 14 and "not seen" in gone["queue_removed"]["reason"]
+
+
+def stub_train_checks(module) -> None:
+    module.required_checks = lambda gate: []
+    module.macos_red_tests = lambda gate: None
+    module.not_ready = lambda gate, entry, required, red: None
+
+
+def queued_member(gates: QueueGates, pr: int, head: str):
+    """A live run of pr waiting in the queue with its own admission."""
+    gates.hold(f"pr-{pr}.lock")
+    member = gates.gate("run", str(pr), "--head", head)
+    gates.join(member)
+    return member
+
+
+def captain_with_lock(gates: QueueGates, pr: int, head: str):
+    """pr's run with the merge lock: its entry is out of the queue, as turn_once leaves it."""
+    captain = gates.gate("run", str(pr), "--head", head)
+    gates.join(captain)
+    queue = captain.state.queue()
+    captain.entry = next(e for e in queue if e["pr"] == pr)
+    captain.state.write_queue([e for e in queue if e is not captain.entry])
+    return captain
+
+
+@pytest.mark.parametrize("window", ["merged", "merging"])
+def test_a_member_a_train_merged_or_is_merging_never_rides_the_next_train(gates: QueueGates, window: str) -> None:
+    module = gates.module
+    gates.gate("run", "12", "--head", "a" * 40)
+    member = queued_member(gates, 14, "d" * 40)
+    captain = captain_with_lock(gates, 13, "c" * 40)
+    stub_train_checks(module)
+    with captain.state.locked():
+        if window == "merged":  # the train merged; #14's run has not polled since
+            captain.state.landed(member.admission_key, "e" * 40, {"head": "d" * 40}, {"pr": 900})
+        else:  # the train's merge call started
+            captain.state.write_receipt("e" * 40, {"state": "merging", "pr": 900, "members": [
+                {"pr": 14, "head": "d" * 40, "admission_key": member.admission_key}]})
+    assert gates.queue() == [14]
+    assert module.ready_batch(captain) == [captain.entry], "a member of a merged train rode the next train"
+
+
+def test_an_entry_a_gate_before_zeta_643_rejoined_with_an_ended_admission_never_rides(gates: QueueGates) -> None:
+    module = gates.module
+    gates.gate("run", "12", "--head", "a" * 40)
+    member = queued_member(gates, 14, "d" * 40)
+    with member.state.locked():  # an old-code re-run reused the entry and kept this ended admission's key
+        member.state.abandon(member.admission_key, 3, "queue bound reached")
+    captain = captain_with_lock(gates, 13, "c" * 40)
+    stub_train_checks(module)
+    assert module.ready_batch(captain) == [captain.entry], "an entry with an ended admission rode a train"
+
+
+def test_a_merged_train_takes_its_members_out_of_the_queue_by_admission_key(gates: QueueGates) -> None:
+    module = gates.module
+    heads = {13: "c" * 40, 14: "d" * 40, 15: "f" * 40}
+    gates.gate("run", "12", "--head", "a" * 40)
+    member = queued_member(gates, 14, heads[14])
+    other = queued_member(gates, 15, heads[15])  # not in this train
+    gates.hold("pr-16.lock")
+    queue = member.state.queue()  # a live entry of a gate before admissions: no admission_key
+    queue.append({"pr": 16, "lane": "old", "joined_at": gates.clock.now, "seen_at": gates.clock.now, "head": "1" * 40})
+    member.state.write_queue(queue)
+    captain = captain_with_lock(gates, 13, heads[13])
+    captain.git = lambda *args: (0, "b" * 40)
+    captain.api = lambda path, method, fields: (201, {"number": 900})
+    captain.read_pr = lambda number=None: {"head": {"sha": heads[number]}, "state": "open"}
+    module.wait_required = lambda *args, **kwargs: None
+    module.required_checks = lambda gate: []
+    module.macos_red_tests = lambda gate: None
+    module.macos_hold = lambda *args, **kwargs: None
+    module.verify_and_merge = lambda *args, **kwargs: None
+    members = [captain.entry, next(e for e in captain.state.queue() if e["pr"] == 14)]
+    train = module.merge_train(captain, "train/gate-1", "9" * 40, members, False, {})
+    os.close(train["pr_fd"])
+    assert gates.queue() == [15, 16], "a merged member's entry outlived its train's merge lock"
+    [record] = [r for r in gates.admissions() if r["admission_key"] == member.admission_key]
+    assert record["queue_removed"]["pr"] == 13 and "merged in gate train #900" in record["queue_removed"]["reason"]
+    assert "queue_removed" not in next(r for r in gates.admissions() if r["admission_key"] == other.admission_key)
+
+
+def test_a_turn_takes_out_a_gone_runs_entry_that_a_train_dropped(gates: QueueGates) -> None:
+    gates.gate("run", "12", "--head", "a" * 40)
+    gates.hold("merge.lock")
+    gone = gates.gate("run", "13", "--head", "c" * 40)
+    gates.join(gone)  # its run is gone: nobody holds pr-13.lock
+    with gone.state.locked():
+        gone.state.abandon(gone.admission_key, 4, "#13 conflicts with main", leaves_queue=True)
+    waiter = queued_member(gates, 12, "a" * 40)
+    assert gates.queue() == [13, 12]
+    with waiter.state.locked():
+        assert gates.module.turn_once(waiter) == "#12 is #1 in the queue; lock owner #?"
+    assert gates.queue() == [12]
+    [record] = [r for r in gates.admissions() if r["pr"] == 13]
+    assert {k: record["queue_removed"][k] for k in ("pr", "command")} == {"pr": 12, "command": "run"}
+    assert "dropped" in record["queue_removed"]["reason"]
+
+
+def keep_place_file(gates: QueueGates, places: dict) -> None:
+    (gates.state / "places.json").write_text(json.dumps(places))
+
+
+def test_leave_gives_up_the_queue_place_of_a_waiting_run_and_its_kept_place(gates: QueueGates) -> None:
+    module = gates.module
+    gates.gate("run", "12", "--head", "a" * 40)
+    gates.hold("merge.lock")
+    waiting = queued_member(gates, 13, "c" * 40)
+    keep_place_file(gates, {"13": {"joined_at": gates.clock.now - 500, "kept_at": gates.clock.now}})
+    assert module.leave(gates.gate("leave", "13")) == 0
+    assert gates.queue() == []
+    with waiting.state.locked():
+        assert waiting.state.take_place(13) is None, "leave kept the PR's place"
+    with pytest.raises(module.Left):
+        module.wait_turn(waiting, "c" * 40)
+    [record] = [r for r in gates.admissions() if r["pr"] == 13]
+    assert (record["state"], record["keeps_place"], record["queue_removed"]["command"]) == ("abandoned", False, "leave")
+
+
+def run_until_exit(gates: QueueGates, during_wait: Callable[[], None], *argv: str):
+    """module.run of #13, with during_wait called at its first queue sleep; return its exit and the state's places."""
+    module = gates.module
+    module.macos_hold = lambda *args, **kwargs: None
+
+    def once() -> None:
+        gates.clock.on_sleep = lambda: None
+        during_wait()
+
+    gates.clock.on_sleep = once
+    with pytest.raises(module.GateExit) as exit_:
+        module.run(gates.gate("run", "13", "--head", "c" * 40, *argv))
+    places = json.loads((gates.state / "places.json").read_text()) if (gates.state / "places.json").exists() else {}
+    return exit_.value, places
+
+
+def test_a_waiting_run_whose_entry_a_gate_before_zeta_643_left_keeps_no_place(gates: QueueGates) -> None:
+    gates.gate("run", "13", "--head", "c" * 40)
+    gates.hold("merge.lock")
+
+    def old_leave() -> None:  # an old-code `leave`: the entry goes, and no admission or record says so
+        gates.gate("status").state.write_queue([])
+
+    error, places = run_until_exit(gates, old_leave)
+    assert error.code == 3 and "left the queue" in str(error)
+    assert "13" not in places, "a run whose entry a leave took out kept its place"
+
+
+def test_a_run_a_rerun_superseded_keeps_no_place(gates: QueueGates) -> None:
+    gates.gate("run", "13", "--head", "c" * 40)
+    gates.hold("merge.lock")
+    error, places = run_until_exit(gates, lambda: gates.join(gates.gate("run", "13", "--head", "c" * 40)))
+    assert error.code == 3 and "superseded" in str(error)
+    assert "13" not in places, "a superseded run kept a place over its re-run's entry"
+
+
+def test_a_member_whose_train_merge_call_failed_keeps_its_place(gates: QueueGates) -> None:
+    module = gates.module
+    gates.gate("run", "13", "--head", "c" * 40)
+    gates.hold("merge.lock")
+    steps: list[Callable[[], None]] = []
+    seen: dict = {}
+
+    def merge_call_starts() -> None:  # the captain's train merge call started: #13 is bound in its merging receipt
+        captain = seen["captain"] = captain_with_lock(gates, 12, "a" * 40)
+        [entry] = [e for e in captain.state.queue() if e["pr"] == 13]
+        seen["joined_at"], seen["members"] = entry["joined_at"], [captain.entry, entry]
+        with captain.state.locked():
+            captain.state.write_receipt("e" * 40, {"state": "merging", "pr": 900, "members": [
+                {"pr": 13, "head": "c" * 40, "admission_key": entry["admission_key"]}]})
+
+    def merge_call_fails() -> None:  # #13 polled while the call was in flight; the call failed and nothing landed
+        captain = seen["captain"]
+        captain.git = lambda *args: (0, "b" * 40)
+        captain.api = lambda path, method, fields: (201, {"number": 900})
+        heads = {12: "a" * 40, 13: "c" * 40, 900: "9" * 40}  # the train PR is still open: its merge did not land
+        captain.read_pr = lambda number=None: {"head": {"sha": heads[number]}, "state": "open"}
+        module.wait_required = lambda *args, **kwargs: None
+        stub_train_checks(module)
+
+        def failed_merge_call(*args, **kwargs) -> None:
+            captain.merge_started = True
+            raise module.GateExit(module.REFUSED, "merge call failed")
+
+        module.verify_and_merge = failed_merge_call
+        with pytest.raises(module.GateExit) as captain_exit:
+            module.merge_train(captain, "train/gate-1", "9" * 40, seen["members"], False, {})
+        assert captain_exit.value.code == 3
+
+    steps += [merge_call_starts, merge_call_fails]
+    gates.clock.on_sleep = lambda: steps.pop(0)() if steps else None
+    module.macos_hold = lambda *args, **kwargs: None
+    with pytest.raises(module.GateExit) as exit_:
+        module.run(gates.gate("run", "13", "--head", "c" * 40))
+    assert exit_.value.code == 3 and "did not merge" in str(exit_.value)
+    places = json.loads((gates.state / "places.json").read_text()) if (gates.state / "places.json").exists() else {}
+    assert places.get("13", {}).get("joined_at") == seen["joined_at"], "a failed train merge call lost its place"
+    gates.clock.now += 3600  # past --queue-grace-seconds: the entry goes, the kept place stays
+    other = queued_member(gates, 14, "d" * 40)
+    with other.state.locked():
+        module.turn_once(other)
+    assert gates.queue() == [14]
+    gates.join(gates.gate("run", "13", "--head", "c" * 40))
+    assert gates.queue() == [13, 14]
+    assert gates.entries()[0]["joined_at"] == seen["joined_at"]
+
+
+def test_a_kept_place_never_passes_the_lock_handover_of_a_hold(gates: QueueGates) -> None:
+
+    module = gates.module
+    gates.gate("run", "20", "--head", "2" * 40)
+    gates.hold("merge.lock")
+    now = gates.clock.now
+    (gates.state / "owner.json").write_text(json.dumps({"pr": 20, "kind": "hold", "pid": 999_999, "lane": "h"}))
+    module.stop_hold = lambda gate, pid: True
+    run20 = gates.gate("run", "20", "--head", "2" * 40)
+    with run20.state.locked():
+        assert module.take_over_hold(run20) == 999_999
+    assert gates.queue() == [20]
+    keep_place_file(gates, {"13": {"joined_at": now - 500, "kept_at": now}})
+    gates.join(gates.gate("run", "13", "--head", "c" * 40))
+    assert gates.queue() == [20, 13], "a kept place passed the queue head a hold handed the merge lock to"
+
+
+# ZETA-643 throughput: whole gate turns in process against a fake github and git (TrainHub) on the virtual clock.
+# A queued run is a test-held pr lock with its own admission; a run that takes its turn is module.run itself.
+
+HUB_REQUIRED = ["pytest", "ruff"]
+
+
+def hub_sha(kind: int, number: int) -> str:
+    return f"{kind:x}{number:039x}"
+
+
+class TrainHub:
+    """github and git for one gate: PR heads and their checks, trains built with merge-tree and commit-tree, CI that
+    takes ci_s on the clock (queue_s of it waiting for a runner), reruns, and merges that move main. A train is red
+    while it holds a red PR; a flaky PR makes only the first CI attempt of a train red; an early PR makes ruff fail
+    at once on the first attempt while pytest still runs. Like github, a rerun of a run in progress is refused."""
+
+    TURN_CAP_S = 12 * 3600  # virtual time one turn may take: a regression that never exits fails, never hangs
+
+    def __init__(self, module, state: Path, clock: GateClock, ci_s: float = 900) -> None:
+        self.module, self.state, self.clock, self.ci_s, self.queue_s = module, state, clock, ci_s, 60.0
+        self.argv: tuple[str, ...] = ()  # extra `run` options of every turn
+        self.early: set[int] = set()
+        self.refused: list[str] = []  # reruns github refused
+        self.main, self.base = hub_sha(1, 0), {}  # base: the main sha a commit was built on
+        self.prs: dict[int, dict] = {}  # number -> head, state, merged, checks (green/pending/red) or train facts
+        self.members: dict[str, set[int]] = {}  # commit -> source PRs it merges
+        self.branches: dict[str, str] = {}
+        self.merged: list[list[int]] = []  # members of each merge, in merge order
+        self.ci_rounds = 0
+        self.red, self.flaky = set(), set()
+        self.serial = itertools.count(1)
+        self.fds: dict[int, int] = {}
+        self.queued: dict[int, object] = {}  # pr -> the gate of its waiting run
+
+    def pull(self, pr: int, checks: str = "green") -> str:
+        head = hub_sha(2, pr)
+        self.prs[pr] = {"head": head, "state": "open", "checks": checks}
+        self.base[head], self.members[head] = self.main, {pr}
+        return head
+
+    def gate(self, *argv: str):
+        gate = self.module.Gate(self.module.parse_args(["--state-dir", str(self.state), *argv]))
+        gate.command = self.command
+        return gate
+
+    def queue_run(self, pr: int, *argv: str) -> None:
+        """pr's run joins and waits: a live pr lock and an admission."""
+        self.fds[pr] = self.module.try_flock(self.state / f"pr-{pr}.lock")
+        assert self.fds[pr] is not None
+        gate = self.queued[pr] = self.gate("run", str(pr), "--lane", f"l{pr}", "--head", self.prs[pr]["head"], *argv)
+        with gate.state.locked():
+            self.module.join_queue(gate, None, gate.args.head)
+
+    def turn(self, pr: int) -> int:
+        """pr's run (a re-run of its queued one, as its lane would) takes its turn: its exit code."""
+        os.close(self.fds.pop(pr))
+        self.queued.pop(pr, None)
+        cap = self.clock.now + self.TURN_CAP_S
+
+        def capped() -> None:
+            if self.clock.now > cap:
+                pytest.fail(f"#{pr}'s turn ran past {self.TURN_CAP_S} s of gate time")
+
+        self.clock.on_sleep = capped
+        try:
+            return self.module.run(self.gate("run", str(pr), "--lane", f"l{pr}", "--head", self.prs[pr]["head"],
+                                             *self.argv))
+        except self.module.GateExit as error:
+            return error.code
+        finally:
+            self.clock.on_sleep = lambda: None
+
+    def close(self) -> None:
+        for fd in self.fds.values():
+            os.close(fd)
+
+    def checks(self, sha: str) -> list[dict]:
+        pr = next((n for n, p in self.prs.items() if p["head"] == sha), None)
+        facts = self.prs[pr]
+        names = [*HUB_REQUIRED, "merge resolution"]
+        if "checks" in facts:  # a source PR head
+            state = facts["checks"]
+            if state == "pending" and self.clock.now >= facts.get("green_at", math.inf):
+                state = facts.get("final", "green")
+            return [{"id": i, "name": n, "status": "in_progress" if state == "pending" else "completed",
+                     "conclusion": None if state == "pending" else "failure" if state == "red" and n == "pytest"
+                     else "success", "details_url": f"https://github.com/o/r/actions/runs/{70 + i}/job/1"}
+                    for i, n in enumerate(names)]
+        running = self.clock.now - facts["started"]
+        red = bool(self.members[sha] & self.red) or (facts["attempt"] == 1 and bool(self.members[sha] & self.flaky))
+        attempt = facts["attempt"]
+        early = attempt == 1 and bool(self.members[sha] & self.early) and running >= self.queue_s
+
+        def check(i: int, n: str) -> dict:
+            if early and n == "ruff":
+                status, conclusion = "completed", "failure"
+            else:
+                status = "queued" if running < self.queue_s else "in_progress" if running < self.ci_s else "completed"
+                conclusion = None if running < self.ci_s else "failure" if red and n == "pytest" else "success"
+            return {"id": attempt * 100000 + pr * 10 + i, "name": n, "status": status, "conclusion": conclusion,
+                    "details_url": f"https://github.com/o/r/actions/runs/{pr}/job/{attempt}"}
+
+        return [check(i, n) for i, n in enumerate(names)]
+
+    def reply(self, status: int, body: object) -> str:
+        return f"HTTP/2.0 {status} X\n\n{json.dumps(body)}"
+
+    def command(self, args: list[str]) -> subprocess.CompletedProcess:
+        out, code = "", 0
+        if args[0] == "git":
+            code, out = self.git(args[1:])
+        elif args[1:3] == ["pr", "merge"]:
+            code = self.merge(int(args[3]), args[6])
+        elif args[1:3] == ["run", "rerun"]:
+            train = self.prs[int(args[3])]
+            if self.clock.now - train["started"] < self.ci_s:  # github: the workflow run is still in progress
+                self.refused.append(args[3])
+                code = 1
+            else:
+                train.update(attempt=train["attempt"] + 1, started=self.clock.now)
+                self.ci_rounds += 1
+        else:
+            out = self.api(args[4], args[5].removeprefix("repos/{owner}/{repo}/"), args[6:][1::2])
+        return subprocess.CompletedProcess(args, code, out, "")
+
+    def git(self, args: list[str]) -> tuple[int, str]:
+        if args[0] == "rev-parse":
+            return 0, self.main
+        if args[:2] == ["merge-base", "--is-ancestor"]:
+            older, newer = (self.main if a == "origin/main" else a for a in args[2:4])
+            return (0 if older == newer or self.base.get(newer) == older else 1), ""
+        if args[0] == "merge-base":
+            return 0, self.base.get(args[1], self.main)
+        if args[0] == "merge-tree":
+            return 0, f"tree {args[2]} {args[3]}"
+        if args[0] == "commit-tree":
+            chain, head = args[3], args[5]
+            sha = hub_sha(3, next(self.serial))
+            self.base[sha] = self.base.get(chain, chain) if chain != self.main else self.main
+            self.members[sha] = self.members.get(chain, set()) | self.members[head]
+            return 0, sha
+        if args[0] == "push" and "--delete" not in args:
+            sha, branch = args[3].split(":refs/heads/")
+            self.branches[branch] = sha
+        if args[0] == "show":
+            return 128, ""
+        return 0, ""
+
+    def api(self, method: str, path: str, fields: list[str]) -> str:
+        form = dict(field.split("=", 1) for field in fields)
+        if path == "branches/main/protection/required_status_checks":
+            return self.reply(200, {"contexts": HUB_REQUIRED})
+        if match := re.fullmatch(r"commits/(\w+)/check-runs\?per_page=100", path):
+            return self.reply(200, {"check_runs": self.checks(match[1])})
+        if match := re.fullmatch(r"compare/main\.\.\.(\w+)", path):
+            return self.reply(200, {"behind_by": 0 if self.base.get(match[1]) == self.main else 1})
+        if path == "pulls" and method == "POST":
+            number = TRAIN + len([p for p in self.prs if p >= TRAIN])
+            head = self.branches[form["head"]]
+            self.prs[number] = {"head": head, "state": "open", "attempt": 1, "started": self.clock.now}
+            self.ci_rounds += 1
+            return self.reply(201, {"number": number})
+        if match := re.fullmatch(r"pulls/(\d+)/update-branch", path):  # a solo turn of a gate before ZETA-643
+            facts = self.prs[int(match[1])]
+            new = hub_sha(4, next(self.serial))
+            self.base[new], self.members[new] = self.main, self.members[facts["head"]]
+            facts.update(head=new, checks="pending", green_at=self.clock.now + self.ci_s,
+                         final="red" if self.members[new] & self.red else "green")
+            self.ci_rounds += 1
+            return self.reply(202, {})
+        if match := re.fullmatch(r"pulls/(\d+)", path):
+            facts = self.prs[int(match[1])]
+            if method == "PATCH":
+                facts["state"] = "closed"
+                return self.reply(200, {})
+            return self.reply(200, {"head": {"sha": facts["head"]}, "state": facts["state"], "draft": False,
+                                    "merged": "merge_sha" in facts, "merge_commit_sha": facts.get("merge_sha")})
+        if re.fullmatch(r"issues/\d+/comments", path):
+            return self.reply(201, {})
+        return self.reply(404, {"message": f"no fake for {method} {path}"})
+
+    def merge(self, number: int, head: str) -> int:
+        facts = self.prs[number]
+        if facts["head"] != head or self.base.get(head) != self.main:
+            return 1
+        self.main = facts["merge_sha"] = hub_sha(5, number)
+        facts["state"] = "closed"
+        self.merged.append(sorted(self.members[head]))
+        return 0
+
+    def settle_waiting(self) -> dict[int, int]:
+        """Each waiting run whose admission a train settled (merged, refused, or ended) takes its exit, as its own
+        wait_turn does; a run whose admission ended with exit 3 re-runs (its lane keeps its place)."""
+        exits = {}
+        for pr, gate in list(self.queued.items()):
+            with gate.state.locked():
+                record = gate.state.admission(gate.admission_key) or {}
+            if record.get("state") == "active" and not record.get("merge_sha"):
+                continue
+            os.close(self.fds.pop(pr))
+            del self.queued[pr]
+            try:
+                exits[pr] = self.module.wait_turn(gate, gate.args.head)
+            except self.module.GateExit as error:
+                exits[pr] = error.code
+            if exits[pr] == 3:
+                self.queue_run(pr)
+        return exits
+
+    def drain(self, limit: int = 40) -> dict[int, int]:
+        """Give the first waiting run in the queue its turn until no run waits: every PR's final exit."""
+        exits: dict[int, int] = {}
+        for _ in range(limit):
+            exits.update(self.settle_waiting())
+            queue = [e["pr"] for e in json.loads((self.state / "queue.json").read_text()) if e["pr"] in self.fds]
+            if not queue:
+                return exits
+            pr = queue[0]
+            exits[pr] = self.turn(pr)
+            if exits[pr] == 3:
+                self.queue_run(pr)
+        pytest.fail(f"queue not drained: {json.loads((self.state / 'queue.json').read_text())}")
+
+
+def no_verification(module) -> None:
+    """Main verification is out of scope here: the verifier lock is taken and the merge counts as green."""
+    module.macos_red_tests = lambda gate: None
+    module.macos_hold = lambda *args, **kwargs: None
+    module.handoff_verification = lambda gate, sha, fd, pr_fd=None: (os.close(fd), 0)[1]
+
+
+@pytest.fixture
+def hub(tmp_path: Path):
+    module = load_gate_module()
+    clock = module.time = GateClock(1_000_000.0)
+    no_verification(module)
+    (tmp_path / "state").mkdir()
+    hub = TrainHub(module, tmp_path / "state", clock)
+    try:
+        yield hub
+    finally:
+        hub.close()
+
+
+def turn_records(hub: TrainHub) -> list[dict]:
+    return [json.loads(p.read_text()) for p in sorted((hub.state / "receipts" / "turns").glob("*.json"))]
+
+
+def test_a_driver_that_is_not_ready_merges_up_to_8_ready_entries_behind_it(hub: TrainHub) -> None:
+    hub.pull(10, "pending")
+    hub.prs[10]["green_at"] = hub.clock.now + 3600
+    for pr in range(11, 20):
+        hub.pull(pr)
+    for pr in range(10, 20):
+        hub.queue_run(pr)
+    code = hub.turn(10)
+    assert hub.merged == [list(range(11, 19)), [19], [10]], "a not-ready driver blocked the ready entries behind it"
+    assert code == 0
+    first = turn_records(hub)[0]
+    assert (first["pr"], first["driver_ready"], first["merged"], first["result"]) == (10, False, list(range(11, 19)),
+                                                                                    "others")
+    assert hub.settle_waiting() == {pr: 0 for pr in range(11, 20)}
+
+
+def test_a_red_train_reruns_once_then_splits_and_the_red_member_alone_exits_1(hub: TrainHub) -> None:
+    for pr in (11, 12, 13, 14):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    hub.red.add(14)
+    joined = {e["pr"]: e["joined_at"] for e in json.loads((hub.state / "queue.json").read_text())}
+    code = hub.turn(11)
+    assert hub.merged == [[11, 12]], "the first half of a red train did not merge in the same lock hold"
+    assert code == 0
+    queue = json.loads((hub.state / "queue.json").read_text())
+    assert [(e["pr"], e["joined_at"]) for e in queue] == [(13, joined[13]), (14, joined[14])], "cut half lost places"
+    assert not [e for e in queue if "solo" in e] and not (hub.state / "places.json").exists()
+    [hold] = turn_records(hub)
+    assert [(r["members"], r["result"], r.get("rerun"), r.get("cut")) for r in hold["rounds"]] == [
+        ([11, 12, 13, 14], "red", ["pytest"], [13, 14]), ([11, 12], "merged", None, None)]
+    assert hold["merge_sha"] == hub_sha(5, TRAIN + 1) and hold["lock_wait_s"] >= 0 and hold["hold_s"] > 1800
+    assert all(r["ci_running_s"] >= r["ci_queued_s"] >= 0 and r["build_s"] >= 0 for r in hold["rounds"])
+    assert "merge_s" in hold["rounds"][1]
+    assert hub.drain() == {12: 0, 13: 0, 14: 1}
+    assert hub.merged == [[11, 12], [13]]
+    records = [json.loads(p.read_text()) for p in (hub.state / "receipts" / "admissions").glob("*.json")]
+    [red] = [r for r in records if r["pr"] == 14 and r["state"] == "abandoned" and r["exit_code"] != 3]
+    assert red["exit_code"] == 1 and "alone is red" in red["reason"] and "queue_removed" in red
+    assert json.loads((hub.state / "queue.json").read_text()) == []
+
+
+def test_a_flaky_train_that_passes_its_rerun_merges_every_member(hub: TrainHub) -> None:
+    for pr in (11, 12, 13):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    hub.flaky.add(12)
+    code = hub.turn(11)
+    assert hub.merged == [[11, 12, 13]], "a flake that passed its rerun did not merge the whole train"
+    assert code == 0
+    assert hub.ci_rounds == 2  # the train and its one rerun
+    assert hub.settle_waiting() == {12: 0, 13: 0}
+
+
+def test_a_run_whose_head_already_failed_a_required_check_never_joins(hub: TrainHub) -> None:
+    hub.pull(12, "red")
+    gate = hub.gate("run", "12", "--lane", "l12", "--head", hub.prs[12]["head"])
+    with pytest.raises(hub.module.GateExit) as exit_:
+        hub.module.run(gate)
+    assert exit_.value.code == 1
+    assert not (hub.state / "receipts" / "admissions").exists(), "a red head joined the queue"
+    assert "required check failed on head" in str(exit_.value) and "pytest" in str(exit_.value)
+
+
+def test_a_dead_entry_at_the_queue_head_does_not_block_the_lock(hub: TrainHub) -> None:
+    for pr in (12, 13):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    os.close(hub.fds.pop(12))  # #12's run is gone, inside its grace: it keeps its place
+    hub.queued.pop(12)
+    waiter = hub.queued[13]
+    with waiter.state.locked():
+        waiting = hub.module.turn_once(waiter)
+    assert waiting is None, f"a dead entry blocked the lock: {waiting}"
+    assert [e["pr"] for e in json.loads((hub.state / "queue.json").read_text())] == [12]
+    waiter.release()
+
+
+def test_a_hold_or_solo_run_passes_every_rider_behind_an_idle_driver(hub: TrainHub) -> None:
+    hub.pull(10, "pending")
+    hub.pull(11, "pending")
+    for pr in (10, 11):
+        hub.queue_run(pr)
+    queue = json.loads((hub.state / "queue.json").read_text())
+    queue[0]["idle_until"] = hub.clock.now + 600  # #10 drove a turn and found nothing ready, #11 included
+    (hub.state / "queue.json").write_text(json.dumps(queue))
+    hub.fds[12] = hub.module.try_flock(hub.state / "pr-12.lock")
+    solo = hub.gate("run", "12", "--lane", "l12")
+    with solo.state.locked():
+        hub.module.join_queue(solo, None, hub.pull(12))
+    try:
+        with solo.state.locked():
+            waiting = hub.module.turn_once(solo)
+        assert waiting is None, f"a rider the idle driver found not ready blocked a solo run: {waiting}"
+    finally:
+        solo.release()
+
+
+def test_a_ruff_red_while_pytest_runs_reruns_once_the_run_completed_and_merges_the_train(hub: TrainHub) -> None:
+    for pr in (11, 12, 13):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    hub.early.add(12)  # ruff fails on the first attempt within a minute; pytest runs on for 15 min
+    code = hub.turn(11)
+    assert hub.refused == [], "the gate asked github to rerun a workflow run still in progress"
+    assert hub.merged == [[11, 12, 13]], "a flake that failed while CI ran split the train without its rerun"
+    assert code == 0 and hub.ci_rounds == 2
+    [hold] = turn_records(hub)
+    assert [(r["result"], r.get("rerun")) for r in hold["rounds"]] == [("merged", ["ruff"])]
+
+
+def test_a_refused_rerun_cancels_the_reruns_it_started_and_counts_red(hub: TrainHub) -> None:
+    calls: list[list[str]] = []
+
+    def command(args: list[str]) -> subprocess.CompletedProcess:
+        calls.append(args[1:])
+        return subprocess.CompletedProcess(args, int(args[1:4] == ["run", "rerun", "72"]), "", "")
+
+    runs = [{"details_url": f"https://github.com/o/r/actions/runs/{n}/job/1"} for n in (71, 72)]
+    assert hub.module.rerun_failed(SimpleNamespace(command=command), runs) is False
+    assert calls == [["run", "rerun", "71", "--failed"], ["run", "rerun", "72", "--failed"], ["run", "cancel", "71"]]
+
+
+@pytest.mark.parametrize("cap, merged, code", [("240", [[11]], 0), ("120", [], 3)])
+def test_a_runner_wait_pauses_each_round_bound_but_counts_against_the_hold_cap(
+        hub: TrainHub, cap: str, merged: list, code: int) -> None:
+    # each CI attempt waits 50 min for a runner, then runs 8: a red round with its rerun is 116 min of wall clock
+    # and 16 counted, past the 20 min bound only if a pause counted; the cut half's round brings the hold to 174 min
+    hub.queue_s, hub.ci_s = 50 * 60.0, 58 * 60.0
+    hub.argv = ("--deadline-min", "20", "--hold-cap-min", cap)
+    for pr in (11, 12):
+        hub.pull(pr)
+        hub.queue_run(pr)
+    hub.red.add(12)
+    assert hub.turn(11) == code
+    assert hub.merged == merged
+    [hold] = turn_records(hub)
+    if code:
+        assert "lock-hold cap reached (120 min" in hold["result"], hold
+    else:
+        assert hold["hold_s"] > 170 * 60
+
+
+def test_a_train_member_past_its_queue_bound_keeps_its_admission_while_its_train_runs(hub: TrainHub) -> None:
+    for pr in (11, 12):
+        hub.pull(pr)
+    hub.queue_run(12, "--queue-max-min", "1")
+    member = hub.queued[12]
+    driver = hub.gate("run", "11", "--lane", "l11", "--head", hub.prs[11]["head"])
+    assert driver.try_take()
+    try:
+        with driver.state.locked():  # #11 drives a train with #12 in it
+            driver.state.write_owner({**driver.state.owner(), "train_keys": [member.admission_key]})
+        polls = []
+
+        def poll(seconds: float, sleep=member.sleep) -> None:
+            polls.append(seconds)
+            if sum(polls) > 150:  # the bisect outlasts #12's 60 s queue bound
+                raise StopIteration
+            sleep(seconds)
+
+        member.sleep = poll
+        with pytest.raises(StopIteration):
+            hub.module.wait_turn(member, member.args.head)
+        with member.state.locked():
+            record = member.state.admission(member.admission_key)
+        assert record["state"] == "active", f"#12 abandoned an admission its running train still tests: {record}"
+    finally:
+        driver.release()
+
+
+def test_ci_facts_is_stdlib_only_and_loads_by_path_isolated(tmp_path: Path) -> None:
+    facts = Path(__file__).parents[1] / "src/zeta/fleet_board/_ci_facts.py"
+    tree = ast.parse(facts.read_text(), filename=str(facts))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                assert root in sys.stdlib_module_names, f"_ci_facts.py imports non-stdlib module {alias.name!r}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, f"_ci_facts.py uses relative import at line {node.lineno}"
+            assert node.module is not None
+            root = node.module.split(".", 1)[0]
+            assert root in sys.stdlib_module_names, f"_ci_facts.py imports non-stdlib module {node.module!r}"
+    loader = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('_ci_facts_isolated', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "assert mod.check_outcome({'status': 'completed', 'conclusion': 'success'}) == 'success'\n"
+        "assert not any(m == 'zeta' or m.startswith('zeta.') for m in sys.modules)\n"
+    )
+    # The gate runs under whatever python3 a shell resolves, including macOS /usr/bin/python3 (3.9).
+    interpreters = [sys.executable, *(p for p in ("/usr/bin/python3",) if Path(p).is_file())]
+    for interpreter in interpreters:
+        proc = subprocess.run(
+            [interpreter, "-I", "-c", loader, str(facts)],
+            cwd=tmp_path, capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, f"{interpreter}: {proc.stderr}"

@@ -292,6 +292,16 @@ class ErrorDescriptor(Enum):
     )
     TELEMETRY_UNAVAILABLE = (-32602, "telemetry_unavailable", "telemetry cannot start in this zeta install or environment")
     SECRET_DETECTED = (-32602, "secret_detected", "document looks like it contains a secret")
+    FLEET_TARGET_OFFLINE = (-32005, "fleet_target_offline", "exact fleet activation is offline or unavailable")
+    FLEET_OPERATION_CONFLICT = (
+        -32005,
+        "fleet_operation_conflict",
+        "fleet send operation already has a different target or payload",
+    )
+    FLEET_SPOOL_FULL = (-32005, "fleet_spool_full", "fleet send spool capacity reached")
+    FLEET_REMOTE_ROOT = (
+        -32602, "fleet_remote_root", "the fleet root is on another machine; read it through that machine's serve",
+    )
     MODEL_UNAVAILABLE = (
         -32005, "model_unavailable", "the serving account's current model list does not include the requested model",
     )
@@ -444,8 +454,12 @@ class FeatureDescriptor(StrEnum):
     MODEL_SUCCESSOR_V1 = "model_successor_v1"
     OPERATOR_NOTIFICATION_V1 = "operator_notification_v1"
     ATTENTION_CARD_V1 = "attention_card_v1", ("state_read_v1",)
+    ATTENTION_FYI_NOTED_V1 = "attention_fyi_noted_v1", ("state_read_v1",)
     RESUME_CANDIDATES_V1 = "resume_candidates_v1"
+    FLEET_READ_V1 = "fleet_read_v1"
+    FLEET_SEND_V1 = "fleet_send_v1"
     USAGE_READ_V1 = "usage_read_v1"
+    UPGRADE_V1 = "upgrade_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -456,8 +470,42 @@ class FeatureDescriptor(StrEnum):
 
 
 FEATURES = tuple(item.value for item in FeatureDescriptor)
+FLEET_FEATURES = frozenset({
+    FeatureDescriptor.FLEET_READ_V1.value,
+    FeatureDescriptor.FLEET_SEND_V1.value,
+})
+FLEET_CONTROLLER_FEATURES = FLEET_FEATURES | frozenset({FeatureDescriptor.PING.value})
 if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDescriptor):
     raise RuntimeError("feature requirements and implications must name declared features")
+
+
+def validate_hello_role(
+    requested_role: object,
+    protocol_version: str,
+    features: frozenset[str],
+) -> str:
+    """Validate hello ``role`` against negotiated protocol version and features."""
+    if not isinstance(requested_role, str) or requested_role not in {"controller", "observer", "fleet_controller"}:
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "role must be 'controller', 'observer', or 'fleet_controller'",
+        )
+    role = str(requested_role)
+    if role == "observer" and (
+        protocol_version == "1.0" or "serve_observers" not in features
+    ):
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "observer requires protocol 1.1 and serve_observers",
+        )
+    if role == "fleet_controller" and (
+        protocol_version == "1.0" or not (features & FLEET_FEATURES)
+    ):
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "fleet_controller requires protocol 1.1 and a negotiated fleet feature",
+        )
+    return role
 
 
 # hello offers each of these only on a home whose epoch has the stored feature it needs
@@ -476,6 +524,7 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.RESIDENT_HEALTH_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_V1,
     FeatureDescriptor.RESIDENT_BUDGET_CEILING_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
     FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1: StorageFeature.OPENAI_ACCOUNTS,
+    FeatureDescriptor.FLEET_SEND_V1: StorageFeature.FLEET_DELIVERY,
 })
 
 
@@ -558,6 +607,7 @@ class EventDescriptor(StrEnum):
     CHILD_HOLD = "child_hold"
     CHILD_STALL = "child_stall"
     TASK_EXIT_NOTIFICATION = "task_exit_notification"
+    FLEET_MESSAGE = "fleet_message"
     PROJECT_INBOX_NOTIFICATION = "project_inbox_notification"
     PROJECT_INBOX_HEALTH = "project_inbox_health"
     CHILD_QUESTION = "child_question"
@@ -816,8 +866,19 @@ class MethodDescriptor(Enum):
             )
             and (item.feature is None or item.feature in features)
             and (role != "observer" or item.access is Access.READ)
+            and (role != "fleet_controller" or item.feature in FLEET_CONTROLLER_FEATURES)
+            and (item.access is not Access.FLEET_WRITE or role == "fleet_controller")
         ]
-        return sorted(methods) if role == "observer" else methods
+        return sorted(methods) if role in {"observer", "fleet_controller"} else methods
+
+
+def settles_admitted_work(wire: str, features: frozenset[str]) -> bool:
+    """A request an upgrade drain still admits: a read, or an approval or abort
+    that settles work admitted before the fence. Unknown methods start work."""
+    descriptor = MethodDescriptor.for_wire(wire, features)
+    return descriptor is not None and (
+        descriptor.control_lane or descriptor.access in (Access.READ, Access.CONTROLLER_READ)
+    )
 
 
 def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:
@@ -950,7 +1011,10 @@ async def finish_frame_write(
     the transport; either way it raises ``FrameWriteCancelled``.
     """
 
-    task = asyncio.ensure_future(codec.write(writer, payload))
+    # eager: a write the transport accepts at once finishes here, without a loop turn
+    task = asyncio.Task(
+        codec.write(writer, payload), loop=asyncio.get_running_loop(), eager_start=True
+    )
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:

@@ -529,7 +529,7 @@ async def test_http_list_changed_refreshes_next_turn_catalog(
 ) -> None:
     mcp = ListChangedMCP()
     allow_streamable_local_http(monkeypatch, mcp)
-    original_ensure = MCPSession._ensure_mcp_servers
+    original_ensure = MCPSession.ensure_mcp_servers_for_dispatch
     original_wait = getattr(MCPMount, "wait_for_tool_refreshes", None)
     turn_started = asyncio.Event()
     turn_passed_refresh = asyncio.Event()
@@ -552,7 +552,7 @@ async def test_http_list_changed_refreshes_next_turn_catalog(
         await original_wait(mount)
 
     # test-contract: seam observes turn and refresh ordering through the real server
-    monkeypatch.setattr(MCPSession, "_ensure_mcp_servers", observe_turn_start)
+    monkeypatch.setattr(MCPSession, "ensure_mcp_servers_for_dispatch", observe_turn_start)
     if original_wait is not None:
         monkeypatch.setattr(MCPMount, "wait_for_tool_refreshes", observe_refresh_wait)
     project = tmp_path / "project"
@@ -1672,18 +1672,24 @@ async def test_session_mcp_binding_disconnect_closes_authenticated_stream(
         mcp.send_tool_change.set()
         await asyncio.wait_for(mcp.tool_change_sent.wait(), TIMEOUT)
         assert not mcp.notification_closed.is_set()
+        mount = loop._mcp_mount
+        assert mount is not None
+        page_client = next(
+            client for client in mount.clients if client.config.name == "page"
+        )
+        assert isinstance(page_client, StreamableHTTPMCPClient)
+        notification_task = page_client._notification_task
+        assert notification_task is not None and not notification_task.done()
 
         mcp.detached = True
         writer.close()
         await writer.wait_closed()
         await _wait_for_controller_release(server)
-        mount = loop._mcp_mount
-        assert mount is not None
         assert all(client.config.name != "page" for client in mount.clients), (
             "credential-bearing MCP client remained mounted"
         )
         try:
-            await asyncio.wait_for(mcp.notification_closed.wait(), 10)
+            await asyncio.wait_for(mcp.notification_closed.wait(), TIMEOUT)
             stream_closed = True
         except TimeoutError:
             stream_closed = False
@@ -1692,10 +1698,28 @@ async def test_session_mcp_binding_disconnect_closes_authenticated_stream(
         request_count = len(mcp.headers)
         mcp.send_tool_change.set()
         mcp.drop_notification.set()
+        request_wait = asyncio.create_task(
+            asyncio.wait_for(mcp.request_after_detach.wait(), TIMEOUT)
+        )
         try:
-            await asyncio.wait_for(mcp.request_after_detach.wait(), 10)
-        except TimeoutError:
-            pass
+            done, _ = await asyncio.wait_for(
+                asyncio.wait(
+                    (notification_task, request_wait),
+                    return_when=asyncio.FIRST_COMPLETED,
+                ),
+                TIMEOUT,
+            )
+            assert request_wait not in done, "MCP client sent a request after detach"
+        finally:
+            request_wait.cancel()
+            await await_or_fail(
+                asyncio.gather(request_wait, return_exceptions=True),
+                what="cancelled request-after-detach waiter",
+            )
+        await asyncio.wait_for(mount.wait_for_tool_refreshes(), TIMEOUT)
+        assert notification_task.done()
+        assert page_client._notification_task is None
+        assert page_client._session_recovery_task is None
         assert not mcp.request_after_detach.is_set()
         assert len(mcp.headers) == request_count
     finally:
@@ -1950,7 +1974,7 @@ async def test_bound_mcp_tools_are_not_inherited_by_child_agents(
         })
         await _request(reader, writer, 3, "send", {"text": "warm"})
         await asyncio.wait_for(mcp.request_received.wait(), TIMEOUT)
-        await asyncio.wait_for(server.controllers.attached().runtime.loop._ensure_mcp_servers(), TIMEOUT)
+        await asyncio.wait_for(server.controllers.attached().runtime.loop.ensure_mcp_servers(), TIMEOUT)
         assert server.controllers.attached().runtime.loop._mcp_mount.statuses["page"].state == "mounted", repr(
             server.controllers.attached().runtime.loop._mcp_mount.statuses["page"]
         )

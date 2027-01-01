@@ -27,7 +27,7 @@ from zeta.core.session_execution import (
     SessionExecutionLease,
     session_owner_status,
 )
-from zeta.storage_format import drain_releases
+from zeta.locking._lease_release import drain_releases
 
 
 def _recv(connection: Any) -> Any:

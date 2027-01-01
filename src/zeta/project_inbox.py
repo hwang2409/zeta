@@ -678,15 +678,9 @@ class ProjectInbox:
                 "invalid": invalid,
             }
         logical_buckets(result)
-        if session_id is not None:
-            session_id = _id(session_id, "session id")
-            for status in ("new", "claimed", "done"):
-                result[status] = [
-                    record
-                    for record in result[status]
-                    if record.get("to_session") in {None, session_id}
-                ]
-        result["done"].sort(key=lambda item: item.get("done_at", ""), reverse=True)
+        from .project_inbox_view import visible_in_order
+
+        visible_in_order(result, session_id)
         delegations = self._delegations(target.project_id)
         for status in ("new", "claimed", "done"):
             result[status] = [
@@ -751,9 +745,9 @@ class ProjectInbox:
 
     def state_rows(
         self, project_id: str, *, status: str | None = None, message_id: str | None = None,
-        reply_cause: bool = False,
+        reply_cause: bool = False, retire_reason: bool = False,
     ) -> list[dict[str, Any]] | dict[str, Any] | None:
-        """Read metadata or one explicit body without claim recovery or locks."""
+        """Read metadata or one explicit body without claim recovery or locks; retire_reason is controller-only."""
         from .state_snapshot import BODY_BYTES, clip
 
         if message_id is not None:
@@ -779,12 +773,11 @@ class ProjectInbox:
                         decorated = decorate(
                             self.registry, project_id, record, delegations, self.sessions_root, snapshot=True
                         )
-                        if disposition(record) is not None and state == status == "new":
+                        if (retired := disposition(record)) is not None and state == status == "new":
                             continue  # an interrupted retirement is logically done
                         row = {
-                            "message_id": record["id"], "project_id": project_id,
-                            "kind": record["kind"],
-                            "status": "done" if disposition(record) is not None else state,
+                            "message_id": record["id"], "project_id": project_id, "kind": record["kind"],
+                            "status": "done" if retired is not None else state,
                             "sender": record["from"]["project"], "summary": clip(record["title"], 512)[0],
                             "created_ns": timestamp_ns(record["created_at"]),
                             "updated_ns": timestamp_ns(record.get("done_at", record.get("claimed_at", record["created_at"]))),
@@ -793,6 +786,8 @@ class ProjectInbox:
                         }
                         if record["origin"] == RELAY_ORIGIN:
                             row.update(origin=RELAY_ORIGIN, relay_message_id=record["relay_message_id"])
+                        if retired is not None:
+                            row.update(disposition=retired, **({"retire_reason": clip(record["retire_reason"], 512)[0]} if retire_reason else {}))
                         if reply_cause and REPLY_CAUSE_FIELD in record:
                             row[REPLY_CAUSE_FIELD] = record[REPLY_CAUSE_FIELD]
                         if message_id is not None:

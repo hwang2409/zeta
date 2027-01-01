@@ -14,6 +14,7 @@ import zeta.runtime.loop as agent_loop_module
 from tests.support.branch_reads import branch_messages
 from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail
+from tests.support.processes import read_pid_file
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -48,7 +49,7 @@ def repo(tmp_path: Path) -> Path:
     remote, root = tmp_path / "remote.git", tmp_path / "repo"
     git(tmp_path, "init", "-q", "--bare", str(remote))
     git(tmp_path, "init", "-q", "-b", "main", str(root))
-    (root / ".gitignore").write_text(".worktrees/\n")
+    (root / ".gitignore").write_text(".worktrees/\n.venv/\n.env\n")
     (root / "README").write_text("base\n")
     git(root, "add", ".")
     git(root, "commit", "-qm", "base")
@@ -96,6 +97,49 @@ def test_release_removes_only_worktrees_with_nothing_to_lose(repo: Path, case: s
     assert path.exists() == (expected != "removed"), line
     assert bool(receipts(repo)) == (expected != "removed")
     assert "w1" in git(repo, "branch", "--list", "w1"), "the branch always stays"
+
+
+@pytest.mark.platform
+@pytest.mark.parametrize("case", ["leaf-link", "parent-link", "gone"])
+def test_release_cleans_receipt_only_for_a_truly_gone_checkout(repo: Path, case: str) -> None:
+    record = child_worktree.create_worktree(child_worktree.WorktreeRequest("w1", "main", "w1"), repo, "parent:1")
+    path = Path(record["path"])
+    receipt, = receipts(repo)
+    original = receipt.read_bytes()
+    git(repo, "worktree", "remove", str(path))
+    target = repo / "absent"
+    link = None
+    if case == "leaf-link":
+        link = path
+    elif case == "parent-link":
+        path.parent.rename(repo / "former-worktrees")
+        link = path.parent
+    if link is not None:
+        link.symlink_to(target, target_is_directory=True)
+
+    state, line = child_worktree.release(record, "parent:1", ())
+
+    if link is None:
+        assert state == "removed", line
+        assert not receipt.exists()
+    else:
+        assert state.startswith("kept: "), line
+        assert link.readlink() == target
+        assert receipt.read_bytes() == original
+
+
+@pytest.mark.parametrize("relative", [".env", ".venv/private.txt", ".worktrees/unregistered/notes"])
+def test_release_preserves_ignored_data(repo: Path, relative: str) -> None:
+    record = child_worktree.create_worktree(child_worktree.WorktreeRequest("w1", "main", "w1"), repo, "parent:1")
+    private = Path(record["path"]) / relative
+    private.parent.mkdir(parents=True, exist_ok=True)
+    private.write_text("fixture data")
+
+    state, _ = child_worktree.release(record, "parent:1", ())
+
+    assert private.is_file(), f"release deleted ignored fixture data: {relative} ({state})"
+    assert private.read_text() == "fixture data" and receipts(repo)
+    assert state.startswith("kept: ") and "ignored paths" in state
 
 
 def test_release_keeps_a_worktree_of_another_owner_or_in_use(repo: Path) -> None:
@@ -310,3 +354,70 @@ def test_create_succeeds_without_upstream_when_config_lock_is_held(repo: Path) -
     assert (repo / ".git/worktree-receipts/w-locked.json").is_file()
     assert _git_config_get(repo, "branch.feat/locked.remote") is None
     assert _git_config_get(repo, "branch.feat/locked.merge") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("epoch", "how", "reason"), [
+    (34, "agent_cancel", None),
+    (35, "agent_cancel", "superseded"),
+    # the child's task is canceled before any owner cancel is recorded
+    (35, "task_cancel", "caller_aborted"),
+])
+async def test_canceled_child_keeps_its_clean_worktree_and_records_why(
+    tmp_path: Path, repo: Path, epoch: int, how: str, reason: str | None,
+) -> None:
+    from zeta.core.abort import AbortSignal
+    from zeta.tools.agent_control import agent_cancel
+
+    # Pin the home manifest before first open: epoch 35 records the reason and HEAD; 34 keeps the tree only.
+    (tmp_path / "storage-format.json").write_text(json.dumps({"writer_epoch": epoch}) + "\n")
+    ready = repo / ".worktrees/w1-ready"
+    arguments = {"worktree": {"name": "w1", "base": "main"}, "background": True}
+    store = ConversationStore(tmp_path / "sessions", cwd=repo)
+    loop = AgentLoop(
+        WorktreeChildBackend(arguments, f"echo $$ > {ready} && sleep 60"), store, max_turns=2,
+        skill_catalog=SkillCatalog.empty(),
+    )
+    finished = asyncio.Event()
+    loop.set_background_event_sink(
+        lambda event: finished.set() if event.type is StreamEventType.TOOL_EXECUTION_END and event.data.get("notification_id") else None
+    )
+
+    try:
+        async for _ in loop.run_turn("start", origin=MessageOrigin.USER):
+            pass
+        await read_pid_file(ready)  # the child is inside its long command
+        lifecycle_path = next((store.session_dir / "agents").glob("*/agent_lifecycle.json"))
+        handle = json.loads(lifecycle_path.read_text())["handle"]
+        if how == "agent_cancel":
+            result = await await_or_fail(
+                agent_cancel(loop.tool_registry, {"handle": handle, "reason": "superseded"}, AbortSignal()),
+                what="cancel the child",
+            )
+            assert result["structuredContent"]["status"] == "cancellation_confirmed", result
+        else:
+            (child_task,) = [task for task in asyncio.all_tasks() if task.get_coro().__name__ == "run_child"]
+            child_task.cancel()
+        await await_or_fail(finished.wait(), what="background child completion")
+        text = store.agent_notifications(pending_only=False)[0].data["text"]
+    finally:
+        await loop.close()
+        store.close()
+
+    path = repo / ".worktrees/w1"
+    assert path.is_dir() and receipts(repo), "a canceled child's clean worktree must be kept for recovery"
+    lifecycle = json.loads(lifecycle_path.read_text())
+    head = git(path, "rev-parse", "HEAD").strip()
+    assert lifecycle["state"] == "canceled"
+    assert lifecycle["worktree"]["state"] == "kept: canceled"
+    if epoch >= 35:
+        from zeta.tui.layout import _child_state_label, _child_worktree_label
+
+        assert lifecycle["cancel_reason"] == reason
+        assert (lifecycle["worktree"]["head"], lifecycle["worktree"]["dirty"]) == (head, False)
+        # the viewed child's status bar
+        assert _child_state_label(lifecycle) == f"canceled: {reason.replace('_', ' ')}"
+        assert _child_worktree_label(lifecycle) == f"wt w1 @{head[:12]} clean (kept: canceled)"
+    else:
+        assert "cancel_reason" not in lifecycle and "head" not in lifecycle["worktree"], "an older home stores no new keys"
+    assert f"worktree {path} kept (canceled): HEAD {head[:12]}, clean" in text, text

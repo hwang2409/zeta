@@ -750,7 +750,7 @@ async def test_child_effect_at_real_spawn_seams(tmp_path, monkeypatch, caplog, m
                 monkeypatch.setattr(runner, "refuse_held_child_backend", held)
             if mode == "mcp_setup":
                 # test-contract: seam inject failure at the MCP admission boundary.
-                monkeypatch.setattr(loop, "_ensure_mcp_servers", fail_setup)
+                monkeypatch.setattr(loop, "ensure_mcp_servers", fail_setup)
             if mode == "setup_failed":
                 monkeypatch.setattr(runner.child_worktree.ChildDirectory, "create", fail_setup)
             if mode == "setup_cancelled":
