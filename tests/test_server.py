@@ -10887,7 +10887,7 @@ async def test_serve_account_logout_runs_store_off_loop(
     server = ZetaServer(home=home, cwd=tmp_path, port=0, provider="codex")
     reader, writer, sid = await _ready_extensions(server)
     try:
-        result = (
+        reply = (
             await _request(
                 reader,
                 writer,
@@ -10895,7 +10895,9 @@ async def test_serve_account_logout_runs_store_off_loop(
                 "account_logout",
                 {"session_id": sid, "account": "codex:removed"},
             )
-        )[-1]["result"]
+        )[-1]
+        assert "result" in reply, reply
+        result = reply["result"]
         assert result == {
             "account": "codex:removed",
             "message": "logged out codex:removed",
