@@ -26,6 +26,8 @@ export const contentText = (content) => {
     return "";
   }).filter(Boolean).join("\n");
 };
+// Live `error` frames and history `failed_turn` rows render the same bounded notice.
+const turnErrorText = (error) => typeof error?.message === "string" && error.message ? error.message.slice(0, 1000) : "The turn failed.";
 const isDenied = (result) => {
   if (!result?.is_error) return false;
   const text = typeof result.content === "string" ? result.content : contentText(result.content);
@@ -54,6 +56,8 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
   let lastGroup = 0;
   let partial;
   let trimmed = false;
+  // The newest turn outcome on this projection was a failure.
+  let failed = false;
   function clearPendingApprovalForTool(toolId) {
     for (const [reqId, id] of pendingApprovals) {
       if (id === toolId) pendingApprovals.delete(reqId);
@@ -216,6 +220,9 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
         }
       }
       flushText();
+      // Same rule as the TUI: the newest user or assistant row decides, so a later reply clears a failed turn.
+      failed = Boolean(row.failed_turn);
+      if (failed) text("notice", turnErrorText(row.failed_turn), rowId ? `row:${rowId}:failed` : undefined, baseMeta);
     } else if (row.event === "delivery_status" && row.status === "dropped") {
       const droppedText = contentText(row.content);
       markDropped(row.delivery_id);
@@ -224,6 +231,7 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
       text("notice", `Steering dropped${row.reason ? ` · ${row.reason}` : ""}${droppedText ? `\n${droppedText}` : ""}`,
         droppedKey, droppedText ? {...baseMeta, droppedText} : baseMeta);
     } else if (row.event === "served_turn_end" && row.data?.reason === "user_stop") {
+      failed = false;
       const stoppedKey = rowId ? `row:${rowId}:stopped` : undefined;
       text("notice", "Stopped", stoppedKey, baseMeta);
     }
@@ -314,7 +322,10 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
   function event(frame) {
     if (frame.agent_instance_id || frame.data?.agent_instance_id || frame.delegated) return;
     switch (frame.event) {
+      case "agent_start":
+      case "turn_start": failed = false; break;
       case "user_message": {
+        failed = false;
         const deliveryId = typeof frame.delivery_id === "string" && frame.delivery_id ? frame.delivery_id : undefined;
         text("user", frame.text, deliveryId ? `delivery:${deliveryId}` : undefined, deliveryId ? {deliveryId} : undefined);
         break;
@@ -364,7 +375,15 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
       case "served_turn_end":
       case "agent_end": settleTurn(frame.data?.reason === "aborted" || frame.data?.reason === "user_stop"); break;
       case "delivery_status": message(frame); break;
-      case "error": text("notice", frame.error?.message ?? "The turn failed."); break;
+      case "error": {
+        // The failed row is stored before the live error frame, so a join between them gets both: show it once.
+        // A new turn (turn_start or agent_start) clears `failed`, so a repeat failure still shows.
+        const notice = turnErrorText(frame.error);
+        const [tailKey, tail] = [...entries].at(-1) ?? [];
+        if (!(failed && String(tailKey).endsWith(":failed") && tail.text === clipped(notice))) text("notice", notice);
+        failed = true;
+        break;
+      }
     }
   }
   return {
@@ -372,6 +391,7 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
     unreconciledToolIds() { return [...settledWithoutResult]; },
     get hasUnreconciledTools() { return settledWithoutResult.size > 0; },
     get trimmed() { return trimmed; },
+    get failed() { return failed; },
     get firstEntry() { return entries.values().next().value ?? null; },
     get firstCursor() { return entries.values().next().value?.cursor ?? null; },
   };

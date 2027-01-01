@@ -466,7 +466,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const bg = !running && s.backgroundWork > 0 ?
       ` · ${s.backgroundWork} ${s.backgroundWork === 1 ? "background task" : "background tasks"} running` : "";
     const approvalHint = !controller() ? "" : isPhoneLayout() ? "tap Approvals to review" : "review in Pending approvals above";
-    const stateText = running ? (s.turn === "tool" ? "Tool running" : "Turn running") : (s.stopped ? "Turn stopped." : "Ready");
+    const stateText = running ? (s.turn === "tool" ? "Tool running" : "Turn running") : (s.stopped ? "Turn stopped." : s.transcript?.failed ? "Turn failed" : "Ready");
     $("session-status").textContent = s.note || (s.live ? `${stateText}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting${approvalHint ? ` · ${approvalHint}` : ""}` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
