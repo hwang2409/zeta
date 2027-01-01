@@ -15,6 +15,7 @@ from ..accounts.home import AccountHome, AccountHomes
 from ..accounts.model_admission import SuccessorSource, configured_model
 from ..accounts.model_listings import sync_current_logins
 from ..accounts.registry import AccountError, AccountId
+from ..agent.provider_failover.root import RootFailover
 from ..agent.recovery_lease import bootstrap_agent_children
 from ..config.settings import DEFAULT_MEMORY_MODEL, ResolvedConfig
 from ..config.tool_policy import ToolPolicy
@@ -381,6 +382,7 @@ def compose_runtime(
             ),
         )
         registry.project_registry_state = manager.project_registry_state
+        registry.model_classes = config.model_classes
         if project_registry is None:
             registry.unregister("project")
             registry.unregister("inbox")
@@ -464,6 +466,18 @@ def compose_runtime(
         loop.manager = manager
         loop.session_metadata = metadata
         loop.account_context = account_context
+        if account_context is not None:
+            loop.root_failover = RootFailover(
+                loop,
+                build_backend=functools.partial(
+                    backend_builder, home=home, account_runtime=account_context.account_runtime,
+                    require_credentials=True, stall_seconds=config.stream_stall_seconds,
+                    stall_retries=config.stream_stall_retries,
+                ),
+                approval_default=lambda: policy.default.value,
+                model_class=config.model_class,
+                model_classes=config.model_classes,
+            )
         if resuming:
             bootstrap_agent_children(loop, manager.observed_storage_epoch)
             opened.store._prepare_durable_writer_snapshot()

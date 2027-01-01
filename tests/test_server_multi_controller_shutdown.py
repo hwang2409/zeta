@@ -278,8 +278,8 @@ async def test_frozen_shutdown_drains_all_owners(
     tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.test_server_in_flight_replay import HOLD, GatedBackend
+    from zeta.accounts import remote_login as login
     from zeta.protocol.types import TextContent
-    from zeta.server import login
     from zeta.server.control import ServeControl
     from zeta.server.protocol import EventDescriptor, ProtocolError
     from zeta.server.session_replay import ReplayScopeId
@@ -425,7 +425,7 @@ async def test_frozen_shutdown_drains_all_owners(
                 await publication_owner(publish)
 
         # test-contract: seam synthetic provider, real Logins and AccountOperations owners.
-        monkeypatch.setattr(login.Logins, "_prepare", lambda self, provider, account: provider)
+        monkeypatch.setattr(login.LoginBroker, "_prepare", lambda self, provider, account: provider)
         monkeypatch.setattr(login, "run_login", provider_login)
         assert (await a.request(5, "login_start", {"provider": "codex"}))["result"]["state"] == "pending"
         assert (await b.request(5, "login_start", {"provider": "claude"}))["result"]["state"] == "pending"

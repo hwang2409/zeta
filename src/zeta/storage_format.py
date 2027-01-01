@@ -25,7 +25,7 @@ from .locking import format_lock, open_created, shape_lock
 from .locking._lease_release import RegistryLock, drain_releases
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 36
+WRITER_EPOCH: Final = 37
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -78,6 +78,10 @@ class StorageFeature(StrEnum):
     INBOX_RETIREMENT = "inbox_retirement"  # operator-retired inbox rows kept as a replay fence
     CHILD_CANCEL_REASON = "child_cancel_reason"  # cancel reason and retained-worktree handoff
     COMPACT_COMPLETION_MIRROR = "compact_completion_mirror"  # root mirrors point at the receipt
+    WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
+    ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
+    # child_hold notices for a failover child waiting on a refused login or model
+    ACCOUNT_FAILOVER = "account_failover"
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -129,6 +133,9 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     # Every epoch is a fixed int literal (test_storage_feature_epochs forbids WRITER_EPOCH); recheck main+1 at merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
+    StorageFeature.WEB_DEVICES: 37,  # run/web-devices.json
+    StorageFeature.ACCOUNT_POOL: 37,  # accounts/pool.json, pool.wake
+    StorageFeature.ACCOUNT_FAILOVER: 37,  # child_hold login_required and model_unavailable
 }
 
 
@@ -240,6 +247,14 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "account_model_listing.home": frozenset({"device", "inode", "path"}),
     "account_model_listing.model": frozenset({"id", "rank", "listed"}),
     "account_model_listing.attempt": frozenset({"started_at", "outcome", "error"}),
+    # accounts/pool.json and accounts/pool.wake, ACCOUNT_POOL
+    "account_pool": frozenset({"version", "picks", "marks", "extra_usage", "login", "alert"}),
+    "account_pool.pick": frozenset({"at", "model"}),
+    "account_pool.mark": frozenset({"cause", "until"}),
+    "account_pool.alert": frozenset({
+        "episode", "accounts", "classes", "refs", "session_id", "attention_id", "opened_at",
+    }),
+    "account_pool_wake": frozenset({"version", "seq"}),
     "acp_agent_config": frozenset({"command", "args", "enabled"}),
     # Retired: stored google entries stay readable; no writer.
     "oauth.google": frozenset({
@@ -488,6 +503,9 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         "pending_prompt_ack", "pending_queue_closed", "terminal_transition",
     }),
     "account_model_listing.version": frozenset({1}),
+    "account_pool.version": frozenset({1}),
+    "account_pool.mark_cause": frozenset({"rate_limit", "usage_limit"}),
+    "account_pool_wake.version": frozenset({1}),
     "account_model_listing.attempt_outcome": frozenset({"in_flight", "succeeded", "failed"}),
     "account_model_listing.attempt_error": frozenset({
         "auth_failed", "rate_limited", "network", "invalid_response", "provider_error", "canceled",
@@ -498,6 +516,8 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "inbox.schema_version": frozenset({1}),
     "inbox.disposition": frozenset({"undeliverable", "discarded"}),
     "provider_cause.code": frozenset({"logged_out", "usage_limit", "provider_error"}),
+    # login_required and model_unavailable since ACCOUNT_FAILOVER
+    "child_hold.reason": frozenset({"rate_limit", "subscription_limit", "login_required", "model_unavailable"}),
     "memory.format": frozenset({1, 2}),
     "project.repo_agents": frozenset({"include", "ignore"}),
     "project.schema_version": frozenset({1}),

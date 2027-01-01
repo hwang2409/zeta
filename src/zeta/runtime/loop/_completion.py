@@ -48,10 +48,16 @@ MAX_ERROR_MESSAGE = 400
 
 
 class ObservedCompletion:
-    """Publish steering, then observe failures from the provider iterator only."""
+    """Publish steering, then observe failures from the provider iterator only.
 
-    def __init__(self) -> None:
+    A root session's subscription hold runs its failover here, after the hold notice
+    and its ``account_limit`` and before the hold waits (again on each pool wake): a
+    switch ends the hold at its first generation check.
+    """
+
+    def __init__(self, loop: Any = None) -> None:
         self.failure: Exception | None = None
+        self._root_failover = getattr(loop, "root_failover", None)
 
     async def events(
         self,
@@ -62,12 +68,28 @@ class ObservedCompletion:
         try:
             async for event in completion:
                 yield event
+                if (
+                    self._root_failover is not None and _starts_deciding(event)
+                    and (switched := await self._root_failover.on_hold(event.data.get("account"))) is not None
+                ):
+                    yield switched
         except Exception as exc:
             self.failure = exc
             raise
 
     def error_info(self, exc: Exception) -> ErrorInfo:
         return _error_info(exc, provider_error=getattr(exc, "provider_error", exc is self.failure))
+
+
+def _starts_deciding(event: StreamEvent) -> bool:
+    """A new subscription hold (its ``account_limit``, the hold's last event) or a pool wake in one."""
+    if event.type is StreamEventType.ACCOUNT_LIMIT:
+        return True
+    data = event.data
+    return (
+        event.type is StreamEventType.RETRY and data.get("kind") == "provider_rate_limit_hold"
+        and data.get("limit") == "subscription" and data.get("wake") == "pool"
+    )
 
 
 def _is_permission_error(error: BaseException) -> bool:
@@ -190,7 +212,7 @@ async def subscription_limit_failure(
             return provider_error, None
         # the adapter classified a limit the session cannot record (a forced resume on another
         # provider): still a subscription limit, so a notification retry does not loop on it
-        limit_data = limit.recovery_event(frozen=True, alternatives=())
+        limit_data = limit.limit_event()
     error = replace(
         provider_error,
         code="subscription_limit",
@@ -257,31 +279,27 @@ def held_attempt_failure(
     return replace(error, message=message)
 
 
-def account_generation(loop: Any) -> Callable[[], object]:
-    """Read the session's backend and account identity; a change ends a rate-limit hold."""
+def hold_probes(loop: Any) -> dict[str, Callable[[], object] | None]:
+    """The ``CompletionControl`` probes a rate-limit hold stats on each poll.
+
+    ``account_generation`` reads the session's backend and account identity: a
+    change ends the hold. ``pool_wake`` (a child, or a root with failover) stats
+    the account pool's wake stamp: a change hands the hold back to Deciding.
+    """
+
+    from ...accounts.pool import pool_wake_stamp
 
     context = getattr(loop, "account_context", None)
-    return lambda: (
-        loop.backend,
-        None if context is None else (context.active_provider, context.switch_sequence),
-    )
-
-
-class ProviderRecoveryMixin:
-    """Suspend a turn for provider recovery once its retry budget is spent."""
-
-    @staticmethod
-    def _can_recover_provider(owner, budget: CompletionRetryBudget | None) -> bool:
-        return (
-            owner is not None and owner.provider_recovery_enabled and budget is not None
-            and budget.exhausted and budget.first_failure_retryable and not budget.committed
-        )
-
-    @staticmethod
-    async def _suspend_for_provider(owner, budget: CompletionRetryBudget, *, reset: bool) -> AsyncIterator[StreamEvent]:
-        if reset:
-            yield StreamEvent(StreamEventType.ASSISTANT_RESET)
-        await owner.provider_suspend(budget.first_failure_code, budget.failure_elapsed)
+    home = getattr(getattr(context, "store", None), "home", None)
+    return {
+        "account_generation": lambda: (
+            loop.backend,
+            None if context is None else (context.active_provider, context.switch_sequence),
+        ),
+        "pool_wake": None if home is None or (
+            loop.agent_instance_id is None and getattr(loop, "root_failover", None) is None
+        ) else lambda: pool_wake_stamp(home),
+    }
 
 
 def task_is_cancelling() -> bool:
@@ -405,7 +423,8 @@ class InferenceObservation:
             reason = event.data.get("stop_reason")
             if type(reason) is str:
                 self._finish_reason = reason
-        elif event.type is StreamEventType.RETRY and "reason" in event.data:
+        elif event.type is StreamEventType.RETRY and "reason" in event.data and event.data.get("wake") != "pool":
+            # a pool wake re-emits the hold notice; it is no new attempt
             self._retries += 1
             delay = event.data.get("delay")
             self._span.retry(

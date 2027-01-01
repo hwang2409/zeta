@@ -134,6 +134,12 @@ origins are rejected. A non-browser client can omit `Origin`, but it must still
 supply a credential. Credential or origin failures are rejected during the HTTP upgrade,
 before any serve protocol message is read.
 
+On a home whose storage epoch includes `web_devices`, two more credential
+kinds are accepted in `Sec-WebSocket-Protocol`, and `ws_auth` adds `device`
+and `pair`: `zeta.device.<device_token>` (a paired device, controller role) and
+`zeta.pair.<code>` (pairing role). See
+[web-device pairing](#web-device-pairing-web_devices_v1-feature).
+
 Minimal browser connection, where the launcher supplied `connection` from the
 discovery file:
 
@@ -656,6 +662,11 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `fleet.brief` | `1.0` | `fleet_read_v1` | `read` | no |
 | `fleet.send` | `1.1` | `fleet_send_v1` | `fleet_write` | no |
 | `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
+| `account_pool_status` | `1.0` | `account_pool_v1` | `controller_read` | no |
+| `device_pair_complete` | `1.1` | `web_devices_v1` | `controller_read` | no |
+| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
+| `device_list` | `1.1` | `web_devices_v1` | `controller_read` | no |
+| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` | no |
 | `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
@@ -2938,9 +2949,10 @@ metadata, not vendor output or the profile name. With `child_recovery`, a
 suspended run has `status: "suspended"`; clients without it receive
 `status: "running"`.
 A row includes `provider_switch` only when the child lifecycle records one. It
-is an object with a nonempty string `state` (`"pinned"` when the `agent` call
-passed `pin_provider: true`) and optional string-or-null fields such as
-`reason`, `from_model`, `from_account`, `to_model`, `to_account`, and `detail`
+is an object with a nonempty string `state` (the last switch: `"moved"`,
+`"switched"`, or `"recovered"`; older records may say `"pinned"`) and optional
+string-or-null fields such as `reason` (the failover cause), `class`,
+`from_model`, `from_account`, `to_model`, `to_account`, and `detail`
 (at most 160 characters). Clients must accept a `state` or `reason` they do not
 know. `model` is always the child's current model.
 The negotiated `child_recovered` event carries a durable display-only notification
@@ -2963,8 +2975,8 @@ cached limit windows; a known active exhaustion can still show 100 when the
 cache is stale. The server does not refresh usage to produce this row. A count
 of zero means no alternatives are known from the cache, not that the provider
 is exhausted. Rows without a snapshot and terminal rows omit `account_status`.
-This count, `account_limit.alternative`, and automatic child moves and provider
-switches skip an account that the provider rejected for spent extra usage
+This count and automatic moves and provider switches (of children and root
+sessions) skip an account that the provider rejected for spent extra usage
 until a request on that login succeeds, and an account that signs in to the
 same provider login as a spent or rejected account. The server keeps the
 rejection in memory only, so a restart forgets it.
@@ -3710,27 +3722,29 @@ ignore it. Accepted feedback is a persisted `harness_notice` instead.
 
 `child_hold` is sent once per hold when a
 background child waits more than 15 minutes on a provider rate limit or a
-subscription limit; its data has `reason` (`rate_limit` or
-`subscription_limit`), `until` (ISO 8601), `provider`, `account` (string or
+subscription limit; its data has `reason` (`rate_limit`, `subscription_limit`,
+`login_required`, or `model_unavailable`), `until` (ISO 8601), `provider`, `account` (string or
 null), and `retry_after` (seconds). The child stays running. When the provider
 gave no reset time for a subscription limit (an Anthropic extra-usage
 rejection with no overage-reset header), `until` is only the next check time,
 not a reset, and the notice `text` says "no reset time from the provider"
 instead of "resets <time>".
-A subscription hold of a native child also carries `provider_switch`, an object
-with `state` (`moved`, `switched`, or `not_switched`), `reason`, `from_model`,
-`from_account`, `to_model`, `to_account`, and `detail` (string or null, at most
-160 characters). `moved` (reason `subscription_limit`) means the child moved to
-`to_account`, another account of the same provider with cached headroom, on the
-same model and continues there; the lifecycle records no `provider_switch` for a
-move. `switched` (reason `subscription_limit`) means the child moved
-once to its profile model on the other provider and continues there; `status`
-stays `held` and `to_model` is its model from then on. `not_switched` reasons are
-`target_account_held`, `no_target_account`, `no_fallback_model`,
-`already_switched`, `pinned`, and `switch_failed` (stored notices may also name
-`same_provider_headroom`). A child on an OpenAI-compatible endpoint account never
-moves account or switches provider: its hold reports `not_switched` with reason
-`pinned`, and no child switches to an OpenAI-compatible model;
+A native child held at a subscription limit first asks the account pool for the
+next account, then the next model of its class, as often as it is held. A move
+or switch that continues the child sends no `child_hold`; it sends an
+`account_failover` event instead. A native child that refuses for a login
+(`reason` `login_required`) or an unavailable model (`model_unavailable`) and
+has no target left also sends one `child_hold` at once and waits for the pool;
+its row shows `held` until an account is usable again. Such a `child_hold`
+carries `provider_switch`, an object with `state` (`not_switched`), `reason`,
+`class`, `from_model`, `from_account`, `to_model` and `to_account` (both null),
+and `detail` (string or null, at most 160 characters). Reasons are `exhausted`
+(no account has room for any model of the class) and `switch_failed` (each
+target refused its commit); stored notices may also name `target_account_held`,
+`no_target_account`, `no_target_model`, `already_switched`, `pinned`,
+`same_provider_headroom`, or `no_fallback_model`. A child on an
+OpenAI-compatible endpoint account never fails over: its hold has no
+`provider_switch`, and no child switches to an OpenAI-compatible model;
 clients must accept a `state` or `reason` they do not know.
 
 `child_stall` is sent once per stall when a background child is `running`, is
@@ -4075,7 +4089,7 @@ retryable.
 
 ### model successor (`model_successor_v1` feature)
 
-A configured default model is a profile `model` or `fallback_model`, the
+A configured default model is a profile `model`, a `[model_classes]` entry, the
 settings `model` or `memory_model`, or the built-in default for a provider.
 When no account can serve it, it runs on a successor instead of being
 refused. "No account can serve it" means every fresh, complete model list of
@@ -4099,6 +4113,38 @@ serve process sends one `model_successor` event, to clients that negotiated
 
 `source` is `profile`, `settings`, or `default`; `account` is an account
 whose list holds the successor. The event is live only and is not stored.
+
+### account failover (`account_failover_v1` feature)
+
+A native child held at a usage limit, refused for an account limit or login, or
+refused a model continues on another account of its model, or on the next model
+of its model class, with the same conversation and worktree. A root session
+does the same on its own account context: the model class is the home
+`settings.toml` top-level `model_class` (absent: account moves on the session's
+own model only), the account change goes through the same commit as
+`account_switch`, and the model change through the same commit as a model change
+in `set_settings`. The account a user chose with `account_switch` (or `/accounts`)
+is a preference: failover tries it first while it has room, and it never stops a
+move. Each switch sends
+one live `account_failover` event to clients that negotiated
+`account_failover_v1` (offered only on a home with the account pool):
+
+```json
+{"agent_instance_id":"s1:1","cause":"usage_limit","class":"frontier","from_account":"anthropic:work","to_account":"codex:work2","from_model":"claude-opus-5-5","to_model":"gpt-6.2-sol"}
+```
+
+`agent_instance_id` names the child; a root session's own switch omits it.
+`cause` is `usage_limit`, `account_limit`, `login_required`, or
+`model_unavailable`; `class` is the class name, or `null` for a profile (or a
+root) with one model; `from_account` is `null` when unknown. Accounts are `provider:name`
+labels, never identities or tokens. A switch wakes no agent; the child's row
+`provider_switch` shows the last one. Only a child with no target left wakes its
+parent, with `child_hold`. A root session with no target keeps its subscription
+hold; a user turn refused for a login sends a `retry` event with
+`data.kind` `account_wait`, `reason` (the cause), `until` (seconds since the
+epoch, the next check), and `text`, and waits until the pool has an account for
+it. An unacknowledged notification turn does not wait, and any other refusal
+with no target ends with its error as before.
 
 ### home settings (`home_settings_v1` feature)
 
@@ -4634,8 +4680,8 @@ SHA-256 of the canonical JSON of the returned page data, not a document
 revision. Catalog pages are live and may change between requests.
 
 - Skill items: `{name,description,keywords,source,scope,filename,editable,diagnostics}`.
-- Agent profile items: `{name,description,tools,model,allow_delegation,accepts_follow_ups,explicit_finish,max_turns,source,scope,filename,editable,diagnostics}`.
-  `tools`, `model`, and `max_turns` can be null.
+- Agent profile items: `{name,description,tools,model,model_class,allow_delegation,accepts_follow_ups,explicit_finish,max_turns,source,scope,filename,editable,diagnostics}`.
+  `tools`, `model`, `model_class`, and `max_turns` can be null.
 
 `source` is `packaged`, `home`, or `project`. The item `scope` is the selector
 for a detail request: `effective` for packaged items, otherwise its source.
@@ -5084,6 +5130,69 @@ transcript:
 - A row is a hint, not a reservation: `resume` takes the execution lease, and another
   process may claim the session first.
 
+### account pool (`account_pool_v1` feature)
+
+`account_pool_status` takes `{}` and returns the machine-wide account pool that every
+zeta process on this host shares (`accounts/pool.json`). It is offered only on a home
+at the storage epoch that has the pool. One row per subscription account
+(`anthropic`, `codex`):
+
+```json
+{"accounts":[{"account":"anthropic:work","label":"work","headroom":62.0,"picks":1,"extra_usage":false,"login_since":null,"mark":{"cause":"rate_limit","until":1767200000.0}}],"alert":null,"classes":[{"name":"frontier","models":["gpt-6.2-sol","claude-opus-5-5"]}]}
+```
+
+- `headroom` is 100 less the highest live cached usage window, or `null` without
+  fresh usage. `picks` counts automatic account choices in the last 120 seconds;
+  each costs 10 points of headroom when the next child picks, so concurrent spawns
+  spread.
+- `mark` is a provider refusal another process saw (`rate_limit` or `usage_limit`)
+  until a POSIX time; `extra_usage` is a refused extra-usage top-up; `login_since`
+  is when a login was required. A marked or flagged account is skipped by automatic
+  choices until the mark ends or a request on it succeeds.
+- `alert` is the one class-exhausted episode, or `null`; `refs` maps an account to a
+  non-secret login ref.
+- `classes` lists each configured model class and the packaged default with its
+  resolved models in failover order (the `/accounts` class rows). A child held on
+  one model tries the next model of its class.
+- No row carries a login identity, token, session id, or attention id. The read runs
+  off the event loop. A busy pool lock never blocks it.
+
+### remote login (`account_login_remote_v1` feature)
+
+A controller on another device (a paired phone) finishes a subscription login
+that runs on the serve host. The feature needs `account_list_idle_v1` and
+`login_callback_submit_v1`, and is offered only on a home at the account-pool
+storage epoch. Every login this serve starts, remote or not, runs in one host
+broker; `zeta login`, `/accounts login`, and first-run login publish through the
+same step, which clears the account's pool `login_since` flag.
+
+`login_start {account, remote: true}` (`account` is `anthropic:<name>` or
+`codex:<name>`, an existing account; an optional `provider` must match) returns:
+
+```json
+{"login_id":"Xc2...","authorize_url":"https://...","expires_at":1767200600,"user_code":"ABCD-1234"}
+```
+
+- `authorize_url` is the provider page to open on the other device. For Codex it
+  is the device page and `user_code` is the code to type there; zeta then needs
+  no callback. For Anthropic there is no `user_code`: after sign-in the browser
+  lands on `http://localhost:<port>/...`, which does not load on that device;
+  the client sends that address with `login_complete {login_id, callback_url}`.
+  Validation and errors are those of `login_complete {provider, callback_url}`.
+- `user_code` is only in this reply; it is never in an event, attention item,
+  log, or transcript. The callback URL travels only in the `login_complete` frame.
+- an attempt is single use and ends at `expires_at` (10 minutes); it is started
+  only by this request. Logins serialize per provider: a new start cancels this
+  host's pending attempt for that provider, and a login another process holds
+  (for example `zeta login`) returns `-32005` / `login_in_progress`.
+- the attempt outlives the connection that started it: any controller
+  connection can send `login_complete`, `login_status`, or `login_cancel` with
+  `{login_id}`. An unknown or pruned id returns `login_not_pending` (complete)
+  or `{"state":"idle"}` (status, cancel). A finished id keeps its final state
+  (`succeeded`, `failed`, or `cancelled`) for status and cancel until its TTL,
+  and `login_complete` on it returns `login_not_pending`.
+- after success the account pool shows `login_since: null` for the account.
+
 ### local upgrade (`upgrade_v1` feature)
 
 The same coordinator as `zeta upgrade` and `/upgrade`, for this server's home and
@@ -5215,6 +5324,58 @@ A client that negotiates `operator_notification_v1` gets one
 - The same moment runs the `notification` hook (`hooks.toml`,
   `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
 
+### web-device pairing (`web_devices_v1` feature)
+
+| method | since | feature | access |
+| --- | --- | --- | --- |
+| `device_pair_complete` | `1.1` | `web_devices_v1` | pairing connection only |
+| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write`, not device-authenticated |
+| `device_list` | `1.1` | `web_devices_v1` | `controller_read` |
+| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` |
+
+A phone pairs once and then reconnects with no pasted credential, also after a
+serve restart. The host mints a one-time pairing code (`device_pair_start`,
+`zeta serve devices pair`, or TUI `/devices pair`): 8 characters from
+`ABCDEFGHJKMNPQRSTUVWXYZ23456789`, shown as `XXXX-XXXX`, accepted with or
+without the dash in any case, valid for 10 minutes, single use, at most 4
+pending. The client connects with subprotocols `["zeta.v1", "zeta.pair.<code>"]`;
+that connection may send only `hello` and `device_pair_complete {label}`
+(any other method returns `-32001` `unauthorized`). `device_pair_complete`
+consumes the code and returns `{device_id, device_token}`, the only time the
+token is sent. Later connections use `["zeta.v1", "zeta.device.<device_token>"]`
+and get the controller role. Five failed pairing handshakes within 10 minutes
+void every pending code.
+
+| subprotocols | result |
+| --- | --- |
+| `zeta.v1`, `zeta.bearer.<token>` | unchanged |
+| `zeta.v1`, `zeta.device.<device_token>` | controller, bound to that device |
+| `zeta.v1`, `zeta.pair.<code>` | pairing role |
+| more than one credential kind, or an empty value | HTTP 401 |
+| unknown token, expired or used code, home below the epoch | HTTP 401 `Unauthorized` |
+
+The `Origin` check applies to all of them; for `zeta.device.` and `zeta.pair.`
+it runs before the credential check. The `token` query parameter stays
+controller-credential only. `hello` offers `web_devices_v1` only on a home
+whose storage epoch includes `web_devices`.
+
+- `label`: 1–64 UTF-8 bytes of printable text; otherwise `-32602` `invalid_params`.
+- `device_list` returns `{devices: [{device_id, label, created_at, last_seen_at, current}]}`;
+  `current` marks the calling device. `last_seen_at` updates at most once per 10 minutes.
+- `device_revoke {device_id}` or `{all: true}` returns `{revoked}`. Live connections of
+  a revoked device close with WebSocket code `4401` reason `device_revoked`, also when the
+  revoke comes from the CLI or TUI (serve polls the devices file).
+- a device-authenticated connection gets `-32001` `device_cannot_pair` from `device_pair_start`.
+
+Errors: `-32005` `pairing_code_consumed` (the code was used or expired since the
+handshake), `-32005` `device_limit` (32 devices), `-32004` `device_not_found`,
+`-32005` `web_devices_unavailable` (home below the epoch, or the devices file is
+refused). The devices file `$ZETA_HOME/run/web-devices.json` (mode `0600`)
+holds only sha256 hashes of tokens and codes. A malformed, oversized, or unsafe
+file is refused with one warning that names no content; device auth stays off
+until `zeta serve devices revoke --all` resets it. Tokens and codes never appear
+in URLs, events, logs, telemetry, or transcripts.
+
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
@@ -5324,6 +5485,12 @@ Error descriptors are:
 | `fleet_spool_full` | `-32005` | `fleet_spool_full` | fleet send spool capacity reached |
 | `fleet_remote_root` | `-32602` | `fleet_remote_root` | the fleet root is on another machine; read it through that machine's serve |
 | `model_unavailable` | `-32005` | `model_unavailable` | the serving account's current model list does not include the requested model |
+| `unauthorized` | `-32001` | `unauthorized` | the method is not allowed for this connection's role |
+| `device_cannot_pair` | `-32001` | `device_cannot_pair` | a device-authenticated connection cannot mint pairing codes |
+| `pairing_code_consumed` | `-32005` | `pairing_code_consumed` | the pairing code was already used or expired |
+| `device_limit` | `-32005` | `device_limit` | 32 devices are already paired |
+| `device_not_found` | `-32004` | `device_not_found` | no paired device has this id |
+| `web_devices_unavailable` | `-32005` | `web_devices_unavailable` | the home is below the web-devices storage epoch, or its devices file is refused |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -5425,6 +5592,7 @@ Event routing is:
 | `account_limit` | none | `read` | session | no | none | none |
 | `account_state_unknown` | none | `read` | session | no | none | none |
 | `model_successor` | `model_successor_v1` | `read` | session | no | none | none |
+| `account_failover` | `account_failover_v1` | `read` | session | no | none | none |
 | `turn_end` | none | `read` | session | no | none | none |
 | `served_turn_end` | none | `read` | session | no | none | none |
 | `agent_end` | none | `read` | session | no | none | none |
@@ -5521,20 +5689,22 @@ credential/account changes. This kind can include these fields:
 A subscription limit (Codex HTTP 429 with `error.type: "usage_limit_reached"`)
 uses the same kind with `limit: "subscription"`. The turn holds until the
 reset time instead of ending, and `text` reads `<account> subscription limit
-until <local reset>; switch account or log in to resume`. An Anthropic
+until <local reset>; log in to resume`. An Anthropic
 extra-usage rejection (HTTP 400) with no overage-reset header has no known
 reset: the hold probes again after five minutes, `reset_known` is false, and
 `text` reads `<account> subscription limit with no reset time from the
-provider; checking again at <local time>; switch account or log in to resume
+provider; checking again at <local time>; log in to resume
 (<provider hint>)`. `reset_known` is additive. A re-login or a user account
-switch wakes the hold at once and probes again. The runtime never switches
-accounts by itself: an `account_limit` event with the recovery suggestion
-follows the `retry` event, and only the client or user acts on it.
+switch wakes the hold at once and probes again. An `account_limit` event naming
+the spent account follows the `retry` event; on a home with the account pool the
+session then fails over by itself to another account or model with room (see
+[account failover](#account-failover-account_failover_v1-feature)) and the hold
+ends.
 
 An OpenAI-compatible endpoint account that answers HTTP 402 (insufficient
 credits) does not hold in place, even with `Retry-After`: a user turn ends at
-once with `account_limit` (`reset_known: false`, `action: "accounts"`,
-`alternative: null`, and fixed Zeta `detail`, never the endpoint's own text)
+once with `account_limit` (`reset_known: false` and fixed Zeta `detail`, never
+the endpoint's own text)
 and `error` `subscription_limit`. Its five-minute next check only gates
 notification turns.
 
@@ -6078,19 +6248,20 @@ error code and message. Provider status and origin remain internal.
 - `account_switch`: takes `session_id` and `account` (`provider:name`), requires
   an idle session, and switches only that session through the native-context
   boundary. Its response contains the selected `account` and `replay: false`.
-  The client uses this after an `account_limit` event; Zeta never retries the
+  The selected account is a preference: account failover tries it first while
+  it has room and moves away from it when it is spent. Zeta never retries the
   failed request. `account_limit.data` contains `account`, UTC `resets_at`,
-  absolute local `reset_local`, `window_minutes`, `reset_known` (boolean),
-  `action` (`switch`, `accounts`, or `none`), an optional single
-  `alternative`, and `detail` (string) only when the provider gave a recovery
-  hint: its own text on one printable line, at most 300 characters. For an
-  OpenAI-compatible endpoint account (HTTP 402, insufficient credits) `detail`
-  is fixed Zeta text, `action` is `accounts` (or `none` in a child), and there is
-  never an `alternative`: an endpoint names at most one account. When
+  absolute local `reset_local`, `window_minutes`, `reset_known` (boolean), and
+  `detail` (string) only when the provider gave a recovery hint: its own text on
+  one printable line, at most 300 characters. For an OpenAI-compatible endpoint
+  account (HTTP 402, insufficient credits) `detail` is fixed Zeta text; endpoint
+  accounts never fail over. When
   `reset_known` is false the provider gave no reset time, and `resets_at` and
   `reset_local` carry the next check time instead; clients must not present
   them as a reset then. `reset_known` and `detail` are additive: older clients
-  still receive both reset strings and can ignore the new fields.
+  still receive both reset strings and can ignore the new fields. It has no
+  `action` or `alternative` member: the session fails over by itself instead
+  of offering a switch.
 - `set_settings`: takes either `{session_id, model, approval_mode}` (`model`
   a bounded name that routes to a provider, which need not be in that catalog,
   and `approval_mode` of `ask`, `allow`, or `deny`), or —
@@ -6495,6 +6666,10 @@ negotiate a feature sees the behavior from before the feature existed.
 | `fleet_read_v1` | none | none | enables read-only `fleet.list`, `fleet.brief`, `/fleet [list [cursor]]`, and sessionless `role: "fleet_controller"` hello over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature) |
 | `fleet_send_v1` | none | none | protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless `role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature) |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
+| `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
+| `account_failover_v1` | none | none | adds the live `account_failover` event: a child continued on another account or model of its class; see [account failover](#account-failover-account_failover_v1-feature) |
+| `account_login_remote_v1` | `account_list_idle_v1`, `login_callback_submit_v1` | none | enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): `login_start {account, remote: true}` and `login_complete` by `login_id` |
+| `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 <!-- /generated:features -->
 

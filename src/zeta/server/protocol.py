@@ -305,6 +305,15 @@ class ErrorDescriptor(Enum):
     MODEL_UNAVAILABLE = (
         -32005, "model_unavailable", "the serving account's current model list does not include the requested model",
     )
+    # web_devices_v1
+    UNAUTHORIZED = (-32001, "unauthorized", "the method is not allowed for this connection's role")
+    DEVICE_CANNOT_PAIR = (-32001, "device_cannot_pair", "a device-authenticated connection cannot mint pairing codes")
+    PAIRING_CODE_CONSUMED = (-32005, "pairing_code_consumed", "the pairing code was already used or expired")
+    DEVICE_LIMIT = (-32005, "device_limit", "32 devices are already paired")
+    DEVICE_NOT_FOUND = (-32004, "device_not_found", "no paired device has this id")
+    WEB_DEVICES_UNAVAILABLE = (
+        -32005, "web_devices_unavailable", "the home is below the web-devices storage epoch, or its devices file is refused",
+    )
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -459,6 +468,11 @@ class FeatureDescriptor(StrEnum):
     FLEET_READ_V1 = "fleet_read_v1"
     FLEET_SEND_V1 = "fleet_send_v1"
     USAGE_READ_V1 = "usage_read_v1"
+    # ZETA-630 account autopilot (feature/account-autopilot)
+    ACCOUNT_POOL_V1 = "account_pool_v1"
+    ACCOUNT_FAILOVER_V1 = "account_failover_v1"
+    ACCOUNT_LOGIN_REMOTE_V1 = "account_login_remote_v1", ("account_list_idle_v1", "login_callback_submit_v1")
+    WEB_DEVICES_V1 = "web_devices_v1"
     UPGRADE_V1 = "upgrade_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
@@ -525,6 +539,10 @@ STORAGE_GATED_FEATURES: Mapping[FeatureDescriptor, StorageFeature] = MappingProx
     FeatureDescriptor.RESIDENT_BUDGET_CEILING_V1: StorageFeature.SESSION_TREE_BUDGET_RESIDENT_CEILINGS,
     FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1: StorageFeature.OPENAI_ACCOUNTS,
     FeatureDescriptor.FLEET_SEND_V1: StorageFeature.FLEET_DELIVERY,
+    FeatureDescriptor.ACCOUNT_POOL_V1: StorageFeature.ACCOUNT_POOL,
+    FeatureDescriptor.ACCOUNT_FAILOVER_V1: StorageFeature.ACCOUNT_POOL,
+    FeatureDescriptor.ACCOUNT_LOGIN_REMOTE_V1: StorageFeature.ACCOUNT_POOL,
+    FeatureDescriptor.WEB_DEVICES_V1: StorageFeature.WEB_DEVICES,
 })
 
 
@@ -616,6 +634,7 @@ class EventDescriptor(StrEnum):
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
     MODEL_SUCCESSOR = "model_successor", _EventRoute(("model_successor_v1",))
+    ACCOUNT_FAILOVER = "account_failover", _EventRoute(("account_failover_v1",))
     TURN_END = "turn_end"
     SERVED_TURN_END = "served_turn_end"
     AGENT_END = "agent_end"

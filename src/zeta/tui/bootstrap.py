@@ -476,7 +476,10 @@ def _create_app_with_root(
         )
     recency: _SessionRecency | None = None
     pending_override = None
+    # the stored model at startup: a model the session moved to since then stands over the override
+    startup_model: str | None = None
     if resuming and ready.provider_model_override:
+        startup_model = metadata.model
         pending_override = (
             provider if provider != metadata.provider else None,
             model if model != metadata.model else None,
@@ -487,26 +490,29 @@ def _create_app_with_root(
         if pending_override is not None:
             selected_provider = pending_override[0] or metadata.provider
             selected_model = pending_override[1] or metadata.model
+            # a root failover that switched model since startup stands over the override; the stored model
+            # is the proof, so a cancel inside the switch commit (metadata moved, error raised) counts too
+            if loop.account_context.metadata.model == startup_model:
 
-            def prepare(current: SessionMetadata) -> SessionMetadata:
-                return manager._apply_session_settings(
-                    current,
-                    model=selected_model,
-                    approval_mode=current.approval_mode
-                    or approval_policy.default.value,
-                    budget=loop.context_assembler.token_budget,
-                    provider=selected_provider,
-                    model_fallback=current.model_fallback,
+                def prepare(current: SessionMetadata) -> SessionMetadata:
+                    return manager._apply_session_settings(
+                        current,
+                        model=selected_model,
+                        approval_mode=current.approval_mode
+                        or approval_policy.default.value,
+                        budget=loop.context_assembler.token_budget,
+                        provider=selected_provider,
+                        model_fallback=current.model_fallback,
+                    )
+
+                authoritative = await loop.account_context.switch_model(
+                    loop, prepare=prepare, build_backend=lambda _current: None
                 )
-
-            authoritative = await loop.account_context.switch_model(
-                loop, prepare=prepare, build_backend=lambda _current: None
-            )
-            if (
-                authoritative.provider != selected_provider
-                or authoritative.model != selected_model
-            ):
-                raise OSError("session override was not persisted")
+                if (
+                    authoritative.provider != selected_provider
+                    or authoritative.model != selected_model
+                ):
+                    raise OSError("session override was not persisted")
             pending_override = None
         if recency is not None:
             recency.refresh()
@@ -517,11 +523,13 @@ def _create_app_with_root(
         openai_metadata = None
         previous_model = metadata.model
         previous_metadata = loop.openai_metadata
+        # /model stays on the session's provider, which a root failover to another provider moves
+        session_provider = context.metadata.provider
 
         def prepare(current: SessionMetadata) -> SessionMetadata:
             nonlocal openai_metadata
             budget, _, openai_metadata = prepare_session_budget(
-                home, config.openai_endpoints, provider, model_name,
+                home, config.openai_endpoints, session_provider, model_name,
                 stored_budget=current.compaction_budget, stored_pin=current.budget_pinned,
             )
             return manager._apply_session_settings(
@@ -529,7 +537,7 @@ def _create_app_with_root(
                 model=model_name,
                 approval_mode=current.approval_mode or approval_policy.default.value,
                 budget=budget,
-                provider=provider,
+                provider=session_provider,
                 model_fallback=current.model_fallback,
             )
 
@@ -555,7 +563,7 @@ def _create_app_with_root(
         authoritative = await context.switch_model(
             loop, prepare=prepare, build_backend=prepare_backend
         )
-        if authoritative.provider != provider or authoritative.model != model_name:
+        if authoritative.provider != session_provider or authoritative.model != model_name:
             raise OSError("session model was not persisted")
         pending_override = None
         return authoritative

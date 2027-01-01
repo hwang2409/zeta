@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..agent.budget import HARD_MAX_AGENT_DEPTH
 from ..agent.presets import AGENT_PRESETS, AgentPreset, valid_max_turns
 from ..models.catalog import provider_for_model
+from ..models.classes import PACKAGED_MODEL_CLASSES, is_valid_model_class_name
 from ..protocol.types import bounded_child_harness
 from .discovery import (
+    DiscoveryNotice,
     MarkdownDocument,
     discover_markdown,
     discover_session_items,
@@ -18,8 +21,10 @@ from .discovery import (
     warn_discovery,
 )
 
+_logger = logging.getLogger(__name__)
 AgentMeta = AgentPreset
 
+_REMOVED_FALLBACK_NOTICE = "fallback_model was removed; use model_class"
 _CLAUDE_TOOL_NAMES = {
     "Read": "read",
     "Grep": "search",
@@ -92,8 +97,8 @@ class AgentCatalog:
                 snapshot["harness"] = agent.harness
                 snapshot.pop("tools", None)
                 snapshot.pop("model", None)
-            elif agent.fallback_model is not None:
-                snapshot["fallback_model"] = agent.fallback_model
+            elif agent.model_class is not None:
+                snapshot["model_class"] = agent.model_class
             if agent.requires_cwd:
                 snapshot["requires_cwd"] = True
             snapshots.append(snapshot)
@@ -111,7 +116,7 @@ class AgentCatalog:
             description = item.get("description")
             tools = item.get("tools")
             model = item.get("model")
-            fallback_model = item.get("fallback_model")
+            model_class = item.get("model_class")
             harness = _external_harness(item)
             preamble = item.get("preamble", "")
             allow_delegation = item.get("allow_delegation", True)
@@ -135,7 +140,7 @@ class AgentCatalog:
                     )
                 )
                 or (model is not None and type(model) is not str)
-                or (fallback_model is not None and type(fallback_model) is not str)
+                or (model_class is not None and type(model_class) is not str)
                 or type(preamble) is not str
                 or type(allow_delegation) is not bool
                 or type(accepts_follow_ups) is not bool
@@ -155,7 +160,7 @@ class AgentCatalog:
                     prompt_suffix="",
                     selection_guidance=description,
                     model=model,
-                    fallback_model=fallback_model,
+                    model_class=model_class,
                     source=source,
                     path=Path(path) if path is not None else None,
                     agents_root=Path(agents_root) if agents_root is not None else None,
@@ -195,45 +200,64 @@ def _external_harness(metadata: dict) -> str | None:
     harness = bounded_child_harness(metadata["harness"])
     if harness is None:
         raise ValueError("harness must be agy")
-    if {"model", "fallback_model", "tools", "mcp_servers", "mcpServers"} & metadata.keys() or metadata.get("explicit_finish", False):
-        raise ValueError("external profiles cannot declare model, fallback_model, tools, MCP servers, or explicit finish")
+    if {"model", "model_class", "tools", "mcp_servers", "mcpServers"} & metadata.keys() or metadata.get("explicit_finish", False):
+        raise ValueError("external profiles cannot declare model, model_class, tools, MCP servers, or explicit finish")
     return harness
 
 
-def _fallback_model(
-    document: MarkdownDocument, model: str | None, notices: list[str] | None
-) -> str | None:
-    """The profile's model for the other provider; a held child switches to it once."""
-    fallback = document.metadata.get("fallback_model")
-    if fallback is None:
-        return None
-    if type(fallback) is not str or not fallback.strip():
-        raise ValueError(f"agent {document.path} frontmatter fallback_model must be a nonempty string")
-    try:
-        provider = provider_for_model(fallback)
-        problem = (
-            "fallback_model is on the same provider as model"
-            if model is not None and provider_for_model(model) == provider
-            else None
-        )
-    except ValueError:
-        problem = "unknown fallback_model"
-    if problem is None:
-        return fallback
-    notice = warn_discovery(document.path, f"{problem}; the agent will not switch provider", "agent")
-    if notices is not None:
-        notices.append(notice)
-    return None
+def _warn_agent_notice(path: Path, error: str) -> DiscoveryNotice:
+    message = DiscoveryNotice(f"agent {path}: {error}")
+    message.path, message.error = path, error
+    _logger.warning(message)
+    return message
+
+
+def _known_model_classes(home: str | Path | None) -> frozenset[str]:
+    known = set(PACKAGED_MODEL_CLASSES)
+    if home is not None:
+        from ..config.settings import SettingsError, load_settings
+
+        try:
+            known.update(load_settings(home=home).settings.model_classes)
+        except (OSError, SettingsError):
+            pass
+    return frozenset(known)
 
 
 def build_agent(
-    document: MarkdownDocument, source: str, notices: list[str] | None
+    document: MarkdownDocument,
+    source: str,
+    notices: list[str] | None,
+    *,
+    known_model_classes: Collection[str] | None = None,
 ) -> AgentPreset:
     metadata = document.metadata
     name = metadata["name"]
     description = metadata["description"]
     harness = _external_harness(metadata)
+    if "fallback_model" in metadata:
+        notice = _warn_agent_notice(document.path, _REMOVED_FALLBACK_NOTICE)
+        if notices is not None:
+            notices.append(notice)
     model = metadata.get("model")
+    model_class = metadata.get("model_class")
+    if model is not None and model_class is not None:
+        raise ValueError(
+            f"agent {document.path} frontmatter cannot declare both model and model_class"
+        )
+    if model_class is not None and not is_valid_model_class_name(model_class):
+        raise ValueError(
+            f"agent {document.path} frontmatter model_class must be a nonempty class name"
+        )
+    if (
+        model_class is not None
+        and known_model_classes is not None
+        and model_class not in known_model_classes
+    ):
+        notice = _warn_agent_notice(document.path, f"unknown model_class {model_class!r}")
+        notice.error = "unknown model_class"
+        if notices is not None:
+            notices.append(notice)
     if model is not None and (type(model) is not str or not model.strip()):
         raise ValueError(f"agent {document.path} frontmatter model must be a nonempty string")
     if model is not None:
@@ -250,7 +274,6 @@ def build_agent(
             if notices is not None:
                 notices.append(notice)
             model = None
-    fallback_model = _fallback_model(document, model, notices)
     allow_delegation = metadata.get("allow_delegation", True)
     if type(allow_delegation) is not bool:
         raise ValueError(
@@ -295,7 +318,7 @@ def build_agent(
         prompt_suffix=document.body,
         selection_guidance=description,
         model=model if isinstance(model, str) else None,
-        fallback_model=fallback_model,
+        model_class=model_class if isinstance(model_class, str) else None,
         path=document.entry_path.absolute(),
         source=source,
         agents_root=document.root,
@@ -316,6 +339,7 @@ def discover_agents(
     notices: list[str] | None = None,
     capture: Callable[[AgentPreset, MarkdownDocument], None] | None = None,
     agents_dir: Path | None = None,
+    known_model_classes: Collection[str] | None = None,
 ) -> list[AgentPreset]:
     """Discover one tier of flat agent definitions."""
 
@@ -323,7 +347,9 @@ def discover_agents(
     return discover_markdown(
         agents_dir,
         kind="agent",
-        build=lambda document: build_agent(document, source, notices),
+        build=lambda document: build_agent(
+            document, source, notices, known_model_classes=known_model_classes
+        ),
         notices=notices,
         capture=capture,
     )
@@ -332,9 +358,15 @@ def discover_agents(
 def discover_session_agents(
     *, home: str | Path | None = None, project_dir: str | Path | None = None,
     capture: Callable[[AgentPreset, MarkdownDocument], None] | None = None,
+    known_model_classes: Collection[str] | None = None,
 ) -> AgentCatalog:
     """Discover packaged, home, and project agents for one session."""
 
+    known = (
+        frozenset(known_model_classes)
+        if known_model_classes is not None
+        else _known_model_classes(home)
+    )
     agents, notices = discover_session_items(
         home=home,
         project_dir=project_dir,
@@ -342,7 +374,11 @@ def discover_session_agents(
             replace(preset, source="packaged") for preset in AGENT_PRESETS.values()
         ],
         discover=lambda root, source, notices: discover_agents(
-            root, source=source, notices=notices, capture=capture
+            root,
+            source=source,
+            notices=notices,
+            capture=capture,
+            known_model_classes=known,
         ),
         warn_override=lambda agent: warn_discovery(
             agent.path or Path(agent.name),
