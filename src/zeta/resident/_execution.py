@@ -441,17 +441,12 @@ def _inspect_inbox_records_sync(
 class ResidentExecutionOwner:
     """Internal coordinator for trusted-assignment admission, start barrier, and reconciliation."""
 
-    def __init__(
-        self,
-        session: ResidentSession,
-        *,
-        poll_interval: float = _POLL_INTERVAL_SECONDS,
-    ) -> None:
+    def __init__(self, session: ResidentSession) -> None:
         self._session = session
         self._wake_event = asyncio.Event()
-        # S1 keeps the resident period; the pace only adds the cooldown after a
+        # The resident keeps its period; the pace only adds the cooldown after a
         # degraded pass, so its own failing writes cannot wake it in a loop.
-        self._pace = PollPace(poll_interval)
+        self._pace = PollPace(_POLL_INTERVAL_SECONDS)
         self._pass_degraded = False
         self._idle_event = asyncio.Event()
         self._idle_event.set()
