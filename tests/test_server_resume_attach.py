@@ -371,7 +371,7 @@ async def test_reload_resume_replays_started_wake_while_mcp_is_blocked(
 
         loop = server.controllers.attached().runtime.loop
         in_setup = asyncio.Event()
-        original_ensure = loop._ensure_mcp_servers
+        original_ensure = loop.ensure_mcp_servers_for_dispatch
 
         async def held_ensure() -> None:
             # hold only the wake's call; the attach's own MCP rebind passes.
@@ -381,7 +381,7 @@ async def test_reload_resume_replays_started_wake_while_mcp_is_blocked(
             await original_ensure()
 
         # test-contract: seam block the wake in MCP setup after its durable turn_start
-        monkeypatch.setattr(loop, "_ensure_mcp_servers", held_ensure)
+        monkeypatch.setattr(loop, "ensure_mcp_servers_for_dispatch", held_ensure)
         seed_completion(server.controllers.attached().runtime.opened.store,
             "child", child_session_path="/tmp/child", description="child",
             status="completed", text="child done",

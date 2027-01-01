@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures.thread
 import gc
 import inspect
 import os
 import threading
 import weakref
 from collections.abc import AsyncIterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,7 @@ from tests.support.agent_lifecycle import wait_background_owner
 from tests.support.fake_backend import OfflineBackend
 from tests.support.owned import await_or_fail, hang_guard
 from zeta.agent.background_owner import BackgroundAgentOwner
+from zeta.core.context_parts import preparation
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
     Message,
@@ -35,6 +38,7 @@ from zeta.skills import SkillCatalog
 from zeta.tools import ToolRegistry
 
 _CHILDREN = 6
+_DEFAULT_WORKERS = 8
 
 
 class _ChildrenBackend(OfflineBackend):
@@ -105,6 +109,35 @@ async def _start(loop: AgentLoop) -> None:
         pass
 
 
+def _keep_last_work_item(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep each executor worker's finished item until that worker runs again.
+
+    The stdlib sets an item's result before its worker drops the item, so a
+    callable bound to a child store or loop outlives the awaited call until
+    that worker is scheduled again; on a loaded CI host that was after the drain.
+    """
+    run = concurrent.futures.thread._WorkItem.run
+    last = threading.local()
+
+    def keep(item: concurrent.futures.thread._WorkItem, ctx: object) -> None:
+        last.item = None
+        run(item, ctx)
+        last.item = item
+
+    # test-contract: seam widen the stdlib window between a result and the worker's drop of its item
+    monkeypatch.setattr(concurrent.futures.thread._WorkItem, "run", keep)
+
+
+async def _advance_workers(executor: ThreadPoolExecutor, workers: int) -> None:
+    """Run one item on each worker, so every worker has dropped its previous item."""
+    barrier = threading.Barrier(workers)
+    running = asyncio.get_running_loop()
+    await await_or_fail(
+        asyncio.gather(*(running.run_in_executor(executor, barrier.wait, hang_guard()) for _ in range(workers))),
+        what="executor workers advance",
+    )
+
+
 @pytest.mark.asyncio
 async def test_finished_children_are_released_before_root_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -115,6 +148,13 @@ async def test_finished_children_are_released_before_root_exit(
     monkeypatch.setattr(AgentLoop, "__init__", inspect.unwrap(AgentLoop.__init__))
     # test-contract: seam untracked registries so the collector sees real reachability
     monkeypatch.setattr(ToolRegistry, "__init__", inspect.unwrap(ToolRegistry.__init__))
+    _keep_last_work_item(monkeypatch)
+    # Child store calls run on the loop's default executor and context
+    # preparation on its own pool; own the first so the check can advance it.
+    default_executor = ThreadPoolExecutor(max_workers=_DEFAULT_WORKERS)
+    asyncio.get_running_loop().set_default_executor(default_executor)
+    # test-contract: seam the preparation pool and its size have no public accessor
+    context_executor = preparation._preparation_executor()
     backend = _ChildrenBackend(_CHILDREN)
     store = ConversationStore(tmp_path)
     loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
@@ -125,6 +165,9 @@ async def test_finished_children_are_released_before_root_exit(
         assert len(loops) == len(stores) == _CHILDREN
         store_refs = [weakref.ref(child) for child in stores]
         stores.clear()
+        # A worker still holding a finished call is not a product reference.
+        await _advance_workers(default_executor, _DEFAULT_WORKERS)
+        await _advance_workers(context_executor, context_executor._max_workers)
         gc.collect()
         alive_loops = sum(ref() is not None for ref in loops)
         alive_stores = sum(ref() is not None for ref in store_refs)

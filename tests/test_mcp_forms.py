@@ -953,7 +953,7 @@ async def test_replacement_peer_negotiates_forms_before_controller_commit(
 
         # test-contract: seam observe the real event publisher even while hello buffers output.
         monkeypatch.setattr(server.connections, "publish_session", observe)
-        ensure = agent_loop._ensure_mcp_servers
+        ensure = agent_loop.ensure_mcp_servers
 
         async def gate_discovery():
             await ensure()
@@ -963,7 +963,7 @@ async def test_replacement_peer_negotiates_forms_before_controller_commit(
                 raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "replacement setup failed")
 
         # test-contract: seam stop after real replacement discovery, before lifecycle commit.
-        monkeypatch.setattr(agent_loop, "_ensure_mcp_servers", gate_discovery)
+        monkeypatch.setattr(agent_loop, "ensure_mcp_servers", gate_discovery)
         returning = await connect_replay(server, "unix")
         clients.append(returning)
         params = {"session_id": sid, "mcp_bindings": [

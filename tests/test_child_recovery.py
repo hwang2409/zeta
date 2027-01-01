@@ -1137,3 +1137,130 @@ async def test_restart_decides_every_child_of_a_crashed_tree(tmp_path, monkeypat
                 assert row["state"] != "lost", row
         finally:
             await await_or_fail(loop.close(), what="close recovered runtime")
+
+
+def _turn_callbacks_store(tmp_path, *, max_turns=None, lifecycle=True):
+    from tests.test_session_state_marker_writes import _resume
+
+    root = tmp_path / "sessions"
+    store = ConversationStore(root, cwd=tmp_path)
+    run_id = f"{store.session_id}:1"
+    child = ConversationStore(store.session_dir / "agents", session_id="1")
+    if lifecycle:
+        child.start_agent_lifecycle(
+            model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
+            agent_type="general", description="saved work",
+        )
+    store.register_agent_child(
+        ToolCall("saved-call", "agent", {"max_turns": max_turns}),
+        child_session_path=str(child.session_dir), child_instance_id=run_id, description="saved work",
+        background=True, agent_type="general",
+        resume={**_resume(str(tmp_path)), "requested_max_turns": max_turns, "effective_max_turns": max_turns},
+    )
+    # test-contract: seam the parent loop's three fields the turn callbacks read.
+    loop = SimpleNamespace(
+        _agent_child_turns={}, store=store,
+        _background_owner=SimpleNamespace(parent_store=lambda key, default: default),
+    )
+    update_turns, *_ = turn_limit.make_child_progress_callbacks(
+        loop=loop, child_store=child, child_marker_key=run_id, child_tool_call_id="saved-call", recoverable=True,
+    )
+    return store, child, run_id, update_turns
+
+
+async def _five_turns(store, child, update_turns):
+    state_path = store.session_dir / "session_state.json"
+    before = (state_path.read_bytes(), state_path.stat().st_mtime_ns)
+    for turns in range(1, 6):
+        await await_or_fail(update_turns(turns), what=f"persist turn {turns}")
+    assert (state_path.read_bytes(), state_path.stat().st_mtime_ns) == before, (
+        "a recoverable child's turn must not rewrite the parent's session_state.json"
+    )
+    assert json.loads(child.agent_lifecycle_path.read_text())["turns_used"] == 5
+
+
+@pytest.mark.asyncio
+async def test_recoverable_child_turns_write_only_the_child_lifecycle(tmp_path):
+    store, child, run_id, update_turns = _turn_callbacks_store(tmp_path)
+    try:
+        await _five_turns(store, child, update_turns)
+        assert store.agent_children()[run_id]["turns_used"] == 5, "the parent marker holds the count in memory"
+    finally:
+        child.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_child_turns_ride_the_next_parent_publish(tmp_path):
+    store, child, run_id, update_turns = _turn_callbacks_store(tmp_path)
+    try:
+        await _five_turns(store, child, update_turns)
+        store.register_agent_child(
+            ToolCall("other-call", "agent", {}), child_session_path=str(store.session_dir / "agents" / "2"),
+            description="other", child_instance_id=f"{store.session_id}:2",
+        )
+        with ConversationStore(tmp_path / "sessions", session_id=store.session_id, cwd=tmp_path) as reopened:
+            assert reopened.agent_children()[run_id]["turns_used"] == 5
+    finally:
+        child.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_child_turn_writes_the_parent_marker_when_the_lifecycle_write_is_skipped(tmp_path):
+    store, child, run_id, update_turns = _turn_callbacks_store(tmp_path, lifecycle=False)
+    try:
+        def stored_turns():
+            state = json.loads((store.session_dir / "session_state.json").read_text())
+            return state["agent_children"][run_id]["turns_used"]
+
+        await await_or_fail(update_turns(3), what="persist turn 3")
+        assert stored_turns() == 3, "with no lifecycle to hold it, the turn count goes to the parent file"
+        await await_or_fail(update_turns(2), what="persist a lower count")
+        assert stored_turns() == 3, "a lower count never lowers the stored marker"
+    finally:
+        child.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_crash_after_lifecycle_only_turns_keeps_the_turn_budget(tmp_path, monkeypatch):
+    controls = []
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Accounts:
+        def restore_child_snapshot(self, provider, pins):
+            return SimpleNamespace(snapshot=lambda: pins, backend_kwargs=lambda provider, model=None: {})
+
+        def child_snapshot(self, provider):
+            return SimpleNamespace(snapshot=dict)
+
+    async def consume(child, prompt, **kwargs):
+        controls.append(child.child_turn_control)
+        entered.set()
+        await await_or_fail(release.wait(), what="release resumed child")
+
+    monkeypatch.setattr("zeta.agent.resume_child.resolve_child_backend", lambda loop, requested, *, pinned_context: (loop.backend, None))
+    monkeypatch.setattr(runner, "consume_child", consume)
+    store, child, run_id, update_turns = _turn_callbacks_store(tmp_path, max_turns=6)
+    session_id = store.session_id
+    try:
+        await _five_turns(store, child, update_turns)
+    finally:
+        # A crash: no finish and no further parent publish.
+        child.close()
+        store.close()
+    with ConversationStore(tmp_path / "sessions", session_id=session_id, cwd=tmp_path) as reopened:
+        assert reopened.agent_children()[run_id]["turns_used"] == 0, "the parent file kept the registration count"
+        loop = _loop(reopened)
+        loop.account_context = Accounts()
+        try:
+            await await_or_fail(activate_agent_children(loop), what="resume the crashed child")
+            await await_or_fail(entered.wait(), what="resumed child executes")
+            control = controls[0]
+            assert (control.used, control.limit) == (5, 6), "recovery restores the lifecycle's turn count"
+            control.begin_completion()
+            assert control.finish_completion() is True, "one more completion exhausts the budget"
+        finally:
+            release.set()
+            await await_or_fail(loop.close(), what="close recovered runtime")

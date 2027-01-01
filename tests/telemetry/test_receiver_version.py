@@ -1075,3 +1075,14 @@ def test_a_supervised_home_starts_no_version_check_and_writes_no_marker(monkeypa
     assert checked == [], "a supervised home started the unsupervised version check"
     # test-contract: seam the unsupervised entry is set before the check thread starts, so this is not racy
     assert process._unsupervised == {} and not producers
+
+
+# 10. a local upgrade drains an idle supervised receiver of the same protocol
+def test_an_upgrade_retires_only_an_idle_supervised_receiver() -> None:
+    retired: list[int] = []
+    with _capture_server(lambda: retired.append(1)) as (home, _server):
+        assert retire_receiver(home, CAPTURE_PROTOCOL, CAPTURE_PROTOCOL) == "not_stale"
+        assert retire_receiver(home, CAPTURE_PROTOCOL, CAPTURE_PROTOCOL, upgrade=True) == "complete"
+    assert retired == [1]
+    with _capture_server(None) as (home, _server):
+        assert retire_receiver(home, CAPTURE_PROTOCOL, CAPTURE_PROTOCOL, upgrade=True) == "not_owned"

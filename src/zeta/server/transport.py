@@ -514,11 +514,11 @@ async def run_server(server: ZetaServer) -> None:
     loop = asyncio.get_running_loop()
     monitor = process_update_monitor(package_file or "")
     unsubscribe = monitor.subscribe(server.publish_update)
-    stopped = asyncio.Event()
+    stopped = server.stop_requested
     installed: list[signal.Signals] = []
     for signum in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(signum, stopped.set)
+            loop.add_signal_handler(signum, server.stop_requested.set)
         except (NotImplementedError, RuntimeError):
             continue
         installed.append(signum)
