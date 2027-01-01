@@ -133,23 +133,21 @@ def write_cached_listing(store: AccountStore, cached: CachedListing, *, locked: 
     try:
         if not _cacheable(store, route) or not _current(store, route):
             return False  # checked before the lock, so a logged-out account gets no lock directory
+        def publish(home_fd: int, account_fd: int, registry: dict[str, Any]) -> bool:
+            if store._catalog_home(home_fd) != route.home or (
+                registry["catalog_login_ids"].get(str(account)) != route.login_id
+            ):
+                return False
+            atomic_publish(account_fd, MODEL_LISTING_FILE, _encode(cached))
+            fsync_directory(account_fd)
+            return True
+
         with ExitStack() as stack:
             if not locked:
                 stack.enter_context(listing_lock(store, account))
-            home_fd = stack.enter_context(store._home())
-            stack.enter_context(store._registry_guard(home_fd))
-            if store._catalog_home(home_fd) != route.home or (
-                store._read_registry(home_fd)["catalog_login_ids"].get(str(account)) != route.login_id
-            ):
-                return False
-            account_fd = stack.enter_context(_open_account_directory(home_fd, account))
-            atomic_publish(account_fd, MODEL_LISTING_FILE, _encode(cached))
-            fsync_directory(account_fd)
-        return True
+            return store.write_account_file(account, publish)
     except AccountLockBusyError:
         return False
-    except FileNotFoundError:
-        return False  # logged out after the registry read
     except (AccountError, OSError, ValueError) as exc:
         raise_if_out_of_files(exc, "model listing")
         logger.warning("model listing write failed: %s", type(exc).__name__)
@@ -266,20 +264,19 @@ def unlink_cached_listing(home_fd: int, account: AccountId) -> None:
 def _discard_unparseable(store: AccountStore, account: AccountId) -> None:
     """Under the try-lock, unlink the file only if it still does not parse."""
 
-    try:
-        with store._home() as home_fd, store._registry_guard(home_fd), ExitStack() as stack:
-            if str(account) not in store._read_registry(home_fd)["accounts"]:
-                return
-            stack.enter_context(store._account_lock(home_fd, account, MODEL_LISTING_LOCK, wait=False))
-            account_fd = stack.enter_context(_open_account_directory(home_fd, account))
+    def discard(home_fd: int, account_fd: int, _registry: dict[str, Any]) -> bool:
+        with store._account_lock(home_fd, account, MODEL_LISTING_LOCK, wait=False):
             try:
                 raw = read_optional_bytes(account_fd, MODEL_LISTING_FILE, limit=MAX_LISTING_BYTES)
             except SessionFileTooLarge:
                 raw = b""
-            if raw is not None and _parse(raw) is None:
-                unlink_session_file(account_fd, MODEL_LISTING_FILE)
-    except FileNotFoundError:
-        return
+            if raw is None or _parse(raw) is not None:
+                return False
+            unlink_session_file(account_fd, MODEL_LISTING_FILE)
+            return True
+
+    try:
+        store.write_account_file(account, discard)
     except (AccountError, OSError, ValueError) as exc:
         raise_if_out_of_files(exc, "model listing")
         if not isinstance(exc, AccountLockBusyError):

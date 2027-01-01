@@ -330,7 +330,7 @@ class AccountUsage:
                 return None
             error: str | None = None
             try:
-                self._write(account, state.snapshot, now, None, "in_flight")
+                await asyncio.to_thread(self._write, account, state.snapshot, now, None, "in_flight")
                 response = await asyncio.wait_for(
                     self._request(account, client), REQUEST_TIMEOUT_SECONDS
                 )
@@ -342,10 +342,12 @@ class AccountUsage:
                     error = "provider error; retry later"
                 else:
                     snapshot = normalize_usage(account.provider, response.json(), now)
-                    self._write(account, snapshot, now, None, "succeeded", finished=now)
+                    await asyncio.to_thread(self._write, account, snapshot, now, None, "succeeded", finished=now)
                     return UsageState(snapshot, "now", None, now)
             except asyncio.CancelledError:
-                self._write_failed(account, state, now, "refresh canceled; retry")
+                await asyncio.shield(
+                    asyncio.to_thread(self._write_failed, account, state, now, "refresh canceled; retry")
+                )
                 raise
             except (httpx.HTTPError, TimeoutError):
                 error = _NETWORK_ERROR
@@ -359,7 +361,7 @@ class AccountUsage:
                 error = _token_failure_label(exc)
             except (TypeError, ValueError, json.JSONDecodeError):
                 error = "invalid usage response; retry later"
-            self._write_failed(account, state, now, error)
+            await asyncio.to_thread(self._write_failed, account, state, now, error)
             return UsageState(state.snapshot, usage_freshness(state.snapshot, now), error, now)
 
     async def _request(

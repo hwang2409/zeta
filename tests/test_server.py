@@ -10925,7 +10925,8 @@ async def test_serve_account_list_runs_store_off_loop_and_includes_usage(
         OAuthTokens("access", "refresh", 9_999_999_999),
     )
     store.credential_path(missing).unlink()
-    store._write_usage_bytes(
+    await asyncio.to_thread(
+        store._write_usage_bytes,
         account,
         json.dumps(
             {
