@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,9 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _FLEET_POLL_SECONDS = 1.0
 _FLEET_FULL_POLL_SECONDS = 60.0  # backstop for a change the stat cannot see
+# A write this close to now may share its mtime with a write still to come
+# (coarse filesystem clocks), so it proves nothing. Scan instead.
+_FLEET_RACY_NS = 2_000_000_000
 _UNKNOWN = object()  # never equal to a recorded spool signature
 
 
@@ -57,6 +61,8 @@ class _FleetReceiver:
         except FileNotFoundError:
             return None
         except OSError:
+            return _UNKNOWN
+        if time.time_ns() - info.st_mtime_ns < _FLEET_RACY_NS:
             return _UNKNOWN
         return (info.st_ino, info.st_size, info.st_mtime_ns)
 

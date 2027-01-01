@@ -6,7 +6,9 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -43,7 +45,7 @@ from zeta.protocol.harness_data import is_harness_notification
 from zeta.protocol.types import Message, MessageRole, TextContent
 from zeta.providers.payload_common import provider_messages
 from zeta.runtime.loop import AgentLoop, fleet_delivery
-from zeta.session_incarnation import current_owner
+from zeta.session_incarnation import SessionOwner, current_owner
 from zeta.skills import SkillCatalog
 from zeta.storage_format import WRITER_EPOCH, advance
 
@@ -270,7 +272,8 @@ async def test_fleet_ack_on_sibling_cannot_strand_next_message(tmp_path, monkeyp
 
 
 _SEND_FROM_OTHER_PROCESS = """
-import json, sys
+import json
+import sys
 from pathlib import Path
 from zeta.fleet.provenance import FleetIngress, FleetSendRequest
 from zeta.fleet.spool import accept_fleet_send
@@ -322,19 +325,32 @@ async def test_idle_receiver_skips_scans_until_the_spool_file_changes(tmp_path, 
         assert len(scans) == 3
 
         request = {"target": loop.fleet_presence.address.to_wire(), "operation_id": "op-other", "text": "from another process"}
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", _SEND_FROM_OTHER_PROCESS, str(home), json.dumps(request),
-            stdout=asyncio.subprocess.PIPE,
-        )
-        out, _ = await await_or_fail(proc.communicate(), what="sender process")
-        assert proc.returncode == 0
-        event_id = out.decode().strip()
+        sent = []
+
+        def scan_then_send(*args, **kwargs):
+            # Another process commits a send after this scan read the spool.
+            page = counted(*args, **kwargs)
+            done = subprocess.run(
+                [sys.executable, "-c", _SEND_FROM_OTHER_PROCESS, str(home), json.dumps(request)],
+                capture_output=True, text=True, timeout=hang_guard(30), check=True,
+            )
+            sent.append(done.stdout.strip())
+            return page
+
+        with monkeypatch.context() as mp:
+            # test-contract: seam commit a send from another process during a scan.
+            mp.setattr(fleet_delivery, "pending_fleet_sends", scan_then_send)
+            # test-contract: seam move the backstop clock instead of waiting 60 s.
+            receiver._full_at -= fleet_delivery._FLEET_FULL_POLL_SECONDS
+            await receiver.poll()
+        assert len(scans) == 4
+        assert not session.store.agent_notifications()
         await receiver.poll()
-        assert len(scans) == 4, "a send from another process did not trigger a scan"
-        assert [row.data["event_id"] for row in session.store.agent_notifications()] == [event_id]
+        assert len(scans) == 5, "a send committed during a scan did not trigger the next scan"
+        assert [row.data["event_id"] for row in session.store.agent_notifications()] == sent
         # The send is still pending (not yet consumed), so each poll scans again.
         await receiver.poll()
-        assert len(scans) == 5
+        assert len(scans) == 6
     finally:
         try:
             await loop.close()
@@ -343,6 +359,23 @@ async def test_idle_receiver_skips_scans_until_the_spool_file_changes(tmp_path, 
             await asyncio.to_thread(manager._storage_lease.close)
             if manager.project_registry is not None:
                 await asyncio.to_thread(manager.project_registry._storage_lease.close)
+
+
+def test_receiver_does_not_trust_a_spool_written_within_the_mtime_race_window(tmp_path):
+    from zeta.fleet.spool import fleet_spool_file
+
+    owner = SessionOwner("a" * 32, "b" * 32)
+    receiver = fleet_delivery._FleetReceiver(tmp_path, owner, None)
+    spool_file = fleet_spool_file(tmp_path, owner.source_session_id)
+    assert receiver._signature() is None
+    spool_file.parent.mkdir(parents=True)
+    spool_file.write_bytes(b"x")
+    # A later write in the same coarse clock tick could keep this exact mtime.
+    assert receiver._signature() is fleet_delivery._UNKNOWN
+    old = time.time_ns() - 2 * fleet_delivery._FLEET_RACY_NS
+    os.utime(spool_file, ns=(old, old))
+    info = spool_file.stat()
+    assert receiver._signature() == (info.st_ino, info.st_size, old)
 
 
 def _packed_receipts(context):
