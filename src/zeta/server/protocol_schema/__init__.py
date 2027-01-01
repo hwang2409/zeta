@@ -221,6 +221,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'visible session or for the stored roots in the connection\'s read scope (never the whole home); '
         'no account attribution'
     ),
+    FeatureDescriptor.WEB_DEVICES_V1: (
+        'enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and '
+        '`zeta.device.` WebSocket auth and the `device_*` methods'
+    ),
     FeatureDescriptor.STATE_READ_V1: (
         'enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, '
         '`state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, '
@@ -361,6 +365,18 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.ATTENTION_FYI_NOTED_V1: (
         '`state_attention` `list: "fyi"` also lists auto-acknowledged answer and decided notes (`status: "done"`), '
         'the same notes the TUI FYI panel and `/decisions fyi` list'
+    ),
+    FeatureDescriptor.ACCOUNT_POOL_V1: (
+        'enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account '
+        'pool, its live picks, marks, and alert'
+    ),
+    FeatureDescriptor.ACCOUNT_FAILOVER_V1: (
+        'adds the live `account_failover` event: a child continued on another account or model of its '
+        'class; see [account failover](#account-failover-account_failover_v1-feature)'
+    ),
+    FeatureDescriptor.ACCOUNT_LOGIN_REMOTE_V1: (
+        'enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): '
+        '`login_start {account, remote: true}` and `login_complete` by `login_id`'
     ),
     FeatureDescriptor.UPGRADE_V1: (
         'protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see '

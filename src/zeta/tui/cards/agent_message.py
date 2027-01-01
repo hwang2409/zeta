@@ -23,7 +23,7 @@ from ...agent.receipt import (
     split_killed_task_notice,
     terminal_state,
 )
-from ...core.child_lifecycle import SWITCH_REASONS, resolve_recorded_child_model
+from ...core.child_lifecycle import STORED_SWITCH_REASONS, resolve_recorded_child_model
 from ...core.child_questions import answer_question_id
 from ...core.process.os_sandbox import describe_sandbox
 from ...protocol.terminal_error import read_terminal_error
@@ -31,7 +31,7 @@ from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
 from ...storage_format import CHILD_CANCEL_TOOL_REASONS
 from .. import theme
 from .agent import AGENT_TOOL_NAME
-from .base import render_tool_output, safe_text, tool_panel
+from .base import render_tool_output, safe_text, strip_terminal_controls, tool_panel
 from .shared import (
     MAX_CARD_LINES,
     MAX_RESULT,
@@ -690,7 +690,7 @@ def _render_child_hold(
     result = f"{reason.replace('_', ' ')} until {until}"
     if switch:
         not_switched = switch.get("reason")
-        known = isinstance(not_switched, str) and not_switched in SWITCH_REASONS
+        known = isinstance(not_switched, str) and not_switched in STORED_SWITCH_REASONS
         result += f"; no switch: {not_switched.replace('_', ' ') if known else 'unknown'}"
     return render_agent_message(
         _notice_header(event, "hold", identity, "held"),
@@ -877,3 +877,19 @@ def _message_body(body: str) -> Text:
     if scan.truncated or scan.total_lines is None or scan.total_lines > MAX_CARD_LINES:
         return render_tool_output(scan)
     return safe_text(body, style=theme.BODY, wrap=True)
+
+
+def account_failover_row(data: Mapping[str, Any], identity_index: AgentIdentityIndex | None) -> Text:
+    """One compact line: ``worker switched anthropic:work -> codex:work2 (usage limit) · gpt-6.2-sol``.
+
+    A root session's own switch names no child: ``session switched ...``.
+    """
+    handle, target = data.get("agent_instance_id"), data.get("to_account")
+    if (handle is not None and not isinstance(handle, str)) or not isinstance(target, str):
+        return Text("account switch unavailable", style=theme.ERROR)
+    label = "session" if handle is None else (identity_index or AgentIdentityIndex()).resolve(handle).label
+    source = data.get("from_account") if isinstance(data.get("from_account"), str) else "its account"
+    cause = str(data.get("cause", "")).replace("_", " ")
+    model = data.get("to_model") if data.get("to_model") != data.get("from_model") else None
+    line = f"{label} switched {source} -> {target} ({cause})" + (f" · {model}" if model else "")
+    return Text(strip_terminal_controls(line), style=theme.NOTICE, overflow="ellipsis", no_wrap=True)

@@ -33,7 +33,6 @@ import zeta.codex as codex_module
 import zeta.oauth as oauth_module
 import zeta.providers.anthropic as anthropic_module
 import zeta.providers.login as provider_login_module
-import zeta.server.login as server_login
 from tests.support.account_homes import build_account_home, home_snapshot
 from tests.support.account_processes import (
     crash_logout,
@@ -62,6 +61,7 @@ from zeta.accounts import (
     AccountLoopThreadLockError,
     AccountStore,
     SessionAccountContext,
+    remote_login,
 )
 from zeta.accounts.login import login_named_account
 from zeta.agent.runner import resolve_child_backend
@@ -1763,8 +1763,6 @@ def test_login_warns_on_same_identity_and_never_prints_identity(
 async def test_tui_login_shows_the_same_identity_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import zeta.tui.slash_handlers as tui_slash_handlers
-
     home = tmp_path / "home"
     email, workspace = "same.person@example.test", "Same Org"
     await asyncio.to_thread(
@@ -1772,12 +1770,13 @@ async def test_tui_login_shows_the_same_identity_warning(
         OAuthTokens("token-default", "refresh", 9_999_999_999.0, email, workspace),
     )
 
-    def login(home_arg, provider, label):
-        named_account_credentials(home_arg, provider, label).save(
-            OAuthTokens("token-new", "refresh", 9_999_999_999.0, email, workspace)
-        )
+    async def login(provider, _pkce, *, on_authorization_url, **_kwargs):
+        on_authorization_url("https://authorize.invalid/")
+        await asyncio.to_thread(provider.credential_store.save, OAuthTokens(
+            "token-new", "refresh", 9_999_999_999.0, email, workspace,
+        ))
 
-    monkeypatch.setattr(tui_slash_handlers, "login_named_account", login)
+    monkeypatch.setattr(remote_login, "run_login", login)
     manager = SessionManager(home)
     opened = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path)
     context = await asyncio.to_thread(SessionAccountContext.load, home, manager, opened.metadata)
@@ -1785,8 +1784,16 @@ async def test_tui_login_shows_the_same_identity_warning(
     loop.account_context = context
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._presenter.print_unit = lambda _renderable: None
+    opened_urls: list[str] = []
+
+    async def open_url(url: str) -> None:
+        opened_urls.append(url)
+
+    # test-contract: seam the browser belongs to the user; the login under test is real
+    monkeypatch.setattr(app, "_open_login_browser", open_url)
     try:
         result = await app._slash_commands.dispatch_async(app, "/accounts login anthropic Work")
+        assert opened_urls == ["https://authorize.invalid/"]
         assert result == (
             "logged in as anthropic:work\nwarning: anthropic:work signs in to the same provider "
             "account as anthropic:default; they share one usage limit, so switching between "
@@ -2233,15 +2240,13 @@ def test_cli_and_serve_login_share_provider_lock(
 
     monkeypatch.setattr(cli_main, "env_home", lambda: tmp_path)
     monkeypatch.setattr(cli_main, "run_login", cli_login)
-    monkeypatch.setattr(server_login, "run_login", serve_login)
+    monkeypatch.setattr(remote_login, "run_login", serve_login)
     cli_thread = threading.Thread(target=cli_main._run_login, args=("anthropic",))
     cli_thread.start()
     assert cli_entered.wait(timeout=5)
 
     async def run_serve_login() -> dict:
-        return await isolated_logins(tmp_path)._run(
-            "claude", asyncio.get_running_loop().create_future()
-        )
+        return await isolated_logins(tmp_path).login_start({"provider": "claude"})
 
     try:
         result = asyncio.run(run_serve_login())

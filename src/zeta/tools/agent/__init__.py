@@ -1148,11 +1148,6 @@ class AgentModelPolicy:
         if selected is None:
             names = ", ".join(entry.preset.name for entry in self.presets)
             return AgentModelAdmission(None, error=f"unknown agent_type/preset; expected one of: {names}")
-        pin_provider = arguments.get("pin_provider", False)
-        if type(pin_provider) is not bool:
-            return AgentModelAdmission(selected.preset, error="pin_provider must be a boolean")
-        if pin_provider and selected.preset.harness is not None:
-            return AgentModelAdmission(selected.preset, error="pin_provider applies only to native children")
         model = arguments.get("model")
         if "model" not in arguments:
             if selected.implicit_allowed:
@@ -1309,13 +1304,6 @@ def agent_model_policy(
                 "minimum": 1,
                 "description": "Maximum model completions across the child's lifetime.",
             },
-            "pin_provider": {
-                "type": "boolean",
-                "description": (
-                    "true keeps this child on its model even when its provider is held "
-                    "(for fixed-model experiments). Native children only."
-                ),
-            },
         },
         "required": ["prompt", "description"],
         "additionalProperties": False,
@@ -1354,8 +1342,8 @@ def register(registry: ToolRegistry) -> None:
             "results. "
             "Without a handle, shows session account selections and cached usage before "
             "fan-out. Child account status is a snapshot from spawn or hold; a held "
-            "child moves to another account of its provider with cached headroom; "
-            "otherwise it may switch provider once, and model and provider_switch show it. A zero "
+            "child moves to another account with headroom, or to the next model of its class, "
+            "as often as it is held; model and provider_switch show the last move. A zero "
             "count means no alternative with confirmed cached headroom, not provider "
             "exhaustion. Parent switches apply to new children only. "
             "Rows include the latest durable child update when available. "

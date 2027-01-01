@@ -239,7 +239,13 @@ with _project_authority(home, ident, identity=False, exclusive=False, nonblockin
             else: _reject(f"{path.relative_to(home)}: not a file or directory")
 '''
 
-_IDENTITY_SCRIPT = inspect.getsource(machine_identity) + "\nimport sys\n" + (
+# The stdlib-only peer runs the fleet owner itself, with the shared create
+# helper shipped in place of its zeta import.
+_IDENTITY_IMPORT = "from ..locking import open_created\n"
+_IDENTITY_SOURCE = inspect.getsource(machine_identity)
+if _IDENTITY_SOURCE.count(_IDENTITY_IMPORT) != 1:
+    raise RuntimeError("fleet.machine_identity must import open_created exactly once")
+_IDENTITY_SCRIPT = _IDENTITY_SOURCE.replace(_IDENTITY_IMPORT, _REMOTE_OPEN_CREATED) + "\nimport sys\n" + (
     'print(ensure_machine_id(Path(sys.argv[1])), end="")\n'
 )
 

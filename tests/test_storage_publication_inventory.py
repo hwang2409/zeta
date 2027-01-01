@@ -101,6 +101,8 @@ _RAW_PUBLICATION = {
     ("memory/reconciliation_state.py", "_publish_bytes", "os.replace"),
     ("memory/auto.py", "_append_diagnostic_record", "os.replace"),
     ("server/transport.py", "write_connection_file", "os.replace"),
+    # Hash-only web-device file, under its leaf flock and the home's WEB_DEVICES epoch gate.
+    ("web_devices/__init__.py", "_publish", "os.replace"),
     # Redacted transient process status, visible only under the active lease.
     ("subscription_proxy/status.py", "_publish", "os.replace"),
     # Lease-checked diagnostic projection, not authoritative session or budget state.
@@ -242,6 +244,7 @@ _RAW_DELETION = {
     ("server/transport.py", "_unlink_if_owned", "unlink"),
     ("server/transport.py", "remove_connection_file", "unlink"),
     ("server/transport.py", "write_connection_file", "unlink"),
+    ("web_devices/__init__.py", "_publish", "unlink"),
     ("storage_format.py", "_publish_manifest", "unlink"),
     ("storage_format.py", "delete", "unlink"),
     ("session_retention/transaction.py", "_unlink_tree_entry", "unlink"),

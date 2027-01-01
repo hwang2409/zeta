@@ -371,6 +371,7 @@ class TUIApp(
         self._status_notice_handle: asyncio.TimerHandle | None = None
         self._status_restore_cursor = 0
         self._agent_navigation = AgentNavigation(self.loop.store, self._root_pager)
+        self._agent_navigation.agent_catalog = lambda: app.loop.tool_registry.agent_catalog
         self._agent_navigation._main_transcript_widget = self._transcript
         self._agent_navigation.transcript_control.approval_cards = lambda path: (
             app.child_approval_cards(app._agent_navigation.child_handle(path))

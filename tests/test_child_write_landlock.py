@@ -153,7 +153,11 @@ def test_merge_gate_and_worktree_prepare_run_in_a_fresh_repository(layout: Layou
     """S2-k (m1): no merge-gate, receipts, or .worktrees yet; a linked-worktree child makes them."""
     repo = make_checkout(layout.t / "fake" / "repo")
     for relative in (
-        "scripts/merge_gate.py", "src/zeta/fleet_board/_ci_facts.py", "scripts/worktree.py",
+        "scripts/merge_gate.py",
+        "src/zeta/fleet_board/_ci_facts.py",
+        "scripts/worktree.py",
+        "src/zeta/__init__.py",
+        "src/zeta/locking/__init__.py",
         "src/zeta/worktrees/__init__.py",
     ):
         (repo / relative).parent.mkdir(parents=True, exist_ok=True)

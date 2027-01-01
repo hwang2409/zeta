@@ -556,6 +556,7 @@ async def _run_child(
         background = arguments.get(
             "background",
             preset.harness is not None or admission.requested_model is not None or preset.model is not None
+            or preset.model_class is not None
             or (preset.source == "packaged" and preset.name == RUN_PRESET.name),
         )
         if type(background) is not bool:
@@ -590,10 +591,9 @@ async def _run_child(
             backend_error = None
             if account_context is not None:
                 # Pin before the build, so the backend runs on the account the pins name.
-                # A shared backend keeps its account; pin_provider keeps the parent's.
+                # A shared backend keeps its account.
                 child_account_pins, backend_error = await await_joined_offload(
-                    snapshot_child_accounts, loop, effective_model,
-                    spread=not reuses_backend and arguments.get("pin_provider") is not True,
+                    snapshot_child_accounts, loop, effective_model, spread=not reuses_backend,
                 )
             if backend_error is None:
                 if reuses_backend and account_context is None:
@@ -723,7 +723,6 @@ async def _run_child(
             description=description,
             child_cwd=child_cwd,
             model=effective_model,
-            provider_switch={"state": "pinned"} if arguments.get("pin_provider") is True else None,
             worktree=directory.record,
         )()
 
@@ -1217,6 +1216,7 @@ async def _run_installed_child(
             else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store),
             model=getattr(child_loop.backend, "model", None),
         )
+        run_owner.hold_wake = hold_wake
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
@@ -1251,6 +1251,8 @@ async def _run_installed_child(
                     error_message=error_message,
                 )
         finally:
+            # the owner outlives the run; the failover must not keep the finished child reachable
+            run_owner.hold_wake = None
             for watcher in filter(None, (progress_saver, stall_wake)):
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)

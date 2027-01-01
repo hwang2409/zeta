@@ -161,6 +161,10 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         # set by the root that owns this store: wake its listing refresher for an account,
         # fetching unless the stored listing is younger than the given age in seconds
         self.wake_listing: Callable[[AccountId, float], None] | None = None
+        from .pool import AccountPool  # pool imports this module
+
+        # the machine-wide pool; its write-behind queue is shared like the store
+        self.pool = AccountPool(self)
 
     @contextmanager
     def _home(self) -> Iterator[int]:

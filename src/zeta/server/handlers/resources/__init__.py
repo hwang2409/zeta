@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from ... import attention_forms
 from ...resource_protocol import Access, ResourceMethod
-from .. import roles, upgrade, watch
+from .. import devices, roles, upgrade, watch
 from . import (
     account_list,
     agent_catalog,
@@ -76,5 +76,7 @@ FAMILIES = (
     fleet_send,
     usage,
     roles,
+    account_list.pool,
+    devices,
     upgrade,
 )

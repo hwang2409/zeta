@@ -95,7 +95,10 @@ _zeta() {
                     esac
                     ;;
                 serve)
-                    _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--web[host the web app on the loopback WebSocket listener]' '--web-origin=[private HTTPS reverse-proxy origin]:URL:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]'
+                    case ${original_words[command_index+1]} in
+                        devices) _arguments '--all[revoke every device]' '1:action:(pair list revoke)' '2:device id:' ;;
+                        *) _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--web[host the web app on the loopback WebSocket listener]' '--web-origin=[private HTTPS reverse-proxy origin]:URL:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]' '1:subcommand:(devices)' ;;
+                    esac
                     ;;
                 subscription-proxy)
                     _arguments '--port=[localhost TCP port]:port:'
@@ -276,7 +279,11 @@ def bash_script() -> str:
             fi
             ;;
         serve)
-            COMPREPLY=( $(compgen -W "--socket --port --ws --web --web-origin --ws-discovery --ws-origin --provider --model --cwd --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory" -- "$cur") )
+            if [[ "$verb" == devices ]]; then
+                COMPREPLY=( $(compgen -W "pair list revoke --all" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "--socket --port --ws --web --web-origin --ws-discovery --ws-origin --provider --model --cwd --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory devices" -- "$cur") )
+            fi
             ;;
         subscription-proxy)
             COMPREPLY=( $(compgen -W "--port" -- "$cur") )

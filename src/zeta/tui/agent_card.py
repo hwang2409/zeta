@@ -838,6 +838,7 @@ class AgentNavigation:
         self._fork_main_path: Path | None = None
         self._on_return_to_main: Callable[[], None] | None = None
         self.list_control = AgentListControl(self)
+        self.agent_catalog: Any = None
         self.transcript_control = AgentTranscriptControl(history_pager)
         self.transcript_control._root_path = self.transcript_control._path = self.root_path
         self.transcript_control._prepare_path = self._prepare_view_path

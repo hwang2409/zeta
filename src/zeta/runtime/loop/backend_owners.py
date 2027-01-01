@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...accounts.model_admission import serving_refusal
 from ...models.catalog import OpenAIModelMetadata
@@ -26,10 +26,15 @@ from ..backend_state import (
     prepare_backend_state,
 )
 
+if TYPE_CHECKING:
+    from ...agent.provider_failover.root import RootFailover
+
 
 class BackendOwnerMixin:
     _backend_owners: list[OwnedCompletionBackend]
     openai_metadata: OpenAIModelMetadata | None = None
+    # a root session's continuous failover (compose_runtime); None for children and bare loops
+    root_failover: RootFailover | None = None
 
     def _init_backend_owners(self, backend: CompletionBackend) -> None:
         self._backend_owners = []

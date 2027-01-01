@@ -508,6 +508,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="run trusted global command hooks in restricted served sessions",
     )
+    from .devices import add_subcommand as _add_devices_subcommand
+    _add_devices_subcommand(serve_parser)
     add_remote_parser(commands)
     add_relay_parser(commands)
     add_resident_parser(commands)
@@ -1390,6 +1392,9 @@ def _main(
         from importlib import import_module
 
         return import_module(f".{args.command}", __package__).run(args)
+    if args.command == "serve" and args.serve_devices is not None:
+        from .devices import run as _run_devices
+        return _run_devices(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
         from .process_name import ensure_darwin_process_name_after_admission

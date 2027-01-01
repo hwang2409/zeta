@@ -950,6 +950,8 @@ async def test_a_stalled_observer_is_evicted_alone(
         observer_stream = (await serve.join(serve.observer))["replay"]["stream_id"]
         # test-contract: seam one observer's socket stops draining after its first delta
         monkeypatch.setattr(_Client, "_write_physical", stall_observer)
+        # its pending write already counts as a stopped peer, not a burst
+        monkeypatch.setattr("zeta.server.session_replay.output.WRITER_STALL_SECONDS", 0)
         count = 72  # past one stream's record cap, checked below
         await _delta_burst(serve, count)
         assert _stream_frames(await serve.live(serve.controller)) == [("assistant_delta", controller_stream)] * count, (

@@ -29,6 +29,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
+from ..locking import open_created
 from . import _launch, _receipt, lifecycle, watch
 from ._install import Install, InstallError
 from ._provenance import Build, birth_of
@@ -200,7 +201,7 @@ def _home_problem(home: Path) -> str | None:
 
 @contextmanager
 def _flock(path: Path, mode: int) -> Iterator[bool]:
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = open_created(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         try:
             fcntl.flock(fd, mode | fcntl.LOCK_NB)
@@ -430,7 +431,7 @@ def apply(home: Path, *, install: Install | None = None, target: str | None = No
     if (problem := _home_problem(home)) is not None:
         raise UpgradeError(problem)
     install = install or Install.running()
-    home_lock = os.open(home / UPGRADE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    home_lock = open_created(home / UPGRADE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         try:
             fcntl.flock(home_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -620,7 +621,7 @@ def _take_install(install: Install, deadline: float) -> int | None:
     path = _launch.install_lock(install.checkout)
     if path is None:
         raise _Abort("the install has no lock; it cannot be upgraded in place")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = open_created(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -819,8 +820,8 @@ def spawn_apply(home: Path, target: str) -> None:
     """
     home = _canonical(home)
     with _receipt.home_dir(home) as (fd, _), _receipt.records(fd, create=True) as records:
-        log = os.open(APPLY_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
-                      dir_fd=records)
+        log = open_created(APPLY_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                           dir_fd=records)
     try:
         subprocess.run(
             [sys.executable, "-I", "-S", "-c", _DETACH,
