@@ -279,6 +279,7 @@ class RetentionActivationOwner:
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._episode_task: asyncio.Task[tuple[list[Any], Exception | None]] | None = None
+        self._waiting = False  # between episodes, until the next wake or timer
         self._close_lease = close_lease
         self._activation_enabled = activation_enabled
         self._session_available = session_available
@@ -303,6 +304,12 @@ class RetentionActivationOwner:
     @property
     def task(self) -> asyncio.Task[None] | None:
         return self._task
+
+    @property
+    def idle(self) -> bool:
+        """Not started, ended, or waiting between episodes with no wake pending."""
+        task = self._task
+        return task is None or task.done() or (self._waiting and not self._wake.is_set())
 
     def start(self) -> asyncio.Task[None]:
         if self._task is None:
@@ -441,6 +448,7 @@ class RetentionActivationOwner:
                     # continuation: the armed set is not done until no unattempted root is left
                     await asyncio.sleep(0)
                     continue
+                self._waiting = True
                 try:
                     await asyncio.wait_for(
                         self._wake.wait(),
@@ -448,6 +456,8 @@ class RetentionActivationOwner:
                     )
                 except TimeoutError:
                     pass
+                finally:
+                    self._waiting = False
         finally:
             task = self._episode_task
             if task is not None:
