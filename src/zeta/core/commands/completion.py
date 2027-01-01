@@ -25,10 +25,10 @@ _zeta() {
     while (( command_index <= $#original_words )); do
         token=$original_words[command_index]
         case $token in
-            --provider|--model|--resume|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|-p|--print)
+            --provider|--model|--resume|--role|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|-p|--print)
                 (( command_index += 2 ))
                 ;;
-            --provider=*|--model=*|--resume=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|-p*)
+            --provider=*|--model=*|--resume=*|--role=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|-p*)
                 (( command_index++ ))
                 ;;
             --)
@@ -47,9 +47,11 @@ _zeta() {
     done
     _arguments -C \
         '(-h --help)'{-h,--help}'[show help]' \
-        '(-c --continue --resume --no-session)'{-c,--continue}'[resume the most recent session]' \
-        '(-c --continue --resume --no-session)--resume=[resume a session]:session id:' \
-        '(-c --continue --resume --no-session)--no-session[run without persistence]' \
+        '(-c --continue --resume --role --no-session)'{-c,--continue}'[resume the most recent session]' \
+        '(-c --continue --resume --role --no-session)--resume=[resume a session]:session id:' \
+        '(-c --continue --resume --role --no-session)--role=[host a durable role]:role name or id:' \
+        '(-c --continue --resume --role --no-session)--no-session[run without persistence]' \
+        '--new[with --role: start the role on a fresh root]' \
         '--provider=[completion provider]:provider:(claude codex ollama openai)' \
         '--model=[provider model override]:model:' \
         '--force-provider[allow provider or model overrides during resume]' \
@@ -93,7 +95,10 @@ _zeta() {
                     esac
                     ;;
                 serve)
-                    _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--web[host the web app on the loopback WebSocket listener]' '--web-origin=[private HTTPS reverse-proxy origin]:URL:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]'
+                    case ${original_words[command_index+1]} in
+                        devices) _arguments '--all[revoke every device]' '1:action:(pair list revoke)' '2:device id:' ;;
+                        *) _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--web[host the web app on the loopback WebSocket listener]' '--web-origin=[private HTTPS reverse-proxy origin]:URL:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]' '1:subcommand:(devices)' ;;
+                    esac
                     ;;
                 subscription-proxy)
                     _arguments '--port=[localhost TCP port]:port:'
@@ -213,14 +218,14 @@ def bash_script() -> str:
     while (( index < COMP_CWORD )); do
         token="${COMP_WORDS[index]}"
         case "$token" in
-            --provider|--model|--resume|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|--socket|--port|--ws|--web-origin|--ws-discovery|--ws-origin|--cwd|--approval-reconnect-grace|-p|--print)
+            --provider|--model|--resume|--role|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|--socket|--port|--ws|--web-origin|--ws-discovery|--ws-origin|--cwd|--approval-reconnect-grace|-p|--print)
                 if [[ "${COMP_WORDS[index+1]:-}" == "=" ]]; then
                     (( index += 3 ))
                 else
                     (( index += 2 ))
                 fi
                 ;;
-            --provider=*|--model=*|--resume=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|--socket=*|--port=*|--ws=*|--web-origin=*|--ws-discovery=*|--ws-origin=*|--cwd=*|--approval-reconnect-grace=*|-p*)
+            --provider=*|--model=*|--resume=*|--role=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|--socket=*|--port=*|--ws=*|--web-origin=*|--ws-discovery=*|--ws-origin=*|--cwd=*|--approval-reconnect-grace=*|-p*)
                 (( index++ ))
                 ;;
             --)
@@ -244,7 +249,7 @@ def bash_script() -> str:
     if (( command_index > 0 && COMP_CWORD > command_index + 1 )); then
         verb="${COMP_WORDS[command_index+1]}"
     fi
-    local top_flags="-h --help --provider --model --continue -c --resume --no-session --force-provider --verbose --yolo --no-yolo --auto-memory --no-auto-memory --token-budget --tools --disallowed-tools --require-tools --allow-hooks --max-turns --print -p --format --system-prompt --append-system-prompt"
+    local top_flags="-h --help --provider --model --continue -c --resume --role --new --no-session --force-provider --verbose --yolo --no-yolo --auto-memory --no-auto-memory --token-budget --tools --disallowed-tools --require-tools --allow-hooks --max-turns --print -p --format --system-prompt --append-system-prompt"
     local commands="login accounts decisions fleet serve subscription-proxy session project inbox usage mcp otel stalls storage-format upgrade remote relay resident completion"
 
     if (( command_index == 0 )); then
@@ -274,7 +279,11 @@ def bash_script() -> str:
             fi
             ;;
         serve)
-            COMPREPLY=( $(compgen -W "--socket --port --ws --web --web-origin --ws-discovery --ws-origin --provider --model --cwd --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory" -- "$cur") )
+            if [[ "$verb" == devices ]]; then
+                COMPREPLY=( $(compgen -W "pair list revoke --all" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "--socket --port --ws --web --web-origin --ws-discovery --ws-origin --provider --model --cwd --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory devices" -- "$cur") )
+            fi
             ;;
         subscription-proxy)
             COMPREPLY=( $(compgen -W "--port" -- "$cur") )

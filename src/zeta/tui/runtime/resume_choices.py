@@ -46,6 +46,8 @@ class ResumeChoices:
         self._stop = threading.Event()
         self._tasks: set[asyncio.Task[None]] = set()
         self.opener: Callable[[str], object] | None = None
+        # `/role <name>`: opens a role through the `--role` bootstrap, off the event loop
+        self.role_opener: Callable[[str], object] | None = None
         self.opening: str | None = None
         self.opened: object | None = None
         self._opening_task: asyncio.Task[None] | None = None

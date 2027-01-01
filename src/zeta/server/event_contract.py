@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from enum import Enum, auto
 from typing import Any
 
+from ..agent.turn_limit import project_notification_data
 from ..core.checkpoints import ConversationEntry
 from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.delivery_tool_policy import (
@@ -257,6 +258,7 @@ NOTIFICATION_WIRE_EVENTS = {
     "child_hold": EventDescriptor.CHILD_HOLD,
     "child_stall": EventDescriptor.CHILD_STALL,
     "task_exited": EventDescriptor.TASK_EXIT_NOTIFICATION,
+    "watch_result": EventDescriptor.WATCH_RESULT,
     "fleet_message": EventDescriptor.FLEET_MESSAGE,
     "project_inbox": EventDescriptor.PROJECT_INBOX_NOTIFICATION,
     "project_inbox_health": EventDescriptor.PROJECT_INBOX_HEALTH,
@@ -272,6 +274,8 @@ LIVE_NOTIFICATION_KINDS = frozenset({"project_inbox_health"})
 def notification_wire_event(kind: object, protocol_version: str) -> EventDescriptor:
     """Preserve the legacy notification event until protocol 1.2."""
 
+    if kind == "watch_result":
+        return EventDescriptor.WATCH_RESULT
     if kind == "child_suspended":
         return EventDescriptor.CHILD_SUSPENDED
     if protocol_version != "1.2":
@@ -280,8 +284,10 @@ def notification_wire_event(kind: object, protocol_version: str) -> EventDescrip
 
 
 def notification_payload(notification: Mapping[str, object]) -> dict[str, object]:
-    """Preserve additive durable notification fields on the serve wire."""
+    """Project watch receipts; preserve additive fields on other serve notifications."""
 
+    if notification.get("kind") == "watch_result":
+        return project_notification_data(notification)
     data = dict(notification)
     if data.get("kind", "agent_completion") == "agent_completion":
         data["model"] = resolve_recorded_child_model(data).model
@@ -541,6 +547,7 @@ STREAM_EVENT_WIRE_EVENTS = {
     StreamEventType.ACCOUNT_LIMIT: EventDescriptor.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventDescriptor.ACCOUNT_STATE_UNKNOWN,
     StreamEventType.MODEL_SUCCESSOR: EventDescriptor.MODEL_SUCCESSOR,
+    StreamEventType.ACCOUNT_FAILOVER: EventDescriptor.ACCOUNT_FAILOVER,
     StreamEventType.TURN_END: EventDescriptor.TURN_END,
     StreamEventType.AGENT_END: EventDescriptor.AGENT_END,
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED: EventDescriptor.NOTIFICATION_CONTEXT_ASSOCIATED,

@@ -97,6 +97,7 @@ _MODULES = {
     "zeta.remote.bridge": SOCKETS,
     "zeta.remote.host": SOCKETS,
     "zeta.locking": FILE_LOCKS,
+    "zeta.web_devices": FILE_LOCKS,
     "zeta.core.session_tree_budget": FILE_LOCKS,
     "zeta.core.session_publication": FILE_LOCKS,
     "zeta.core.store.session_scrub": FILE_LOCKS,
@@ -104,6 +105,8 @@ _MODULES = {
     "zeta.core.child_spawn_operation": FILE_LOCKS,
 
     "zeta.project_locking": FILE_LOCKS,
+    # one nonblocking flock per durable role claim; contention decides the claim winner
+    "zeta.durable_roles": FILE_LOCKS,
     "zeta.core.hooks": PROCESSES,
     "zeta.core.checkpoints.workspace": PROCESSES,
     "zeta.worktrees": PROCESSES,
@@ -139,7 +142,7 @@ PRODUCT_NEUTRAL = {
     # zeta.locking or carry @pytest.mark.platform.
     **dict.fromkeys(
         (
-            "zeta.accounts.store", "zeta.attention_forks", "zeta.attention_records",
+            "zeta.accounts.pool", "zeta.accounts.store", "zeta.attention_forks", "zeta.attention_records",
             "zeta.attention_replies", "zeta.core.session", "zeta.core.session_execution",
             "zeta.core.session_execution.retention_access", "zeta.core.session_files",
             "zeta.core.session_links", "zeta.core.store._execution_owner", "zeta.core.store._observer",
@@ -152,6 +155,7 @@ PRODUCT_NEUTRAL = {
         ),
         "store lock file",
     ),
+    "zeta.accounts.pool_alert": "os.kill(pid, 0) liveness probe of the serve discovery pid; its tests carry the mark",
     "zeta.core.project_context": "git discovery; same behavior on both OSes, tests that run git directly are selected",
     "zeta.providers.anthropic": "darwin-gated keychain read; its tests set sys.platform",
     "zeta.remote_sync": "one git query and a lock file; the ssh transport is zeta.remote_sync.ssh",

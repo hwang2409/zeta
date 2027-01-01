@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -163,6 +163,7 @@ class SessionRequestAdmission:
         control: Any,
         purpose: BudgetPurpose,
         estimated_tokens: int | None = None,
+        commit_input: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
         """Dispatch only an admitted request and record its exact estimate.
 
@@ -207,6 +208,8 @@ class SessionRequestAdmission:
                 start = operation.offset_ns()
             outcome = Result.SUCCESS
             try:
+                if commit_input is not None:
+                    await commit_input()
                 self._begin_attempt(messages, estimated_tokens)
                 return backend.complete(messages, tool_schemas, control=control)
             except BaseException as exc:

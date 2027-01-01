@@ -127,7 +127,7 @@ def overlay_agent_progress(
 
     if (
         live is None or durable.get("handle") != live.get("handle")
-        or durable.get("state") not in ("running", "idle", "finishing")
+        or durable.get("state") not in ("running", "idle", "parked", "finishing")
     ):
         return durable
     return {

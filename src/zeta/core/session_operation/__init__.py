@@ -250,6 +250,19 @@ def read_operation(session_id: str, fd: int) -> tuple[SessionGeneration, Operati
     )
 
 
+def operation_artifact_token(session_id: str, directory_fd: int) -> tuple:
+    """Identify the operation record, or the unreadable file in its place, for a delete recheck."""
+    try:
+        generation, _ = read_operation(session_id, directory_fd)
+        return (generation.artifact,)
+    except SessionError:
+        try:
+            info = os.stat(OPERATION_FILE, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return (None,)
+        return (info.st_dev, info.st_ino, info.st_ctime_ns)
+
+
 def prove_directory(root: Path, session_id: str, fd: int) -> None:
     try:
         with session_root(root) as root_fd:

@@ -169,6 +169,10 @@ def _apply_provider_retry(lifecycle: dict[str, Any], retry: dict[str, str | int]
         lifecycle["current_step"] += ", retrying"
 
 
+def parked_step(count: int) -> str:
+    return f"parked on {count} item{'s' if count != 1 else ''}"
+
+
 def _validate_status_lifecycle(value: object) -> dict[str, Any]:
     if type(value) is not dict:
         raise ValueError("lifecycle data is not an object")
@@ -199,12 +203,19 @@ def _validate_status_lifecycle(value: object) -> dict[str, Any]:
         suspended_at = lifecycle.get("suspended_at")
         if (
             episode is None
-            or lifecycle.get("resume_mode") not in ("idle", "active")
+            or lifecycle.get("resume_mode") not in ("idle", "parked", "active")
             or lifecycle.get("suspension_reason") not in ("normal_exit", "owner_lost", "provider_unavailable")
             or type(suspended_at) is not str or len(suspended_at) > 40
         ):
             raise ValueError("invalid child suspension")
         datetime.fromisoformat(suspended_at)
+    parked = state == "parked" or state == "suspended" and lifecycle.get("resume_mode") == "parked"
+    if parked:
+        count = lifecycle.get("parked_count")
+        if type(count) is not int or count < 1:
+            raise ValueError("invalid parked work count")
+    elif "parked_count" in lifecycle:
+        raise ValueError("parked work count on an active child")
     _validate_provider_retry(lifecycle)
     _validate_provider_switch(lifecycle)
     _validate_worktree(lifecycle)
@@ -825,6 +836,7 @@ class AgentStateMixin:
             )
             if lifecycle_was_running:
                 _clear_terminal_suspension(self._agent_lifecycle, current_step)
+                self._agent_lifecycle.pop("parked_count", None)
                 self._agent_lifecycle["state"] = "canceled"
                 self._agent_lifecycle["finished_at"] = _now()
                 self._agent_lifecycle["final_result"] = "tool execution canceled"
@@ -906,7 +918,6 @@ class AgentStateMixin:
         selected_accounts: dict[str, str] | None = None,
         harness: str | None = None,
         model: str,
-        provider_switch: dict[str, str] | None = None,
         worktree: dict[str, str] | None = None,
     ) -> None:
         """Persist initial status, with the child's identity, and publish nothing."""
@@ -956,7 +967,6 @@ class AgentStateMixin:
                     if selected_accounts
                     else {}
                 ),
-                **({"provider_switch": provider_switch} if provider_switch is not None else {}),
                 **({"worktree": stored_worktree} if stored_worktree is not None else {}),
             }
             self._write_agent_lifecycle()
@@ -1029,6 +1039,7 @@ class AgentStateMixin:
         state: str | None = None,
         idle_since: str | None = None,
         progress: bool = False,
+        _persist: bool = False,
     ) -> None:
         """Update live progress and the account snapshot; ``tool_calls`` adds to its total.
 
@@ -1043,7 +1054,7 @@ class AgentStateMixin:
             raise ValueError("agent lifecycle turns must be nonnegative")
         if tool_calls is not None and (type(tool_calls) is not int or tool_calls < 0):
             raise ValueError("agent lifecycle tool calls must be nonnegative")
-        if state is not None and state not in {"running", "idle", "finishing"}:
+        if state is not None and state not in {"running", "idle", "finishing", "parked"}:
             raise ValueError("agent lifecycle live state is invalid")
         if idle_since is not None and not isinstance(idle_since, str):
             raise ValueError("agent lifecycle idle timestamp is invalid")
@@ -1068,12 +1079,16 @@ class AgentStateMixin:
             self._agent_lifecycle["tool_calls"] += tool_calls
         if state is not None:
             self._agent_lifecycle["state"] = state
+            if state != "parked":
+                self._agent_lifecycle.pop("parked_count", None)
         if idle_since is not None:
             self._agent_lifecycle["idle_since"] = idle_since
         if progress:
             # In memory only: the next turn, state, or periodic lifecycle save persists it.
             self._agent_lifecycle["last_progress_at"] = _now()
         self._agent_lifecycle["elapsed"] = _lifecycle_elapsed(self._agent_lifecycle)
+        if _persist:
+            self._write_agent_lifecycle()
         publish_live_agent_lifecycle(self.agent_lifecycle_path, self._agent_lifecycle)
         # Only semantic changes, not turns or elapsed, publish progress.
         if before != (
@@ -1083,20 +1098,33 @@ class AgentStateMixin:
         ):
             post_child_progress(self, self._agent_lifecycle)
 
-    def persist_child_activity(self, *, state: str | None, turns: int | None, current_step: str | None = None) -> bool:
+    @property
+    def child_park_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_PARK)
+
+    def persist_child_activity(
+        self, *, state: str | None, turns: int | None,
+        current_step: str | None = None, parked_count: int | None = None,
+    ) -> bool:
         """Write live activity to the lifecycle; return whether it was written."""
         with self._append_lock():
             self._load_session_state_with_live_lifecycle()
-            if self._agent_lifecycle is None or self._agent_lifecycle["state"] not in {"running", "idle", "finishing"}:
+            if self._agent_lifecycle is None or self._agent_lifecycle["state"] not in {"running", "idle", "finishing", "parked"}:
                 return False
             if (state, turns, current_step) == (None, None, None) and self._agent_lifecycle["state"] != "running":
                 return False  # a progress save queued behind a rest must not write the rested state
+            if state == "parked":
+                if not self.child_park_enabled or type(parked_count) is not int or parked_count < 1:
+                    raise ValueError("parking requires a supported epoch and a positive work count")
+                if self._agent_lifecycle["state"] == "finishing":
+                    return False
+                self._agent_lifecycle["parked_count"] = parked_count
+                current_step = parked_step(parked_count)
             self.update_agent_lifecycle(
                 state=state, turns_used=turns,
                 current_step=current_step or {"idle": "idle, waiting for follow-up", "running": "running follow-up"}.get(state),
-                idle_since=_now() if state == "idle" else None,
+                idle_since=_now() if state == "idle" else None, _persist=True,
             )
-            self._write_agent_lifecycle()
             return True
 
     def transition_agent_suspension(
@@ -1120,7 +1148,7 @@ class AgentStateMixin:
                 lifecycle.update(
                     state="suspended", current_step="suspended", suspended_at=(now := _now()), last_progress_at=now,
                     suspension_reason=reason, suspension_episode=lifecycle.get("suspension_episode", 0) + ("retry_started_at" not in lifecycle),
-                    resume_mode="idle" if lifecycle["state"] == "idle" else "active",
+                    resume_mode=lifecycle["state"] if lifecycle["state"] in {"idle", "parked"} else "active",
                     # Bank this episode's time; a later process cannot read this monotonic clock.
                     elapsed=_lifecycle_elapsed(lifecycle),
                 )
@@ -1135,9 +1163,13 @@ class AgentStateMixin:
                 # Rebase the clock so elapsed keeps every earlier episode's banked time.
                 elapsed = _lifecycle_elapsed(lifecycle)
                 lifecycle.update(elapsed=elapsed, started_monotonic=time.monotonic() - elapsed, monotonic_pid=os.getpid())
-                lifecycle["state"] = "idle" if lifecycle["resume_mode"] == "idle" else "running"
+                mode = lifecycle["resume_mode"]
+                lifecycle["state"] = "running" if mode == "active" else mode
                 lifecycle["last_progress_at"] = _now()
-                lifecycle["current_step"] = "idle, waiting for follow-up" if lifecycle["state"] == "idle" else "recovering interrupted work"
+                if mode == "parked":
+                    lifecycle["current_step"] = parked_step(lifecycle["parked_count"])
+                else:
+                    lifecycle["current_step"] = "idle, waiting for follow-up" if mode == "idle" else "recovering interrupted work"
                 if retry_schedule is not None:
                     lifecycle["retry_probe_at"], lifecycle["retry_step"] = retry_schedule
                 for key in ("recovery_blocked", "suspended_at", "suspension_reason", "resume_mode", "retry_state", "next_retry_at"):
@@ -1205,6 +1237,7 @@ class AgentStateMixin:
             if not valid_killed_task_fields(persisted_killed_task_fields):
                 raise ValueError("invalid killed task fields")
             resolved_finished_at = finished_at or _now()
+            self._agent_lifecycle.pop("parked_count", None)
             self._agent_lifecycle["state"] = state
             _clear_terminal_suspension(self._agent_lifecycle, current_step)
             self._agent_lifecycle["finished_at"] = resolved_finished_at
@@ -1411,6 +1444,6 @@ class AgentStateMixin:
         self._storage_lease.publish_json(
             self.directory_fd,
             "agent_lifecycle.json",
-            mapping_mutations(value, delete=(key for key in _SUSPENSION_FIELDS if key not in value)),
+            mapping_mutations(value, delete=(key for key in (*_SUSPENSION_FIELDS, "parked_count") if key not in value)),
             write_session_file,
         )

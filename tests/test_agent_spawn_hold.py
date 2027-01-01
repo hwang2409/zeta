@@ -166,9 +166,11 @@ async def test_spawn_on_codex_model_refuses_a_four_day_cached_hold(
             before + hold - timedelta(minutes=1) <= end <= datetime.now(UTC) + hold
         ), f"the hold must end at the last spent window's reset: {text}"
         assert "codex:second" not in text and "codex:third" not in text, (
-            "the child already took the best codex account; only other providers help"
+            "the child already took the best codex account"
         )
-        assert "no other provider account has confirmed cached headroom" in text, text
+        assert "pass model=" not in text and "other provider" not in text, (
+            f"the spawn refusal gives no manual switch advice: {text}"
+        )
         assert await _child_count(loop) == 0, (
             "a refused spawn must not create a child row"
         )
@@ -212,7 +214,6 @@ async def test_spawn_without_a_long_hold_on_the_child_account_starts(
     ("arguments", "parent_used", "parent_resets_in", "expected"),
     [
         ({}, 90.0, timedelta(hours=1), "codex:second"),
-        ({"pin_provider": True}, 90.0, timedelta(hours=1), "codex:first"),
         # a parent held for days must not refuse a child that moved to a free account
         ({}, 100.0, timedelta(days=4), "codex:second"),
     ],

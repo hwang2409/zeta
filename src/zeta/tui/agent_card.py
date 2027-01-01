@@ -25,7 +25,6 @@ from ..core.agent_progress import (
     register_child_run_sink,
 )
 from ..core.checkpoints import ConversationIntegrityError
-from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.session_files import SessionError
 from ..core.store import ConversationStore
 from ..protocol.types import Message
@@ -36,10 +35,12 @@ from .agent_view_state import (
     MAX_AGENT_VIEW_LINES,
     AgentEntry,
     _agent_metadata,
+    _anchored_pages,
     _durable_agent_metadata,
     agent_navigation_style_rules,
     capture_inactive_view,
     child_breadcrumb_failure,
+    child_model_label,
     read_agent_transcript,
 )
 from .agent_view_state import InactiveViewState as _InactiveViewState
@@ -114,27 +115,6 @@ __all__ = [
 _AGENT_REFRESH_INTERVAL_SECONDS = 1.0
 _AGENT_IDLE_REFRESH_INTERVAL_SECONDS = 4.0
 _AGENT_RECONCILE_INTERVAL_SECONDS = 30.0
-
-
-async def _anchored_pages(source: Any, anchor: tuple[Any, ...] | None) -> tuple[Any, ...]:
-    """Return the tail page, or the anchor's page plus the rows after it."""
-
-    if anchor is None:
-        return (await source.page(None, direction="older"),)
-    page = await source.reveal(anchor[0])
-    if page.newer is None:
-        return (page,)
-    # Rows after the anchor let the viewport start exactly at it.
-    return (page, await source.page(page.newer, direction="newer"))
-
-
-def child_model_label(metadata: dict[str, Any]) -> str:
-    """The model a child's lifecycle record names, as the TUI shows it."""
-
-    try:
-        return resolve_recorded_child_model(metadata).model or "default"
-    except ValueError:
-        return "unavailable"
 
 
 class AgentTranscriptControl(UIControl):
@@ -847,6 +827,8 @@ class AgentNavigation:
         self.store = store
         self.root_path = store.session_dir
         self.current_path = self.root_path
+        self.published_child_handle: str | None = None
+        self.view_owner_revision = 0
         self._path_stack: list[Path] = [self.root_path]
         self._breadcrumb_labels = ["main"]
         self._terminal_error_message: str | None = None
@@ -856,6 +838,7 @@ class AgentNavigation:
         self._fork_main_path: Path | None = None
         self._on_return_to_main: Callable[[], None] | None = None
         self.list_control = AgentListControl(self)
+        self.agent_catalog: Any = None
         self.transcript_control = AgentTranscriptControl(history_pager)
         self.transcript_control._root_path = self.transcript_control._path = self.root_path
         self.transcript_control._prepare_path = self._prepare_view_path
@@ -1376,6 +1359,7 @@ class AgentNavigation:
             self.selected_index,
             focused,
             self._terminal_error_message,
+            self.published_child_handle,
         )
 
     def _rollback_view_transition(self, generation: int) -> None:
@@ -1388,7 +1372,7 @@ class AgentNavigation:
         self._refresh_signature = None
         if snapshot is None:
             return
-        self.current_path = snapshot.current_path
+        self._publish_view_owner(snapshot.current_path, snapshot.child_handle)
         self._path_stack = list(snapshot.path_stack)
         self._breadcrumb_labels = list(snapshot.breadcrumb_labels)
         self._terminal_error_message = snapshot.terminal_error_message
@@ -1433,7 +1417,17 @@ class AgentNavigation:
             entries.clear()
         metadata = _durable_agent_metadata(path) if path != self.root_path else {}
         model = child_model_label(metadata) if metadata else None
-        return _PreparedNavigation(tuple(entries), child_breadcrumb_failure(metadata), model)
+        handle = metadata.get("handle")
+        return _PreparedNavigation(
+            tuple(entries), child_breadcrumb_failure(metadata), model,
+            handle if type(handle) is str and handle else None,
+        )
+
+    def _publish_view_owner(self, path: Path, handle: str | None) -> None:
+        if (path, handle) != (self.current_path, self.published_child_handle):
+            self.current_path = path
+            self.published_child_handle = handle
+            self.view_owner_revision += 1
 
     def _commit_view_path(
         self, path: Path, prepared: _PreparedNavigation, generation: int
@@ -1463,7 +1457,7 @@ class AgentNavigation:
             if path == previous and previous_index < len(self.entries)
             else previous
         )
-        self.current_path = path
+        self._publish_view_owner(path, prepared.child_handle)
         self.entries = list(prepared.entries)
         self._terminal_error_message = prepared.terminal_error_message
         if path == self.root_path or path == previous:

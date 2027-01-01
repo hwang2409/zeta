@@ -46,6 +46,14 @@ from zeta.tui.fork_session import ForkStackController
             ["--resume", "--provider", "claude"],
             ["--provider", "claude", "--resume", "root-session"],
         ),
+        (
+            ["--role", "a" * 32, "--new", "--verbose"],
+            ["--verbose", "--resume", "root-session"],
+        ),
+        (
+            ["--role=" + "a" * 32, "--provider", "codex"],
+            ["--provider", "codex", "--resume", "root-session"],
+        ),
     ],
 )
 def test_restart_argv_replaces_session_selection(

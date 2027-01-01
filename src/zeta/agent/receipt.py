@@ -29,6 +29,7 @@ from ..protocol.types import (
     ToolResult,
     flatten_tool_content,
 )
+from ..watch.ledger import WATCH_RETRY_HINTS
 
 if TYPE_CHECKING:
     from ..core.store import ConversationStore
@@ -167,7 +168,9 @@ def child_failure_result(
     """Assemble a receipt for recoverable, empty, or terminal child failures."""
     text = f"agent error: {failure_message}"
     if error is not None:
-        if error.code in {"account_lock_timeout", "no_progress_loop"} or (
+        if error.code in {"account_lock_timeout", "no_progress_loop", "watch_delivery_interrupted", "watch_access_refused"} or (
+            error.code in WATCH_RETRY_HINTS
+        ) or (
             error.code == "pre_dispatch_timeout" and pending_edge
         ):
             result = terminal_result(state="idle", text=text, error=False, status="running")

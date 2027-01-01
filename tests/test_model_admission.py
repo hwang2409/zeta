@@ -114,7 +114,7 @@ async def test_agent_spawn_refuses_unlisted_model_before_any_allocation(
 
     # test-contract: seam prove the refused child backend is never constructed
     monkeypatch.setattr(child_context, "build_backend", record_build)
-    result, loop, opened = await _spawn(tmp_path, {"model": UNLISTED, "pin_provider": True}, _list_first)
+    result, loop, opened = await _spawn(tmp_path, {"model": UNLISTED}, _list_first)
     try:
         assert result.is_error, result.content
         assert "codex:first cannot use gpt-5.6-terra" in result.content, result.content
@@ -145,7 +145,7 @@ def _listing_for_previous_login(context, first, second) -> None:
 @pytest.mark.parametrize("seed", [_stale_listing, _listing_for_previous_login, _list_first])
 async def test_agent_spawn_admits_without_a_fresh_listing_that_omits_the_model(tmp_path: Path, seed) -> None:
     model = LISTED if seed is _list_first else UNLISTED
-    result, loop, opened = await _spawn(tmp_path, {"model": model, "pin_provider": True}, seed)
+    result, loop, opened = await _spawn(tmp_path, {"model": model}, seed)
     try:
         assert not result.is_error, result.content
         assert await _child_count(loop) == 1
