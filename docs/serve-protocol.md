@@ -5806,7 +5806,18 @@ error code and message. Provider status and origin remain internal.
   The server retains at most 64 records/1 MiB of unwritten frames per stream
   and 256 records/4 MiB globally. A stream over its own limit ends alone with
   `evicted`; global pressure ends the largest holder first, so one slow
-  connection does not end the other streams of its session. A scope holds at
+  connection does not end the other streams of its session. A burst from one
+  loop turn (for example a parallel agent fan-out) is not a slow connection:
+  while a stream's connection is ready and its pending write is younger than
+  1.0 second, its record limits are 256 per stream and 1,024 globally. Past
+  256 global records the largest holder is still ended, unless it is such a
+  fast stream; then the charge ends the largest stalled stream (one whose
+  connection is not ready or whose pending write is older than 1.0 second) or
+  frees an ended stream's records; with none, a stream
+  that does not keep up ends itself and any other charge is admitted up to
+  the 1,024 limit. Byte
+  limits are the same
+  for every stream. A scope holds at
   most two waiting events (one `assistant_message`, one echo). They count in
   these limits as one holder per scope until pressure eviction, then remain
   bounded at two without being charged. Older pages continue to use
