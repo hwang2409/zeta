@@ -2896,6 +2896,10 @@ Nested rows are read from the child lifecycle files, as for a root that is not
 resident, so a client loads any branch of a tree of any size one level at a time.
 A finished row read from those files includes its bounded `final_result`.
 The result is `runs` and, when more rows remain, `next_offset`.
+A request with `offset` 0 reads the level (a level whose runs all finished may come from
+the last read while it is unchanged); a continuation (`offset` > 0) gets its rows
+from that read while the level is unchanged (no child added, updated, or finished), so
+its ages are those of the first page. A change between pages reads the level again.
 Every `child_run_list` row has `child_count`, the number of child slots under that
 run (a slot whose lifecycle is not written yet counts, but is not listed).
 Each row contains `run_id`, the top-level `session_id`, nullable
