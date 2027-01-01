@@ -34,26 +34,6 @@ def _remove_directory_files(directory_fd: int, allowed: set[str]) -> None:
     _fsync_directory(directory_fd)
 
 
-_REMOVE_ATTEMPTS = 8
-
-
-def _empty_and_remove(parent_fd: int, name: str, directory_fd: int, allowed: set[str]) -> None:
-    """Remove ``name``'s allowed files, then the directory itself.
-
-    A writer that checked the registry before the logout committed (a model listing
-    taking ``models.lock``, for example) can add an allowed file between the unlinks
-    and the rmdir; remove it again instead of failing the logout.
-    """
-    for attempt in range(_REMOVE_ATTEMPTS):
-        _remove_directory_files(directory_fd, allowed)
-        try:
-            os.rmdir(name, dir_fd=parent_fd)
-            return
-        except OSError as exc:
-            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST) or attempt == _REMOVE_ATTEMPTS - 1:
-                raise
-
-
 def validate_account_directory(
     home_fd: int, root: str, account: AccountId, *, allowed: set[str]
 ) -> None:
@@ -83,8 +63,7 @@ def remove_account_directory(
             child_directory(root_fd, provider) as provider_fd,
             child_directory(provider_fd, name) as account_fd,
         ):
-            _empty_and_remove(provider_fd, name, account_fd, allowed)
-            _fsync_directory(provider_fd)
+            _remove_lock_directory(provider_fd, account_fd, name, allowed)
     except FileNotFoundError:
         return
 
@@ -100,12 +79,34 @@ def remove_account_lock_directory(
         ):
             allowed = set(ACCOUNT_LOCK_FILES)
             if remove:
-                _empty_and_remove(provider_fd, account.name, account_fd, allowed)
-                _fsync_directory(provider_fd)
+                _remove_lock_directory(provider_fd, account_fd, account.name, allowed)
             else:
                 _validate_directory(account_fd, allowed)
     except FileNotFoundError:
         return
+
+
+_LOCK_DIRECTORY_REMOVE_ATTEMPTS = 3
+
+
+def _remove_lock_directory(
+    provider_fd: int, account_fd: int, name: str, allowed: set[str]
+) -> None:
+    """Remove an account or lock directory; a usage or listing refresher may add an allowed file meanwhile.
+
+    Those holders take their lock without the registry lock, so a new allowed file
+    can appear between the unlink and the rmdir. Remove it too instead of failing the logout.
+    """
+    for attempt in range(_LOCK_DIRECTORY_REMOVE_ATTEMPTS):
+        _remove_directory_files(account_fd, allowed)
+        try:
+            os.rmdir(name, dir_fd=provider_fd)
+        except OSError as exc:
+            if exc.errno != errno.ENOTEMPTY or attempt == _LOCK_DIRECTORY_REMOVE_ATTEMPTS - 1:
+                raise
+        else:
+            _fsync_directory(provider_fd)
+            return
 
 
 _MAX_SWEEP_WARNING_PATH_LENGTH = 160
