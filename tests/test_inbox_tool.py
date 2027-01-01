@@ -1145,3 +1145,281 @@ async def test_information_message_can_be_claimed_and_closed_as_information(
         beta_store.close()
         await registry.close()
         store.close()
+
+
+def _render_plain(renderable: object) -> str:
+    from io import StringIO
+
+    from rich.console import Console
+
+    buffer = StringIO()
+    console = Console(file=buffer, width=120, force_terminal=False, color_system=None)
+    console.print(renderable)
+    return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_list_pages_after_visibility_filter(tmp_path: Path) -> None:
+    registry, store = await asyncio.to_thread(_registry, tmp_path)
+    projects = registry.project_registry
+    assert projects is not None
+    project_id = registry.project_id or ""
+    sender = await asyncio.to_thread(projects.create_project, "sender", "sender scope")
+    inbox = ProjectInbox(projects, sessions_root=projects.root.parent / "sessions")
+
+    def send(
+        send_fn,
+        title: str,
+        *,
+        to_session: str | None = None,
+    ) -> str:
+        return send_fn(
+            from_project=sender.project_id,
+            from_session="b" * 32,
+            to_project=project_id,
+            to_session=to_session,
+            kind="info",
+            title=title,
+            body=f"body for {title}",
+        )
+
+    other_session = "c" * 32
+    hidden_1 = await asyncio.to_thread(send, inbox.send_user, "hidden-1", to_session=other_session)
+    vis_1 = await asyncio.to_thread(send, inbox.send_user, "vis-1")
+    hidden_2 = await asyncio.to_thread(send, inbox.send_user, "hidden-2", to_session=other_session)
+    vis_2 = await asyncio.to_thread(
+        send, inbox.send_agent, "vis-2", to_session=store.session_id
+    )
+    vis_3 = await asyncio.to_thread(send, inbox.send_user, "vis-3")
+    claimed_id = await asyncio.to_thread(send, inbox.send_user, "claimed-msg")
+    done_1 = await asyncio.to_thread(send, inbox.send_user, "done-1")
+    done_2 = await asyncio.to_thread(send, inbox.send_user, "done-2")
+
+    assert await asyncio.to_thread(inbox.claim, project_id, claimed_id, store.session_id) is not None
+    assert await asyncio.to_thread(inbox.claim, project_id, done_1, store.session_id) is not None
+    await asyncio.to_thread(inbox.done, project_id, done_1, store.session_id, "first")
+    assert await asyncio.to_thread(inbox.claim, project_id, done_2, store.session_id) is not None
+    await asyncio.to_thread(inbox.done, project_id, done_2, store.session_id, "second")
+
+    new_dir = projects.root / project_id / "inbox" / "new"
+    invalid_name = f"{'e' * 32}.json"
+    (new_dir / invalid_name).write_text("{not json")
+
+    try:
+        page1 = await registry.execute(
+            ToolCall("list-1", "inbox", {"action": "list", "status": "new", "offset": 0, "limit": 2})
+        )
+        assert page1["isError"] is False, page1["content"][0]["text"]
+        s1 = page1["structuredContent"]
+        assert s1["status"] == "new"
+        assert s1["offset"] == 0
+        assert s1["limit"] == 2
+        assert s1["total"] == 3
+        assert s1["next_offset"] == 2
+        assert "truncated" not in s1
+        assert [item["id"] for item in s1["messages"]] == [vis_1, vis_2]
+        assert [item["trust"] for item in s1["messages"]] == [
+            "trusted_assignment",
+            "untrusted",
+        ]
+        assert "UNTRUSTED CROSS-PROJECT DATA" in page1["content"][0]["text"]
+        assert s1["invalid"] == [
+            {
+                "filename": invalid_name,
+                "reason": f"malformed inbox message: {invalid_name}",
+                "status": "new",
+            }
+        ]
+
+        page2 = await registry.execute(
+            ToolCall(
+                "list-2",
+                "inbox",
+                {"action": "list", "status": "new", "offset": s1["next_offset"], "limit": 2},
+            )
+        )
+        assert page2["isError"] is False, page2["content"][0]["text"]
+        s2 = page2["structuredContent"]
+        assert s2["offset"] == 2
+        assert s2["limit"] == 2
+        assert s2["total"] == 3
+        assert s2["next_offset"] is None
+        assert [item["id"] for item in s2["messages"]] == [vis_3]
+        assert [item["trust"] for item in s2["messages"]] == ["trusted_assignment"]
+        assert "LOCAL PROJECT INBOX" in page2["content"][0]["text"]
+        assert s2["invalid"] == s1["invalid"]
+
+        past_end = await registry.execute(
+            ToolCall("list-3", "inbox", {"action": "list", "status": "new", "offset": 10, "limit": 2})
+        )
+        assert past_end["isError"] is False
+        s3 = past_end["structuredContent"]
+        assert s3["messages"] == []
+        assert s3["total"] == 3
+        assert s3["next_offset"] is None
+        assert s3["invalid"] == s1["invalid"]
+
+        # Claimed status pages independently and hides new/ invalid.
+        claimed_page = await registry.execute(
+            ToolCall("claimed-1", "inbox", {"action": "list", "status": "claimed", "offset": 0, "limit": 1})
+        )
+        assert claimed_page["isError"] is False
+        cs1 = claimed_page["structuredContent"]
+        assert cs1["status"] == "claimed"
+        assert [item["id"] for item in cs1["messages"]] == [claimed_id]
+        assert cs1["total"] == 1
+        assert cs1["next_offset"] is None
+        assert cs1["invalid"] == []
+
+        # Done status pages independently in deterministic reverse done_at order and hides new/ invalid.
+        done_p1 = await registry.execute(
+            ToolCall("done-1", "inbox", {"action": "list", "status": "done", "offset": 0, "limit": 1})
+        )
+        assert done_p1["isError"] is False
+        ds1 = done_p1["structuredContent"]
+        assert ds1["status"] == "done"
+        assert ds1["total"] == 2
+        assert ds1["next_offset"] == 1
+        assert ds1["invalid"] == []
+        done_p2 = await registry.execute(
+            ToolCall(
+                "done-2",
+                "inbox",
+                {"action": "list", "status": "done", "offset": ds1["next_offset"], "limit": 1},
+            )
+        )
+        ds2 = done_p2["structuredContent"]
+        assert ds2["next_offset"] is None
+        assert [ds1["messages"][0]["id"], ds2["messages"][0]["id"]] == [done_2, done_1]
+
+        # Legacy full-list consumers keep returning every record unpaged.
+        full_visible = await asyncio.to_thread(inbox.list, project_id, session_id=store.session_id)
+        assert [item["id"] for item in full_visible["new"]] == [vis_1, vis_2, vis_3]
+        full_all = await asyncio.to_thread(inbox.list, project_id)
+        assert {item["id"] for item in full_all["new"]} == {
+            hidden_1,
+            hidden_2,
+            vis_1,
+            vis_2,
+            vis_3,
+        }
+        slash_payload = json.loads(await asyncio.to_thread(inbox.command, project_id, ""))
+        assert {item["id"] for item in slash_payload["new"]} == {
+            hidden_1,
+            hidden_2,
+            vis_1,
+            vis_2,
+            vis_3,
+        }
+    finally:
+        await registry.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_list_vs_sent_defaults_full_list_unbounded_and_tui_serve_render(
+    tmp_path: Path,
+) -> None:
+    from zeta.protocol.types import StreamEvent, StreamEventType
+    from zeta.server.event_contract import tool_end, tool_start
+    from zeta.tui.cards.base import Fold
+    from zeta.tui.render import render_event
+
+    registry, store = await asyncio.to_thread(_registry, tmp_path)
+    projects = registry.project_registry
+    assert projects is not None
+    project_id = registry.project_id or ""
+    sender = await asyncio.to_thread(projects.create_project, "sender", "sender scope")
+    inbox = ProjectInbox(projects, sessions_root=projects.root.parent / "sessions")
+
+    def seed_messages() -> list[str]:
+        return [
+            inbox.send_user(
+                from_project=sender.project_id,
+                from_session="b" * 32,
+                to_project=project_id,
+                kind="info",
+                title=f"msg-{idx:02d}",
+                body="body",
+            )
+            for idx in range(52)
+        ]
+
+    ids = await asyncio.to_thread(seed_messages)
+    new_dir = projects.root / project_id / "inbox" / "new"
+    invalid_name = f"{'f' * 32}.json"
+    (new_dir / invalid_name).write_text("{broken")
+
+    try:
+        # Default list bounds output at 50 while legacy ProjectInbox.list returns all 52.
+        default_list = await registry.execute(ToolCall("list-default", "inbox", {"action": "list"}))
+        assert default_list["isError"] is False
+        listed = default_list["structuredContent"]
+        assert listed["status"] == "new"
+        assert listed["offset"] == 0
+        assert listed["limit"] == 50
+        assert listed["total"] == 52
+        assert listed["next_offset"] == 50
+        assert len(listed["messages"]) == 50
+
+        full = await asyncio.to_thread(inbox.list, project_id)
+        assert len(full["new"]) == 52
+        assert {item["id"] for item in full["new"]} == set(ids)
+
+        # Sent keeps its own defaults and rejects list-only status field.
+        default_sent = await registry.execute(ToolCall("sent-default", "inbox", {"action": "sent"}))
+        assert default_sent["isError"] is False
+        assert default_sent["structuredContent"]["offset"] == 0
+        assert default_sent["structuredContent"]["limit"] == 50
+        bad_sent = await registry.execute(
+            ToolCall("sent-status", "inbox", {"action": "sent", "status": "new"})
+        )
+        assert bad_sent["isError"] is True
+        assert "inbox action=sent does not allow status" in bad_sent["content"][0]["text"]
+
+        # Real TUI + zeta serve render path for paginated inbox list.
+        page_call = ToolCall(
+            "list-page",
+            "inbox",
+            {"action": "list", "status": "new", "offset": 0, "limit": 2},
+        )
+        raw_page = await registry.execute(page_call)
+        assert raw_page["isError"] is False
+        tool_res = receipt_tool_result(page_call.id, raw_page)
+
+        start_event = StreamEvent(StreamEventType.TOOL_EXECUTION_START, tool_call=page_call)
+        end_event = StreamEvent(
+            StreamEventType.TOOL_EXECUTION_END,
+            tool_call=page_call,
+            tool_result=tool_res,
+        )
+
+        rendered_start = _render_plain(render_event(start_event))
+        assert "inbox" in rendered_start and "offset=0" in rendered_start and "limit=2" in rendered_start
+
+        rendered_end = render_event(end_event)
+        assert isinstance(rendered_end, Fold)
+        summary_plain = _render_plain(rendered_end.summary)
+        assert "inbox list · new · 2/52 (offset 0, next 2) · 1 invalid" in summary_plain
+        card_plain = _render_plain(rendered_end.full)
+        assert "inbox" in card_plain and "offset=0" in card_plain and "limit=2" in card_plain
+
+        wire_start = tool_start(start_event, fidelity=True)
+        assert wire_start["tool_call"]["arguments"] == {
+            "action": "list",
+            "status": "new",
+            "offset": 0,
+            "limit": 2,
+        }
+        wire_end = tool_end(end_event, fidelity=True)
+        wire_structured = wire_end["tool_result"]["structured_content"]
+        assert wire_structured["status"] == "new"
+        assert wire_structured["offset"] == 0
+        assert wire_structured["limit"] == 2
+        assert wire_structured["next_offset"] == 2
+        assert wire_structured["total"] == 52
+        assert len(wire_structured["messages"]) == 2
+        assert len(wire_structured["invalid"]) == 1
+    finally:
+        await registry.close()
+        store.close()

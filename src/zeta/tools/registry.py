@@ -309,7 +309,7 @@ class ToolRegistry(_RegistryPolicyMixin, _CallPreparationMixin, _LiveConfigRegis
         self.sent_message_tracker: Any = None
         self._agent_runner: Callable[..., Awaitable[ToolHandlerResult]] | None = None
         self.delivery_flow: Callable[[], Awaitable[Any]] | None = None  # set by AgentLoop: its StepDeliveryFlow
-        self._agent_output_cache: OrderedDict[Path, tuple[tuple[int, bytes], str]] = OrderedDict()
+        self._agent_output_cache: OrderedDict[Path, tuple[tuple[int, int, int], str, int]] = OrderedDict()
         self._agent_output_cache_chars = 0
         self._execution_guard: Callable[[str], str | None] | None = None
         session_dir = session_store.session_dir if session_store is not None else None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
 from difflib import unified_diff
@@ -678,14 +679,30 @@ def bash_tool_card(event: StreamEvent, running: bool) -> RenderableType:
 
 
 def sandbox_status_line(record: object) -> str | None:
-    """A child bash card's sandbox line; a plain ``on`` needs none."""
+    """A child bash card's sandbox line: its denials and an unusual state; a plain ``on`` needs none."""
 
     if not isinstance(record, dict) or not isinstance(state := record.get("state"), str):
         return None
+    parts = []
     reason = record.get("reason")
-    if state == "on" and not reason:
-        return None
-    return f"sandbox {state}: {reason}" if isinstance(reason, str) and reason else f"sandbox {state}"
+    if state != "on" or reason:
+        parts.append(f"sandbox {state}: {reason}" if isinstance(reason, str) and reason else f"sandbox {state}")
+    denials = [item for item in record.get("denials") or () if isinstance(item, dict)]
+    dropped = record.get("dropped") if type(record.get("dropped")) is int else 0
+    if denials:
+        total = len(denials) + dropped
+        path = str(denials[0].get("path", ""))
+        home = os.path.expanduser("~")
+        if home != "/" and (path == home or path.startswith(home + "/")):
+            path = "~" + path[len(home):]
+        more = f" (+{total - 1})" if total > 1 else ""
+        if record.get("source") == "stderr":
+            parts.append(f"sandbox probable denial{'s' if total > 1 else ''} · {path}{more}")
+        else:
+            parts.append(f"sandbox denied {total} write{'s' if total > 1 else ''} · {path}{more}")
+    if record.get("complete") is False:
+        parts.append("sandbox denial report incomplete")
+    return " · ".join(parts) or None
 
 
 def code_label(event: StreamEvent) -> str:

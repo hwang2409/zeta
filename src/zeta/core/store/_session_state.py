@@ -16,15 +16,50 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 from ...storage_format import WriterLease
-from ..agent_state import _apply_agent_state, _session_state_mutations
+from ..agent_state import (
+    _apply_agent_state,
+    _parse_agent_state,
+    _session_state_mutations,
+)
 from ..checkpoints import ConversationIntegrityError
 from ..session_files import write_session_file
 from ..todo import TodoItem, parse_todo_items
 
 Marker = dict[str, Any]
+
+
+def parse_session_state(
+    value: object,
+    state_path: Path,
+    known_markers: Mapping[str, Marker] | None = None,
+) -> tuple[str, list[TodoItem], bool, dict[str, Any]]:
+    """Validate one decoded ``session_state.json``: bash cwd, todos, dismissal, agent state.
+
+    The one parser for this file: stores and the child todo source both use it.
+    """
+
+    bash_cwd = value.get("bash_cwd") if isinstance(value, dict) else None
+    if type(bash_cwd) is not str or not bash_cwd:
+        raise ConversationIntegrityError(
+            f"session state bash cwd is invalid: {state_path}"
+        )
+    try:
+        todo_items = parse_todo_items(value.get("todo_items", []))
+    except ValueError as exc:
+        raise ConversationIntegrityError(
+            f"session state todo list is invalid: {state_path}"
+        ) from exc
+    agent_state = _parse_agent_state(value, state_path, known_markers)
+    todo_dismissed = value.get("todo_dismissed", False)
+    if type(todo_dismissed) is not bool:
+        raise ConversationIntegrityError(
+            f"session state todo dismissal is invalid: {state_path}"
+        )
+    return bash_cwd, todo_items, todo_dismissed, agent_state
 
 
 def _join(live: Marker, stored: Marker) -> Marker:

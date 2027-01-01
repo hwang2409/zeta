@@ -352,6 +352,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a '
         'client can show a decision card: the one-line `title` ask, options, and default before the context'
     ),
+    FeatureDescriptor.ATTENTION_FYI_NOTED_V1: (
+        '`state_attention` `list: "fyi"` also lists auto-acknowledged answer and decided notes (`status: "done"`), '
+        'the same notes the TUI FYI panel and `/decisions fyi` list'
+    ),
 }
 
 

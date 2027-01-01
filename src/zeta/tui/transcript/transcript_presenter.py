@@ -25,6 +25,7 @@ from ..cards.agent_sync import refresh_agent_cards
 from ..layout import CONTENT_MARGIN
 from ..render import NotificationDisposition, project_agent_notification, render_event
 from .transcript import (
+    DeferredRender,
     ToolLifecycleKey,
     TranscriptWidget,
     _event_tool_lifecycle_key,
@@ -444,9 +445,12 @@ class TranscriptPresenter:
         return render_event(event, self._agent_identities)
 
     def update_tool_region(self, event: StreamEvent) -> bool:
-        rendered = self.render_event(event)
-        if not isinstance(rendered, Text):
+        self._agent_identities.observe(event)
+        if event.delta is None:
             return False
+        identities = self._agent_identities
+        # A pipe chunk can be 64 KB; the card shows only the unit's output tail.
+        rendered = DeferredRender(lambda: render_event(event, identities))
         if self._full_screen_active():
             lifecycle_key = _event_tool_lifecycle_key(event)
             if event.tool_call is not None and lifecycle_key is not None:
@@ -459,7 +463,9 @@ class TranscriptPresenter:
             and lifecycle_key is not None
             and lifecycle_key not in self._tool_region_units
         ):
-            self._tool_region_units[lifecycle_key] = _ToolUnit(call, rendered, event)
+            self._tool_region_units[lifecycle_key] = _ToolUnit(
+                call, rendered.render(), event
+            )
         unit = (
             self._tool_region_units.get(lifecycle_key)
             if lifecycle_key is not None

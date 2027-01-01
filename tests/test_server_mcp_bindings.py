@@ -529,7 +529,7 @@ async def test_http_list_changed_refreshes_next_turn_catalog(
 ) -> None:
     mcp = ListChangedMCP()
     allow_streamable_local_http(monkeypatch, mcp)
-    original_ensure = MCPSession._ensure_mcp_servers
+    original_ensure = MCPSession.ensure_mcp_servers_for_dispatch
     original_wait = getattr(MCPMount, "wait_for_tool_refreshes", None)
     turn_started = asyncio.Event()
     turn_passed_refresh = asyncio.Event()
@@ -552,7 +552,7 @@ async def test_http_list_changed_refreshes_next_turn_catalog(
         await original_wait(mount)
 
     # test-contract: seam observes turn and refresh ordering through the real server
-    monkeypatch.setattr(MCPSession, "_ensure_mcp_servers", observe_turn_start)
+    monkeypatch.setattr(MCPSession, "ensure_mcp_servers_for_dispatch", observe_turn_start)
     if original_wait is not None:
         monkeypatch.setattr(MCPMount, "wait_for_tool_refreshes", observe_refresh_wait)
     project = tmp_path / "project"
@@ -1974,7 +1974,7 @@ async def test_bound_mcp_tools_are_not_inherited_by_child_agents(
         })
         await _request(reader, writer, 3, "send", {"text": "warm"})
         await asyncio.wait_for(mcp.request_received.wait(), TIMEOUT)
-        await asyncio.wait_for(server.controllers.attached().runtime.loop._ensure_mcp_servers(), TIMEOUT)
+        await asyncio.wait_for(server.controllers.attached().runtime.loop.ensure_mcp_servers(), TIMEOUT)
         assert server.controllers.attached().runtime.loop._mcp_mount.statuses["page"].state == "mounted", repr(
             server.controllers.attached().runtime.loop._mcp_mount.statuses["page"]
         )

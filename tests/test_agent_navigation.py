@@ -557,7 +557,7 @@ async def test_child_todo_refresh_coalesces_pending_requests(
     root.close()
 
 
-def test_navigation_close_releases_selected_child_todo_lease(tmp_path: Path) -> None:
+def test_navigation_close_closes_selected_child_todo_source(tmp_path: Path) -> None:
     root = ConversationStore(tmp_path / "sessions", session_id="root")
     _child(root, 1, description="live")
     navigation = AgentNavigation(root)
@@ -565,13 +565,12 @@ def test_navigation_close_releases_selected_child_todo_lease(tmp_path: Path) -> 
     navigation.open_selected()
     source = navigation._todo_control._source
     assert source is not None
-    child_store = source._store
-    assert child_store is not None
 
     asyncio.run(navigation.close())
     asyncio.run(navigation.close())
 
-    assert child_store._closed
+    with pytest.raises(RuntimeError, match="closed"):
+        source.refresh()
     root.close()
 
 
