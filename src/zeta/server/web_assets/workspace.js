@@ -80,63 +80,67 @@ const setupReasons = {
   account_registry_conflict: "The account registry on the host has conflicting entries. Repair it on the host, then retry.",
   account_registry_corrupt: "The account registry on the host cannot be read. Repair it on the host, then retry.",
 };
-const serveRecovery = /^new_session\.([a-z_]{1,32})=([A-Za-z0-9._:/-]{1,128})$/;
+// The protocol defines serve steps for the `provider` parameter only; any other form shows as text.
+const serveRecovery = /^new_session\.provider=([A-Za-z0-9._:-]{1,64})$/;
+const maxRecoveries = 20; // the schema's maxItems for `recoveries`
 function setupNode(tag, text = "", className = "") {
   const el = document.createElement(tag);
   if (text) el.textContent = text;
   if (className) el.className = className;
   return el;
 }
-// Renders `setup_required` error data (docs/serve-protocol.md, new_session errors). A `serve` step
-// retries New session with its parameter; a `cli` step is a command to run on the host.
+// One recovery step: a `serve` provider step retries New session with that provider; any other step
+// is a command with Copy. Returns null for a step without a command.
+function setupStep(step, retry, status) {
+  const command = typeof step?.command === "string" ? step.command.slice(0, 512) : "";
+  if (!command) return null;
+  const row = setupNode("div", "", "setup-step");
+  const provider = step.surface === "serve" ? serveRecovery.exec(command)?.[1] : undefined;
+  if (provider) {
+    const button = setupNode("button", `Start with ${provider}`);
+    button.type = "button";
+    button.onclick = () => retry({provider});
+    row.append(button);
+    return row;
+  }
+  const code = setupNode("code", command, "setup-command");
+  const copy = setupNode("button", "Copy");
+  copy.type = "button";
+  copy.setAttribute("aria-label", `Copy ${command}`);
+  copy.onclick = () => copyCommand(code, command, status);
+  row.append(setupNode("span", step.surface === "cli" ? "Run on the host:" : "Use:", "help"), code, copy);
+  return row;
+}
+// Renders `setup_required` error data (docs/serve-protocol.md, new_session errors).
 function renderSetup(card, data, retry) {
   const title = setupNode("h2", "Set up a provider to start a session");
   title.id = "setup-title";
   title.tabIndex = -1;
   const reason = typeof data?.reason === "string" ? data.reason : "";
   const parts = [title, setupNode("p", setupReasons[reason] ?? "Session setup is needed on the host before a session can start.", "help")];
-  const recoveries = Array.isArray(data?.recoveries) ? data.recoveries.filter(Array.isArray).slice(0, 8) : [];
-  const commands = [];
-  if (recoveries.length) {
-    const list = setupNode("ol", "", "setup-recoveries");
-    list.setAttribute("aria-label", "Setup options");
-    for (const steps of recoveries) {
-      const item = setupNode("li", "", "setup-recovery");
-      for (const step of steps.slice(0, 3)) {
-        const command = typeof step?.command === "string" ? step.command.slice(0, 512) : "";
-        if (!command) continue;
-        const row = setupNode("div", "", "setup-step");
-        const param = step.surface === "serve" ? serveRecovery.exec(command) : null;
-        if (param) {
-          const [, field, value] = param;
-          const button = setupNode("button", field === "provider" ? `Start with ${value}` : `Start with ${field} ${value}`);
-          button.type = "button";
-          button.onclick = () => retry({[field]: value});
-          row.append(button);
-        } else {
-          const code = setupNode("code", command, "setup-command");
-          const copy = setupNode("button", "Copy");
-          copy.type = "button";
-          copy.setAttribute("aria-label", `Copy ${command}`);
-          copy.onclick = () => copyCommand(code, command, status);
-          row.append(setupNode("span", step.surface === "cli" ? "Run on the host:" : "Use:", "help"), code, copy);
-          commands.push(command);
-        }
-        item.append(row);
-      }
-      if (item.childElementCount) list.append(item);
-    }
-    parts.push(list);
+  if (typeof data?.action === "string" && data.action) parts.push(setupNode("p", data.action.slice(0, 512), "help"));
+  const status = setupNode("p", "", "help");
+  status.setAttribute("role", "status");
+  const all = Array.isArray(data?.recoveries) ? data.recoveries.filter(Array.isArray) : [];
+  const list = setupNode("ol", "", "setup-recoveries");
+  list.setAttribute("aria-label", "Setup options");
+  for (const steps of all.slice(0, maxRecoveries)) {
+    const rows = steps.slice(0, 3).map((step) => setupStep(step, retry, status)).filter(Boolean);
+    if (!rows.length) continue;
+    const item = setupNode("li", "", "setup-recovery");
+    item.append(...rows);
+    list.append(item);
   }
-  if (data?.recoveries_truncated === true) parts.push(setupNode("p", "The server has more setup options than it listed.", "help"));
+  if (list.childElementCount) parts.push(list);
+  if (all.length > maxRecoveries || data?.recoveries_truncated === true) {
+    parts.push(setupNode("p", "The server has more setup options than it listed.", "help"));
+  }
   const actions = setupNode("div", "", "actions");
   const again = setupNode("button", "Retry");
   again.type = "button";
   again.onclick = () => retry();
   actions.append(again);
-  if (commands.length) actions.append(setupNode("span", "Run a command on the host, then Retry.", "help"));
-  const status = setupNode("p", "", "help");
-  status.setAttribute("role", "status");
+  if (list.querySelector(".setup-command")) actions.append(setupNode("span", "Run a command on the host, then Retry.", "help"));
   parts.push(actions, status);
   card.replaceChildren(...parts);
   card.hidden = false;
@@ -1411,6 +1415,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     },
     syncRows(rows, {presentIds = null} = {}) {
       if (!catalog || busy || !Array.isArray(rows)) return;
+      if (rows.length) hideSetup(); // a refreshed list with sessions replaces a stale setup card
       for (const row of rows) {
         if (!row?.session_id || row.resident === true) continue;
         owned.delete(row.session_id);

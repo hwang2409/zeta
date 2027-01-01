@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -34,6 +35,8 @@ def open_setup(page, base: str, tokens: dict, shot: Path) -> None:
     token.fill(tokens["controller_token"])
     token.press("Enter")
     expect(page.locator("#role")).to_have_text("Controller")
+    # A list load that lands after the card would hide it (a list with sessions replaces the card).
+    expect(page.locator("#list-status")).not_to_have_text("Loading sessions…")
     expect(page.get_by_role("button", name="New session")).to_be_visible()
     page.get_by_role("button", name="New session").click()
     page.wait_for_function("() => document.getElementById('new-session').getAttribute('aria-disabled') !== 'true'")
@@ -76,6 +79,40 @@ def check_setup_page(page, base: str, tokens: dict, shot: Path, *, empty: bool) 
     page.screenshot(path=shot.with_name(shot.stem + "-started.png"), full_page=True)
 
 
+def check_setup_guard(browser, base: str, tokens: dict, shot: Path) -> None:
+    """Server data can name only the `provider` parameter: a `serve` step for any other field is text, not a button."""
+    from playwright.sync_api import expect
+
+    injected = [[{"surface": "serve", "command": "new_session.cwd=/tmp"}]] + [
+        [{"surface": "cli", "command": f"zeta login anthropic --account a{index}"}] for index in range(24)
+    ]
+
+    def route(client):
+        upstream = client.connect_to_server()
+
+        def response(raw):
+            frame = json.loads(raw)
+            data = (frame.get("error") or {}).get("data") or {}
+            if data.get("code") == "setup_required":
+                data.update(recoveries=injected, recoveries_truncated=False)
+                raw = json.dumps(frame)
+            client.send(raw)
+
+        client.on_message(upstream.send)
+        upstream.on_message(response)
+
+    with browser.new_context(viewport={"width": 1440, "height": 900}) as context:
+        page = context.new_page()
+        page.route_web_socket("**/web/socket", route)
+        open_setup(page, base, tokens, shot)
+        card = page.get_by_role("region", name="Set up a provider to start a session")
+        expect(card).to_be_visible()
+        expect(card.get_by_role("button", name=re.compile("^Start with"))).to_have_count(0)
+        expect(card.locator(".setup-command").first).to_have_text("new_session.cwd=/tmp")
+        expect(card.locator(".setup-recovery")).to_have_count(20)
+        expect(card).to_contain_text("The server has more setup options than it listed.")
+
+
 def check_setup(browser, artifacts: Path) -> None:
     """Serve with no provider (own temp home, so the main smoke's resident sessions are untouched)."""
     shots = artifacts / "setup"
@@ -112,6 +149,7 @@ def check_setup(browser, artifacts: Path) -> None:
                         page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
                         check_setup_page(page, base, tokens, shots / f"{name}-setup.png", empty=index == 0)
                         assert not errors, errors
+                check_setup_guard(browser, base, tokens, shots / "guard-setup.png")
                 log_text = (home / "serve.log").read_text()
                 if any(tokens[key] in log_text for key in ("controller_token", "observer_token")):
                     raise AssertionError("setup smoke serve printed a credential")
