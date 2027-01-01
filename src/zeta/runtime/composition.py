@@ -147,8 +147,12 @@ def compose_runtime(
     account_context: SessionAccountContext | None = None,
     defer_account_context: bool = False,
     prepared_account: AccountId | None = None,
+    one_shot: bool = False,
 ) -> RuntimeComposition:
-    """Build one session, policy, loop, and tool registry for any frontend."""
+    """Build one session, policy, loop, and tool registry for any frontend.
+
+    ``one_shot`` marks a loop that runs one turn and exits (``--print``); it owns ``loop.one_shot``.
+    """
 
     if opened is not None:
         # Before anything is built for the session: a refusal stops TUI, -p, and serve resume alike.
@@ -410,6 +414,7 @@ def compose_runtime(
         if metadata.project_id and not metadata.parent_session_id:
             loop.configure_relay(manager, metadata, durable=durable_relay)
         loop.openai_metadata = openai_metadata
+        loop.one_shot = one_shot
         loop.show_model_notice(model_notice)
         loop.explicit_finish = config.agents_explicit_finish
         loop.stall_notice_minutes = config.agents_stall_notice_minutes
@@ -541,7 +546,10 @@ def compose_runtime(
             loop.context_assembler.on_before_eviction = (
                 memory_reconciler.before_eviction
             )
-            if resuming:
+            if one_shot:
+                # a one-shot extracts only its own turn; the next long-lived owner catches up the backlog
+                memory_reconciler.own_rows_only()
+            elif resuming:
                 memory_reconciler.catch_up()
         activity_callbacks = [
             callback

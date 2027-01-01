@@ -2311,6 +2311,53 @@ async def test_resume_catches_up_from_durable_cursor(
     assert resumed.last_reconciled_seq == 4
     assert "Decision range 1-4 is recorded." in await asyncio.to_thread(_entry_texts, registry, project_id)
 
+@pytest.mark.asyncio
+async def test_own_rows_only_extracts_its_own_turn_and_leaves_the_backlog(
+    tmp_path: Path,
+) -> None:
+    calls: list[tuple[int, int]] = []
+
+    def invoke(prompt: str, budget=None) -> str:
+        rows = json.loads(prompt.split("Completed transcript rows:", 1)[1].strip())
+        calls.append((rows[0]["seq"], rows[-1]["seq"]))
+        return _proposal(prompt)
+
+    runner, registry, project_id, _ = await asyncio.to_thread(
+        _runner, tmp_path, invoke, minimum_interval=0, shutdown_grace_seconds=0, token_threshold=1
+    )
+    runner.own_rows_only()
+    runner.catch_up()
+    # activation and an eviction of backlog rows come before the run persists anything
+    runner.activity()
+    runner.before_eviction(1, 4)
+    await runner.drain()
+    assert calls == []
+
+    # the run persists its own row 5 after the four-row backlog
+    _write_transcript(runner.session_dir, 5)
+    runner.activity(5)
+    await runner.drain()
+    await runner.close()
+    assert calls == [(5, 5)]
+    assert runner.last_reconciled_seq == 0
+
+    resumed = AutoMemoryReconciler(
+        registry=registry,
+        project_id=project_id,
+        session_id=SESSION,
+        session_dir=runner.session_dir,
+        invoke=invoke,
+        config=AutoMemoryConfig(minimum_interval=0),
+    )
+    resumed.catch_up()
+    await resumed.drain()
+    await resumed.close()
+
+    assert calls == [(5, 5), (1, 4)]
+    assert resumed.last_reconciled_seq == 5
+    assert "Decision range 1-4 is recorded." in await asyncio.to_thread(_entry_texts, registry, project_id)
+
+
 @pytest.mark.parametrize("failing_retry_seq", [None, 2], ids=["all-succeed", "one-fails"])
 @pytest.mark.asyncio
 async def test_repartitioned_retry_replaces_original_failure(

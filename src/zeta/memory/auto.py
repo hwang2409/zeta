@@ -246,6 +246,10 @@ class AutoMemoryReconciler:
         self._stall: str | None = None
         self._provider_hold: str | None = None
         self._stall_events = 0
+        # own_rows_only: rows before the first one this process persists wait for a long-lived owner
+        self._own_rows = False
+        self._own_rows_start: int | None = None
+        self._own_rows_base_tokens = 0
 
     @property
     def last_reconciled_seq(self) -> int:
@@ -394,6 +398,10 @@ class AutoMemoryReconciler:
 
     def activity(self, seq: int | None = None) -> None:
         """Report a transcript append after it has been durably persisted."""
+        if self._own_rows and self._own_rows_start is None:
+            if seq is None:
+                return  # nothing of this process is persisted yet, so there is nothing to extract
+            self._own_rows_start = seq
         if (
             not self.config.enabled
             or self._closing
@@ -477,10 +485,23 @@ class AutoMemoryReconciler:
             await asyncio.gather(task, return_exceptions=True)
         await asyncio.to_thread(self._storage_lease.close)
 
+    def own_rows_only(self) -> None:
+        """Extract only rows this process persists; older rows stay behind the unchanged cursor.
+
+        A one-shot run exits after one turn, so backlog extraction would only send requests
+        and hold its exit; the next long-lived owner catches the backlog up with catch_up().
+        """
+        self._own_rows = True
+        self._resume_catch_up = False
+
+    def _not_own(self, start: int) -> bool:
+        return self._own_rows and (self._own_rows_start is None or start < self._own_rows_start)
+
     def catch_up(self) -> None:
         """Queue durable transcript content left behind by an earlier shutdown."""
         if (
-            not self.config.enabled
+            self._own_rows
+            or not self.config.enabled
             or self._closing
             or self.state.broken is not None
             or self._login_gate_closed()
@@ -502,6 +523,7 @@ class AutoMemoryReconciler:
             work
             for work in self.state.ready_retries(self._retry_clock())
             if self._retry_attempts_in_cycle.get(work.key, 0) < MAX_SCHEDULED_ATTEMPTS
+            and not self._not_own(work.seq_start)
         )
 
     def _ensure_worker(self) -> None:
@@ -514,6 +536,12 @@ class AutoMemoryReconciler:
     def _add_pending(self, start: int, end: int, *reasons: str) -> None:
         if self.state.broken is not None or self.state.scanner_failure is not None:
             return
+        if self._own_rows:
+            if self._own_rows_start is None:
+                return
+            start = max(start, self._own_rows_start)
+            if start > end:
+                return
         for uncovered_start, uncovered_end in self.state.uncovered_ranges(
             start, end, in_flight=self._in_flight
         ):
@@ -661,7 +689,10 @@ class AutoMemoryReconciler:
                 transcript_tokens,
             ) = await self._scan_state()
             self._seen_activity_generation = generation
-            growth = max(0, transcript_tokens - self.state.covered_tokens)
+            growth = max(
+                0,
+                transcript_tokens - max(self.state.covered_tokens, self._own_rows_base_tokens),
+            )
             if growth >= self.config.token_threshold:
                 self._add_pending(
                     self.last_reconciled_seq + 1, latest_seq, "tokens"
@@ -1252,6 +1283,9 @@ class AutoMemoryReconciler:
                     if type(seq) is int:
                         latest = max(latest, seq)
                         tokens += estimated_text_tokens(raw.decode("utf-8"))
+                        if self._not_own(seq):
+                            # growth for an own-rows run counts from the last row before its own
+                            self._own_rows_base_tokens = max(self._own_rows_base_tokens, tokens)
                 identity = (stat.st_dev, stat.st_ino)
                 evidence = self._transcript_evidence(
                     handle, identity, stat.st_size, offset

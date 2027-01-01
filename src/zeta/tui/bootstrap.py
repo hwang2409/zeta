@@ -617,6 +617,7 @@ def _create_app_with_root(
         auto_project=not ephemeral,
         project_discovery=discovery,
         telemetry=telemetry,
+        one_shot=getattr(args, "prompt", None) is not None,
     )
     if opened is None:
         cleanup.enter_context(composition.opened.store)
