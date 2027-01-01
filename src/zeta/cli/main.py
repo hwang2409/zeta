@@ -24,13 +24,15 @@ from ..remote.update import add_remote_parser, run_remote_update
 from ..storage_format import (
     StorageFeature,
     StorageFormatError,
-    advance,
     feature_enabled,
-    writer_epoch,
 )
+from ..upgrade.host import park_finished
+from ..upgrade.lifecycle import RecoveryRequired
 from .relay import add_relay_parser
 from .resident import add_resident_parser
 from .retention import create_tui_app
+from .storage_format import add_storage_format_parser
+from .upgrade.command import add_upgrade_parser
 
 if TYPE_CHECKING:
     import httpx
@@ -424,6 +426,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--ws", dest="ws_port", type=int, help="also listen for WebSocket clients"
     )
     serve_parser.add_argument(
+        "--web", action="store_true", help="host the web app on the loopback WebSocket listener"
+    )
+    serve_parser.add_argument(
+        "--web-origin", metavar="URL", help="private HTTPS reverse-proxy origin (requires --web)"
+    )
+    serve_parser.add_argument(
         "--ws-discovery", help="write WebSocket discovery data to PATH instead of the default"
     )
     serve_parser.add_argument(
@@ -493,17 +501,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_remote_parser(commands)
     add_relay_parser(commands)
     add_resident_parser(commands)
-    storage_format_parser = commands.add_parser(
-        "storage-format", help="manage the home stored-format gate"
-    )
-    storage_format_commands = storage_format_parser.add_subparsers(
-        dest="storage_format_action", required=True
-    )
-    storage_format_advance = storage_format_commands.add_parser("advance")
-    storage_format_advance.add_argument("--expected-epoch", type=int, required=True)
-    storage_format_advance.add_argument(
-        "--target-epoch", type=int, default=writer_epoch()
-    )
+    add_upgrade_parser(commands)
+    add_storage_format_parser(commands)
     completion_parser = commands.add_parser(
         "completion",
         help="print a static shell completion script",
@@ -1123,6 +1122,7 @@ def _exec_restart(entrypoint: str, argv: list[str], session_id: str) -> int:
     from ..tui.stderr_capture import restore_stderr_for_cli
     restore_stderr_for_cli()
     command = _restart_argv(entrypoint, argv, session_id)
+    park_finished(command=tuple(command))
     try:
         os.execv(entrypoint, command)
     except OSError as exc:
@@ -1133,7 +1133,8 @@ def _exec_restart(entrypoint: str, argv: list[str], session_id: str) -> int:
 def _has_console_message(exc: Exception) -> bool:
     from ..accounts import AccountError
     from ..oauth import CredentialReadError
-    return isinstance(exc, StorageFormatError | AccountError | CredentialReadError)
+    # An upgrade relaunch that cannot restore its exact root names it and stops.
+    return isinstance(exc, StorageFormatError | AccountError | CredentialReadError | RecoveryRequired)
 def _run_console(run: Callable[[], int]) -> int:
     try:
         return run()
@@ -1200,6 +1201,7 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
 
 def _main(
     argv: list[str] | None = None, *, name_process: Callable[[], None] | None = None,
+    enter: Callable[[], None] | None = None,
 ) -> int:
     original_argv = list(sys.argv[1:] if argv is None else argv)
     entrypoint = sys.argv[0]
@@ -1208,6 +1210,8 @@ def _main(
 
         if name_process is not None:
             name_process()
+        if enter is not None:
+            enter()
         return asyncio.run(run_codex(original_argv[2:]))
     parser = build_parser()
     args = parser.parse_args(original_argv)
@@ -1215,10 +1219,15 @@ def _main(
     # read-only route (it sets names_process=False) never publishes the alias.
     if name_process is not None and getattr(args, "names_process", True):
         name_process()
+    # Every route, after any naming exec: the final image consumes an upgrade handoff.
+    if enter is not None:
+        enter()
     if args.command == "relay":
         return args.relay_handler(args)
     if args.command == "resident":
         return args.resident_handler(args)
+    if args.command == "upgrade":
+        return args.upgrade_handler(args)
     if args.command == "__remote_bridge":
         from ..remote.bridge import run as run_remote_bridge
 
@@ -1390,6 +1399,8 @@ def _main(
                 socket_path=args.socket_path,
                 port=args.port,
                 ws_port=args.ws_port,
+                web=args.web,
+                web_origin=args.web_origin,
                 ws_discovery=args.ws_discovery,
                 ws_origins=tuple(args.ws_origins),
                 provider=args.serve_provider or args.provider,
@@ -1416,6 +1427,10 @@ def _main(
                 approval_reconnect_grace=args.approval_reconnect_grace,
             )
             asyncio.run(run_server(server))
+            park_finished(command=(entrypoint, *original_argv))
+        except RecoveryRequired as exc:
+            print(f"zeta serve: {exc}", file=sys.stderr)
+            return 1
         except ServerAlreadyListeningError as exc:
             print(
                 f"zeta serve: {exc}. Connect your client to that socket, "
@@ -1434,17 +1449,7 @@ def _main(
     if args.command == "remote":
         return run_remote_update(args.host)
     if args.command == "storage-format":
-        try:
-            advance(
-                env_home(),
-                expected_epoch=args.expected_epoch,
-                target_epoch=args.target_epoch,
-            )
-        except StorageFormatError as exc:
-            print(f"zeta storage-format: {exc}", file=sys.stderr)
-            return 2
-        print(f"stored format advanced to epoch {args.target_epoch}")
-        return 0
+        return args.storage_format_handler(args)
     if args.command == "completion":
         print(completion_script(args.shell), end="")
         return 0
@@ -1488,10 +1493,11 @@ def _raise_open_file_limit() -> None:
 
 def main(
     argv: list[str] | None = None, *, name_process: Callable[[], None] | None = None,
+    enter: Callable[[], None] | None = None,
 ) -> int:
     freeze_heap_at_exit()
     _raise_open_file_limit()
-    return _run_console(lambda: _main(argv, name_process=name_process))
+    return _run_console(lambda: _main(argv, name_process=name_process, enter=enter))
 
 
 __all__ = ["build_parser", "main"]

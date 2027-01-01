@@ -11,6 +11,7 @@ from ...cli import usage
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
 from ...core.store.notification_context import DEFAULT_TTL, MAX_TTL, MIN_TTL
 from ...project_inbox import KINDS
+from ...storage_format import CHILD_CANCEL_REASONS
 from ...telemetry.health import (
     CAPTURE_NUMBERS,
     STORAGE_NUMBERS,
@@ -49,6 +50,26 @@ from .shapes import (
 from .shapes import DEFS as SHARED_DEFS
 
 _TEXT = {"type": "string", "minLength": 1}
+_SHA = {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+_UPGRADE_HOSTS = {"type": "array", "items": _object({
+    "pid": INTEGER, "surface": _enum("tui", "serve"), "roots": STRINGS, "idle": BOOLEAN, "sha": _nullable(_SHA),
+}, closed=True)}
+_UPGRADE_PLAN = _object({
+    "home": STRING, "checkout": STRING, "from_sha": _nullable(_SHA), "to_sha": _nullable(_SHA),
+    "from_epoch": _nullable(INTEGER), "to_epoch": _nullable(INTEGER), "dependencies_changed": BOOLEAN,
+    "hosts": _UPGRADE_HOSTS, "backup_bytes": INTEGER, "free_bytes": INTEGER, "free_floor_bytes": INTEGER,
+    "blockers": STRINGS, "notes": STRINGS, "up_to_date": BOOLEAN,
+}, closed=True)
+_UPGRADE_STATUS = _object({
+    "state": _enum("none", "draining", "committing", "done", "aborted", "recovery_required", "interrupted"),
+    "running": BOOLEAN, "steps": STRINGS,
+    "attempt": _nullable(_object({
+        "attempt_id": STRING, "step": STRING, "from_sha": _SHA, "to_sha": _SHA, "from_epoch": INTEGER,
+        "to_epoch": INTEGER, "backup": _nullable(STRING), "error": _nullable(STRING), "hosts": _UPGRADE_HOSTS,
+        "reopened": {"type": "array", "items": INTEGER}, "parked": {"type": "array", "items": INTEGER},
+        "log": _nullable(STRING), "updated": {"type": "number"},
+    }, closed=True)),
+}, closed=True)
 _REVISION = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 _OFFSET = {"type": "integer", "minimum": 0}
@@ -195,7 +216,7 @@ DEFS: dict[str, dict[str, object]] = {
     "RestartReport": _object({"serve": BOOLEAN, "sessions": STRINGS, "complete": BOOLEAN}),
     "ChildRunWorktree": _object(
         {"path": STRING, "branch": STRING},
-        {"base": STRING, "base_sha": STRING, "state": STRING},
+        {"base": STRING, "base_sha": STRING, "state": STRING, "head": STRING, "dirty": BOOLEAN},
     ),
     "ChildRun": _object(
         {
@@ -207,8 +228,10 @@ DEFS: dict[str, dict[str, object]] = {
             "current_step": STRING, "started_at": STRING, "finished_at": _nullable(STRING),
             "elapsed_seconds": {"type": "number"},
         },
-        {"account_status": OBJECT, "terminal_error": True, "final_result": STRING, "latest_update": STRING,
-         "delivery_tool_policy": _ref("DeliveryToolPolicySummary"), "worktree": _ref("ChildRunWorktree")},
+        {"account_status": OBJECT, "terminal_error": True, "cancel_reason": _enum(*sorted(CHILD_CANCEL_REASONS)),
+         "final_result": STRING, "latest_update": STRING,
+         "delivery_tool_policy": _ref("DeliveryToolPolicySummary"), "worktree": _ref("ChildRunWorktree"),
+         "child_count": INTEGER},
     ),
     "McpServer": _object({
         "name": STRING, "scope": _MCP_SCOPE, "enabled": BOOLEAN, "trusted": BOOLEAN, "status": STRING,
@@ -758,7 +781,8 @@ _SESSION = {
         {"allOf": [_ref("HistoryJoin")], **_object({"child": _ref("ChildRun"), "revision": INTEGER})},
     ),
     "child_run_list": (
-        _object(_SESSION_ID, {"offset": _NONNEGATIVE, "limit": _LIMIT}), _object({"runs": _array(_ref("ChildRun"))}),
+        _object(_SESSION_ID, {"parent_run_id": STRING, "offset": _NONNEGATIVE, "limit": _LIMIT}),
+        _object({"runs": _array(_ref("ChildRun"))}, {"next_offset": _NONNEGATIVE}),
     ),
     "child_run_send": (
         _object({"run_id": STRING, "text": STRING}, {"session_id": STRING}),
@@ -1054,6 +1078,15 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
                 "state": _enum("started", "queued", "running", "not_needed"),
                 "token_count": INTEGER, "target_tokens": INTEGER,
             }, closed=True),
+        ]},
+    },
+    "upgrade_plan": {"params": _params(), "result": _UPGRADE_PLAN},
+    "upgrade_status": {"params": _params(), "result": _UPGRADE_STATUS},
+    "upgrade_apply": {
+        "params": _params({"target": _SHA}),
+        "result": {"oneOf": [
+            _object({"state": {"const": "started"}}, closed=True),
+            _object({"state": {"const": "refused"}, "reason": STRING}, closed=True),
         ]},
     },
     "resident_health": {

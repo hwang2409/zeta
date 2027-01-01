@@ -25,8 +25,10 @@ from ...agent.receipt import (
 )
 from ...core.child_lifecycle import SWITCH_REASONS, resolve_recorded_child_model
 from ...core.child_questions import answer_question_id
+from ...core.process.os_sandbox import describe_sandbox
 from ...protocol.terminal_error import read_terminal_error
 from ...protocol.types import StreamEvent, ToolCall, bounded_child_harness
+from ...storage_format import CHILD_CANCEL_TOOL_REASONS
 from .. import theme
 from .agent import AGENT_TOOL_NAME
 from .base import render_tool_output, safe_text, tool_panel
@@ -381,6 +383,14 @@ def _agent_status_row(
         if isinstance(state, str) and type(count) is int
     ]):
         row += "\n  follow-ups: " + " · ".join(parts)
+    sandbox = child.get("sandbox")
+    if isinstance(sandbox, Mapping) and isinstance(state := sandbox.get("state"), str) and (
+        state != "on" or sandbox.get("reason") or sandbox.get("denials")
+    ):  # a plain `on` with no denials says nothing new
+        sandbox_reason = sandbox.get("reason")
+        row += "\n  sandbox: " + describe_sandbox(
+            state, sandbox_reason if isinstance(sandbox_reason, str) else None, sandbox.get("denials")
+        )
     return row
 
 
@@ -505,6 +515,9 @@ def _render_agent_cancel(
             "already_finished": "already_finished",
         }.get(status, status if isinstance(status, str) else "canceled")
     header = agent_header("cancel", "→", identity, state=outcome)
+    reason = event.tool_call.arguments.get("reason") if event.tool_call is not None else None
+    if outcome in {"canceling", "canceled"} and reason in CHILD_CANCEL_TOOL_REASONS:
+        header.append(f" · {reason.replace('_', ' ')}", style=theme.DIM)
     if result is not None and result.is_error:
         return render_agent_message(header, result=result.content, state="error")
     return Text.assemble(("⏺ ", theme.RECEIPT), header, no_wrap=True, overflow="ellipsis")

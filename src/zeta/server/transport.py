@@ -34,6 +34,7 @@ from ..core.thread_call import run_owned_thread_call
 from ..locking import open_created, socket_lock
 from ..runtime.offload import await_joined_offload
 from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
+from .web import SOCKET_PATH, WebApp, WebConnection
 
 if TYPE_CHECKING:
     from .server import ZetaServer, _Client
@@ -293,11 +294,13 @@ class WebSocketServer:
         secure_parent: bool,
         accept: Callable[[object, object], Awaitable[None]],
         instance_id: str,
+        web: WebApp | None = None,
     ) -> None:
         if not 0 <= port <= 65535:
             raise ValueError("ws_port must be between 0 and 65535")
         self.port = port
         self.origins = validate_origins(origins)
+        self.web = web
         self.path = path
         self.lock_path = lock_path
         self.secure_parent = secure_parent
@@ -321,11 +324,16 @@ class WebSocketServer:
             "127.0.0.1",
             self.port,
             process_request=self._authorize,
+            create_connection=WebConnection if self.web else None,
             subprotocols=["zeta.v1"],
             select_subprotocol=lambda _connection, protocols: (
                 "zeta.v1" if "zeta.v1" in protocols else None
             ),
-            compression=None,
+            # permessage-deflate only when the client offers it (browsers do);
+            # other clients keep raw frames. library defaults: window 12 bits,
+            # memLevel 5, about 40 KiB of zlib state per connection. max_size
+            # bounds the inflated size of incoming messages.
+            compression="deflate",
             open_timeout=_UPGRADE_TIMEOUT,
             close_timeout=1,
             max_size=MAX_FRAME_BYTES - 1,
@@ -355,21 +363,55 @@ class WebSocketServer:
             file=sys.stderr,
         )
 
+        if self.web:
+            print(f"zeta serve: web app: {self.web.local_origin(self.port)}/", file=sys.stderr)
+            if self.web.proxy_origin:
+                print(f"zeta serve: web proxy URL: {self.web.proxy_origin}/", file=sys.stderr)
+            print(f"zeta serve: web credentials file: {self.path}", file=sys.stderr)
+
+    def _authorize_bearer(
+        self, connection: ServerConnection, bearer: str | None
+    ) -> Response | None:
+        if token_matches(bearer, self.controller_token):
+            connection.max_role = "controller"
+            return None
+        if token_matches(bearer, self.observer_token):
+            connection.max_role = "observer"
+            return None
+        return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+
+    def _authorize_app(
+        self, connection: ServerConnection, request: Request
+    ) -> Response | None:
+        assert self.web is not None
+        if not self.web.browser_origin(request, self.port, required=True):
+            return connection.respond(HTTPStatus.FORBIDDEN, "Forbidden\n")
+        auth_kind, bearer = _parse_subprotocol_auth(
+            request.headers.get_all("Sec-WebSocket-Protocol")
+        )
+        if auth_kind != "bearer":
+            return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        return self._authorize_bearer(connection, bearer)
+
     def _authorize(
         self, connection: ServerConnection, request: Request
     ) -> Response | None:
+        if self.web:
+            assert isinstance(connection, WebConnection)
+            response = self.web.http_response(connection, request, self.port)
+            if response is not None:
+                return response
+        if self.web and request.path == SOCKET_PATH:
+            return self._authorize_app(connection, request)
         auth_kind, bearer = _parse_subprotocol_auth(
             request.headers.get_all("Sec-WebSocket-Protocol")
         )
         if auth_kind == "invalid":
             return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
         if auth_kind == "bearer":
-            if token_matches(bearer, self.controller_token):
-                connection.max_role = "controller"
-            elif token_matches(bearer, self.observer_token):
-                connection.max_role = "observer"
-            else:
-                return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+            response = self._authorize_bearer(connection, bearer)
+            if response is not None:
+                return response
         else:
             supplied = parse_qs(
                 urlsplit(request.path).query, keep_blank_values=True
@@ -476,11 +518,11 @@ async def run_server(server: ZetaServer) -> None:
     loop = asyncio.get_running_loop()
     monitor = process_update_monitor(package_file or "")
     unsubscribe = monitor.subscribe(server.publish_update)
-    stopped = asyncio.Event()
+    stopped = server.stop_requested
     installed: list[signal.Signals] = []
     for signum in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(signum, stopped.set)
+            loop.add_signal_handler(signum, server.stop_requested.set)
         except (NotImplementedError, RuntimeError):
             continue
         installed.append(signum)

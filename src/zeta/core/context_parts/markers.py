@@ -164,10 +164,19 @@ class ContextMarkerMixin:
                 entry.data["source_seq_end"],
                 entry.data["summary"],
             )
-            items = [_ContextItem(entry, message, fixed=True) for message in messages]
+            # Each projected message is its own count source: the marker cache
+            # keeps it resident and hands out copies, so a summary is counted
+            # once, not on every count of the context.
+            items = [
+                _ContextItem(entry, message, fixed=True, count_source=message)
+                for message in messages
+            ]
             if pinned_message is not None:
                 items.append(
-                    _ContextItem(entry, pinned_message, pinned_source_seq=pinned_seq)
+                    _ContextItem(
+                        entry, pinned_message, count_source=pinned_message,
+                        pinned_source_seq=pinned_seq,
+                    )
                 )
             return items
         view = eviction_view_items(entry, source_entries) or ()

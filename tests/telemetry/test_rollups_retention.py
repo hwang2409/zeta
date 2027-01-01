@@ -15,7 +15,7 @@ from tests.support.owned import await_or_fail
 from zeta.telemetry.capture_client import SeriesJoin
 from zeta.telemetry.health import health_view
 from zeta.telemetry.receiver import _schema, reader, store
-from zeta.telemetry.receiver.capacity import measure_retained_files
+from zeta.telemetry.receiver.capacity import CapacityTimer, measure_retained_files
 from zeta.telemetry.receiver.paths import RAW_DAYS
 from zeta.telemetry.receiver.projector import SPAN_COLUMNS
 from zeta.telemetry.receiver.store import Writer, open_database
@@ -201,6 +201,11 @@ def _old_database(path: Path, schema: int, rows: tuple[dict, ...]) -> None:
         db.close()
 
 
+class _FastCapacityTimer(CapacityTimer):
+    def __init__(self, monitor: Any, *, interval_seconds: float) -> None:
+        super().__init__(monitor, interval_seconds=0.001)
+
+
 def _insert_orphans(connection: sqlite3.Connection, count: int) -> None:
     """Traces and sessions without spans, keyed after every seeded trace and session."""
     for index in range(count):
@@ -236,6 +241,8 @@ async def _drive(case: Case, directory: Path, monkeypatch) -> tuple[dict | None,
     result = None
     async with app.router.lifespan_context(app):
         startup_calls = list(calls)
+        # the timer's reclaim over the patched cap would delete rows beside the steps under test
+        await asyncio.to_thread(writer.stop_capacity_timer)
         _insert_orphans(writer._connection, case.orphans)
         if case.cap is not None:
             monkeypatch.setattr(store, "MAX_BYTES", case.cap(path))
@@ -250,6 +257,8 @@ async def _drive(case: Case, directory: Path, monkeypatch) -> tuple[dict | None,
 def test_storage_bounds_contract(case: Case, tmp_path: Path, monkeypatch) -> None:
     pytest.importorskip("starlette")
     path = tmp_path / "telemetry.sqlite3"
+    # a capacity timer tick every millisecond: a tick over the patched cap must not reclaim beside the steps
+    monkeypatch.setattr(store, "CapacityTimer", _FastCapacityTimer)
     monkeypatch.setattr(store, "PRUNE_CHUNK", case.chunk)
     if case.vacuum_max is not None:
         monkeypatch.setattr(store, "VACUUM_MAX_BYTES", case.vacuum_max)

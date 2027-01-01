@@ -253,7 +253,9 @@ class DraftPersistence:
 
     @property
     def pending_text(self) -> str | None:
-        return self._pending_text
+        # Keystrokes keep raw text; redact only what leaves this object.
+        text = self._pending_text
+        return None if text is None else redact_oauth_callbacks(text)
 
     def load(self) -> str:
         return self.load_state().text
@@ -301,7 +303,7 @@ class DraftPersistence:
         if next_image_token is None:
             next_image_token = 1
         self._revision += 1
-        self._pending_text = redact_oauth_callbacks(text)
+        self._pending_text = text
         self._pending_revision = self._revision
         self._pending_attachment_tokens = tuple(
             (token, str(Path(path))) for token, path in attachment_tokens.items()
@@ -402,7 +404,7 @@ class DraftPersistence:
             return
         with self._directory(create=True, directory_fd=directory_fd) as active_fd:
             value = {
-                "text": text,
+                "text": redact_oauth_callbacks(text),
                 "attachment_tokens": dict(attachment_tokens),
                 "next_image_token": next_image_token,
             }

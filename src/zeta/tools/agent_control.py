@@ -6,6 +6,7 @@ import asyncio
 from typing import Any
 
 from ..agent import background_owner
+from ..storage_format import CHILD_CANCEL_TOOL_REASONS
 from .registry import AbortSignal, ToolExecutionContext, ToolRegistry, text_block
 
 
@@ -53,6 +54,9 @@ async def agent_cancel(
     handle = arguments.get("handle")
     if type(handle) is not str or not handle:
         return _agent_error("handle must be a nonempty string", max_bytes)
+    reason = arguments.get("reason", "unspecified")
+    if reason not in CHILD_CANCEL_TOOL_REASONS:
+        return _agent_error("reason must be one of " + ", ".join(sorted(CHILD_CANCEL_TOOL_REASONS)), max_bytes)
     try:
         if abort_signal.is_set():
             raise asyncio.CancelledError
@@ -64,7 +68,7 @@ async def agent_cancel(
             else:
                 return _agent_error(_not_own_child(registry, handle), max_bytes)
         else:
-            outcome = await owner.cancel_and_wait(handle)
+            outcome = await owner.cancel_and_wait(handle, reason)
             outcome_status = outcome.status
             outcome_error = outcome.error
         status = {
@@ -105,8 +109,13 @@ def register(registry: ToolRegistry) -> None:
         description=("Cancel one running child agent owned by this agent tree. "
                      "The request is idempotent and never affects another session; "
                      "completion remains announced normally. A finished child returns "
-                     "already_finished."),
-        parameters={"type": "object", "properties": {"handle": {"type": "string", "minLength": 1}},
-                    "required": ["handle"], "additionalProperties": False},
+                     "already_finished. Give a reason; the first one recorded wins. "
+                     "A canceled child's worktree is kept, with its HEAD and dirty state, "
+                     "so its work can be recovered."),
+        parameters={"type": "object", "properties": {
+            "handle": {"type": "string", "minLength": 1},
+            "reason": {"type": "string", "enum": sorted(CHILD_CANCEL_TOOL_REASONS),
+                       "description": "Why the child is canceled. Default: unspecified."},
+        }, "required": ["handle"], "additionalProperties": False},
         parallel_safe=True, requires_approval=False,
     )

@@ -19,7 +19,7 @@ from ...protocol.types import (
     _validate_json_value,
     bounded_child_harness,
 )
-from ...storage_format import reject_unknown_keys
+from ...storage_format import reject_unknown_keys, require_closed_variant
 from ..child_notice import validate_child_notice
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
@@ -83,6 +83,8 @@ def validate_terminal_transition_data(data: Mapping[str, Any]) -> None:
     report = data.get("report")
     if "report" in data:
         reject_unknown_keys(data, "response_action_report")
+    elif "reason" in data:
+        reject_unknown_keys(data, "response_action_reason")
     else:
         reject_unknown_keys(data, "response_action")
     if isinstance(report, dict):
@@ -90,8 +92,10 @@ def validate_terminal_transition_data(data: Mapping[str, Any]) -> None:
     if action not in {"finish", "cancel"}:
         raise ValueError("invalid terminal transition")
     if action == "cancel":
-        if set(data) != {"action"}:
+        if set(data) - {"action", "reason"}:
             raise ValueError("cancel transition cannot contain a report")
+        if "reason" in data:
+            require_closed_variant("child_cancel.reason", data["reason"])
         return
     if (
         set(data) != {"action", "report"}

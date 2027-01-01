@@ -115,7 +115,7 @@ class ChildResultPayloadMixin:
         scope = getattr(getattr(child_loop, "tool_registry", None), "write_scope", None)
         result = agent_result(
             content,
-            sandbox=scope.wire() if scope is not None else None,
+            sandbox=scope.status_wire() if scope is not None else None,
             tool_call_id=tool_call_id,
             error=result_status == "failed",
             turns_used=turns,
