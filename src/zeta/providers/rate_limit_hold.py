@@ -61,6 +61,7 @@ class _HoldWake(Enum):
     SWITCHED = auto()
     RELOGIN = auto()
     ELAPSED = auto()
+    POOL = auto()  # another account became usable; this account is still held
 
 
 async def _wait_for_hold_change(
@@ -72,22 +73,27 @@ async def _wait_for_hold_change(
     selected_credential: object,
     account: Callable[[], object] | None,
     selected_account: object,
-) -> _HoldWake:
+    pool: Callable[[], object] | None = None,
+    selected_pool: object = None,
+) -> tuple[_HoldWake, float]:
+    """The wake and the hold's remaining seconds (used only for a pool wake)."""
     while True:
         # check the account before each wait: a switch made at the hold event ends it at once
         if account is not None and account() != selected_account:
-            return _HoldWake.SWITCHED
+            return _HoldWake.SWITCHED, remaining
+        if pool is not None and pool() != selected_pool:
+            return _HoldWake.POOL, max(remaining, 0.0)
         if remaining <= 0:
-            return _HoldWake.ELAPSED
+            return _HoldWake.ELAPSED, 0.0
         step = min(remaining, interval)
         await wait(step)
         remaining -= step
         # the credential baseline is the attempt's own, so a relogin before the hold wakes at the first poll
         credential = None if token_store is None else await asyncio.to_thread(sample, token_store)
         if account is not None and account() != selected_account:
-            return _HoldWake.SWITCHED
+            return _HoldWake.SWITCHED, remaining
         if credential != selected_credential:
-            return _HoldWake.RELOGIN
+            return _HoldWake.RELOGIN, remaining
 
 
 def retry_after_seconds(
@@ -160,7 +166,7 @@ def foreground_hold_text(data: Mapping[str, Any]) -> str:
     kind = "subscription limit" if data.get("limit") == "subscription" else "rate limit"
     return (
         f"foreground child not run: {who} is held by a {kind} until {stamp}. "
-        "Start it in the background to wait the hold out, or switch account or log in."
+        "Start it in the background to wait the hold out, or log in."
     )
 
 
@@ -173,7 +179,8 @@ def rate_limit_hold_text(data: Mapping[str, Any], *, pinned: bool = False) -> st
     if data.get("provider") == "agy":
         return f"agy quota exhausted; waiting for the agy quota reset at {stamp}"
     if data.get("limit") == "subscription":
-        recovery = "log in on the pinned account to retry sooner" if pinned else "switch account or log in to resume"
+        # failover already moves an unpinned session when another account has room
+        recovery = "log in on the pinned account to retry sooner" if pinned else "log in to resume"
         if data.get("reset_known") is False:
             return f"subscription limit with no reset time from the provider; checking again at {stamp}; {recovery}"
         return f"subscription limit until {stamp}; {recovery}"

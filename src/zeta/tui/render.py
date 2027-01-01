@@ -38,6 +38,7 @@ from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
     _unavailable_notification,
+    account_failover_row,
     agent_header,
     render_agent_message,
     render_agent_notification_message,
@@ -594,6 +595,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
     StreamEventType.MODEL_SUCCESSOR,
+    StreamEventType.ACCOUNT_FAILOVER,
 })
 STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
@@ -610,6 +612,7 @@ STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN,
     StreamEventType.MODEL_SUCCESSOR,
+    StreamEventType.ACCOUNT_FAILOVER,
     StreamEventType.TOOL_EXECUTION_START,
     StreamEventType.TOOL_EXECUTION_UPDATE,
     StreamEventType.TOOL_EXECUTION_END,
@@ -689,6 +692,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.ACCOUNT_LIMIT: EventRow.NOTICE,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
     StreamEventType.MODEL_SUCCESSOR: EventRow.NOTICE,
+    StreamEventType.ACCOUNT_FAILOVER: EventRow.NOTICE,
     StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
 }
@@ -765,8 +769,7 @@ def _project_notification(
         style = theme.RECEIPT if state == "healthy" else theme.WARNING
         return Text(f"project inbox {state}{suffix}", style=style, overflow="ellipsis", no_wrap=True)
     if kind == "watch_result":
-        result_id = event.data.get("result_id")
-        if type(result_id) is not str or not result_id or event.data.get("status") != "accepted":
+        if type(result_id := event.data.get("result_id")) is not str or not result_id or event.data.get("status") != "accepted":
             return _unavailable_notification()
         return Text(f"watch {result_id[:32]} · accepted", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
     if kind == "task_exited":
@@ -1087,14 +1090,10 @@ def render_event(
             reset = "no reset time from the provider" + (f" · {detail}" if detail else "")
         else:
             reset = f"resets {event.data.get('reset_local', event.data.get('resets_at', 'unknown'))}"
-        action = event.data.get("action")
-        suffix = " · enter switches account" if action == "switch" else " · opening /accounts"
-        return Text(f"account limit · {account} · {reset}{suffix}", style=theme.WARNING)
+        return Text(f"account limit · {account} · {reset}", style=theme.WARNING)
     if event.type is StreamEventType.ACCOUNT_STATE_UNKNOWN:
-        return Text(
-            "account state unknown · rechecking before provider call · use /accounts if it fails",
-            style=theme.WARNING,
-        )
+        unknown = "account state unknown · rechecking before provider call · use /accounts if it fails"
+        return Text(unknown, style=theme.WARNING)
     if event.type is StreamEventType.MODEL_SUCCESSOR:
         data = event.data
         return Text(
@@ -1104,6 +1103,8 @@ def render_event(
             overflow="ellipsis",
             no_wrap=True,
         )
+    if event.type is StreamEventType.ACCOUNT_FAILOVER:
+        return account_failover_row(event.data, identity_index)
     if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call:
         message_render = render_agent_tool_message(event, True, identity_index)
         if message_render is not None:

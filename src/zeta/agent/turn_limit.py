@@ -327,7 +327,6 @@ def make_record_child_lifecycle(
     description: str,
     child_cwd: str,
     model: str,
-    provider_switch: dict[str, str] | None,
     worktree: dict[str, str] | None = None,
 ) -> Callable[[], None]:
     def record_child_lifecycle() -> None:
@@ -357,7 +356,6 @@ def make_record_child_lifecycle(
                     for provider, account in selected_accounts.items()
                 }
                 or None,
-                provider_switch=provider_switch,
                 worktree=worktree,
             )
 

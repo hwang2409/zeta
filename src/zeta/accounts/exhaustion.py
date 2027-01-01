@@ -1,4 +1,4 @@
-"""Verified subscription-limit classification and recovery choices."""
+"""Verified subscription-limit classification."""
 
 from __future__ import annotations
 
@@ -43,10 +43,8 @@ class SubscriptionLimit:
         )
         return UsageState(snapshot, "now")
 
-    def recovery_event(
-        self, *, frozen: bool, alternatives: tuple[AccountId, ...]
-    ) -> dict[str, object]:
-        candidate = alternatives[0] if not frozen and len(alternatives) == 1 else None
+    def limit_event(self) -> dict[str, object]:
+        """The ``account_limit`` event data: which account is spent and until when; failover acts on it."""
         # with no provider reset, resets_at is the next check time and reset_known says so
         reset = self.resets_at or self.hold_until
         event: dict[str, object] = {
@@ -55,8 +53,6 @@ class SubscriptionLimit:
             "window_minutes": self.window_minutes,
             "reset_local": reset.astimezone().strftime("%b %d %H:%M %Z").lower(),
             "reset_known": self.resets_at is not None,
-            "action": "none" if frozen else ("switch" if candidate else "accounts"),
-            "alternative": str(candidate) if candidate else None,
         }
         if self.detail:
             event["detail"] = self.detail

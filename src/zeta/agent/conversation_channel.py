@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..accounts.pins import account_pin_key
+from ..accounts.registry import AccountId
 from ..accounts.session import SessionAccountContext
 from ..accounts.status import AccountStatus, account_status_text
 from ..core.agent_progress import (
@@ -35,6 +36,7 @@ from ..core.store._async_writes import _FinishAgentChildCommand
 from ..core.store._child_runs import child_run_segments
 from ..core.store._delivery_fold import is_ordinary_child_update
 from ..core.store._step_delivery import TerminalTargetSealedError
+from ..core.store.completion_mirror import compact_mirror, receipt_session
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.rate_limit_hold import caller_outwaited
@@ -55,6 +57,21 @@ def _recipient_data(
     store: ConversationStore, data: Mapping[str, Any], *, root: bool,
 ) -> dict[str, Any]:
     return admit_child_notice(data, enabled=store.child_notice_disposition_enabled, root=root)
+
+
+def root_mirror_data(
+    root_store: ConversationStore,
+    mirror: dict[str, Any],
+    receipt: tuple[ConversationStore, ConversationEntry] | None,
+) -> dict[str, Any]:
+    """The root's display mirror: compact when its committed receipt can be named."""
+    if receipt is None or not root_store.compact_completion_mirrors_enabled:
+        return mirror
+    store, entry = receipt
+    session = receipt_session(root_store.session_dir.absolute(), store.session_dir.absolute())
+    if session is None or entry.data.get("child_instance_id") != mirror["child_instance_id"]:
+        return mirror
+    return compact_mirror(mirror, session=session, receipt=entry)
 
 
 def recover_completion_mirrors(
@@ -79,16 +96,28 @@ def recover_completion_mirrors(
         root_notification if direct
         else parent_store.sync_agent_completion_notification(child_instance_id)
     )
-    source = parent_notification or root_notification
-    if source is None and fallback_data is None:
+    # A compact root mirror is never a source by itself: its report is the receipt's.
+    if parent_notification is not None and not direct:
+        data = parent_notification.data
+    elif root_notification is not None:
+        data = root_store.completion_mirror_source(root_notification.data)
+    else:
+        data = None
+    data = data if data is not None else fallback_data
+    if data is None:
         return None
-    data = source.data if source is not None else fallback_data
-    assert data is not None
     receipt = {key: value for key, value in data.items() if key != "display_only"}
     child_lifecycle = finalize(receipt) if finalize is not None else None
-    root_created = False
+    root_created = parent_created = False
+    if not direct and parent_notification is None:
+        # The receipt goes first, so the root mirror can point at it.
+        parent_notification, parent_created = parent_store.append_agent_notification_if_absent(
+            _recipient_data(parent_store, receipt, root=False),
+        )
     if root_notification is None:
-        mirror = receipt if direct else {**receipt, "display_only": True}
+        mirror = receipt if direct else root_mirror_data(
+            root_store, {**receipt, "display_only": True}, (parent_store, parent_notification),
+        )
         root_notification, root_created = root_store.append_agent_notification_if_absent(
             _recipient_data(root_store, mirror, root=True),
         )
@@ -100,7 +129,8 @@ def recover_completion_mirrors(
 
         # This may be a mirror that won the race with recovery's first append.
         # Use its durable body, not the recovery fallback that lost the race.
-        stored = {key: value for key, value in root_notification.data.items() if key != "display_only"}
+        body = root_store.completion_mirror_source(root_notification.data) or receipt
+        stored = {key: value for key, value in body.items() if key != "display_only"}
         result = root_store._commit_delivery_input(NotificationInput(
             "child_completion", _recipient_data(root_store, stored, root=True),
             dedupe_key=child_instance_id,
@@ -109,12 +139,7 @@ def recover_completion_mirrors(
         root_created = bool(result.affected)
     if direct:
         parent_notification, parent_created = root_notification, root_created
-    elif parent_notification is None:
-        parent_notification, parent_created = parent_store.append_agent_notification_if_absent(
-            _recipient_data(parent_store, receipt, root=False),
-        )
-    else:
-        parent_created = False
+    assert parent_notification is not None
     if parent_created:
         publish_child_ended(child_instance_id, parent_notification.seq, child_lifecycle)
     if root_created and show is not None and owes_client_frame(root_notification):
@@ -203,7 +228,8 @@ class HoldWake:
     A long hold is a stall with a known end. Re-probes that re-enter the hold
     are the same hold; a response, turn end, or error ends it. Foreground children
     record their status but do not wake their blocked parent. With ``failover``,
-    the first subscription hold of an episode tries the provider switch once.
+    each subscription hold runs Deciding once, and again on each pool wake (an
+    account became usable again); a continuing switch wakes no parent.
     """
 
     def __init__(
@@ -233,7 +259,7 @@ class HoldWake:
     async def start(self) -> None:
         await self._update_status(held=False)
 
-    async def _update_status(self, *, held: bool) -> None:
+    async def _update_status(self, *, held: bool, current_step: str | None = None) -> None:
         if self._store is None or not isinstance(self._accounts, SessionAccountContext):
             return
         statuses = await asyncio.to_thread(self._accounts.status_snapshot, held=held)
@@ -244,8 +270,8 @@ class HoldWake:
                 **self._status, "held": held, "usable_alternatives": 0,
                 "cached_used_percent": None,
             }
-        if self._status is not None:
-            self._store.update_agent_lifecycle(account_status=self._status)
+        if self._status is not None or current_step is not None:
+            self._store.update_agent_lifecycle(account_status=self._status, current_step=current_step)
 
     def held_account_text(self) -> str | None:
         if self._status is not None and self._status["held"]:
@@ -271,6 +297,9 @@ class HoldWake:
         ):
             return False
         hold = event.data
+        if hold.get("wake") == "pool":
+            # an account became usable again: Deciding runs, never a bare retry of the held account
+            self._attempted_this_hold = False
         if self._switched_from is not None and _held_on(hold) != self._switched_from:
             # a hold on the switch or move target is a new hold, not a repeat of the one that left
             self._woken = self._attempted_this_hold = False
@@ -287,20 +316,51 @@ class HoldWake:
         return True
 
     async def _try_switch(self, hold: Mapping[str, Any]) -> SwitchOutcome | None:
-        """Try an account move or provider switch once per subscription hold; either ends the hold."""
+        """Run Deciding once per subscription hold or pool wake; a commit ends the hold."""
         if self._failover is None or hold.get("limit") != "subscription" or self._attempted_this_hold:
             return None
         # inline on the only consumer task: the producer waits, so no event races the attempt
         self._attempted_this_hold = True
-        switch = await self._failover.attempt(hold, self._status)
-        if switch.continues:
-            self._accounts, self._status = switch.accounts, None
-            self._model = switch.record.get("to_model") or self._model
-            await self._publish(hold, switch)  # S7: the notice replaces this episode's wake
-            await self._failover.close_retired(switch.retired)  # S6
-            await self._update_status(held=False)
+        named = hold.get("account")
+        held = AccountId(*named.split(":", 1)) if isinstance(named, str) and ":" in named else None
+        switch = await self._failover.attempt("usage_limit", held)
+        if switch is not None and switch.continues:
+            await self.switched(switch)
+            # a stale repeat of the hold it left wakes nobody; a hold on the target is new
             self._woken, self._switched_from = True, _held_on(hold)
         return switch
+
+    @property
+    def failover(self) -> ChildFailover | None:
+        return self._failover
+
+    async def switched(self, switch: SwitchOutcome) -> None:
+        """Follow the child to the account or model it continues on."""
+        assert self._failover is not None
+        self._accounts, self._status = self._failover.accounts, None
+        self._model = switch.record.get("to_model") or self._model
+        resumed = switch.record.get("state") == "resumed"
+        await self._update_status(
+            held=False, current_step=f"resumed on {switch.record.get('to_account')}" if resumed else None,
+        )
+
+    async def waiting(self, step: str) -> None:
+        """A refused child with no target waits for the pool: held, so its quiet time is no stall."""
+        await self._update_status(held=True, current_step=step)
+
+    async def publish_waiting(
+        self, switch: SwitchOutcome, *, provider: str, limit: str, until: float, reset_known: bool,
+    ) -> None:
+        """Wake the parent once for a refused child with no target and no provider hold."""
+        if self._channel is None or self._woken:
+            return
+        self._woken = True
+        now = time.time()
+        await self._publish({
+            "provider": provider,
+            "account": switch.record.get("from_account"), "limit": limit, "until": until,
+            "retry_after": max(until - now, 0.0), "reset_known": reset_known,
+        }, switch)
 
     async def _publish(self, hold: Mapping[str, Any], switch: SwitchOutcome | None) -> None:
         if self._channel is None:
@@ -337,24 +397,9 @@ def _hold_text(
     child_instance_id: str, hold: Mapping[str, Any], account: str | None,
     status: AccountStatus | None, switch: SwitchOutcome | None, *, until: str, cause: str, observed_at: str,
 ) -> str:
-    """The parent's one hold notice: the move or switch it made, or why the child keeps waiting."""
+    """The parent's one hold notice: why the child keeps waiting (a continuing switch sends none)."""
     # with no provider reset, `until` is only the next check, never a reset
     reset = "no reset time from the provider" if hold.get("reset_known") is False else f"resets {until}"
-    if switch is not None and switch.record["state"] == "moved":
-        record = switch.record
-        return (
-            f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
-            f"({reset}) and moved to {record['to_account']} on the same model {record['to_model']}. "
-            "It keeps its worktree and conversation and continues."
-        )
-    if switch is not None and switch.continues:
-        record = switch.record
-        return (
-            f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
-            f"({reset}) and switched from {record['from_model']} to {record['to_model']} on "
-            f"{record['to_account']}. It keeps its worktree and conversation and continues. "
-            "It will not switch back."
-        )
     if switch is not None:
         outcome = f"{switch.note} "
     elif account is not None:
@@ -364,15 +409,22 @@ def _hold_text(
         )
     else:
         outcome = "This child waits and retries. "
+    exhausted = switch is not None and switch.record.get("reason") == "exhausted"
     return (
         f"child {child_instance_id} is held by a {cause} on "
-        f"{account or hold['provider']} until {until} (as of {observed_at}); "
+        f"{account or hold['provider']} ({reset}; as of {observed_at}); "
         + (f"{account_status_text(status)}. " if status is not None else "")
         + outcome
-        + "A hold on one child does not mean the provider is exhausted."
-    )
+        + ("" if exhausted else "A hold on one child does not mean the provider is exhausted.")
+    ).strip()
 
 
+# a hold's ``limit`` -> the notice's reason and words; login and model come only from a failover wait
+_HOLD_CAUSES = {
+    "subscription": ("subscription_limit", "subscription limit"),
+    "login": ("login_required", "refused login"),
+    "model": ("model_unavailable", "model refusal"),
+}
 _HOLD_ENDS = frozenset(
     {StreamEventType.MESSAGE_START, StreamEventType.TURN_END, StreamEventType.ERROR}
 )
@@ -806,9 +858,8 @@ class ConversationChannel:
 
         from .pending_delivery import NotificationInput
 
-        subscription = hold.get("limit") == "subscription"
+        reason, cause = _HOLD_CAUSES.get(str(hold.get("limit")), ("rate_limit", "provider rate limit"))
         until = datetime.fromtimestamp(hold["until"], UTC).isoformat()
-        cause = "subscription limit" if subscription else "provider rate limit"
         observed_at = datetime.now(UTC).isoformat()
         text = _hold_text(
             child_instance_id, hold, account, status, provider_switch,
@@ -822,12 +873,14 @@ class ConversationChannel:
             "description": description,
             "status": "held",
             CHILD_CATEGORY: (
+                # a plain rate limit, a known reset, or a continuing switch recovers without input;
+                # a subscription, login, or model hold with no known reset needs the parent
                 "recovering_hold"
                 if (provider_switch is not None and provider_switch.continues)
-                or not subscription or hold.get("reset_known") is True
+                or reason == "rate_limit" or hold.get("reset_known") is True
                 else "unrecovering_hold"
             ),
-            "reason": "subscription_limit" if subscription else "rate_limit",
+            "reason": reason,
             "until": until,
             "provider": str(hold["provider"]),
             "account": account,
@@ -974,16 +1027,18 @@ class ConversationChannel:
         # crash in between leaves an open marker and restart recovery writes the
         # missing mirror. A refused (sealed) parent writes the mirror before the
         # retry, so a retry that lands at root upgrades it to the recipient's row.
+        # That early mirror stays full: its receipt does not exist yet. A mirror
+        # written after the receipt is compact and points at it.
         root_mirror: ConversationEntry | None = None
 
-        async def mirror() -> None:
+        async def mirror(receipt: tuple[ConversationStore, ConversationEntry] | None = None) -> None:
             nonlocal root_mirror
             if root_mirror is None and self._root_store is not parent_store:
                 root_result = await self.produce_to(
                     None,
                     NotificationInput(
                         "child_completion",
-                        {**data, "display_only": True},
+                        root_mirror_data(self._root_store, {**data, "display_only": True}, receipt),
                         dedupe_key=child_instance_id,
                     ),
                 )
@@ -994,7 +1049,7 @@ class ConversationChannel:
             child_instance_id, build, show=False, before_reroute=mirror,
         )
         if marker_left_open:
-            await mirror()
+            await mirror((final_store, result.entries[0]))
             await self._finish_marker_everywhere(marker_key)
         # child_ended fires once, for the receipt actually created in the store
         # that finally accepted the completion (the effective parent after any

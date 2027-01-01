@@ -22,6 +22,7 @@ import pytest
 from tests.support.notification_fixtures import notification_payloads
 from zeta import storage_format
 from zeta.accounts import model_listings
+from zeta.accounts import pool as pool_format
 from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
 from zeta.agent.receipt import encode_json
@@ -326,6 +327,17 @@ def test_strict_production_validators_are_bound_to_registry(
     }
     claim = {"version": 1, "matches": [match]}
     validate_registration = store_entry("notification_context_registered")
+    pool_row = {
+        "version": 1,
+        "picks": {"codex:first": [{"at": 1.0, "model": "gpt-5.6-luna"}]},
+        "marks": {"codex:first": {"cause": "rate_limit", "until": 2.0}},
+        "extra_usage": {"codex:first": True},
+        "login": {"codex:second": 3.0},
+        "alert": {
+            "episode": "e1", "accounts": ["codex:first"], "classes": ["default"],
+            "refs": {"codex:first": "r1"}, "session_id": None, "attention_id": None, "opened_at": 4.0,
+        },
+    }
 
     def exact(label: str, fields: set[str]) -> Validator:
         return lambda payload: _exact_dict(payload, fields, label)
@@ -677,6 +689,12 @@ def test_strict_production_validators_are_bound_to_registry(
     }
     window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
     fleet = notification_payloads()["fleet_message"]
+    compact_mirror = {
+        "origin": "notification", "kind": "agent_completion", "child_instance_id": "root:1:1",
+        "child_session_path": "/sessions/root/agents/1/agents/1", "description": "work", "status": "completed",
+        "report_status": "done", "child_category": "completed", "child_disposition": "board_only",
+        "display_only": True, "mirror_of": {"session": "agents/1", "id": "a" * 32, "seq": 3},
+    }
     fleet_envelope = {**fleet["fleet"], "on_behalf_of": {"label": "ops"}}
     cases = [
         ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
@@ -696,6 +714,14 @@ def test_strict_production_validators_are_bound_to_registry(
         ShapeCase("child_recovered_notification", validate_child_recovered, recovered, frozenset(recovered)),
         ShapeCase("child_suspended_notification", validate_child_recovered, suspended, frozenset(suspended) - {"code", "next_retry_at"}),
         ShapeCase("fleet_notification", store_entry("notification"), fleet, frozenset(fleet)),
+        ShapeCase("agent_completion_mirror", store_entry("notification"), compact_mirror, frozenset({
+            "child_instance_id", "child_session_path", "description", "status", "display_only", "mirror_of",
+        })),
+        ShapeCase(
+            "agent_completion_mirror.mirror_of",
+            lambda pointer: store._validate_row_write("notification", {**compact_mirror, "mirror_of": pointer}),
+            compact_mirror["mirror_of"], frozenset({"session", "id", "seq"}),
+        ),
         ShapeCase("fleet_message_envelope", lambda data: store_entry("notification")({**fleet, "fleet": data}),
                   fleet_envelope, frozenset(fleet_envelope) - {"on_behalf_of"}),
         ShapeCase("fleet_attribution_claim",
@@ -977,6 +1003,23 @@ def test_strict_production_validators_are_bound_to_registry(
         ShapeCase(
             "account_model_listing.attempt", model_listings._attempt, listing["attempt"],
             frozenset(listing["attempt"]),
+        ),
+        ShapeCase(
+            "account_pool",
+            lambda row: pool_format.decode_pool(json.dumps(row).encode()),
+            pool_row, frozenset(pool_row),
+        ),
+        # test-contract: seam the pool's nested-row validators, the owners of these key sets.
+        ShapeCase("account_pool.pick", pool_format._pick, pool_row["picks"]["codex:first"][0], frozenset({"at", "model"})),
+        # test-contract: seam the pool's nested-row validators, the owners of these key sets.
+        ShapeCase("account_pool.mark", pool_format._mark, pool_row["marks"]["codex:first"], frozenset({"cause", "until"})),
+        # test-contract: seam the pool's nested-row validators, the owners of these key sets.
+        ShapeCase("account_pool.alert", pool_format._alert, pool_row["alert"], frozenset(pool_row["alert"])),
+        ShapeCase(
+            "account_pool_wake",
+            # test-contract: seam the pool.wake decoder, the owner of this key set.
+            lambda row: pool_format._decode_wake(json.dumps(row).encode()),
+            {"version": 1, "seq": 3}, frozenset({"version", "seq"}),
         ),
         ShapeCase(
             "memory_history_provenance",
@@ -2290,7 +2333,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 CHILD_PARK and WATCH_INPUT
+    assert current["writer_epoch"] == 38  # 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR, 37 account autopilot, 38 CHILD_PARK and WATCH_INPUT
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2338,7 +2381,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 CHILD_PARK and WATCH_INPUT
+    assert current["writer_epoch"] == 38  # 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR, 37 account autopilot, 38 CHILD_PARK and WATCH_INPUT
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

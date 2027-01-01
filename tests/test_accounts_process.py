@@ -307,8 +307,12 @@ def test_start_with_a_loaded_registry_still_sweeps_an_orphan_directory(
     result = _headless_start(tmp_path)
 
     assert not orphan.exists(), result.stderr
-    # the started session's listing refresher may record its (failed) fetch beside the login
-    after = {name: data for name, data in _account_files(tmp_path).items() if not name.endswith("/models.json")}
+    # the started session's listing refresher may record its (failed) fetch beside the login, and its turn's
+    # refused login records a pool fact (pool.json); neither is a swept account file
+    after = {
+        name: data for name, data in _account_files(tmp_path).items()
+        if not name.endswith("/models.json") and name not in ("pool.json", "pool.lock")
+    }
     assert after == kept
 
 

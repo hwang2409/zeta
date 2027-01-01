@@ -3,6 +3,98 @@
 ## status
 
 phase 1 account storage, selection, mutable display labels, and offline identity display are implemented. phase 2 verified explicit usage refresh and phase 3 verified exhaustion recovery are implemented.
+account autopilot (model classes, the machine-wide pool, continuous failover, remote login, and device pairing) is implemented; see the next section. it replaces the one-key switch offer of phase 3.
+
+## account autopilot
+
+```mermaid
+flowchart TD
+    R["request refused: usage limit, account limit, logged out, or model unavailable"] --> D["Deciding: AccountPool.choose (machine-wide pool.json)"]
+    D -->|"same model, another account has room"| M["move: same conversation and worktree"]
+    D -->|"next model of the class on any provider"| S["switch model"]
+    M --> E["one account_failover line; no agent wakes"]
+    S --> E
+    D -->|"no account has room for any class model"| X["Exhausted"]
+    X --> A["one host-wide deferred attention item"]
+    X --> W["child waits held; a user turn on a logged-out root waits"]
+    L["login: zeta login, /accounts login, or remote login_start"] --> K["pool.wake bump"]
+    K --> D
+    K --> C["item closes"]
+```
+
+**model classes.** a class is an ordered list of models across providers in the
+home `~/.zeta/settings.toml`:
+
+```toml
+model_class = "frontier"          # the root session's class (optional)
+
+[model_classes]
+frontier = ["gpt-6.2-sol", "claude-opus-5-5"]
+```
+
+the packaged class `default` is the default claude model, then the default codex
+model. each entry goes through the model successor rule; an unknown or refused
+model is dropped with one notice. an agent profile (`~/.zeta/agents/*.md`) sets
+`model_class: <name>` to put its children in a class. `model` alone means account
+moves on that one model only; `model` and `model_class` together is an error; a
+profile with neither uses `default`. a stale `fallback_model:` key does nothing
+and logs one notice (`fallback_model was removed; use model_class`). an explicit
+`model=` on an `agent` call continues down the class when the model is a member.
+a root session uses the top-level `model_class`; with none, it moves accounts on
+its own model only.
+
+**the machine-wide pool.** every zeta process on the host shares
+`accounts/pool.json`: recent automatic picks (each costs 10 points of headroom for
+120 seconds, so concurrent spawns spread), refusal marks another process saw
+(`rate_limit`, `usage_limit`), refused extra-usage top-ups, and accounts that need
+a login. a new child asks the pool for the account with the most headroom.
+`/accounts` and serve `account_pool_status` show the pool rows and the class rows.
+
+**continuous failover.** a child or a root session refused for a usage limit, an
+account limit, a lost login, or an unavailable model runs Deciding: first the same
+model on another account, then the next model of its class. a move or switch keeps
+the conversation and worktree, prints one line (`session switched codex:first ->
+codex:second (usage limit)`), and wakes no model. it repeats as often as the
+session is refused; a flap guard keeps it from moving straight back to an account
+it just left. the account a user picked in `/accounts` (or serve `account_switch`)
+is a preference: Deciding tries it first while it has room and never stops a move.
+an API-key provider is never a failover target. with no target, a background child
+waits held and wakes its parent once with `child_hold`; a logged-out root user turn
+waits for the pool (`waiting for an account (login required); log in to resume`).
+a one-shot root (`zeta -p`) never waits: with no target it ends at once with the
+limit error.
+
+**the one exhausted-class item.** when no account has room for any model of a
+class, zeta files one host-wide `deferred:` attention item for the spent account
+set, however many sessions and classes run out on it. its text names, per
+account, the reset time or the login command, and a web login link only when a
+running serve has a web origin. any listed account usable again (a login, a reset,
+a cleared mark) closes the item, and the waiting children continue by themselves.
+if the operator dismisses the item while the class is still out, the next
+Deciding pass of a waiting session files it again.
+
+**login, local or remote.** on the host: `zeta login <provider> --account <name>
+--replace` or `/accounts login <provider> <name>` in the TUI. from another device:
+a serve controller sends `login_start {account, remote: true}` and completes the
+attempt there (codex device code; anthropic by sending the callback URL with
+`login_complete`). every path publishes through one step that clears the
+account's login flag and wakes waiting sessions. an attempt is single use and
+ends after 10 minutes; logins run one at a time per provider.
+
+**device pairing.** a phone or another browser gets its own device token from one
+pairing, so a login link works without pasting a serve token:
+
+| step | host command | TUI |
+|---|---|---|
+| mint a code (10 minutes, single use) | `zeta serve devices pair` | `/devices pair` |
+| list paired devices | `zeta serve devices list` | `/devices list` |
+| revoke one or all | `zeta serve devices revoke <device_id>` or `--all` | `/devices revoke <device_id>` or `all` |
+
+a running serve closes the sockets of a revoked device within a second. the link
+in the attention item is `<web origin>/#/login/<ref>` from `zeta serve --web
+--web-origin <url>`; the ref is not a secret and grants nothing, and it dies when
+its account logs in or the episode closes. serve shapes are in
+[serve protocol](serve-protocol.md#account-failover-account_failover_v1-feature).
 
 ## first run
 
@@ -52,7 +144,7 @@ v1 has three vertical phases:
    render-path test in the same change.
 3. **exhaustion recovery:** recognize only verified provider signals, save attached
    usage, and offer a one-key switch or the picker. never replay the failed request
-   and never switch automatically.
+   and never switch automatically. (superseded by [account autopilot](#account-autopilot).)
 
 api-key auth and ollama are not account types. anthropic api-key auth remains an
 explicit mode, and ollama has no oauth store ([`factory.py:41-73`](../src/zeta/providers/factory.py#L41-L73)).
@@ -428,10 +520,9 @@ resume of pre-rollout metadata without a saved selection.
 classify exhaustion only from verified provider-specific fixture fields and
 accepted values. attach the validated usage snapshot to the account. never treat
 an unknown 429, missing field, or changed schema as exhaustion; retain the
-existing bounded retry behavior. after a subscription-limit failure, offer one
-key to switch when exactly one alternative has fresh, verified usage and is not
-known exhausted. otherwise open `/accounts`. switching never retries or replays
-the failed request.
+existing bounded retry behavior. after a subscription-limit failure, the session
+fails over through the pool (see [account autopilot](#account-autopilot)); zeta
+no longer offers a one-key switch.
 
 The implemented Codex rule requires HTTP 429 and
 `error.type == "usage_limit_reached"` from the Responses error body, with integer
@@ -459,7 +550,7 @@ exhaustion recovery. this ordering gives surface parity in the phase that adds
 the surface.
 
 later: passive header capture, concurrent login flows, the legacy cli alias,
-remote revocation, rich gamma accounts ui or login protocol, automatic failover,
+remote revocation, rich gamma accounts ui or login protocol,
 renaming, and any eviction-summary account path (eviction summaries were removed
 in #529).
 

@@ -359,7 +359,12 @@ async def test_grandchild_completion_reaches_parent_before_root_mirror(
         (parent_row,) = tree.stores["root:1"].agent_notifications(pending_only=False)
         (mirror_row,) = tree.root.agent_notifications(pending_only=False)
         assert parent_row.data["child_category"] == "completed"
-        assert mirror_row.data == {**parent_row.data, "display_only": True, "child_disposition": "board_only"}
+        # the root stores a compact mirror that points at the receipt it follows
+        assert mirror_row.data["mirror_of"] == {"session": "agents/1", "id": parent_row.id, "seq": parent_row.seq}
+        assert "text" not in mirror_row.data
+        assert tree.root.completion_mirror_payload(mirror_row.data) == {
+            **parent_row.data, "display_only": True, "child_disposition": "board_only",
+        }
         assert tree.stores["root:1"].agent_children() == {}
     finally:
         tree.close()
@@ -413,7 +418,11 @@ async def test_parent_receipt_first_keeps_marker_open_until_root_mirror_is_durab
         (mirror,) = tree.root.agent_notifications(pending_only=False)
         # the recovered mirror carries the completion category, admitted as at a live root
         assert receipt.data["child_category"] == "completed"
-        assert mirror.data == {**receipt.data, "display_only": True, "child_disposition": "board_only"}
+        # recovery writes the receipt's compact mirror, read back as the full one
+        assert mirror.data["mirror_of"] == {"session": "agents/1", "id": receipt.id, "seq": receipt.seq}
+        assert tree.root.completion_mirror_payload(mirror.data) == {
+            **receipt.data, "display_only": True, "child_disposition": "board_only",
+        }
     finally:
         tree.close()
 

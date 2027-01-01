@@ -649,6 +649,18 @@ class AttentionStore:
         ):
             self._write_at(attention_fd, record)
 
+    def revise(self, attention_id: str, *, title: str, why: str) -> AttentionRecord:
+        """Replace an open item's ask and why under the resolution lock; a resolved item stays as it is."""
+        title, why = _one_line(title, "ask"), why.strip()
+        if not why or len(why) > MAX_WHY_CHARS:
+            raise ValueError(f"why must be nonempty and at most {MAX_WHY_CHARS} characters")
+        with self._resolution_lock() as attention_fd:
+            record = self._read_at(attention_fd, attention_id)
+            if record.status == "open" and (record.title, record.why) != (title, why):
+                record = replace(record, title=title, why=why)
+                self._write_at(attention_fd, record)
+            return record
+
     @staticmethod
     def _read_at(attention_fd: int, attention_id: str) -> AttentionRecord:
         _check_id(attention_id)

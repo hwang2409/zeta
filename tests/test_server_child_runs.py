@@ -651,14 +651,16 @@ async def test_pinned_child_row_carries_provider_switch_over_serve(tmp_path: Pat
             with ConversationStore(root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease) as child:
                 child.record_agent_lifecycle_start(
                     model="offline", handle=run_id, started_at="2026-11-08T00:00:00+00:00", depth=1,
-                    agent_type="general", description="work", provider_switch={"state": "pinned"},
+                    agent_type="general", description="work",
                 )
+                # an older writer's pinned record stays readable
+                child.record_agent_provider_switch(model="offline", selected_accounts={}, record={"state": "pinned"})
                 return str(child.session_dir), child.agent_lifecycle()
 
         path, lifecycle = await asyncio.to_thread(seed_child)
         assert lifecycle is not None
         await root._commit_storage_command(_RegisterAgentChildCommand(
-            tool_call=ToolCall("agent-call", "agent", {"background": True, "pin_provider": True}),
+            tool_call=ToolCall("agent-call", "agent", {"background": True}),
             child_session_path=path, child_instance_id=run_id, description="work", background=True,
             agent_type="general", accepts_follow_ups=False, explicit_finish=False, turns_used=0,
         ))
@@ -1301,11 +1303,16 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
 
         async def check(kind, *, live=True):
             [notice] = [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind]
-            assert notice.data.get("harness") == harness, f"canonical {kind} must keep the external lifecycle identity"
-            assert ("harness" in notice.data) == (harness is not None)
+            # a compact root mirror keeps the identity in the receipt it points at
+            stored = root.completion_mirror_payload(notice.data)
+            assert stored.get("harness") == harness, f"canonical {kind} must keep the external lifecycle identity"
+            assert ("harness" in stored) == (harness is not None)
             history = await client.request("history", "session_history", scope)
             [data] = [row["notification"] for row in history["result"]["messages"] if row.get("id") == notice.id]
             assert data.get("harness") == harness
+            if "mirror_of" in notice.data:
+                # serve shows a compact root mirror as the full row it replaced
+                assert "mirror_of" not in data and data["text"] == stored["text"]
             if live:
                 wire = "sub_agent_receipt" if kind == "agent_completion" else kind
                 frame = await await_or_fail(client.event(wire), what=f"live {kind}")
@@ -1389,8 +1396,10 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
                 [receipt] = parent.agent_notifications(pending_only=False)
                 # Only root admission differs: the lead's receipt is delivered, the root mirror is board-only.
                 assert first.data.get("child_disposition") == "board_only" and "child_disposition" not in receipt.data
+                assert "text" not in first.data and first.data["mirror_of"]["id"] == receipt.id
                 assert {**receipt.data, "display_only": True} == {
-                    key: value for key, value in first.data.items() if key != "child_disposition"
+                    key: value for key, value in root.completion_mirror_payload(first.data).items()
+                    if key != "child_disposition"
                 }
             return
         notice = await check(kind)

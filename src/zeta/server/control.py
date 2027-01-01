@@ -659,14 +659,15 @@ class ServeControl:
                 self._grace_task = None
 
     async def _disconnect_turn(self) -> None:
-        if self._turn_task is not None and not self._turn_task.done():
-            loop = self.runtime.loop
-            if loop is not None:
+        task = self._turn_task
+        if task is not None and not task.done():
+            if (loop := self.runtime.loop) is not None:
                 loop.abort(steering_drop_reason=None)
             self._turn_cancel_outcome = TurnOutcome.DISCONNECTED
-            self._turn_task.cancel()
-            await asyncio.gather(self._turn_task, return_exceptions=True)
-        self._turn_task = None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if self._turn_task is task:  # its done callback may start a queued wake: keep owning that turn
+            self._turn_task = None
         self._approvals.prune_ended()
 
     async def close(self) -> None:

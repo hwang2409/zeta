@@ -1085,6 +1085,8 @@ class StreamEventType(StrEnum):
     ACCOUNT_LIMIT = "account_limit"
     ACCOUNT_STATE_UNKNOWN = "account_state_unknown"
     MODEL_SUCCESSOR = "model_successor"
+    # a child continued on another account or model of its class (ZETA-630)
+    ACCOUNT_FAILOVER = "account_failover"
     TURN_END = "turn_end"
     AGENT_END = "agent_end"
     NOTIFICATION_CONTEXT_ASSOCIATED = "notification_context_associated"

@@ -32,6 +32,7 @@ from zeta.core.session_files import (
 from zeta.core.store import TranscriptLoadError
 from zeta.core.store._log import PersistedAppend
 from zeta.core.transcript_recovery.runtime import format_repair_transcript_command
+from zeta.locking import open_created
 from zeta.transcript_search.source import (
     _Cursor,
     _prefix_digest,
@@ -1147,7 +1148,7 @@ class _ProjectFileGuard:
         if not self.thread_lock.acquire(blocking=not self.mode & fcntl.LOCK_NB):
             raise BlockingIOError("transcript index lock is held")
         try:
-            self.fd = os.open(
+            self.fd = open_created(
                 self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
             )
             fcntl.flock(self.fd, self.mode)

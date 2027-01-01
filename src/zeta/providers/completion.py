@@ -10,7 +10,7 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial, wraps
 from typing import Any, Protocol
@@ -372,7 +372,9 @@ class CompletionControl:
     task_deadline: float | None
     # the session's account identity; a change ends a rate-limit hold at once
     account_generation: Callable[[], object] | None = None
-    # records a subscription limit and returns the user's recovery suggestion, if any
+    # the account pool's wake stamp; a change hands the hold back to Deciding (never a bare retry)
+    pool_wake: Callable[[], object] | None = None
+    # records a subscription limit and returns its ``account_limit`` event data
     account_limit: Callable[[object], Awaitable[dict[str, object] | None]] | None = None
     session_tree_turn: TurnLease | None = None
 
@@ -523,6 +525,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._selected_account = _selected_account(control.account_generation)
         self._token_credential: object = None
         self._attempt_credential = _CredentialSelection()
+        self._hold_pool: object = None  # the account pool's wake stamp when the hold began
+        self._hold_notice: StreamEvent | None = None
         self._logical_call = current_logical_call()
 
     def __aiter__(self) -> CompletionRun:
@@ -545,7 +549,16 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             if self._pending_retry is not None:
                 plan = self._pending_retry
                 self._pending_retry = None
-                await self._wait_for_retry(plan)
+                remaining = await self._wait_for_retry(plan)
+                if remaining is not None and self._hold_notice is not None:
+                    # the pool woke: the hold notice again, so the consumer decides, then the hold goes on
+                    # without ``usage``: the held attempt's usage is already counted
+                    notice = {key: value for key, value in self._hold_notice.data.items() if key != "usage"}
+                    self._pending.append(StreamEvent(StreamEventType.RETRY, data={
+                        **notice, "delay": remaining, "wake": "pool",
+                    }))
+                    self._pending_retry = replace(plan, delay=remaining)
+                    continue
                 self._control.budget.record_retry(plan)
             if self._attempt is None and not await self._open_attempt():
                 await self._terminate()
@@ -934,12 +947,16 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._pending.append(notice)
         self._reset_emitted_output()
         if plan.subscription_limit is not None and self._control.account_limit is not None:
-            # a suggestion only: the runtime never switches accounts by itself
-            suggestion = await self._control.account_limit(error)
-            if suggestion is not None:
-                self._pending.append(StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=suggestion))
+            # the spent account and its reset; failover acts on the hold notice that precedes it
+            limit = await self._control.account_limit(error)
+            if limit is not None:
+                self._pending.append(StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=limit))
         self._pending_retry = plan
         self._rate_limit_hold = plan.is_rate_limit_hold
+        if plan.is_rate_limit_hold:
+            pool = self._control.pool_wake
+            self._hold_pool = pool() if pool is not None else None
+            self._hold_notice = notice
         return True
 
     def _reset_emitted_output(self) -> None:
@@ -968,16 +985,17 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 ))
         return operation
 
-    async def _wait_for_retry(self, plan: RetryPlan) -> None:
+    async def _wait_for_retry(self, plan: RetryPlan) -> float | None:
+        """None when the retry is due; the hold's remaining seconds when the account pool woke it."""
         operation = self._observe_retry(plan, RetryStage.WAIT)
         if operation is not None:
             start = operation.offset_ns()
         result = Result.SUCCESS
         try:
             if self._rate_limit_hold:
-                await self._wait_for_rate_limit_hold(plan.delay)
-            else:
-                await self._wait_step(plan.delay)
+                return await self._wait_for_rate_limit_hold(plan.delay)
+            await self._wait_step(plan.delay)
+            return None
         except BaseException as exc:
             result = Result.CANCELLED if isinstance(exc, asyncio.CancelledError) else Result.FAILED
             raise
@@ -986,24 +1004,31 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 operation.phase(PhaseFact('wait', start, operation.offset_ns()))
                 operation.finish(OperationOutcome(Kind.MODEL, result))
 
-    async def _wait_for_rate_limit_hold(self, delay: float) -> None:
-        """Wait out a hold; a re-login wakes it, an account switch ends this run."""
+    async def _wait_for_rate_limit_hold(self, delay: float) -> float | None:
+        """Wait out a hold; a re-login wakes it, an account switch ends this run, a pool wake returns."""
 
-        wake = await _wait_for_hold_change(
+        wake, remaining = await _wait_for_hold_change(
             delay, RATE_LIMIT_CREDENTIAL_POLL_SECONDS, self._wait_step,
             getattr(self._adapter, "token_store", None), credential_fingerprint,
             self._attempt_credential.fingerprint, self._control.account_generation, self._selected_account,
+            self._control.pool_wake, self._hold_pool,
         )
         if wake is _HoldWake.SWITCHED:
             self._closed = True  # the caller redispatches on the new account
             self._fact(Decision.ACCOUNT_SWITCH)
             raise ProviderAccountSwitched("session account changed during rate-limit hold")
+        if wake is _HoldWake.POOL:
+            # an account became usable again; this account is still held, so no retry here
+            pool = self._control.pool_wake
+            self._hold_pool = pool() if pool is not None else None
+            return remaining
         if wake is _HoldWake.RELOGIN:
             self._token = self._token_credential = None
             self._refreshed = False
             self._fact(Decision.RESUME)
         else:
             self._fact(Decision.HOLD_OUTWAITED)
+        return None
 
     async def _wait_step(self, delay: float) -> None:
         await self._await_step(
@@ -1098,7 +1123,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
             data["text"] = (
                 f"{self._adapter.provider} {rate_limit_hold_text(data)} "
-                f"(log in again{'' if pinned else ' or switch account'} to resume sooner)"
+                "(log in again to resume sooner)"
             )
             return StreamEvent(StreamEventType.RETRY, data=data, upstream_response=response_from_error(error))
         if plan.is_account_lock:

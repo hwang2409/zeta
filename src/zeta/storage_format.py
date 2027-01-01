@@ -25,7 +25,7 @@ from .locking import format_lock, open_created, shape_lock
 from .locking._lease_release import RegistryLock, drain_releases
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 36
+WRITER_EPOCH: Final = 38
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -79,6 +79,11 @@ class StorageFeature(StrEnum):
     MODEL_LISTING = "model_listing"
     INBOX_RETIREMENT = "inbox_retirement"  # operator-retired inbox rows kept as a replay fence
     CHILD_CANCEL_REASON = "child_cancel_reason"  # cancel reason and retained-worktree handoff
+    COMPACT_COMPLETION_MIRROR = "compact_completion_mirror"  # root mirrors point at the receipt
+    WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
+    ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
+    # child_hold notices for a failover child waiting on a refused login or model
+    ACCOUNT_FAILOVER = "account_failover"
 
 
 FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
@@ -94,8 +99,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
-    StorageFeature.CHILD_PARK: 36,
-    StorageFeature.WATCH_INPUT: 36,
+    StorageFeature.CHILD_PARK: 38,
+    StorageFeature.WATCH_INPUT: 38,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,
@@ -125,12 +130,16 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
     StorageFeature.INBOX_RETIREMENT: 32,  # 31 is unassigned
     StorageFeature.CHILD_CANCEL_REASON: 35,  # terminal_transition cancel reason, lifecycle cancel_reason, worktree head/dirty
+    StorageFeature.COMPACT_COMPLETION_MIRROR: 36,  # root mirrors point at the receipt; 35 is CHILD_CANCEL_REASON
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
     # Every epoch is a fixed int literal (test_storage_feature_epochs forbids WRITER_EPOCH); recheck main+1 at merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
+    StorageFeature.WEB_DEVICES: 37,  # run/web-devices.json
+    StorageFeature.ACCOUNT_POOL: 37,  # accounts/pool.json, pool.wake
+    StorageFeature.ACCOUNT_FAILOVER: 37,  # child_hold login_required and model_unavailable
 }
 
 
@@ -242,6 +251,14 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "account_model_listing.home": frozenset({"device", "inode", "path"}),
     "account_model_listing.model": frozenset({"id", "rank", "listed"}),
     "account_model_listing.attempt": frozenset({"started_at", "outcome", "error"}),
+    # accounts/pool.json and accounts/pool.wake, ACCOUNT_POOL
+    "account_pool": frozenset({"version", "picks", "marks", "extra_usage", "login", "alert"}),
+    "account_pool.pick": frozenset({"at", "model"}),
+    "account_pool.mark": frozenset({"cause", "until"}),
+    "account_pool.alert": frozenset({
+        "episode", "accounts", "classes", "refs", "session_id", "attention_id", "opened_at",
+    }),
+    "account_pool_wake": frozenset({"version", "seq"}),
     "acp_agent_config": frozenset({"command", "args", "enabled"}),
     # Retired: stored google entries stay readable; no writer.
     "oauth.google": frozenset({
@@ -259,6 +276,12 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only", "harness",
     }),
     "fleet_notification": frozenset({"kind", "origin", "event_id", "operation_id", "fleet"}),
+    # a root display mirror that points at its receipt (COMPACT_COMPLETION_MIRROR)
+    "agent_completion_mirror": frozenset({
+        "origin", "kind", "child_instance_id", "child_session_path", "description", "status",
+        "report_status", "child_category", "child_disposition", "display_only", "mirror_of",
+    }),
+    "agent_completion_mirror.mirror_of": frozenset({"session", "id", "seq"}),
     "fleet_message_envelope": frozenset({"origin", "author", "authority", "from", "text", "on_behalf_of"}),
     "fleet_attribution_claim": frozenset({"label"}),
     "child_resume": frozenset({
@@ -452,7 +475,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "watch_spec.child": frozenset({"selector", "handle"}),
     "watch_spec.gh_run": frozenset({"selector", "repo", "run_id", "attempt"}),
     "watch_spec.pr_checks": frozenset({"selector", "repo", "pr", "head"}),
-    # sessions/<id>/runtime.lease; `control` (a serve's Unix socket path) is optional, epoch 36;
+    # sessions/<id>/runtime.lease; `control` (a serve's Unix socket path) is optional, epoch 38;
     # `refill` marks a transient history-index refill owner.
     "runtime_lease_owner": frozenset({"execution_epoch", "pid", "process_start", "surface", "control", "refill"}),
 }
@@ -498,6 +521,9 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
         "pending_prompt_ack", "pending_queue_closed", "terminal_transition",
     }),
     "account_model_listing.version": frozenset({1}),
+    "account_pool.version": frozenset({1}),
+    "account_pool.mark_cause": frozenset({"rate_limit", "usage_limit"}),
+    "account_pool_wake.version": frozenset({1}),
     "account_model_listing.attempt_outcome": frozenset({"in_flight", "succeeded", "failed"}),
     "account_model_listing.attempt_error": frozenset({
         "auth_failed", "rate_limited", "network", "invalid_response", "provider_error", "canceled",
@@ -508,6 +534,8 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "inbox.schema_version": frozenset({1}),
     "inbox.disposition": frozenset({"undeliverable", "discarded"}),
     "provider_cause.code": frozenset({"logged_out", "usage_limit", "provider_error"}),
+    # login_required and model_unavailable since ACCOUNT_FAILOVER
+    "child_hold.reason": frozenset({"rate_limit", "subscription_limit", "login_required", "model_unavailable"}),
     "memory.format": frozenset({1, 2}),
     "project.repo_agents": frozenset({"include", "ignore"}),
     "project.schema_version": frozenset({1}),
