@@ -16,13 +16,13 @@ from pathlib import Path
 from typing import Any, Final, Literal, Self
 
 from ...locking import open_created
+from ...locking._lease_release import release_later
 from ...runtime.offload import await_joined_offload
 from ...storage_format import (
     StorageFeature,
     StorageFormatError,
     feature_enabled,
     reject_unknown_keys,
-    release_later,
 )
 from ..session_files import (
     atomic_publish_file,

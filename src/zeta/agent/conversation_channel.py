@@ -35,6 +35,7 @@ from ..core.store._async_writes import _FinishAgentChildCommand
 from ..core.store._child_runs import child_run_segments
 from ..core.store._delivery_fold import is_ordinary_child_update
 from ..core.store._step_delivery import TerminalTargetSealedError
+from ..core.store.completion_mirror import compact_mirror, receipt_session
 from ..protocol.terminal_error import read_terminal_error
 from ..protocol.types import StreamEvent, StreamEventType
 from ..providers.rate_limit_hold import caller_outwaited
@@ -53,6 +54,21 @@ def _recipient_data(
     store: ConversationStore, data: Mapping[str, Any], *, root: bool,
 ) -> dict[str, Any]:
     return admit_child_notice(data, enabled=store.child_notice_disposition_enabled, root=root)
+
+
+def root_mirror_data(
+    root_store: ConversationStore,
+    mirror: dict[str, Any],
+    receipt: tuple[ConversationStore, ConversationEntry] | None,
+) -> dict[str, Any]:
+    """The root's display mirror: compact when its committed receipt can be named."""
+    if receipt is None or not root_store.compact_completion_mirrors_enabled:
+        return mirror
+    store, entry = receipt
+    session = receipt_session(root_store.session_dir.absolute(), store.session_dir.absolute())
+    if session is None or entry.data.get("child_instance_id") != mirror["child_instance_id"]:
+        return mirror
+    return compact_mirror(mirror, session=session, receipt=entry)
 
 
 def recover_completion_mirrors(
@@ -77,16 +93,28 @@ def recover_completion_mirrors(
         root_notification if direct
         else parent_store.sync_agent_completion_notification(child_instance_id)
     )
-    source = parent_notification or root_notification
-    if source is None and fallback_data is None:
+    # A compact root mirror is never a source by itself: its report is the receipt's.
+    if parent_notification is not None and not direct:
+        data = parent_notification.data
+    elif root_notification is not None:
+        data = root_store.completion_mirror_source(root_notification.data)
+    else:
+        data = None
+    data = data if data is not None else fallback_data
+    if data is None:
         return None
-    data = source.data if source is not None else fallback_data
-    assert data is not None
     receipt = {key: value for key, value in data.items() if key != "display_only"}
     child_lifecycle = finalize(receipt) if finalize is not None else None
-    root_created = False
+    root_created = parent_created = False
+    if not direct and parent_notification is None:
+        # The receipt goes first, so the root mirror can point at it.
+        parent_notification, parent_created = parent_store.append_agent_notification_if_absent(
+            _recipient_data(parent_store, receipt, root=False),
+        )
     if root_notification is None:
-        mirror = receipt if direct else {**receipt, "display_only": True}
+        mirror = receipt if direct else root_mirror_data(
+            root_store, {**receipt, "display_only": True}, (parent_store, parent_notification),
+        )
         root_notification, root_created = root_store.append_agent_notification_if_absent(
             _recipient_data(root_store, mirror, root=True),
         )
@@ -98,7 +126,8 @@ def recover_completion_mirrors(
 
         # This may be a mirror that won the race with recovery's first append.
         # Use its durable body, not the recovery fallback that lost the race.
-        stored = {key: value for key, value in root_notification.data.items() if key != "display_only"}
+        body = root_store.completion_mirror_source(root_notification.data) or receipt
+        stored = {key: value for key, value in body.items() if key != "display_only"}
         result = root_store._commit_delivery_input(NotificationInput(
             "child_completion", _recipient_data(root_store, stored, root=True),
             dedupe_key=child_instance_id,
@@ -107,12 +136,7 @@ def recover_completion_mirrors(
         root_created = bool(result.affected)
     if direct:
         parent_notification, parent_created = root_notification, root_created
-    elif parent_notification is None:
-        parent_notification, parent_created = parent_store.append_agent_notification_if_absent(
-            _recipient_data(parent_store, receipt, root=False),
-        )
-    else:
-        parent_created = False
+    assert parent_notification is not None
     if parent_created:
         publish_child_ended(child_instance_id, parent_notification.seq, child_lifecycle)
     if root_created and show is not None and owes_client_frame(root_notification):
@@ -941,16 +965,18 @@ class ConversationChannel:
         # crash in between leaves an open marker and restart recovery writes the
         # missing mirror. A refused (sealed) parent writes the mirror before the
         # retry, so a retry that lands at root upgrades it to the recipient's row.
+        # That early mirror stays full: its receipt does not exist yet. A mirror
+        # written after the receipt is compact and points at it.
         root_mirror: ConversationEntry | None = None
 
-        async def mirror() -> None:
+        async def mirror(receipt: tuple[ConversationStore, ConversationEntry] | None = None) -> None:
             nonlocal root_mirror
             if root_mirror is None and self._root_store is not parent_store:
                 root_result = await self.produce_to(
                     None,
                     NotificationInput(
                         "child_completion",
-                        {**data, "display_only": True},
+                        root_mirror_data(self._root_store, {**data, "display_only": True}, receipt),
                         dedupe_key=child_instance_id,
                     ),
                 )
@@ -961,7 +987,7 @@ class ConversationChannel:
             child_instance_id, build, show=False, before_reroute=mirror,
         )
         if marker_left_open:
-            await mirror()
+            await mirror((final_store, result.entries[0]))
             await self._finish_marker_everywhere(marker_key)
         # child_ended fires once, for the receipt actually created in the store
         # that finally accepted the completion (the effective parent after any

@@ -20,9 +20,9 @@ from tests.test_session_execution_owner import (
     _try_open,
 )
 from zeta.core.session import SessionManager
+from zeta.locking._lease_release import drain_releases, release_later
 from zeta.server import server as server_module
 from zeta.server.server import ZetaServer
-from zeta.storage_format import drain_releases, release_later
 
 _DEADLINE_SECONDS = 10
 

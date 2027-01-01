@@ -70,7 +70,7 @@ class _UnixSocketListener:
     ) -> _UnixSocketListener:
         await asyncio.to_thread(prepare_socket_directory, path.parent)
         # async-blocking: one local lock-file open at serve startup, moved unchanged from server.py
-        lock_fd = os.open(
+        lock_fd = open_created(
             f"{path}.lock",
             os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
             0o600,
@@ -329,7 +329,11 @@ class WebSocketServer:
             select_subprotocol=lambda _connection, protocols: (
                 "zeta.v1" if "zeta.v1" in protocols else None
             ),
-            compression=None,
+            # permessage-deflate only when the client offers it (browsers do);
+            # other clients keep raw frames. library defaults: window 12 bits,
+            # memLevel 5, about 40 KiB of zlib state per connection. max_size
+            # bounds the inflated size of incoming messages.
+            compression="deflate",
             open_timeout=_UPGRADE_TIMEOUT,
             close_timeout=1,
             max_size=MAX_FRAME_BYTES - 1,
@@ -514,11 +518,11 @@ async def run_server(server: ZetaServer) -> None:
     loop = asyncio.get_running_loop()
     monitor = process_update_monitor(package_file or "")
     unsubscribe = monitor.subscribe(server.publish_update)
-    stopped = asyncio.Event()
+    stopped = server.stop_requested
     installed: list[signal.Signals] = []
     for signum in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(signum, stopped.set)
+            loop.add_signal_handler(signum, server.stop_requested.set)
         except (NotImplementedError, RuntimeError):
             continue
         installed.append(signum)

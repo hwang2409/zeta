@@ -1101,8 +1101,8 @@ async def test_codex_limit_end_to_end_emits_account_limit_once_and_holds(
         "usage_endpoint",
         (UsageWindow("primary", 25, 10_080, now + timedelta(days=1)),),
     )
-    AccountUsage(context.store)._write(
-        second, snapshot, now, None, "succeeded", finished=now
+    await asyncio.to_thread(
+        AccountUsage(context.store)._write, second, snapshot, now, None, "succeeded", finished=now
     )
     payload = json.loads(FIXTURE.read_text())
     payload.pop("_fixture")

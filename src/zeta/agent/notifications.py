@@ -446,6 +446,12 @@ class AgentNotificationMixin:
                         elif event.type is StreamEventType.ERROR:
                             failure = event.error
                             outcome = "turn_limit" if getattr(failure, "code", None) == "max_turns" else "failed"
+                            # input the turn claimed but no provider accepted still shows its card once
+                            if (flow := self.step_delivery) is not None:
+                                for card in self._delivery_publication_events(
+                                    flow.unaccepted_publications(woken=notification_turn)
+                                ):
+                                    yield card
                         elif event.type is StreamEventType.AGENT_END:
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,

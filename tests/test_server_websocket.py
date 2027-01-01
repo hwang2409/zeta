@@ -54,6 +54,7 @@ async def _connect(
     origin: str | None = None,
     protocol_token: str | None = None,
     protocol_fields: list[str] | None = None,
+    extensions: str | None = None,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, int, dict[str, str]]:
     assert server._websocket is not None
     reader, writer = await asyncio.open_connection("127.0.0.1", server._websocket.port)
@@ -73,6 +74,8 @@ async def _connect(
         lines.extend(f"Sec-WebSocket-Protocol: {field}" for field in protocol_fields)
     elif protocol_token is not None:
         lines.append(f"Sec-WebSocket-Protocol: zeta.v1, zeta.bearer.{protocol_token}")
+    if extensions is not None:
+        lines.append(f"Sec-WebSocket-Extensions: {extensions}")
     writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
     await writer.drain()
     status, headers = await _read_http_headers(reader)
@@ -955,6 +958,123 @@ async def test_websocket_child_history_reads_child(tmp_path: Path) -> None:
         assert result["messages"][0]["content"][0]["text"] == "websocket-child"
     finally:
         await close_serve(server, writer)
+
+
+async def _read_message_frame(reader: asyncio.StreamReader) -> tuple[bool, int, bytes]:
+    """Return (rsv1, wire bytes, payload) for one unfragmented text frame."""
+    first, second = await asyncio.wait_for(reader.readexactly(2), TIMEOUT)
+    assert first & 0x0F == 1 and first & 0x80
+    size = second & 0x7F
+    header = 2
+    if size == 126:
+        size = int.from_bytes(await reader.readexactly(2), "big")
+        header += 2
+    elif size == 127:
+        size = int.from_bytes(await reader.readexactly(8), "big")
+        header += 8
+    payload = await asyncio.wait_for(reader.readexactly(size), TIMEOUT)
+    return bool(first & 0x40), header + size, payload
+
+
+@pytest.mark.asyncio
+async def test_websocket_negotiates_permessage_deflate_only_when_offered(
+    tmp_path: Path,
+) -> None:
+    import random
+    import zlib
+
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import Message, MessageRole
+
+    server = ZetaServer(home=tmp_path, port=0, ws_port=0, provider="codex")
+    metadata = await server.controllers.attached().runtime.create_session(
+        provider="codex", model="offline", cwd=tmp_path
+    )
+    root = server.controllers.attached().runtime.opened.store
+    child = ConversationStore(
+        root.session_dir / "agents", session_id="1", _storage_lease=root._storage_lease
+    )
+    child.start_agent_lifecycle(
+        model="offline",
+        handle=f"{metadata.session_id}:1",
+        started_at="2026-01-01T00:00:00+00:00",
+        depth=1,
+        agent_type="worker",
+        description="child",
+    )
+    rng = random.Random(625)
+    words = ["tool", "read", "src/zeta/server/transport.py", "passed", "é", "\u2014", "{\"k\": 1}", "\n"]
+    for index in range(60):
+        text = " ".join(rng.choice(words) + str(rng.randrange(10_000)) for _ in range(700))
+        child.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent(f"{index}: {text}")])
+        )
+    child.close()
+    await server.start()
+
+    async def history(extensions: str | None) -> tuple[dict[str, str], list[tuple[bool, int, bytes]]]:
+        reader, writer, status, headers = await _connect(
+            server,
+            token=None,
+            protocol_token=server._websocket.observer_token,
+            extensions=extensions,
+        )
+        assert status == 101
+        try:
+            frames = []
+            for request_id, method, params in (
+                (
+                    1,
+                    "hello",
+                    {
+                        "protocol_version": "1.2",
+                        "role": "observer",
+                        "features": ["serve_observers", "child_run_history"],
+                    },
+                ),
+                (
+                    2,
+                    "child_run_history",
+                    {"session_id": metadata.session_id, "run_id": f"{metadata.session_id}:1"},
+                ),
+            ):
+                await _send_json(
+                    writer,
+                    {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+                )
+                frames.append(await _read_message_frame(reader))
+            writer.write(_masked_frame((1000).to_bytes(2, "big"), opcode=8))
+            await writer.drain()
+            await _read_frame(reader)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        return headers, frames
+
+    try:
+        raw_headers, raw_frames = await history(None)
+        deflate_headers, deflate_frames = await history(
+            "permessage-deflate; client_max_window_bits"
+        )
+    finally:
+        await close_serve(server)
+
+    assert "sec-websocket-extensions" not in raw_headers
+    assert [rsv1 for rsv1, _size, _payload in raw_frames] == [False, False]
+    assert deflate_headers.get("sec-websocket-extensions", "").startswith(
+        "permessage-deflate"
+    ), deflate_headers
+    assert [rsv1 for rsv1, _size, _payload in deflate_frames] == [True, True]
+    inflate = zlib.decompressobj(-zlib.MAX_WBITS)
+    inflated = [
+        inflate.decompress(payload + b"\x00\x00\xff\xff")
+        for _rsv1, _size, payload in deflate_frames
+    ]
+    raw_join = raw_frames[1][2]
+    assert len(raw_join) > 200_000
+    assert json.loads(raw_join)["result"]["messages"][59]["content"][0]["text"].startswith("59: ")
+    assert inflated[1] == raw_join
+    assert deflate_frames[1][1] * 2 < raw_frames[1][1]
 
 
 @pytest.mark.asyncio
