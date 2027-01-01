@@ -11,6 +11,7 @@ from pathlib import Path
 
 _LOCK_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
 _LOCK_OPEN_ATTEMPTS = 16
+_READ_ATTEMPTS = 16
 
 
 class MachineIdError(OSError):
@@ -21,31 +22,38 @@ def valid_machine_id(value: object) -> bool:
     return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
 
 
-def _owned_regular(fd: int) -> int:
-    info = os.fstat(fd)
+def _owned_regular(info: os.stat_result) -> int:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
         raise MachineIdError("unsafe machine identity file")
     return stat.S_IMODE(info.st_mode)
 
 
 def _read_id(home_fd: int, *, repair_mode: bool = False) -> str | None:
-    try:
-        fd = os.open(".machine-id", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=home_fd)
-    except FileNotFoundError:
-        return None
-    try:
-        mode = _owned_regular(fd)
-        raw = os.read(fd, 257)
-        value = raw.decode("ascii", errors="replace").strip()
-        if len(raw) == 257 or not valid_machine_id(value):
+    # A concurrent publish can replace .machine-id after this open; the opened
+    # inode then has no link. That is a stale read, not an unsafe file: reopen
+    # the name. Publishers hold the lock, so the locked read settles at once.
+    for _ in range(_READ_ATTEMPTS):
+        try:
+            fd = os.open(".machine-id", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=home_fd)
+        except FileNotFoundError:
             return None
-        if mode != 0o600:
-            if not repair_mode:
+        try:
+            info = os.fstat(fd)
+            if info.st_nlink == 0:
+                continue
+            mode = _owned_regular(info)
+            raw = os.read(fd, 257)
+            value = raw.decode("ascii", errors="replace").strip()
+            if len(raw) == 257 or not valid_machine_id(value):
                 return None
-            os.fchmod(fd, 0o600)
-        return value
-    finally:
-        os.close(fd)
+            if mode != 0o600:
+                if not repair_mode:
+                    return None
+                os.fchmod(fd, 0o600)
+            return value
+        finally:
+            os.close(fd)
+    return None
 
 
 def _publish_id(home_fd: int, value: str) -> None:
@@ -87,7 +95,7 @@ def ensure_machine_id(home: Path) -> str:
                 return value
             lock = _open_lock(home_fd)
             try:
-                if _owned_regular(lock) != 0o600:
+                if _owned_regular(os.fstat(lock)) != 0o600:
                     os.fchmod(lock, 0o600)
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 if (value := _read_id(home_fd, repair_mode=True)) is not None:
