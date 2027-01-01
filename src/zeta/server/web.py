@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import re
+from dataclasses import dataclass
 from http import HTTPStatus
 from importlib.resources import files
 from ipaddress import ip_address, ip_network
@@ -33,6 +36,9 @@ _ASSETS = {
     "/web/delivery.js": ("delivery.js", "text/javascript"),
     "/web/notify.js": ("notify.js", "text/javascript"),
 }
+# The entry page stays uncached: the browser fetches it fresh on every load,
+# so a new install's asset references are never read from a stale copy.
+_ENTRY = "/"
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _TAILNET = re.compile(rf"(?:{_LABEL}\.)+ts\.net")
 _PRIVATE_NETWORKS = tuple(map(ip_network, (
@@ -88,12 +94,62 @@ class WebConnection(ServerConnection):
         super().data_received(data)
 
 
+@dataclass(frozen=True, slots=True)
+class _Asset:
+    """One static file with its gzip body and ETags, computed once at startup."""
+
+    body: bytes
+    gzip_body: bytes
+    mime: str
+    etag: str | None
+    gzip_etag: str | None
+
+    @classmethod
+    def load(cls, body: bytes, mime: str, *, revalidate: bool) -> _Asset:
+        digest = hashlib.sha256(body).hexdigest() if revalidate else None
+        return cls(
+            body, gzip.compress(body, compresslevel=9, mtime=0), mime,
+            f'"{digest}"' if digest else None, f'"{digest}.gz"' if digest else None,
+        )
+
+
+def _accepts_gzip(values: list[str]) -> bool:
+    """Apply RFC 9110 Accept-Encoding to gzip; anything unparsable means identity."""
+    qualities: dict[str, float] = {}
+    for item in ",".join(values).split(","):
+        coding, *params = (part.strip() for part in item.split(";"))
+        if not coding:
+            continue
+        quality = 1.0
+        for param in params:
+            name, _, value = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    quality = float(value.strip())
+                except ValueError:
+                    return False
+                if not 0 <= quality <= 1:
+                    return False
+        qualities[coding.lower()] = quality
+    quality = qualities.get("gzip", qualities.get("x-gzip", qualities.get("*", 0.0)))
+    return quality > 0
+
+
+def _none_match(values: list[str], etag: str) -> bool:
+    """RFC 9110 If-None-Match: weak comparison, or `*` for any current asset."""
+    for tag in ",".join(values).split(","):
+        tag = tag.strip()
+        if tag == "*" or tag.removeprefix("W/") == etag:
+            return True
+    return False
+
+
 class WebApp:
     def __init__(self, origin: str | None) -> None:
         self.proxy_origin = validate_web_origin(origin) if origin is not None else None
         package = files(__package__).joinpath("web_assets")
         self._assets = {
-            path: (package.joinpath(name).read_bytes(), mime)
+            path: _Asset.load(package.joinpath(name).read_bytes(), mime, revalidate=path != _ENTRY)
             for path, (name, mime) in _ASSETS.items()
         }
 
@@ -119,25 +175,40 @@ class WebApp:
         if not connection.head and (asset is None or "Upgrade" in request.headers):
             return None
         origin = self.browser_origin(request, port, required=False)
+        cache = "no-store"
         if not origin:
             response = connection.respond(HTTPStatus.FORBIDDEN, "Forbidden\n")
         elif asset is None:
             response = connection.respond(HTTPStatus.NOT_FOUND, "Not Found\n")
         else:
-            body, mime = asset
-            response = connection.respond(HTTPStatus.OK, "")
-            response.body = body
-            del response.headers["Content-Length"]
-            del response.headers["Content-Type"]
-            response.headers["Content-Length"] = str(len(body))
-            response.headers["Content-Type"] = f"{mime}; charset=utf-8"
+            compressed = _accepts_gzip(request.headers.get_all("Accept-Encoding"))
+            etag = asset.gzip_etag if compressed else asset.etag
+            if etag and _none_match(request.headers.get_all("If-None-Match"), etag):
+                response = connection.respond(HTTPStatus.NOT_MODIFIED, "")
+                del response.headers["Content-Length"]
+                del response.headers["Content-Type"]
+                response.body = b""
+            else:
+                body = asset.gzip_body if compressed else asset.body
+                response = connection.respond(HTTPStatus.OK, "")
+                response.body = body
+                del response.headers["Content-Length"]
+                del response.headers["Content-Type"]
+                response.headers["Content-Length"] = str(len(body))
+                response.headers["Content-Type"] = f"{asset.mime}; charset=utf-8"
+                if compressed:
+                    response.headers["Content-Encoding"] = "gzip"
+            response.headers["Vary"] = "Accept-Encoding"
+            if etag:
+                cache = "no-cache"
+                response.headers["ETag"] = etag
             ws_origin = origin.replace("http", "ws", 1)
             response.headers["Content-Security-Policy"] = (
                 "default-src 'none'; script-src 'self'; style-src 'self'; "
                 f"connect-src {ws_origin}{SOCKET_PATH}; "
                 "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             )
-        response.headers["Cache-Control"] = "no-store"
+        response.headers["Cache-Control"] = cache
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
         if connection.head:

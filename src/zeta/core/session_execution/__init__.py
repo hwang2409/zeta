@@ -17,7 +17,13 @@ from typing import Literal
 
 from ...locking import execution_lock
 from ...locking._lease_release import RegistryLock, drain_releases
-from ...storage_format import StorageFormatError, WriterLease, reject_unknown_keys
+from ...storage_format import (
+    StorageFeature,
+    StorageFormatError,
+    WriterLease,
+    feature_enabled,
+    reject_unknown_keys,
+)
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
 from ..session_files import SessionError, SessionInUseError, open_session_file
@@ -128,11 +134,24 @@ def _control_address(value: object) -> str | None:
     return value if len(value.encode("utf-8", "surrogatepass")) <= _CONTROL_MAX_BYTES else None
 
 
-def publish_serve_control(path: Path | None) -> None:
-    """Name the Unix socket this process's serve leases record, or clear it with None."""
+def publish_serve_control(path: Path, *, home_epoch: int) -> None:
+    """Name the Unix socket this process's serve leases record.
+
+    A home below CHILD_PARK's epoch never gets the ``control`` key: older
+    readers of that home reject a lease record with an unknown key.
+    """
 
     global _SERVE_CONTROL
-    _SERVE_CONTROL = None if path is None else _control_address(str(path))
+    enabled = feature_enabled(home_epoch, StorageFeature.CHILD_PARK)
+    _SERVE_CONTROL = _control_address(str(path)) if enabled else None
+
+
+def clear_serve_control(path: Path) -> None:
+    """Stop naming ``path``; a later serve's own socket stays published."""
+
+    global _SERVE_CONTROL
+    if _SERVE_CONTROL == _control_address(str(path)):
+        _SERVE_CONTROL = None
 
 
 def _owner_record(fd: int) -> dict[str, object] | None:

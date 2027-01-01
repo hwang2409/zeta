@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -14,7 +16,7 @@ from tests.support.owned import hang_guard
 from tests.test_server_websocket import _read_http_headers, close_serve
 from zeta.cli.main import build_parser
 from zeta.server import ZetaServer
-from zeta.server.web import validate_web_origin
+from zeta.server.web import _ASSETS, validate_web_origin
 
 _PROXY = "https://machine.tail123.ts.net"
 _FEATURES = ["multi_controller", "serve_observers", "list_sessions_paging", "session_in_scope"]
@@ -75,7 +77,9 @@ async def test_web_assets_and_printed_locations(tmp_path: Path, capsys) -> None:
         ):
             status, fields, body = await _fetch(port, path, headers=host)
             assert status == 200 and fields["content-type"] == f"{mime}; charset=utf-8" and body
-            assert fields["cache-control"] == "no-store"
+            assert "content-encoding" not in fields and fields["vary"] == "Accept-Encoding"
+            assert fields["cache-control"] == ("no-store" if path == "/" else "no-cache")
+            assert ("etag" in fields) is (path != "/")
             assert "default-src 'none'" in fields["content-security-policy"]
             assert fields["x-content-type-options"] == "nosniff"
             assert all(token.encode() not in body for token in secrets if token)
@@ -89,6 +93,72 @@ async def test_web_assets_and_printed_locations(tmp_path: Path, capsys) -> None:
         assert (await _fetch(port, "/", headers=host + f"Origin: {_PROXY}\r\n"))[0] == 403
         status, fields, _ = await _fetch(port, "/", headers="Host: machine.tail123.ts.net\r\n")
         assert status == 200 and "wss://machine.tail123.ts.net/web/socket" in fields["content-security-policy"]
+    finally:
+        await close_serve(server)
+
+
+_SECURITY = ("content-security-policy", "referrer-policy", "x-content-type-options")
+
+
+async def test_web_assets_gzip_and_revalidation(tmp_path: Path) -> None:
+    server = ZetaServer(home=tmp_path, port=0, web=True, provider="codex")
+    await server.start()
+    try:
+        ws = server._websocket
+        assert ws is not None and ws.web is not None
+        port = ws.port
+        host = f"Host: 127.0.0.1:{port}\r\n"
+        package = files("zeta.server").joinpath("web_assets")
+        etags: dict[str, str] = {}
+        for path, (name, _) in _ASSETS.items():
+            raw = package.joinpath(name).read_bytes()
+            status, fields, body = await _fetch(port, path, headers=host + "Accept-Encoding: gzip, deflate, br\r\n")
+            assert status == 200 and fields["content-encoding"] == "gzip", path
+            assert gzip.decompress(body) == raw and len(body) < len(raw), path
+            assert fields["content-length"] == str(len(body)) and fields["vary"] == "Accept-Encoding"
+            assert all(fields[name] for name in _SECURITY)
+            if path == "/":
+                assert fields["cache-control"] == "no-store" and "etag" not in fields
+                ims = "If-None-Match: *\r\n"
+                assert (await _fetch(port, path, headers=host + ims))[0] == 200
+                continue
+            assert fields["cache-control"] == "no-cache" and fields["etag"].startswith('"')
+            etags[path] = fields["etag"]
+            head = await _fetch(port, path, method="HEAD", headers=host + "Accept-Encoding: gzip\r\n")
+            assert head[0] == 200 and head[2] == b"" and head[1]["content-length"] == str(len(body))
+        app_js = "/web/app.js"
+        for encoding, matches in (
+            ("gzip", True), ("GZIP;q=0.5", True), ("x-gzip", True), ("*", True), ("br, *;q=0.1", True),
+            ("", False), ("identity", False), ("gzip;q=0", False), ("gzip;q=0, *", False),
+            ("*;q=0", False), ("br", False), ("gzip;q=bad", False), ("gzip;q=2", False),
+        ):
+            accept = f"Accept-Encoding: {encoding}\r\n"
+            status, fields, body = await _fetch(port, app_js, headers=host + accept)
+            assert status == 200 and ("content-encoding" in fields) is matches, encoding
+            assert fields["cache-control"] == "no-cache"
+            identity = (await _fetch(port, app_js, headers=host))[2]
+            assert (gzip.decompress(body) if matches else body) == identity, encoding
+            assert (fields["etag"] == etags[app_js]) is matches, encoding
+        gz = "Accept-Encoding: gzip\r\n"
+        tag = etags[app_js]
+        for none_match in (tag, f"W/{tag}", f'"other", {tag}', "*"):
+            status, fields, body = await _fetch(port, app_js, headers=host + gz + f"If-None-Match: {none_match}\r\n")
+            assert status == 304 and body == b"" and fields["etag"] == tag, none_match
+            assert fields["cache-control"] == "no-cache" and fields["vary"] == "Accept-Encoding"
+            assert all(fields[name] for name in _SECURITY), none_match
+            assert "content-length" not in fields and "content-type" not in fields
+        for none_match in ('"other"', tag.strip('"'), ""):
+            status, _, body = await _fetch(port, app_js, headers=host + gz + f"If-None-Match: {none_match}\r\n")
+            assert status == 200 and body, none_match
+        # A gzip tag never validates the identity body, and the other way round.
+        assert (await _fetch(port, app_js, headers=host + f"If-None-Match: {tag}\r\n"))[0] == 200
+        assert (await _fetch(port, app_js, headers=host + "Accept-Encoding: gzip\r\nAccept-Encoding: br\r\n"))[0] == 200
+        assert (await _fetch(port, app_js, headers=f"Host: localhost\r\nIf-None-Match: {tag}\r\n"))[0] == 403
+        # An upgrade that changes the bytes changes the tag, so the old tag gets a full body.
+        upgraded = b"export const upgraded = true;\n"
+        ws.web._assets[app_js] = type(ws.web._assets[app_js]).load(upgraded, "text/javascript", revalidate=True)
+        status, fields, body = await _fetch(port, app_js, headers=host + gz + f"If-None-Match: {tag}\r\n")
+        assert status == 200 and gzip.decompress(body) == upgraded and fields["etag"] != tag
     finally:
         await close_serve(server)
 

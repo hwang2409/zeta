@@ -224,6 +224,7 @@ class ServeContract:
         cls, root: Path, transport: Transport, *flags: str, scripted_provider: bool = True,
         provider: str | None = "codex", env_home_override: str | None = None,
         model: str | None = None, settings: str | None = None,
+        serve_flags: Iterable[str] = (),
     ) -> ServeContract:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         socket_path = short_socket_path(root)
@@ -258,6 +259,7 @@ class ServeContract:
             "--cwd",
             str(root),
             "--no-auto-memory",
+            *serve_flags,
             env=environment,
             cwd=root if env_home_override is not None else None,
             stdout=asyncio.subprocess.PIPE,

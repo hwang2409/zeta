@@ -27,6 +27,7 @@ from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_contract import ServeClient, ServeContract
 from tests.support.tui_render import render_full_screen
 from zeta import web_devices
+from zeta.accounts import pool_alert
 from zeta.cli.main import main
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
@@ -522,3 +523,31 @@ def _make_app(loop, home):
     app._active_session = session
     app._install_full_screen_layout(session)
     return app
+
+
+@pytest.mark.asyncio
+async def test_serve_discovery_publishes_web_origin_only_when_configured(tmp_path):
+    origin = "https://machine.tail123.ts.net"
+    with_root = tmp_path / "with_origin"
+    with_contract = await ServeContract.start(
+        with_root, "websocket", serve_flags=("--web", "--web-origin", origin),
+    )
+    try:
+        with_home = with_root / "home"
+        discovery = await asyncio.to_thread(_discovery, with_home)
+        assert discovery.get("web_origin") == origin
+        assert await asyncio.to_thread(pool_alert.web_origin, with_home) == origin
+    finally:
+        await with_contract.close()
+
+    without_root = tmp_path / "without_origin"
+    without_contract = await ServeContract.start(
+        without_root, "websocket", serve_flags=("--web",),
+    )
+    try:
+        without_home = without_root / "home"
+        discovery = await asyncio.to_thread(_discovery, without_home)
+        assert "web_origin" not in discovery
+        assert await asyncio.to_thread(pool_alert.web_origin, without_home) is None
+    finally:
+        await without_contract.close()
