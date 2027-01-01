@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -163,6 +163,25 @@ class ListedSessions:
             return self.project(metadata) == self._scope_id
         except ProjectRegistryError:
             return None
+
+
+def visible_sessions(
+    scope: ReadScope | None, manager: SessionManager, session_ids: Iterable[str],
+) -> frozenset[str]:
+    """Blocking: the given stored top-level sessions the rule lets this connection read.
+    An unresolved scope or registry, or an unreadable session, is not visible."""
+    if scope is None:
+        return frozenset()
+    listed = ListedSessions.read(manager.project_registry, scope)
+    visible = set()
+    for session_id in set(session_ids):
+        try:
+            metadata = manager.read_metadata(session_id)
+        except (SessionError, OSError, ValueError):
+            continue
+        if listed.in_scope(metadata):
+            visible.add(session_id)
+    return frozenset(visible)
 
 
 def require_visible(

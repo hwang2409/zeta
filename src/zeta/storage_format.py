@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import atexit
 import copy
 import fcntl
 import hashlib
@@ -14,8 +13,6 @@ import stat
 import sys
 import threading
 import time
-import weakref
-from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,9 +22,10 @@ from typing import Any, Final, Self
 
 from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
+from .locking._lease_release import RegistryLock, drain_releases
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 35
+WRITER_EPOCH: Final = 36
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -78,6 +76,7 @@ class StorageFeature(StrEnum):
     CATALOG_LOGIN_ID = "catalog_login_id"
     MODEL_LISTING = "model_listing"
     INBOX_RETIREMENT = "inbox_retirement"  # operator-retired inbox rows kept as a replay fence
+    CHILD_CANCEL_REASON = "child_cancel_reason"  # cancel reason and retained-worktree handoff
     WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
     ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
     # child_hold notices for a failover child waiting on a refused login or model
@@ -124,16 +123,17 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.MODEL_LISTING: 30,  # accounts/<p>/<n>/models.json
     StorageFeature.EVICTION_VIEW_ZLIB: 24,
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
-    StorageFeature.INBOX_RETIREMENT: 32,  # 31 is claimed by open PR #2733
+    StorageFeature.INBOX_RETIREMENT: 32,  # 31 is unassigned
+    StorageFeature.CHILD_CANCEL_REASON: 35,  # terminal_transition cancel reason, lifecycle cancel_reason, worktree head/dirty
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
     # Every epoch is a fixed int literal (test_storage_feature_epochs forbids WRITER_EPOCH); recheck main+1 at merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
-    StorageFeature.WEB_DEVICES: 35,  # run/web-devices.json
-    StorageFeature.ACCOUNT_POOL: 35,  # accounts/pool.json, pool.wake
-    StorageFeature.ACCOUNT_FAILOVER: 35,  # child_hold login_required and model_unavailable
+    StorageFeature.WEB_DEVICES: 36,  # run/web-devices.json
+    StorageFeature.ACCOUNT_POOL: 36,  # accounts/pool.json, pool.wake
+    StorageFeature.ACCOUNT_FAILOVER: 36,  # child_hold login_required and model_unavailable
 }
 
 
@@ -180,6 +180,17 @@ def storage_upgrade(home_epoch: int) -> StorageUpgrade | None:
 # reserved for the approval reconnect grace (not emitted yet). `server_restarted`
 # is written by restart recovery at or above APPROVAL_RESTART_REASON's epoch.
 # This is the one owner; _incremental_validation and the registry import it.
+# Why a child run was canceled. The parent picks one of CHILD_CANCEL_TOOL_REASONS
+# with agent_cancel (omitted: unspecified); serve clients send user_cancelled; the
+# harness names its own cause. This is the one owner of the closed set.
+CHILD_CANCEL_TOOL_REASONS: Final[frozenset[str]] = frozenset(
+    {"superseded", "no_longer_needed", "blocked", "wrong_scope", "other", "unspecified"}
+)
+CHILD_CANCEL_REASONS: Final[frozenset[str]] = CHILD_CANCEL_TOOL_REASONS | frozenset(
+    {"user_cancelled", "parent_cancelled", "session_abort", "session_shutdown", "caller_aborted", "setup_failed"}
+)
+
+
 APPROVAL_RESOLUTION_REASONS: Final[frozenset[str]] = frozenset(
     {"controller_disconnected", "turn_canceled", "child_cleanup", "grace_expired", "server_restarted"}
 )
@@ -327,7 +338,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     }),
     "zeta.child_run_spawn_operation_v1": frozenset({"version", "records"}),
     "zeta.child_run_spawn_operation_v1.worktree": frozenset({"name", "path", "branch", "base", "base_sha"}),
-    "agent_lifecycle.worktree": frozenset({"name", "path", "branch", "base", "base_sha", "state"}),
+    "agent_lifecycle.worktree": frozenset({"name", "path", "branch", "base", "base_sha", "state", "head", "dirty"}),
     "zeta.session_tree_budget_window_event_v1": frozenset({
         "transition", "event_id", "window_id", "session_tree_budget_window", "metric", "threshold_percent",
         "source_session_id", "source_kind", "previous_window_id", "skipped_windows",
@@ -379,6 +390,7 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "eviction_view_item": frozenset({"seq", "message"}),
     'todo_item': frozenset({'content', 'status'}),
     'response_action': frozenset({'action'}),
+    'response_action_reason': frozenset({'action', 'reason'}),
     'response_action_report': frozenset({'action', 'report'}),
     'response_report': frozenset({'head_sha', 'status', 'summary', 'verdict'}),
     'child_idle_notification': frozenset({'ask_parent_question_id', 'child_category', 'child_disposition', 'child_instance_id', 'child_session_path', 'description', 'display_only', 'kind', 'origin', 'status', 'text', "harness"}),
@@ -460,6 +472,7 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "child_lifecycle.retry_state": frozenset({"retrying", "stopped"}),
     "child_resume.account_pins": frozenset({"pending", "selected"}),
     "approval.resolution_reason": APPROVAL_RESOLUTION_REASONS,
+    "child_cancel.reason": CHILD_CANCEL_REASONS,
     "attention.kind": frozenset({"decision", "answer", "decided", "deferred"}),
     "attention.unverified_via": frozenset({"inbox", "relay"}),
     "account.provider": frozenset({"anthropic", "codex", "google", "openai"}),
@@ -528,6 +541,7 @@ RECOVERY_STATE_MEMORY_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
 )
 _MANIFEST = "storage-format.json"
 _LOCK = ".storage-format.lock"
+_WRITER_RUNTIME_FILES = frozenset({_LOCK})
 _BOOTSTRAP_WAIT_SECONDS = 10.0
 _BOOTSTRAP_NOTICE_SECONDS = 1.0
 
@@ -652,100 +666,6 @@ class PatchRecords:
 
 type Mutation = SetValue | DeleteValue | ReplaceSubtree | PatchRecords
 PublishBytes = Callable[[int, str, bytes], None]
-
-
-# Lease release that is safe to start from a garbage-collector finalizer.
-# The collector can run a finalizer at any allocation on any thread, including
-# while some thread holds a lease registry lock, so a finalizer that took that
-# lock could deadlock. A finalizer only queues the release with release_later
-# and never runs it. Normal code runs the queue at safe points with
-# drain_releases: after the last registry lock in the process is released,
-# before a lease is acquired, after an explicit close, and at exit. An explicit
-# close releases its own leases with release_now, never through the queue, so
-# its locks are free when it returns even if another thread is draining.
-# Release callbacks may take only RegistryLock locks.
-
-
-class _ThreadState(threading.local):
-    held = 0
-    draining = False
-
-
-_STATE = _ThreadState()
-_PENDING: deque[tuple[Callable[..., None], tuple[Any, ...]]] = deque()
-# Only normal code touches the process-wide count; finalizers never read it.
-_HELD_LOCK = threading.Lock()
-_held = 0
-
-
-def release_later(close: Callable[..., None], *args: Any) -> None:
-    """Finalizer callback: queue ``close(*args)`` for the next safe point. Takes no lock."""
-
-    _PENDING.append((close, args))
-
-
-def pending_releases() -> bool:
-    """Whether a release is queued. Takes no lock; a later append is seen next call."""
-
-    return bool(_PENDING)
-
-
-def drain_releases() -> None:
-    """Run queued releases; a no-op on a thread that holds a registry lock or is draining."""
-
-    if _STATE.held or _STATE.draining:
-        return
-    _STATE.draining = True
-    try:
-        # A collection inside a close only appends; this loop picks it up.
-        while True:
-            try:
-                close, args = _PENDING.popleft()
-            except IndexError:
-                return
-            try:
-                close(*args)
-            except Exception:  # noqa: BLE001 - a failed release must not fail the unrelated caller
-                sys.excepthook(*sys.exc_info())
-    finally:
-        _STATE.draining = False
-
-
-def release_now(finalizer: weakref.finalize) -> None:
-    """Explicit close: run the owner's own release here, at most once, then drain the queue."""
-
-    detached = finalizer.detach()  # the finalizer can no longer queue it too
-    if detached is not None:
-        _owner, _release_later, (close, *args), _kwargs = detached
-        close(*args)
-    drain_releases()
-
-
-atexit.register(drain_releases)
-
-
-class RegistryLock:
-    """A non-reentrant lock; the last holder in the process drains releases after it lets go."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-
-    def __enter__(self) -> None:
-        global _held
-        self._lock.acquire()
-        with _HELD_LOCK:
-            _held += 1
-        _STATE.held += 1
-
-    def __exit__(self, *_exc: object) -> None:
-        global _held
-        _STATE.held -= 1
-        with _HELD_LOCK:
-            _held -= 1
-            last = not _held
-        self._lock.release()
-        if last and _PENDING:
-            drain_releases()
 
 
 @dataclass(slots=True)
@@ -1050,44 +970,64 @@ def _publish_manifest(home_fd: int, epoch: int) -> None:
             pass
 
 
+@contextmanager
+def _exclusive_home(home_fd: int) -> Iterator[None]:
+    drain_releases()  # a dropped lease must not count as an active writer
+    fd = _open_lock(home_fd)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise StorageFormatError("stored-format home has active writers") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _check_target(expected_epoch: int, target_epoch: int, *, allow_same: bool = False) -> None:
+    if target_epoch > WRITER_EPOCH or target_epoch < expected_epoch or (
+        not allow_same and target_epoch == expected_epoch
+    ):
+        raise StorageFormatError("stored-format target must be newer and supported")
+
+
+def _check_epoch(observed: int, expected: int) -> None:
+    if observed != expected:
+        raise StorageFormatError(f"stored-format epoch changed: expected {expected}, found {observed}")
+
+
+def _needs_incarnations(expected: int, target: int) -> bool:
+    return expected < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target
+
+
+def _advance_locked(home_fd: int, *, expected_epoch: int, target_epoch: int) -> None:
+    """Mutate only under the caller's EX, after its epoch/backup preconditions."""
+    if _needs_incarnations(expected_epoch, target_epoch):
+        try:
+            migrate_incarnations(home_fd)
+        except (OSError, ValueError) as exc:
+            raise StorageFormatError("cannot migrate session incarnations") from exc
+    _publish_manifest(home_fd, target_epoch)
+
+
 def advance(
     home: str | Path, *, expected_epoch: int, target_epoch: int | None = None
 ) -> None:
     """Advance an idle home to a strictly newer supported writer epoch."""
-
     if target_epoch is None:
         target_epoch = WRITER_EPOCH
-    if target_epoch > WRITER_EPOCH or target_epoch <= expected_epoch:
-        raise StorageFormatError("stored-format target must be newer and supported")
+    _check_target(expected_epoch, target_epoch)
     path = Path(home).expanduser()
-    drain_releases()  # a lease this process dropped must not count as an active writer
     directory = private_dir(path, create=True)
     assert not isinstance(directory, Absent)
-    with directory:
-        fd = _open_lock(directory.fd)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise StorageFormatError("stored-format home has active writers") from exc
-            observed = _read_manifest(path, directory.fd, absent_epoch=0)
-            migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target_epoch
-            if migration and observed == target_epoch:
-                # Publication may have completed before the caller observed success.
-                os.fsync(directory.fd)
-                return
-            if observed != expected_epoch:
-                raise StorageFormatError(
-                    f"stored-format epoch changed: expected {expected_epoch}, found {observed}"
-                )
-            if migration:
-                try:
-                    migrate_incarnations(directory.fd)
-                except (OSError, ValueError) as exc:
-                    raise StorageFormatError("cannot migrate session incarnations") from exc
-            _publish_manifest(directory.fd, target_epoch)
-        finally:
-            os.close(fd)
+    with directory, _exclusive_home(directory.fd):
+        observed = _read_manifest(path, directory.fd, absent_epoch=0)
+        if _needs_incarnations(expected_epoch, target_epoch) and observed == target_epoch:
+            # Publication may have completed before the caller observed success.
+            os.fsync(directory.fd)
+            return
+        _check_epoch(observed, expected_epoch)
+        _advance_locked(directory.fd, expected_epoch=expected_epoch, target_epoch=target_epoch)
 
 
 def verify(home: str | Path, *, capability: int = WRITER_EPOCH) -> VerificationReport:

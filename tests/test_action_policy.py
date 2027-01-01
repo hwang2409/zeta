@@ -249,7 +249,14 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
                 "model.maxLength": 256,
             },
         ),
-        "agent_cancel": ("handle=string", "handle", {"handle.minLength": 1}),
+        "agent_cancel": (
+            "handle=string reason=string",
+            "handle",
+            {
+                "handle.minLength": 1,
+                "reason.enum": ["blocked", "no_longer_needed", "other", "superseded", "unspecified", "wrong_scope"],
+            },
+        ),
         "agent_output": (
             "handle=string limit=integer offset=integer",
             "handle",

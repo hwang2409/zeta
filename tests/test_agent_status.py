@@ -1952,7 +1952,7 @@ class _FollowUpRig:
         elif action == "settle":
             await self.flow.acknowledge_active()
         elif action == "cancel":
-            assert await self.child.cancel_explicit_child() is True
+            assert await self.child.cancel_explicit_child("unspecified") is True
             self.child.finish_agent_lifecycle("canceled", final_result="canceled")
         elif action == "finish":
             self.child.finish_agent_lifecycle("completed", final_result="done")

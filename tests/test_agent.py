@@ -12,7 +12,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AsyncExitStack, ExitStack
 from dataclasses import replace
-from functools import wraps
+from functools import partial, wraps
 from io import StringIO
 from itertools import count, pairwise
 from pathlib import Path
@@ -3587,7 +3587,7 @@ async def test_foreground_cancel_cancels_owned_background_descendant_only(
         "content": "tool execution canceled",
     }
     assert not sibling_task.done()
-    loop._background_owner.cancel("root:sibling")
+    loop._background_owner.cancel("root:sibling", "unspecified")
     await await_or_fail(
         asyncio.gather(sibling_task, return_exceptions=True),
         what="sibling task cleanup",
@@ -6085,7 +6085,7 @@ async def test_background_child_end_moves_unwatched_grandchild_marker_to_root(
         )
         if ending == "canceled":
             outcome = await await_or_fail(
-                loop._background_owner.cancel_and_wait(f"{store.session_id}:1"),
+                loop._background_owner.cancel_and_wait(f"{store.session_id}:1", "unspecified"),
                 what="child cancel",
             )
             assert outcome.status == "confirmed"
@@ -11445,7 +11445,7 @@ async def test_pending_store_lock_rejects_event_loop_thread(tmp_path: Path) -> N
         store.pending_prompt_queue.close_if_empty,
         store.pending_prompt_queue.close,
         lambda: store.pending_prompt_queue.accept_explicit_finish(report),
-        store.pending_prompt_queue.cancel_explicit_child,
+        lambda: store.pending_prompt_queue.cancel_explicit_child("unspecified"),
         store.pending_prompt_queue.explicit_finish_report,
         store.pending_prompt_queue.idle_nudge_eligible,
         store.pending_prompt_queue.terminal_transition,
@@ -13040,7 +13040,7 @@ async def test_accepted_delivery_publishes_exact_staged_ids_before_acknowledgeme
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("accepted", [False, True], ids=["before-acceptance", "after-acceptance"])
-async def test_provider_failure_publishes_and_acks_only_after_acceptance(
+async def test_provider_failure_publishes_once_and_acks_only_after_acceptance(
     tmp_path: Path, accepted: bool
 ) -> None:
     class FailingBackend(CompletionBackend):
@@ -13067,12 +13067,12 @@ async def test_provider_failure_publishes_and_acks_only_after_acceptance(
         for event in events
         if event.type is StreamEventType.AGENT_NOTIFICATION
     ]
+    # either way the card shows once before the error; only acceptance acknowledges
+    assert published == [notification_id]
+    assert types.index(StreamEventType.AGENT_NOTIFICATION) < types.index(StreamEventType.ERROR)
     if accepted:
-        assert published == [notification_id]
-        assert types.index(StreamEventType.AGENT_NOTIFICATION) < types.index(StreamEventType.ERROR)
         assert store.agent_notifications() == []
     else:
-        assert published == []
         assert [entry.id for entry in store.agent_notifications()] == [notification_id]
         assert loop.step_delivery.has_pending_edge
     await loop.close()
@@ -19392,7 +19392,7 @@ async def test_cancel_or_accepted_finish_racing_reminder_admission(
     )
     await await_or_fail(admission_reached.wait(), what="idle nudge admission")
     if terminal_action == "cancel":
-        assert await loop._child_run_owner.cancel() is True
+        assert await loop._child_run_owner.cancel("unspecified") is True
         accepted_report = None
     else:
         result = await registry.execute(
@@ -19415,7 +19415,7 @@ async def test_cancel_or_accepted_finish_racing_reminder_admission(
     )
     assert prompts == ["work"]
     assert run_consumer_module._IMMEDIATE_FINISH_REMINDER not in prompts
-    assert await loop._child_run_owner.cancel() is False
+    assert await loop._child_run_owner.cancel("unspecified") is False
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await await_or_fail(run, what="join canceled child")
@@ -21150,7 +21150,7 @@ async def test_agent_cancel_returns_within_bound_when_cleanup_is_stuck(
 
     owner.register("root:1", cancel, watcher)
 
-    assert await asyncio.wait_for(owner.cancel_and_wait("root:1"), timeout=10)
+    assert await await_or_fail(owner.cancel_and_wait("root:1", "unspecified"), what="cancel root:1")
 
     release.set()
     await asyncio.wait_for(owner.wait(), timeout=10)
@@ -21183,7 +21183,7 @@ async def test_agent_cancel_reports_failed_confirmation_and_allows_retry(
         nonlocal attempts
         attempts += 1
         confirmation = asyncio.create_task(
-            fail_confirmation() if attempts == 1 else fence.cancel()
+            fail_confirmation() if attempts == 1 else fence.cancel("unspecified")
         )
         return CancellationRequest(confirmation, watcher)
 
@@ -21251,7 +21251,7 @@ async def test_agent_cancel_reports_unconfirmed_on_timeout_without_claiming_succ
 
     async def confirm() -> bool:
         await asyncio.wait_for(release.wait(), 10)
-        return await fence.cancel()
+        return await fence.cancel("unspecified")
 
     def cancel() -> CancellationRequest:
         nonlocal attempts
@@ -21347,11 +21347,11 @@ async def test_concurrent_agent_cancel_waiters_share_failed_confirmation(
     store = ConversationStore(tmp_path)
     owner = BackgroundAgentOwner(store)
     release = asyncio.Event()
-    watcher = asyncio.create_task(asyncio.Event().wait())
+    watcher = asyncio.create_task(asyncio.wait_for(asyncio.Event().wait(), hang_guard()))
     attempts = 0
 
     async def fail_confirmation() -> bool:
-        await release.wait()
+        await await_or_fail(release.wait(), what="release confirmation")
         raise OSError("durable write failed")
 
     def cancel() -> CancellationRequest:
@@ -21360,9 +21360,9 @@ async def test_concurrent_agent_cancel_waiters_share_failed_confirmation(
         return CancellationRequest(asyncio.create_task(fail_confirmation()), watcher)
 
     owner.register("root:1", cancel, watcher)
-    first = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    first = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
-    second = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    second = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
 
     assert first.done() is False
@@ -21370,7 +21370,7 @@ async def test_concurrent_agent_cancel_waiters_share_failed_confirmation(
     assert attempts == 1
 
     release.set()
-    outcomes = await asyncio.gather(first, second)
+    outcomes = await await_or_fail(asyncio.gather(first, second), what="both cancel waiters")
     assert [outcome.status for outcome in outcomes] == ["failed", "failed"]
     assert [outcome.error for outcome in outcomes] == [
         "durable write failed",
@@ -21380,7 +21380,7 @@ async def test_concurrent_agent_cancel_waiters_share_failed_confirmation(
 
     owner.unregister("root:1")
     watcher.cancel()
-    await asyncio.gather(watcher, return_exceptions=True)
+    await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="join watcher")
     store.close()
 
 
@@ -21391,11 +21391,11 @@ async def test_agent_cancel_retry_after_waiter_cancellation_reuses_confirmation(
     store = ConversationStore(tmp_path)
     owner = BackgroundAgentOwner(store)
     release = asyncio.Event()
-    watcher = asyncio.create_task(asyncio.Event().wait())
+    watcher = asyncio.create_task(asyncio.wait_for(asyncio.Event().wait(), hang_guard()))
     attempts = 0
 
     async def reject_confirmation() -> bool:
-        await release.wait()
+        await await_or_fail(release.wait(), what="release confirmation")
         return False
 
     def cancel() -> CancellationRequest:
@@ -21404,25 +21404,25 @@ async def test_agent_cancel_retry_after_waiter_cancellation_reuses_confirmation(
         return CancellationRequest(asyncio.create_task(reject_confirmation()), watcher)
 
     owner.register("root:1", cancel, watcher)
-    first = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    first = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await first
+        await await_or_fail(first, what="first cancel waiter")
 
-    retry = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    retry = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
     assert retry.done() is False
     assert attempts == 1
 
     release.set()
-    outcome = await retry
+    outcome = await await_or_fail(retry, what="retried cancel")
     assert outcome.status == "unconfirmed"
     assert attempts == 1
 
     owner.unregister("root:1")
     watcher.cancel()
-    await asyncio.gather(watcher, return_exceptions=True)
+    await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="join watcher")
     store.close()
 
 
@@ -21431,13 +21431,13 @@ async def test_agent_cancel_propagates_caller_cancellation(tmp_path: Path) -> No
     store = ConversationStore(tmp_path)
     owner = BackgroundAgentOwner(store)
     release = asyncio.Event()
-    watcher = asyncio.create_task(release.wait())
+    watcher = asyncio.create_task(asyncio.wait_for(release.wait(), hang_guard()))
 
     def cancel() -> asyncio.Task[None]:
         return watcher
 
     owner.register("root:1", cancel, watcher)
-    cancellation = asyncio.create_task(owner.cancel_and_wait("root:1"))
+    cancellation = asyncio.create_task(owner.cancel_and_wait("root:1", "unspecified"))
     await asyncio.sleep(0)
     cancellation.cancel()
 
@@ -23278,7 +23278,7 @@ async def test_cancel_and_idle_nudge_do_not_block_event_loop(
     assert (
         await _assert_fence_operation_does_not_block_loop(
             cancel_store,
-            ChildRunTransitionOwner(cancel_store, "test-call", explicit_finish=True).cancel,
+            partial(ChildRunTransitionOwner(cancel_store, "test-call", explicit_finish=True).cancel, "unspecified"),
             monkeypatch,
         )
         is True
@@ -23891,7 +23891,7 @@ async def test_child_run_owner_serializes_finish_idle_nudge_cancel_and_recovery(
     )
     finish_ready.set()
     assert await await_or_fail(nudge, what="join terminal transition") is False
-    assert await finish_fence.cancel() is False
+    assert await finish_fence.cancel("unspecified") is False
     assert (await finish_fence.background_outcome())[1] == {"status": "done", "summary": "done"}
 
     cancel_store = ConversationStore(tmp_path, session_id="cancel")
@@ -23904,7 +23904,7 @@ async def test_child_run_owner_serializes_finish_idle_nudge_cancel_and_recovery(
         return await cancel_fence.reserve_idle_nudge()
 
     nudge = asyncio.create_task(nudge_after_cancel())
-    assert await cancel_fence.cancel() is True
+    assert await cancel_fence.cancel("unspecified") is True
     cancel_ready.set()
     assert await await_or_fail(nudge, what="join terminal transition") is False
 
@@ -23920,7 +23920,7 @@ async def test_explicit_finish_cancel_wins_before_acceptance(tmp_path: Path) -> 
         return await fence.accept_finish({"status": "done", "summary": "late"})
 
     finish_task = asyncio.create_task(finish_after_cancel())
-    assert await fence.cancel() is True
+    assert await fence.cancel("unspecified") is True
     cancel_won.set()
     assert await await_or_fail(finish_task, what="join terminal transition") == "child is canceled"
 
@@ -23940,7 +23940,7 @@ async def test_explicit_finish_cancel_after_acceptance_keeps_report(
 
     finish_task = asyncio.create_task(accept_finish())
     await await_or_fail(finish_accepted.wait(), what="finish accepted")
-    assert await fence.cancel() is False
+    assert await fence.cancel("unspecified") is False
     await await_or_fail(finish_task, what="join terminal transition")
     assert (
         await asyncio.to_thread(store.pending_prompt_queue.explicit_finish_report)
@@ -25304,7 +25304,8 @@ async def test_child_run_owner_serializes_finish_and_cancel(
         monkeypatch.setattr(store, method, hold_write)
         async def finish():
             return await owner.accept_finish(report)
-        winner, contender = (finish, owner.cancel) if first == "finish" else (owner.cancel, finish)
+        cancel = partial(owner.cancel, "unspecified")
+        winner, contender = (finish, cancel) if first == "finish" else (cancel, finish)
 
         async def contend():
             contender_entered.set()
@@ -25377,7 +25378,7 @@ async def test_child_run_owner_cancels_setup_before_runtime_attaches(tmp_path: P
                 await await_or_fail(release_setup.wait(), what="release child setup")
                 runtime_attached.set()
             except asyncio.CancelledError:
-                assert await owner.cancel()
+                assert await owner.cancel("unspecified")
                 raise
             finally:
                 tree.unregister(handle)
@@ -25385,7 +25386,7 @@ async def test_child_run_owner_cancels_setup_before_runtime_attaches(tmp_path: P
         task = tree.start_child_setup(setup)
         try:
             await await_or_fail(setup_entered.wait(), what="registered setup")
-            assert tree.cancel(handle)
+            assert tree.cancel(handle, "unspecified")
             await await_or_fail(cancel_entered.wait(), what="setup entered cancellation")
             release_setup.set()
             release_cancel.set()

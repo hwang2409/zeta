@@ -38,6 +38,7 @@ from .commands.slash_registry import (
     delegate,
     never,
 )
+from .commands.upgrade import register_upgrade
 from .project_context import discover_project_root, project_instructions_command
 from .store import ConversationEntry
 from .store._rows import TranscriptRows, compaction_tokens_saved
@@ -1212,6 +1213,7 @@ def _register_builtins(
             serve=ServeSlash(mutates=never, runs_while_busy=_no_args),
         )
     )
+    register_upgrade(registry, effective_home)
     safe = SlashCommand.loop_safe
     registry.register(safe("keys", _run_keys, "show keyboard shortcuts", reason=pending))
     registry.register(

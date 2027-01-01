@@ -372,6 +372,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): '
         '`login_start {account, remote: true}` and `login_complete` by `login_id`'
     ),
+    FeatureDescriptor.UPGRADE_V1: (
+        'protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see '
+        '[local upgrade](#local-upgrade-upgrade_v1-feature)'
+    ),
 }
 
 

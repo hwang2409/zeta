@@ -1,8 +1,10 @@
 """Mechanical rollback tree calculation for a first-parent merge range on main.
 
 Computes the exact git tree produced by reverting every landed merge commit in
-the contiguous first-parent range ``(good_commit, red_commit]`` onto
-``main_tip`` (which must include ``red_commit`` on its first-parent chain).
+the contiguous first-parent range ``(good_commit, red_commit]`` (or only the
+given merge commits of its history, such as member merges inside a train
+merge) onto ``main_tip`` (which must include ``red_commit`` on its
+first-parent chain).
 
 Each merge commit in the range is reverted in reverse chronological order as an
 atomic unit against its first parent using ``git merge-tree --write-tree
@@ -194,6 +196,29 @@ def _walk_first_parent_range(
     return entries
 
 
+def _range_merges(git: GitRunner, good_oid: str, red_oid: str, merges) -> list[_CommitParents]:
+    """The commits named by merges, newest first: each a 2-parent commit of good_oid..red_oid."""
+    wanted = {_resolve_commit(git, ref, "merge") for ref in merges}
+    if not wanted:
+        raise RevertRangeError("no merge commit to revert", reason="empty_range")
+    code, out = git("rev-list", "--topo-order", "--parents", f"{good_oid}..{red_oid}")
+    if code != 0:
+        raise RevertTreeError(f"git rev-list failed for {good_oid}..{red_oid}", reason="git_error")
+    entries = [entry for entry in _parse_parents_output(out) if entry.oid in wanted]
+    missing = wanted - {entry.oid for entry in entries}
+    if missing:
+        outside = min(missing)
+        raise RevertRangeError(f"commit {outside} is not in the rollback range", reason="not_in_range", commit=outside)
+    for entry in entries:
+        if len(entry.parents) != 2:
+            raise RevertRangeError(
+                f"commit {entry.oid} has {len(entry.parents)} parent(s); only 2-parent merge commits are supported",
+                reason="unsupported_commit",
+                commit=entry.oid,
+            )
+    return entries
+
+
 def compute_revert_tree(
     git: GitRunner,
     *,
@@ -201,11 +226,15 @@ def compute_revert_tree(
     red_commit: str,
     main_tip: str,
     max_commits: int = DEFAULT_MAX_COMMITS,
+    merges: tuple[str, ...] | list[str] | None = None,
 ) -> RevertTreeResult:
     """Compute the rollback tree for ``(good_commit, red_commit]`` onto ``main_tip``.
 
     Returns ``RevertTreeResult`` containing the resulting tree OID and the
     reverted merge commit OIDs in reverse chronological (application) order.
+    With ``merges``, only those 2-parent merge commits of the range's history
+    (``good_commit..red_commit``, e.g. the member merges inside a train merge)
+    are reverted, newest first, each against its own first parent.
     """
     if isinstance(max_commits, bool) or not isinstance(max_commits, int) or max_commits < 1:
         raise RevertRangeError(
@@ -249,6 +278,9 @@ def compute_revert_tree(
                 reason="unsupported_commit",
                 commit=entry.oid,
             )
+
+    if merges is not None:
+        entries = _range_merges(git, good_oid, red_oid, merges)
 
     tip_tree = _resolve_tree(git, tip_oid)
     current = tip_oid

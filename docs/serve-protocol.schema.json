@@ -77,6 +77,22 @@
         "agent_type": {
           "type": "string"
         },
+        "cancel_reason": {
+          "enum": [
+            "blocked",
+            "caller_aborted",
+            "no_longer_needed",
+            "other",
+            "parent_cancelled",
+            "session_abort",
+            "session_shutdown",
+            "setup_failed",
+            "superseded",
+            "unspecified",
+            "user_cancelled",
+            "wrong_scope"
+          ]
+        },
         "child_count": {
           "type": "integer"
         },
@@ -204,6 +220,12 @@
           "type": "string"
         },
         "branch": {
+          "type": "string"
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "head": {
           "type": "string"
         },
         "path": {
@@ -12516,6 +12538,10 @@
         "approval_reconnect"
       ]
     },
+    "upgrade_v1": {
+      "implies": [],
+      "requires": []
+    },
     "usage_read_v1": {
       "implies": [],
       "requires": []
@@ -23084,6 +23110,389 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "upgrade_apply": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "upgrade_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "pattern": "^[0-9a-f]{40}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "started"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "refused"
+              }
+            },
+            "required": [
+              "reason",
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "since": "1.2"
+    },
+    "upgrade_plan": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "upgrade_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "backup_bytes": {
+            "type": "integer"
+          },
+          "blockers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "checkout": {
+            "type": "string"
+          },
+          "dependencies_changed": {
+            "type": "boolean"
+          },
+          "free_bytes": {
+            "type": "integer"
+          },
+          "free_floor_bytes": {
+            "type": "integer"
+          },
+          "from_epoch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "from_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "home": {
+            "type": "string"
+          },
+          "hosts": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "idle": {
+                  "type": "boolean"
+                },
+                "pid": {
+                  "type": "integer"
+                },
+                "roots": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "sha": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9a-f]{40}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "surface": {
+                  "enum": [
+                    "tui",
+                    "serve"
+                  ]
+                }
+              },
+              "required": [
+                "idle",
+                "pid",
+                "roots",
+                "sha",
+                "surface"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "to_epoch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "up_to_date": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "backup_bytes",
+          "blockers",
+          "checkout",
+          "dependencies_changed",
+          "free_bytes",
+          "free_floor_bytes",
+          "from_epoch",
+          "from_sha",
+          "home",
+          "hosts",
+          "notes",
+          "to_epoch",
+          "to_sha",
+          "up_to_date"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
+    "upgrade_status": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "upgrade_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "attempt_id": {
+                    "type": "string"
+                  },
+                  "backup": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "error": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "from_epoch": {
+                    "type": "integer"
+                  },
+                  "from_sha": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  },
+                  "hosts": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "idle": {
+                          "type": "boolean"
+                        },
+                        "pid": {
+                          "type": "integer"
+                        },
+                        "roots": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "sha": {
+                          "anyOf": [
+                            {
+                              "pattern": "^[0-9a-f]{40}$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "surface": {
+                          "enum": [
+                            "tui",
+                            "serve"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "idle",
+                        "pid",
+                        "roots",
+                        "sha",
+                        "surface"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "parked": {
+                    "items": {
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  },
+                  "reopened": {
+                    "items": {
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  },
+                  "step": {
+                    "type": "string"
+                  },
+                  "to_epoch": {
+                    "type": "integer"
+                  },
+                  "to_sha": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  },
+                  "updated": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "attempt_id",
+                  "backup",
+                  "error",
+                  "from_epoch",
+                  "from_sha",
+                  "hosts",
+                  "log",
+                  "parked",
+                  "reopened",
+                  "step",
+                  "to_epoch",
+                  "to_sha",
+                  "updated"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "state": {
+            "enum": [
+              "none",
+              "draining",
+              "committing",
+              "done",
+              "aborted",
+              "recovery_required",
+              "interrupted"
+            ]
+          },
+          "steps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "attempt",
+          "running",
+          "state",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "usage_query": {
       "access": "controller_read",

@@ -59,6 +59,15 @@ def _abort_reason(disposition: str) -> str:
 ApprovalKey = str | tuple[str, str]
 
 
+def approval_key(event: StreamEvent) -> ApprovalKey:
+    """A child's approval is keyed by its instance, since request ids repeat across children."""
+    raw_request_id = event.tool_call.id if event.tool_call is not None else ""
+    child_id = event.data.get("agent_instance_id")
+    if isinstance(child_id, str) and raw_request_id:
+        return child_id, raw_request_id
+    return raw_request_id
+
+
 @dataclass(frozen=True, slots=True)
 class SessionHealth:
     code: str
@@ -1232,12 +1241,7 @@ class ApprovalLifecycle:
         self, event: StreamEvent, session_id: str | None, wire_event: EventDescriptor
     ) -> None:
         raw_request_id = event.tool_call.id if event.tool_call else ""
-        child_id = event.data.get("agent_instance_id")
-        key: ApprovalKey = (
-            (child_id, raw_request_id)
-            if isinstance(child_id, str) and raw_request_id
-            else raw_request_id
-        )
+        key = approval_key(event)
         policy = self._policy()
         if policy is None:
             return

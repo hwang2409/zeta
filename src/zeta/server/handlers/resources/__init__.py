@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from ... import attention_forms
 from ...resource_protocol import Access, ResourceMethod
-from .. import devices
+from .. import devices, upgrade
 from . import (
     account_list,
     agent_catalog,
@@ -46,6 +46,7 @@ usage = SimpleNamespace(
     FEATURE="usage_read_v1", METHODS=(ResourceMethod("usage_query", Access.CONTROLLER_READ, _usage_query),),
 )
 
+# upgrade_v1 lives in handlers/upgrade.py, beside resources/, to keep this directory in its file limit.
 FAMILIES = (
     attention_forms,
     home_settings,
@@ -75,4 +76,5 @@ FAMILIES = (
     usage,
     account_list.pool,
     devices,
+    upgrade,
 )

@@ -19,7 +19,7 @@ import pytest
 
 from tests.support.processes import SPAWN_DEADLINE_SECONDS
 from zeta.core.thread_call import ThreadCallWorkers, run_owned_thread_call
-from zeta.storage_format import drain_releases
+from zeta.locking._lease_release import drain_releases
 
 if TYPE_CHECKING:
     from zeta.core.thread_call import ThreadCallHandle

@@ -473,6 +473,7 @@ class FeatureDescriptor(StrEnum):
     ACCOUNT_FAILOVER_V1 = "account_failover_v1"
     ACCOUNT_LOGIN_REMOTE_V1 = "account_login_remote_v1", ("account_list_idle_v1", "login_callback_submit_v1")
     WEB_DEVICES_V1 = "web_devices_v1"
+    UPGRADE_V1 = "upgrade_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -888,6 +889,15 @@ class MethodDescriptor(Enum):
             and (item.access is not Access.FLEET_WRITE or role == "fleet_controller")
         ]
         return sorted(methods) if role in {"observer", "fleet_controller"} else methods
+
+
+def settles_admitted_work(wire: str, features: frozenset[str]) -> bool:
+    """A request an upgrade drain still admits: a read, or an approval or abort
+    that settles work admitted before the fence. Unknown methods start work."""
+    descriptor = MethodDescriptor.for_wire(wire, features)
+    return descriptor is not None and (
+        descriptor.control_lane or descriptor.access in (Access.READ, Access.CONTROLLER_READ)
+    )
 
 
 def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:

@@ -1,0 +1,78 @@
+"""`zeta upgrade plan|apply|status`: the local upgrade coordinator's command line."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from ...upgrade import coordinator
+from ...upgrade.report import render_plan, render_status
+
+
+def add_upgrade_parser(commands: argparse._SubParsersAction) -> None:
+    upgrade = commands.add_parser(
+        "upgrade", help="move this home and its install to origin/main, keeping every session",
+        description=("drain every zeta host on this home, back up the home, move the install to "
+                     "origin/main, advance the stored format, and reopen the same sessions"),
+    )
+    actions = upgrade.add_subparsers(dest="upgrade_action", required=True)
+    for name, text in (("plan", "show what an upgrade would do now"),
+                       ("status", "show the current or last upgrade and any recovery steps")):
+        parser = actions.add_parser(name, help=text)
+        parser.add_argument("--json", action="store_true", help="print JSON")
+    apply = actions.add_parser("apply", help="run an upgrade now")
+    apply.add_argument("--target", metavar="SHA", help="the reviewed target commit; skips the prompt")
+    upgrade.set_defaults(upgrade_handler=run)
+
+
+def _home() -> Path:
+    from ...core.session import env_home
+
+    return env_home()
+
+
+def run(args: argparse.Namespace) -> int:
+    try:
+        if args.upgrade_action == "plan":
+            plan = coordinator.plan(_home())
+            print(json.dumps(plan.to_json(), indent=2) if args.json else render_plan(plan.to_json()))
+            return 0 if not plan.blockers else 1
+        if args.upgrade_action == "status":
+            value = coordinator.status(_home())
+            print(json.dumps(value, indent=2) if args.json else render_status(value))
+            return 0
+        journal = coordinator.apply(_home(), target=args.target, confirm=_confirm, say=_say)
+    except coordinator.UpgradeError as exc:
+        print(f"zeta upgrade: {exc}", file=sys.stderr)
+        return 2
+    if journal is None:
+        print("zeta upgrade: already up to date")
+        return 0
+    print(render_status(coordinator.status(_home())))
+    return 0 if journal.state == "done" else 1
+
+
+def _say(step: str) -> None:
+    print(f"zeta upgrade: {step}", file=sys.stderr, flush=True)
+
+
+def _confirm(plan: coordinator.Plan) -> bool:
+    print(render_plan(plan.to_json()))
+    if not sys.stdin.isatty():
+        print("zeta upgrade: pass --target <sha> to confirm without a terminal", file=sys.stderr)
+        return False
+    return input("apply this upgrade? [y/N] ").strip().lower() in {"y", "yes"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The detached coordinator that `/upgrade apply` and serve `upgrade_apply` start."""
+    parser = argparse.ArgumentParser(prog="zeta")
+    add_upgrade_parser(parser.add_subparsers(dest="command", required=True))
+    args = parser.parse_args(["upgrade", *(sys.argv[1:] if argv is None else argv)])
+    return run(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
