@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import secrets
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -336,18 +336,23 @@ class SessionReplay:
                 ended.append(ReplayEnd(connection, subscription.interaction_generation, subscription))
         return ended
 
-    def _largest(self, keeps_up: Callable[[ChargeKey], bool] | None = None) -> ChargeKey | None:
-        keys = [key for key in self._charges if keeps_up is None or not keeps_up(key)]
-        if not keys:
+    def _largest(self, keys: Iterable[ChargeKey] | None = None) -> ChargeKey | None:
+        candidates = list(self._charges if keys is None else keys)
+        if not candidates:
             return None
         return max(
-            keys,
+            candidates,
             key=lambda key: (
                 self._charges[key].bytes,
                 self._charges[key].records,
                 -self._charges[key].ordinal,
             ),
         )
+
+    def _largest_stalled(self, keeps_up: Callable[[ChargeKey], bool]) -> ChargeKey | None:
+        """The largest active stream whose writer does not keep up; never a scope or a pending join."""
+        active = {subscription.stream_id for subscription in self._subscriptions.values()}
+        return self._largest(key for key in self._charges if key in active and not keeps_up(key))
 
     def reserve(
         self, key: ChargeKey, size: int, keeps_up: Callable[[ChargeKey], bool] = lambda key: False,
@@ -357,22 +362,23 @@ class SessionReplay:
         A key over its own cap, or a stream that already ended, is its own victim;
         global pressure picks the largest key, so one slow stream evicts only itself.
         A key whose writer keeps up (``keeps_up``) holds only frames queued since its
-        writer's last turn, so the record caps count it only past the burst caps.
+        writer's last turn, so the record caps count it only past the burst caps;
+        between the normal and burst global record caps its victim is the largest
+        stalled stream (active, not keeping up), never a scope or a pending join.
         """
         if key not in self._charges and isinstance(key, str) and self.connection_for(key) is None:
             return key
         owner = self._ledger(key)
-        burst = keeps_up(key)
-        records_cap = REPLAY_BURST_STREAM_RECORDS if burst else REPLAY_STREAM_MAX_RECORDS
-        if owner.records + 1 > records_cap or owner.bytes + size > REPLAY_STREAM_MAX_BYTES:
+        stream_cap, global_cap = (
+            (REPLAY_BURST_STREAM_RECORDS, REPLAY_BURST_RECORDS) if keeps_up(key)
+            else (REPLAY_STREAM_MAX_RECORDS, REPLAY_MAX_RECORDS)
+        )
+        if owner.records + 1 > stream_cap or owner.bytes + size > REPLAY_STREAM_MAX_BYTES:
             return key
-        if self._bytes + size > REPLAY_MAX_BYTES or self._records + 1 > REPLAY_BURST_RECORDS:
+        if self._bytes + size > REPLAY_MAX_BYTES or self._records + 1 > global_cap:
             return self._largest() or key
-        if self._records + 1 > REPLAY_MAX_RECORDS:
-            # a behind key is the victim; keys that keep up share the burst room
-            victim = self._largest(keeps_up)
-            if victim is not None or not burst:
-                return victim or key
+        if self._records + 1 > REPLAY_MAX_RECORDS and (stalled := self._largest_stalled(keeps_up)):
+            return stalled
         owner.records += 1
         owner.bytes += size
         owner.charges.append(size)

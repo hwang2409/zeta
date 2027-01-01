@@ -849,7 +849,9 @@ class ConnectionRegistry(ReplayOutput):
             # writer turn drains a whole burst instead of one frame per few turns
             output.write_started = self.loop.time()
             output.current_write = asyncio.Task(
-                self._write_physical(state.connection, item.payload), eager_start=True
+                self._write_physical(state.connection, item.payload),
+                loop=self.loop,  # py3.12 Task(eager_start=True) needs an explicit loop
+                eager_start=True,
             )
             result, _ = await output.current_write
         except asyncio.CancelledError:
@@ -1093,6 +1095,7 @@ class ConnectionRegistry(ReplayOutput):
         if (
             writer_task is None
             or writer_task is current_task
+            # not matched during an eager write's first step (current_write is set on return)
             or output.current_write is current_task
         ):
             return

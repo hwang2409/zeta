@@ -210,3 +210,17 @@ async def test_a_stuck_observer_is_still_evicted_within_the_record_cap(
         for client in clients:
             await client.close()
         await server.close()
+
+
+def test_burst_pressure_never_evicts_a_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Past the normal global record cap, a burst evicts only a stalled active stream.
+
+    A scope (publish-first records) is not a stream: ending it would end every
+    stream of its session, so a burst with no stalled stream charges instead.
+    """
+    replay = session_replay.SessionReplay(session_replay._ReceiptLedger())
+    holder, burst = session_replay.ReplayScopeId.top("holder"), session_replay.ReplayScopeId.top("burst")
+    assert replay.reserve(holder, 1) is None
+    monkeypatch.setattr(session_replay, "REPLAY_MAX_RECORDS", 1)
+    assert replay.reserve(burst, 1, lambda key: key == burst) is None, "the burst evicted a scope"
+    assert replay.reserve(holder, 1) == holder, "a behind key over the normal cap keeps the largest-holder rule"
