@@ -129,6 +129,11 @@ def _check_file(info: os.stat_result) -> None:
         raise FleetSpoolError("unsafe fleet spool file")
 
 
+def fleet_spool_file(home: Path, session_id: str) -> Path:
+    """Name the one file every committed spool change rewrites (journal_mode DELETE)."""
+    return Path(home).expanduser().absolute() / "fleet-spool-v1" / session_id / _DB
+
+
 @contextmanager
 def _ledger(lock: FleetRootLock, *, create: bool = False) -> Iterator[sqlite3.Connection | None]:
     # SQLite opens its own sidecars by pathname. A verified owner-only directory
