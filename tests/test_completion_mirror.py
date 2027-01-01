@@ -41,10 +41,10 @@ from zeta.transcript_search.source import _read_transcript
 
 TEXT = "grandchild report line. " * 108  # 2,592 chars, a typical real report
 SUMMARY = "finish summary for the lead. " * 90
-FEATURES = dict(
-    include_delivery_id=False, fidelity=False, content_read=False, approval_origin=False,
-    delivery_policy=False, window_budget=False, notification_context=False,
-)
+FEATURES = {
+    "include_delivery_id": False, "fidelity": False, "content_read": False, "approval_origin": False,
+    "delivery_policy": False, "window_budget": False, "notification_context": False,
+}
 
 
 class _Tree:
