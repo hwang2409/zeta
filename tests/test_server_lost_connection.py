@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.replay_transport import (
     ReplayClient,
     Transport,
@@ -29,8 +29,8 @@ from tests.support.replay_transport import (
 )
 from zeta.server import ZetaServer
 from zeta.server import control as control_module
-from zeta.server.control import ServeControl
 from zeta.server.connections import MAX_CONNECTIONS
+from zeta.server.control import ServeControl
 from zeta.server.handlers import registry
 from zeta.server.protocol import EventDescriptor, MethodDescriptor
 from zeta.server.session_controllers import _MultiGrace
@@ -624,7 +624,7 @@ async def test_multi_acquisition_waits_for_lost_controller(
         if resume is not None and not resume.done():
             resume.cancel()
             with contextlib.suppress(BaseException):
-                await resume
+                await asyncio.wait_for(resume, hang_guard())
         await a.close()
         await b.close()
         await server.close()
@@ -695,7 +695,7 @@ async def test_failed_mid_acquisition_hello_of_lost_controller_releases_waiter(
         if resume is not None and not resume.done():
             resume.cancel()
             with contextlib.suppress(BaseException):
-                await resume
+                await asyncio.wait_for(resume, hang_guard())
         await a.close()
         await b.close()
         await server.close()
