@@ -11,7 +11,6 @@ mirror (no ``mirror_of``) is returned unchanged.
 
 from __future__ import annotations
 
-import mmap
 import os
 import re
 import threading
@@ -19,15 +18,12 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from ...storage_format import ACCEPTED_KEY_SETS
+from ...storage_format import ACCEPTED_KEY_SETS, StorageFormatError
 from ..checkpoints import ConversationEntry, load_session_json
 from ..child_notice import CHILD_DISPOSITION
-from ..session_files import child_directory, open_session_file
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
+from ..session_files import SessionError, child_directory, open_session_file
 
 MIRROR_OF = "mirror_of"
 UNAVAILABLE = "child report unavailable"
@@ -40,6 +36,10 @@ RECEIPT_ID_PATTERN = re.compile(r"[0-9A-Za-z_.:-]{1,128}")
 # Receipt-only fields: a reroute's orphaned_from and the parent's own admission.
 _RECEIPT_ONLY = frozenset({"orphaned_from", CHILD_DISPOSITION})
 _CACHE_BYTES = 32 * 1024 * 1024
+_CHUNK = 4096
+_MAX_CHUNK = 1024 * 1024
+# Bytes at a row's end that hold its own seq and type.
+_SEQ_TAIL = 256
 
 
 class _Unavailable(Exception):
@@ -79,6 +79,16 @@ def mirror_payload(root_fd: int, data: Mapping[str, Any]) -> Mapping[str, Any]:
         return unavailable_mirror(data, str(exc))
 
 
+def exported_row(root_fd: int, row: object) -> object:
+    """A log row for export: the export holds no agents/ tree, so a compact mirror carries its report."""
+    if (
+        isinstance(row, dict) and row.get("type") == "notification"
+        and isinstance(data := row.get("data"), dict) and MIRROR_OF in data
+    ):
+        return {**row, "data": mirror_payload(root_fd, data)}
+    return row
+
+
 def unavailable_mirror(data: Mapping[str, Any], reason: str) -> dict[str, Any]:
     """A compact mirror whose receipt cannot be read, shown as a valid notice."""
     return {
@@ -106,30 +116,31 @@ def _hydrate(receipt: Mapping[str, Any], mirror: Mapping[str, Any]) -> dict[str,
     }
 
 
-_cache: OrderedDict[tuple[int, int, str, str], tuple[Mapping[str, Any], int]] = OrderedDict()
+# Receipt row bytes by (root dev, root inode, session, receipt id). The cache holds the
+# raw row line, so the byte bound is the memory it holds; a hit decodes the line again.
+_cache: OrderedDict[tuple[int, int, str, str], bytes] = OrderedDict()
 _cache_bytes = 0
 _cache_lock = threading.Lock()
 
 
-def _cached(key: tuple[int, int, str, str]) -> Mapping[str, Any] | None:
+def _cached(key: tuple[int, int, str, str]) -> bytes | None:
     with _cache_lock:
-        hit = _cache.get(key)
-        if hit is None:
-            return None
-        _cache.move_to_end(key)
-        return hit[0]
+        line = _cache.get(key)
+        if line is not None:
+            _cache.move_to_end(key)
+        return line
 
 
-def _remember(key: tuple[int, int, str, str], receipt: Mapping[str, Any], size: int) -> None:
+def _remember(key: tuple[int, int, str, str], line: bytes) -> None:
     global _cache_bytes
     with _cache_lock:
         if key in _cache:
             return
-        _cache[key] = (receipt, size)
-        _cache_bytes += size
+        _cache[key] = line
+        _cache_bytes += len(line)
         while _cache_bytes > _CACHE_BYTES and _cache:
-            _key, (_value, evicted) = _cache.popitem(last=False)
-            _cache_bytes -= evicted
+            _key, evicted = _cache.popitem(last=False)
+            _cache_bytes -= len(evicted)
 
 
 def valid_receipt_pointer(pointer: object) -> bool:
@@ -139,6 +150,14 @@ def valid_receipt_pointer(pointer: object) -> bool:
         and type(pointer["id"]) is str and RECEIPT_ID_PATTERN.fullmatch(pointer["id"]) is not None
         and type(pointer["seq"]) is int and pointer["seq"] >= 1
     )
+
+
+def check_mirror_write(data: Mapping[str, Any], *, enabled: bool) -> None:
+    """Refuse a compact mirror row below the feature epoch or with a bad pointer."""
+    if not enabled:
+        raise StorageFormatError("compact completion mirrors require an advanced storage epoch")
+    if not valid_receipt_pointer(data[MIRROR_OF]):
+        raise ValueError("invalid agent completion mirror pointer")
 
 
 def _receipt(root_fd: int, mirror: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -153,8 +172,8 @@ def _receipt(root_fd: int, mirror: Mapping[str, Any]) -> Mapping[str, Any]:
         raise _Unavailable("session closed") from None
     # Receipt rows are append-only and ids never repeat, so a hit never goes stale.
     key = (root.st_dev, root.st_ino, session, receipt_id)
-    if (hit := _cached(key)) is not None:
-        return _checked(hit, mirror)
+    if (line := _cached(key)) is not None:
+        return _checked(load_session_json(line)["data"], mirror)
     try:
         with ExitStack() as cleanup:
             directory_fd = root_fd
@@ -162,54 +181,109 @@ def _receipt(root_fd: int, mirror: Mapping[str, Any]) -> Mapping[str, Any]:
                 directory_fd = cleanup.enter_context(child_directory(directory_fd, component))
             log_fd = open_session_file(directory_fd, "conversation.jsonl", os.O_RDONLY)
             cleanup.callback(os.close, log_fd)
-            found = _find_row(log_fd, receipt_id, seq)
+            line = _row_line(log_fd, seq)
     except FileNotFoundError:
         raise _Unavailable("receipt session missing") from None
-    except OSError:
+    except (OSError, SessionError):
+        # SessionError: a hard-linked, non-regular, or replaced log (session_files integrity)
         raise _Unavailable("receipt session unreadable") from None
-    if found is None:
-        raise _Unavailable("receipt not found")
-    receipt, size = found
-    from ._validation import validate_notification_data
-
-    try:
-        validate_notification_data(receipt)
-    except ValueError:
-        raise _Unavailable("receipt is invalid") from None
-    checked = _checked(receipt, mirror)
-    _remember(key, receipt, size)
+    checked = _checked(_decoded(line, receipt_id, seq), mirror)
+    _remember(key, line)
     return checked
 
 
-def _find_row(log_fd: int, receipt_id: str, seq: int) -> tuple[Mapping[str, Any], int] | None:
+def _decoded(line: bytes | None, receipt_id: str, seq: int) -> Mapping[str, Any]:
+    try:
+        row = load_session_json(line) if line is not None else None
+    except ValueError:
+        row = None
+    if not (
+        isinstance(row, dict) and row.get("id") == receipt_id and row.get("seq") == seq
+        and row.get("type") == "notification" and isinstance(row.get("data"), dict)
+    ):
+        raise _Unavailable("receipt not found")
+    from ._validation import validate_notification_data
+
+    try:
+        validate_notification_data(row["data"])
+    except ValueError:
+        raise _Unavailable("receipt is invalid") from None
+    return row["data"]
+
+
+def _row_line(log_fd: int, seq: int) -> bytes | None:
+    """The committed log line with ``seq``, found by binary search over byte offsets.
+
+    A store validates that its rows carry seq 1, 2, ... in log order (after a header
+    row without one), so a search costs about log2(size) small reads instead of a scan.
+    """
     size = os.fstat(log_fd).st_size
-    if size == 0:
-        return None
-    # Rows are sorted-key JSON, so the row's own id follows its data object.
-    needle = b',"id":"' + receipt_id.encode("ascii") + b'"'
-    with mmap.mmap(log_fd, size, access=mmap.ACCESS_READ) as view:
-        for start, end in _candidate_lines(view, needle):
-            try:
-                row = load_session_json(view[start:end])
-            except ValueError:
-                continue
-            if isinstance(row, dict) and row.get("id") == receipt_id:
-                if row.get("seq") != seq or row.get("type") != "notification":
-                    return None
-                data = row.get("data")
-                return (data, end - start) if isinstance(data, dict) else None
+    lo, hi = 0, size  # lo is a line start; the wanted line, if any, starts in [lo, hi)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        start = _line_start(log_fd, mid, lo, hi)
+        if start is None:
+            hi = mid
+            continue
+        end = _newline_after(log_fd, start, size)
+        if end is None:  # a torn tail row is not committed
+            if start == lo:
+                return None
+            hi = start
+            continue
+        found = _line_seq(log_fd, start, end)
+        if found == seq:
+            return _pread(log_fd, end - start, start)
+        if found < seq:
+            lo = end + 1
+        elif start == lo:
+            return None
+        else:
+            hi = start
     return None
 
 
-def _candidate_lines(view: mmap.mmap, needle: bytes) -> Iterator[tuple[int, int]]:
-    position = view.find(needle)
-    while position >= 0:
-        start = view.rfind(b"\n", 0, position) + 1
-        end = view.find(b"\n", position)
-        if end < 0:
-            return  # a torn tail row is not committed
-        yield start, end
-        position = view.find(needle, end)
+def _pread(fd: int, length: int, offset: int) -> bytes:
+    data = os.pread(fd, length, offset)
+    if len(data) != length:
+        raise OSError("receipt log shrank while reading")  # a concurrent torn-tail repair
+    return data
+
+
+def _newline_after(fd: int, position: int, limit: int) -> int | None:
+    chunk = _CHUNK
+    while position < limit:
+        data = os.pread(fd, min(chunk, limit - position), position)
+        if not data:
+            return None
+        if (found := data.find(b"\n")) >= 0:
+            return position + found
+        position += len(data)
+        chunk = min(chunk * 2, _MAX_CHUNK)
+    return None
+
+
+def _line_start(fd: int, position: int, lo: int, hi: int) -> int | None:
+    """The first line start in [position, hi); ``lo`` is a known line start."""
+    if position == lo:
+        return lo
+    newline = _newline_after(fd, position - 1, hi - 1)
+    return None if newline is None else newline + 1
+
+
+def _line_seq(fd: int, start: int, end: int) -> int:
+    # Rows are sorted-key JSON: the row's own seq is the last one, before its type.
+    tail_start = max(start, end - _SEQ_TAIL)
+    tail = _pread(fd, end - tail_start, tail_start)
+    at = tail.rfind(b',"seq":')
+    if at < 0:
+        if start == 0:
+            return 0  # the header row
+        raise OSError("receipt log row has no seq")
+    digits = re.match(rb"[0-9]+", tail[at + 7:])
+    if digits is None:
+        raise OSError("receipt log row has no seq")
+    return int(digits.group())
 
 
 def _checked(receipt: Mapping[str, Any], mirror: Mapping[str, Any]) -> Mapping[str, Any]:

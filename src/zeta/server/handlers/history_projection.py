@@ -940,7 +940,7 @@ def _history_group_fits(
     cursor: int,
     backward: bool,
     validator: dict[str, object] | None,
-    raw_group: tuple[object, ...],
+    index: int,
     projection: HistoryProjection,
     include_delivery_id: bool = False,
     fidelity: bool = False,
@@ -966,23 +966,13 @@ def _history_group_fits(
         return False, group, size
     # Alone on its page, the group must still fit this page's real envelope.
     if sized_raw is None:
-        raw = [
-            _annotate_nested_history(row, projection)
-            for entry in raw_group
-            for row in _history_entry_rows(
-                entry,
-                projection.approval_calls,
-                projection.approval_origins,
-                include_delivery_id=include_delivery_id,
-                fidelity=fidelity,
-                content_read=content_read,
-                approval_origin=approval_origin,
-                delivery_policy=delivery_policy,
-                window_budget=window_budget,
-                notification_context=notification_context,
-            )
-        ]
-        raw, raw_size = tuple(raw), None
+        raw = _history_raw_group(
+            projection, index, include_delivery_id=include_delivery_id,
+            fidelity=fidelity, content_read=content_read, approval_origin=approval_origin,
+            delivery_policy=delivery_policy, window_budget=window_budget,
+            notification_context=notification_context,
+        )
+        raw_size = None
     else:
         raw, raw_size = sized_raw
     group, size = _project_history_group(

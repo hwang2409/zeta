@@ -267,7 +267,6 @@ def _fit_history_groups(
     for index in indexes:
         group, size = group_at(index)
         cursor = index if backward else index + 1
-        raw_group = projection.entry_groups[index] if raw_tail is None else ()
         page_empty_size = (
             backward_empty_base + _cursor_size_delta(cursor or None)
             if backward and backward_empty_base is not None
@@ -290,7 +289,7 @@ def _fit_history_groups(
                 cursor=cursor,
                 backward=backward,
                 validator=validator,
-                raw_group=raw_group,
+                index=index,
                 projection=projection,
                 include_delivery_id=include_delivery_id,
                 fidelity=fidelity,

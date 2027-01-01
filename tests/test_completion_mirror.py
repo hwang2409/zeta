@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from zeta.agent.receipt import encode_json
 from zeta.core.checkpoints import ConversationEntry, load_session_json
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
+from zeta.protocol import MAX_FRAME_BYTES
 from zeta.protocol.types import (
     Message,
     MessageOrigin,
@@ -31,7 +33,9 @@ from zeta.protocol.types import (
     TextContent,
     with_message_origin,
 )
+from zeta.server.handlers.history import _fit_history_groups
 from zeta.server.handlers.history_projection import (
+    HistoryProjection,
     _history_raw_group,
     _notification_row,
     history_projection,
@@ -102,6 +106,13 @@ def _stored_line(store: ConversationStore, entry_id: str) -> bytes:
     (line,) = [line for line in store.path.read_bytes().splitlines() if f'"id":"{entry_id}"'.encode() in line
                and json.loads(line)["id"] == entry_id]
     return line
+
+
+def _manager_session(home: Path) -> tuple[SessionManager, str]:
+    manager = SessionManager(home)
+    opened = manager.create(provider="codex", model="offline", cwd=str(home))
+    opened.store.close()
+    return manager, opened.store.session_id
 
 
 def _history_row(store: ConversationStore, entry_id: str) -> dict[str, object]:
@@ -199,13 +210,7 @@ def test_compact_mirror_write_needs_the_feature_epoch(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_export_carries_the_report_a_full_mirror_held(tmp_path: Path) -> None:
-    def create() -> tuple[SessionManager, str]:
-        manager = SessionManager(tmp_path)
-        opened = manager.create(provider="codex", model="offline", cwd=str(tmp_path))
-        opened.store.close()
-        return manager, opened.store.session_id
-
-    manager, session_id = await asyncio.to_thread(create)
+    manager, session_id = await asyncio.to_thread(_manager_session, tmp_path)
     tree = _Tree(tmp_path / "sessions", root_id=session_id)
     try:
         receipt, mirror = await tree.complete()
@@ -241,8 +246,10 @@ async def test_receipt_on_a_rewound_branch_still_hydrates(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_unreadable_or_malformed_compact_mirror_renders_unavailable(tmp_path: Path) -> None:
-    tree = _Tree(tmp_path)
+@pytest.mark.parametrize("broken", ["hard link", "directory"])
+async def test_unreadable_or_malformed_compact_mirror_renders_unavailable(tmp_path: Path, broken: str) -> None:
+    manager, session_id = await asyncio.to_thread(_manager_session, tmp_path)
+    tree = _Tree(tmp_path / "sessions", root_id=session_id)
     try:
         _receipt, mirror = await tree.complete()
         payload = tree.root.completion_mirror_payload
@@ -258,22 +265,67 @@ async def test_unreadable_or_malformed_compact_mirror_renders_unavailable(tmp_pa
             text = row["content"][0]["text"]
             assert text.startswith("child report unavailable: "), case
             assert "mirror_of" not in row["notification"], case
+        # a valid pointer to the receipt of another child
+        other = await asyncio.to_thread(
+            _notification_row, mirror.id, {**mirror.data, "child_instance_id": "root:1:2"}, payload,
+        )
+        assert other["content"][0]["text"] == "child report unavailable: receipt does not match"
         # no session to read from (a projection built without one)
         assert _notification_row(mirror.id, mirror.data)["content"][0]["text"] == (
             "child report unavailable: no session"
         )
         # a stored row with a malformed pointer still loads, and the page is served
         last = json.loads(tree.root.path.read_bytes().splitlines()[-1])
-        row = ConversationEntry(last["seq"] + 1, "b" * 32, last["id"], "main", "notification", {
+        malformed = ConversationEntry(last["seq"] + 1, "b" * 32, last["id"], "main", "notification", {
             **mirror.data, "child_instance_id": "root:1:2", "mirror_of": {"session": ""},
         })
+        # a valid pointer into the receipt log that breaks below
+        pointed = ConversationEntry(last["seq"] + 2, "c" * 32, "b" * 32, "main", "notification", {
+            **mirror.data, "child_instance_id": "root:1:3",
+            "mirror_of": {**mirror.data["mirror_of"], "id": "e" * 32},
+        })
         with tree.root.path.open("ab") as handle:
-            handle.write(encode_json(row.to_dict()) + b"\n")
+            handle.write(encode_json(malformed.to_dict()) + b"\n" + encode_json(pointed.to_dict()) + b"\n")
+        log = tree.lead.path
     finally:
         tree.close()
-    with ConversationStore(tmp_path, session_id="root", _read_only=True) as reopened:
+    # a receipt log the session-file integrity checks refuse
+    if broken == "hard link":
+        os.link(log, tmp_path / "copy.jsonl")
+    else:
+        log.rename(log.with_name("moved.jsonl"))
+        log.mkdir()
+    with ConversationStore(tmp_path / "sessions", session_id=session_id, _read_only=True) as reopened:
         served = await asyncio.to_thread(_history_row, reopened, "b" * 32)
         assert served["content"][0]["text"] == "child report unavailable: invalid receipt pointer"
+        served = await asyncio.to_thread(_history_row, reopened, "c" * 32)
+        assert served["content"][0]["text"] == "child report unavailable: receipt session unreadable"
+    sink = io.StringIO()
+    await asyncio.to_thread(manager.export, session_id, sink)
+    (exported,) = [json.loads(line) for line in sink.getvalue().splitlines()[1:] if '"id":"' + "c" * 32 in line]
+    assert exported["data"]["text"] == "child report unavailable: receipt session unreadable"
+
+
+def test_a_group_alone_on_a_backward_page_is_refit_with_the_report() -> None:
+    compact = {
+        "origin": "notification", "kind": "agent_completion", "child_instance_id": "root:1:1",
+        "child_session_path": "/s", "description": "d", "status": "completed", "display_only": True,
+        "mirror_of": {"session": "agents/1", "id": "a" * 32, "seq": 1},
+    }
+    full = {key: value for key, value in compact.items() if key != "mirror_of"} | {"text": TEXT}
+    entry = ConversationEntry(5, "m" * 32, None, "main", "notification", compact)
+    projection = HistoryProjection(((entry,), ()), {}, mirror_payload=lambda _data: full)
+    (group,) = _history_raw_group(projection, 0, **FEATURES)
+    # a cached group measured at a whole frame: alone on its page, the fitter projects it again
+    sized = HistoryProjection(
+        projection.entry_groups, {}, groups=((group,),), body_sizes=(MAX_FRAME_BYTES,),
+        mirror_payload=projection.mirror_payload,
+    )
+    rows, selected, _groups, _cache = _fit_history_groups(
+        sized, range(0, -1, -1), end=1, backward=True, child_runs=True, **FEATURES,
+    )
+    assert selected == [0]
+    assert [row["content"] for row in rows] == [[{"type": "text", "text": TEXT}]]
 
 
 @pytest.mark.asyncio
