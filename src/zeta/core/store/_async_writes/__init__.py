@@ -353,8 +353,10 @@ class _AcceptExplicitFinishCommand(_StoreMutationCommand):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _CancelExplicitChildCommand(_StoreMutationCommand):
+    reason: str
+
     def apply(self, store: Any) -> bool:
-        return store._cancel_explicit_child()
+        return store._cancel_explicit_child(self.reason)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -398,10 +400,11 @@ class _SetBashCwdCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _MarkAgentCanceledCommand(_StoreMutationCommand):
     tool_call_id: str
+    reason: str | None
     current_step: str | None = None
 
     def apply(self, store: Any) -> None:
-        store.mark_agent_canceled(self.tool_call_id, current_step=self.current_step)
+        store.mark_agent_canceled(self.tool_call_id, reason=self.reason, current_step=self.current_step)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -512,9 +515,11 @@ class _RecordProviderSwitchCommand(_StoreMutationCommand):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _RecordWorktreeStateCommand(_StoreMutationCommand):
     state: str
+    head: str | None = None
+    dirty: bool | None = None
 
     def apply(self, store: Any) -> None:
-        store.record_agent_worktree_state(self.state)
+        store.record_agent_worktree_state(self.state, head=self.head, dirty=self.dirty)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1377,8 +1382,8 @@ class AsyncDurableWritesMixin:
         )
         return await self._commit_storage_command(command)
 
-    async def cancel_explicit_child(self: ConversationStore) -> bool:
-        return await self._commit_storage_command(_CancelExplicitChildCommand())
+    async def cancel_explicit_child(self: ConversationStore, reason: str) -> bool:
+        return await self._commit_storage_command(_CancelExplicitChildCommand(reason=reason))
 
     async def explicit_finish_report(self: ConversationStore) -> Any:
         return await self._commit_storage_command(_ExplicitFinishReportCommand())
@@ -1386,12 +1391,9 @@ class AsyncDurableWritesMixin:
     async def terminal_transition(self: ConversationStore) -> str | None:
         return await self._commit_storage_command(_TerminalTransitionCommand())
 
-    async def mark_agent_canceled_async(
-        self: ConversationStore, parent_tool_call_id: str, *, current_step: str
-    ) -> None:
-        await self._commit_storage_command(
-            _MarkAgentCanceledCommand(tool_call_id=parent_tool_call_id, current_step=current_step)
-        )
+    async def mark_agent_canceled_async(self: ConversationStore, parent_tool_call_id: str, *, reason: str | None, current_step: str) -> None:
+        command = _MarkAgentCanceledCommand(tool_call_id=parent_tool_call_id, reason=reason, current_step=current_step)
+        await self._commit_storage_command(command)
 
     async def idle_nudge_eligible(
         self: ConversationStore, notification_ids: frozenset[str]
