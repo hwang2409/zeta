@@ -157,7 +157,7 @@ class RelayMixin:
             self._relay_bridge = RelayBridge(
                 home, ProjectInbox(projects, sessions_root=home / "sessions"),
                 project_id=project_id, session_id=self.store.session_id,
-                notify=self.notify_project_inbox_publication, notice=self._notice_relay,
+                notice=self._notice_relay,
                 save_address=self._save_relay_address if self._durable_relay else None,
                 start_task=self._create_task,
                 on_state_change=self._relay_state_callback,

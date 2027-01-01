@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from ... import host_wake
 from ...agent.pending_delivery import NotificationInput
 from ...project_inbox import (
     SENT_STATUS_EVENT,
@@ -23,6 +24,8 @@ from ...project_registry import ProjectRegistryError
 from ...protocol.types import Message, StreamEvent, StreamEventType, harness_notice
 
 _MAX_SENT_STATUS_LINES = 10
+# The inbox supervisor's fast period; the channel backstop derives from it.
+_INBOX_POLL_SECONDS = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,8 @@ class ProjectInboxNotificationMixin:
     _project_inbox_health_state: str = "healthy"
     _resident_inbox_detached: bool = False
     _resident_inbox_wake: Callable[[], None] | None = None
+    _project_inbox_wake: host_wake.WakeSubscription | None = None
+    _inbox_pace: host_wake.PollPace | None = None
     tool_registry: Any
     store: Any
     agent_depth: int
@@ -61,6 +66,9 @@ class ProjectInboxNotificationMixin:
         self._project_inbox_owner_loop = asyncio.get_running_loop()
         self._project_inbox_publication_event = asyncio.Event()
         self._project_inbox_poll_done = asyncio.Event()
+        # Subscribe before the first scan, and on a resident-owned root too: the
+        # callback also wakes the resident's admission loop.
+        await self._subscribe_project_inbox_wake()
         if getattr(self, "_resident_inbox_detached", False) is True:
             return
         self._project_inbox_poll_task = asyncio.create_task(
@@ -116,6 +124,24 @@ class ProjectInboxNotificationMixin:
         scanner._activation_sent_outcome = sent_outcome
         return scanner
 
+    async def _subscribe_project_inbox_wake(self) -> None:
+        """Subscribe this root to INBOX wakes of its home, once."""
+        if self._project_inbox_wake is not None:
+            return
+        projects = self.tool_registry.project_registry
+        home = (
+            projects.root.parent if projects is not None
+            else self.store.session_dir.parent.parent
+        )
+        self._project_inbox_wake = await host_wake.subscribe(
+            home, host_wake.WakeTopic.INBOX, self.notify_project_inbox_publication
+        )
+
+    async def _close_project_inbox_wake(self) -> None:
+        wake, self._project_inbox_wake = self._project_inbox_wake, None
+        if wake is not None:
+            await wake.aclose()
+
     def notify_project_inbox_publication(self) -> None:
         loop = self._project_inbox_owner_loop
         event = self._project_inbox_publication_event
@@ -137,15 +163,14 @@ class ProjectInboxNotificationMixin:
         event = self._project_inbox_publication_event
         if event is None:
             return
+        pace = self._inbox_pace = host_wake.PollPace(_INBOX_POLL_SECONDS)
         while True:
+            woken = await pace.wait(event, self._project_inbox_wake)
+            if not woken and getattr(self, "_turn_active", False):
+                continue
+            found = failed = False
             try:
-                await asyncio.wait_for(event.wait(), timeout=2)
-                event.clear()
-            except TimeoutError:
-                if getattr(self, "_turn_active", False):
-                    continue
-            try:
-                await self._poll_project_inbox_once()
+                found = await self._poll_project_inbox_once() is True
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # supervisor must survive any poll sink
@@ -153,17 +178,27 @@ class ProjectInboxNotificationMixin:
                 if current is not None and current.cancelling():
                     # a cancel reached us as a poll error; honor the shutdown.
                     raise asyncio.CancelledError from exc
+                failed = True
                 self._set_project_inbox_health("degraded", str(exc))
-            finally:
-                done = self._project_inbox_poll_done
-                if done is not None:
-                    done.set()
+            scanner = self._inbox_scanner
+            pace.passed(
+                found=found,
+                retry=getattr(self, "_pending_project_inbox_poll", None) is not None
+                or getattr(scanner, "rescan_pending", False) is True,
+                failed=failed
+                or getattr(self, "_project_inbox_health_state", "healthy") == "degraded",
+            )
+            done = self._project_inbox_poll_done
+            if done is not None:
+                done.set()
 
-    async def _poll_project_inbox_once(self) -> None:
+    async def _poll_project_inbox_once(self) -> bool:
+        """Poll and deliver once; True when the scan first saw new input."""
         scanner = self._inbox_scanner
         if scanner is None:
             scanner = self._new_project_inbox_scanner()
             self._inbox_scanner = scanner
+        found = False
         poll = getattr(self, "_pending_project_inbox_poll", None)
         if poll is None:
             worker = asyncio.create_task(asyncio.to_thread(scanner.poll))
@@ -177,6 +212,7 @@ class ProjectInboxNotificationMixin:
                 raise
             poll = _PollResult.of(result)
             self._pending_project_inbox_poll = poll
+            found = scanner.moved and bool(poll.messages or poll.sent or poll.reply_notices)
         await self._deliver_project_inbox_poll(scanner, poll)
         self._pending_project_inbox_poll = None
         warning = scanner.recovery_warning
@@ -186,6 +222,7 @@ class ProjectInboxNotificationMixin:
             self._set_project_inbox_health("degraded", warning)
         else:
             self._set_project_inbox_health("healthy")
+        return found
 
     def _set_project_inbox_health(self, state: str, reason: str | None = None) -> None:
         if getattr(self, "_project_inbox_health_state", "healthy") == state:

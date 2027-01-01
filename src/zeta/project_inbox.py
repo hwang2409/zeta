@@ -19,6 +19,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
+from . import host_wake
 from .core.session_files import (
     SessionError,
     SessionFileTooLarge,
@@ -438,11 +439,9 @@ class ProjectInbox:
         in_reply_to: str | None = None,
         message_id: str | None = None,
         to_session: str | None = None,
-        on_visible: Callable[[], None] | None = None,
         _origin: str = AGENT_ORIGIN,
     ) -> str:
         message_id, _outcome = self.delivery.deliver_tracked(
-            on_visible=on_visible,
             origin=_origin,
             from_project=from_project,
             from_session=from_session,
@@ -1246,8 +1245,14 @@ class ProjectInbox:
 
     @contextmanager
     def _lock(self, project_id: str, *, exclusive: bool) -> Iterator[int]:
-        with self.registry._project_lock(
-            project_id, "inbox", exclusive=exclusive
+        if not exclusive:
+            with self.registry._project_lock(project_id, "inbox", exclusive=False) as project_fd:
+                yield project_fd
+            return
+        # The batch is entered outside the project lock, so its wake flush runs
+        # after the lock is released: a woken scanner never waits on this writer.
+        with host_wake.batch(), self.registry._project_lock(
+            project_id, "inbox", exclusive=True
         ) as project_fd:
             yield project_fd
 

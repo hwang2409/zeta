@@ -14,6 +14,7 @@ import pytest_asyncio
 from tests.support.fake_relay import ORIGIN, FakeRelay
 from tests.support.owned import await_or_fail
 from tests.test_project_inbox import _projects
+from zeta import host_wake
 from zeta.project_inbox import InboxError, ProjectInbox
 from zeta.relay.bridge import (
     RelayBridge,
@@ -113,7 +114,6 @@ class _Harness:
     def make_bridge(self, home, session=_SESSION):
         return RelayBridge(
             home, self.inbox, project_id=self.project, session_id=session,
-            notify=lambda: self.owner_loop.call_soon_threadsafe(self.wakes.put_nowait, True),
             notice=self.notices.append, now=lambda: _NOW + timedelta(seconds=self.wire.time) + self.clock_offset, sleep=self.clock.sleep, transport=self.wire, start_task=self.start_task,
         )
 
@@ -138,10 +138,13 @@ class _Harness:
 async def harness(tmp_path):
     home, registry, _, project = await asyncio.to_thread(_projects, tmp_path)
     h = _Harness(home, registry, project.project_id)
+    # An import advances the inbox generation; its wake reaches this home's subscribers.
+    wake = await host_wake.subscribe(home, host_wake.WakeTopic.INBOX, lambda: h.wakes.put_nowait(True))
     try:
         await _enroll(h, home)
         yield h
     finally:
+        await wake.aclose()
         await h.bridge.aclose()
         await asyncio.to_thread(registry._storage_lease.close)
 

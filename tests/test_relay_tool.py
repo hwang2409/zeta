@@ -62,7 +62,7 @@ async def test_relay_rejects_identity_overrides(tmp_path, action, field):
 def _bridge(tmp_path, *, transport=None):
     # These calls stop during initial join, before there can be an inbox import; the join reads only its epoch.
     return RelayBridge(
-        tmp_path, SimpleNamespace(observed_epoch=0), project_id="project", session_id=uuid4().hex, notify=lambda: None,
+        tmp_path, SimpleNamespace(observed_epoch=0), project_id="project", session_id=uuid4().hex,
         notice=lambda _: None, transport=transport,
     )
 

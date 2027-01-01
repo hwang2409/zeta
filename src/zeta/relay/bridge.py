@@ -128,7 +128,7 @@ class RelayBridge:
 
     def __init__(
         self, home: Path, inbox: ProjectInbox, *, project_id: str, session_id: str,
-        notify: Callable[[], None], notice: Callable[[RelayNotice], None],
+        notice: Callable[[RelayNotice], None],
         save_address: Callable[[str | None], Awaitable[None]] | None = None,
         start_task: Callable[[Coroutine[Any, Any, None]], asyncio.Task[None]] = asyncio.create_task,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -140,7 +140,6 @@ class RelayBridge:
         self._inbox = inbox
         self._project_id = project_id
         self._session_id = session_id
-        self._notify = notify
         self._notice = notice
         self._save_address = save_address
         self._start_task = start_task
@@ -625,7 +624,7 @@ class RelayBridge:
             raise
 
     def _publish(self, message: Message) -> None:
-        if self._inbox.publish_relay_information(
+        # An import advances the inbox generation, which wakes this home's pollers.
+        self._inbox.publish_relay_information(
             _inbox_message(message), recipient_project=self._project_id, recipient_session=self._session_id,
-        ) == "imported":
-            self._notify()
+        )
