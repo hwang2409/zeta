@@ -380,7 +380,7 @@ class SessionReplay:
         if self._records + 1 > REPLAY_MAX_RECORDS:
             if stalled := self._largest_stalled(keeps_up):
                 return stalled
-            if not keeps_up(key):
+            if isinstance(key, str) and not keeps_up(key):
                 return key
         owner.records += 1
         owner.bytes += size

@@ -5752,9 +5752,11 @@ error code and message. Provider status and origin remain internal.
   loop turn (for example a parallel agent fan-out) is not a slow connection:
   while a stream's connection is ready and its pending write is younger than
   1.0 second, its record limits are 256 per stream and 1,024 globally. Past
-  256 global records, such a stream ends the largest stalled stream (one whose
+  256 global records, any charge ends the largest stalled stream (one whose
   connection is not ready or whose pending write is older than 1.0 second) or
-  frees an ended stream's records, and never a scope or a pending join. Byte
+  frees an ended stream's records, and never a scope or a pending join; with
+  no stalled stream, a stream or pending join that does not keep up ends
+  itself, and a scope charges up to the 1,024 limit. Byte
   limits are the same
   for every stream. A scope holds at
   most two waiting events (one `assistant_message`, one echo). They count in
