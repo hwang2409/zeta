@@ -25,7 +25,7 @@ from .core.session import SessionMetadata, read_session_metadata
 from .core.session_execution import (
     OwnerHint,
     SessionExecutionLease,
-    execution_owner_state,
+    live_execution_owner_state,
 )
 from .core.session_files import SessionError, child_directory, session_root
 from .project_errors import ProjectRegistryError
@@ -235,9 +235,12 @@ def dead_owner(
 
 
 def owner_state(home: Path, owner_id: str) -> str | None:
-    """Probe the owner's lease without waiting: "owned", "recovery", "external", or None when unheld."""
+    """Probe the owner's lease without waiting: "owned", "recovery", "external", or None when unheld.
+
+    A history refill of a closed session is not a live owner: it reads None.
+    """
     with session_root(home / "sessions") as root_fd, child_directory(root_fd, owner_id) as directory_fd:
-        return execution_owner_state(directory_fd)
+        return live_execution_owner_state(directory_fd)
 
 
 def live_item_owner(home: Path, project_id: str, attention_id: str) -> str | None:

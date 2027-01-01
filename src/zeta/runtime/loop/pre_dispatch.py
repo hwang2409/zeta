@@ -91,6 +91,11 @@ class DeliveryPreparation:
     fleet_only: bool = False
 
 
+async def _mount_mcp_for_dispatch(loop: AgentLoop, watchdog: PreDispatchWatchdog) -> None:
+    """The one first-turn MCP budget wait, shared by a delivery and a watch dispatch."""
+    await watchdog.wait("MCP setup", "preparing context", loop.ensure_mcp_servers_for_dispatch)
+
+
 async def prepare_delivery(
     loop: AgentLoop,
     flow: StepDeliveryFlow,
@@ -119,7 +124,7 @@ async def prepare_delivery(
     if (event := flow.announce_notification_context(claim)) is not None:
         yield event
     loop._set_pre_dispatch_step("preparing context")
-    await watchdog.wait("MCP setup", "preparing context", loop._ensure_mcp_servers)
+    await _mount_mcp_for_dispatch(loop, watchdog)
     while True:
         if loop.tool_registry.delivery_policy is not claim.binding:
             scope.close()
@@ -193,7 +198,7 @@ async def _prepare_watch(
         scope.close()
         scope.enter_context(loop.tool_registry.delivery_turn(foreground))
     loop._viewed_delivery_binding = foreground
-    await watchdog.wait("MCP setup", "preparing context", loop._ensure_mcp_servers)
+    await _mount_mcp_for_dispatch(loop, watchdog)
     schemas = loop._active_tool_schemas()
     suffix = (watch.message,)
     singleton_tokens = await asyncio.to_thread(assembler.estimate_messages, suffix)

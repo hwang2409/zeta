@@ -178,7 +178,7 @@ async def test_background_finalize_failure_still_releases_everything(tmp_path, m
 
 @pytest.mark.asyncio
 async def test_sibling_release_during_close_questions_keeps_both_notices(tmp_path, monkeypatch, registry):
-    """X's close_questions produces into every live target; B ends in that window."""
+    """X's close_questions produces into the root card of X's open question; B ends in that window."""
     from zeta.agent.conversation_channel import ConversationChannel
 
     gates = [asyncio.Event(), asyncio.Event()]
@@ -218,6 +218,9 @@ async def test_sibling_release_during_close_questions_keeps_both_notices(tmp_pat
                 ids[name] = await await_or_fail(
                     runner.spawn_child(loop, agent_type="general", task=name, cwd=None), what=f"spawn {name}",
                 )
+            await await_or_fail(owner.conversation_channel.publish_question(
+                child_instance_id=ids["X"], question_id="q-x", question="continue?", options=None,
+            ), what="X asks root")
             b_watcher = owner._watchers[ids["B"]]
             gates[0].set()
             await await_or_fail(held.wait(), what="X closes its questions")
