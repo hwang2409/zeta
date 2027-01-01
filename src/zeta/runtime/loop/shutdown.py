@@ -27,7 +27,9 @@ class LoopShutdownMixin:
                         raise error
                     raise RuntimeError("shutdown delivery admission timed out")
                 for task in done:
-                    task.result()
+                    # A late task cancelled with its turn is shutdown, not a close failure.
+                    if not task.cancelled():
+                        task.result()
         finally:
             if self.agent_depth == 0:
                 await self._background_owner.wait_for_store_closes()

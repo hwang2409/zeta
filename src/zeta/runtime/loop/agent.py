@@ -1053,7 +1053,7 @@ class AgentLoop(
                             # the provider accepted the staged inputs: show their cards before its answer
                             if has_active_delivery and not delivery_announced:
                                 delivery_announced = True
-                                publications = self._delivery_publication_events(step_delivery.active_publications)
+                                publications = self._delivery_publication_events(step_delivery.accepted_publications())
                                 if prepared_delivery.watch is not None:
                                     # Start evidence retires this exact committed singleton,
                                     # even if the provider later errors or the stream is closed.

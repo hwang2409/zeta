@@ -13056,7 +13056,7 @@ async def test_accepted_delivery_publishes_exact_staged_ids_before_acknowledgeme
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("accepted", [False, True], ids=["before-acceptance", "after-acceptance"])
-async def test_provider_failure_publishes_and_acks_only_after_acceptance(
+async def test_provider_failure_publishes_once_and_acks_only_after_acceptance(
     tmp_path: Path, accepted: bool
 ) -> None:
     class FailingBackend(CompletionBackend):
@@ -13083,12 +13083,12 @@ async def test_provider_failure_publishes_and_acks_only_after_acceptance(
         for event in events
         if event.type is StreamEventType.AGENT_NOTIFICATION
     ]
+    # either way the card shows once before the error; only acceptance acknowledges
+    assert published == [notification_id]
+    assert types.index(StreamEventType.AGENT_NOTIFICATION) < types.index(StreamEventType.ERROR)
     if accepted:
-        assert published == [notification_id]
-        assert types.index(StreamEventType.AGENT_NOTIFICATION) < types.index(StreamEventType.ERROR)
         assert store.agent_notifications() == []
     else:
-        assert published == []
         assert [entry.id for entry in store.agent_notifications()] == [notification_id]
         assert loop.step_delivery.has_pending_edge
     await loop.close()
