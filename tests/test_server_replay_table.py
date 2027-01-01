@@ -583,6 +583,8 @@ async def _global_cap(
             assert replay.reserve(scope, 200) is None
     else:
         monkeypatch.setattr("zeta.server.session_replay.REPLAY_MAX_RECORDS", 16)
+        # a burst never evicts a scope below the burst cap; test the hard cap
+        monkeypatch.setattr("zeta.server.session_replay.REPLAY_BURST_RECORDS", 16)
         monkeypatch.setattr("zeta.server.session_replay.REPLAY_STREAM_MAX_RECORDS", 4)
         for scope in incumbents:
             for _ in range(4):

@@ -350,9 +350,12 @@ class SessionReplay:
         )
 
     def _largest_stalled(self, keeps_up: Callable[[ChargeKey], bool]) -> ChargeKey | None:
-        """The largest active stream whose writer does not keep up; never a scope or a pending join."""
-        active = {subscription.stream_id for subscription in self._subscriptions.values()}
-        return self._largest(key for key in self._charges if key in active and not keeps_up(key))
+        """The largest stream that does not keep up (or has ended); never a scope or a pending join."""
+        pending = {join.stream_id for join in self._pending.values()}
+        return self._largest(
+            key for key in self._charges
+            if isinstance(key, str) and key not in pending and not keeps_up(key)
+        )
 
     def reserve(
         self, key: ChargeKey, size: int, keeps_up: Callable[[ChargeKey], bool] = lambda key: False,
@@ -364,7 +367,7 @@ class SessionReplay:
         A key whose writer keeps up (``keeps_up``) holds only frames queued since its
         writer's last turn, so the record caps count it only past the burst caps;
         between the normal and burst global record caps its victim is the largest
-        stalled stream (active, not keeping up), never a scope or a pending join.
+        stalled or ended stream, never a scope or a pending join.
         """
         if key not in self._charges and isinstance(key, str) and self.connection_for(key) is None:
             return key
