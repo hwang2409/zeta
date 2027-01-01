@@ -1349,7 +1349,10 @@ def test_nested_turn_limit_recovery_matches_existing_mid_publication_behavior(
         root_notice, = root.agent_notifications(pending_only=False)
         parent_notice, = parent.agent_notifications(pending_only=False)
         expected = None if legacy_mirror else "agy"
-        assert (root_notice.data.get("harness"), parent_notice.data.get("harness")) == (expected, expected)
+        # a recovered compact root mirror carries the identity through its receipt
+        shown = root.completion_mirror_payload(root_notice.data)
+        assert (shown.get("harness"), parent_notice.data.get("harness")) == (expected, expected)
+        assert ("mirror_of" in root_notice.data) == (not legacy_mirror)
         assert not parent.agent_children()
         assert child.agent_lifecycle()["state"] == "completed"
         assert "[zeta:turn-limit:v1]" in child.agent_lifecycle()["final_result"]

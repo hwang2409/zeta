@@ -3404,6 +3404,7 @@ def check_browser(
         expect(page.locator("#connection")).to_have_text("Offline")
         expect(token).to_have_value("")
         page.close()
+        runpy.run_path(str(Path(__file__).with_name("smoke_web_setup.py")))["check_setup"](browser, artifacts)
         check_replay(browser, base, tokens, release, artifacts)
         retire_resident_sessions(base, tokens)
         DELTA_PAINT["check_delta_paint"](browser, base, tokens)
@@ -3441,6 +3442,7 @@ def check_browser(
         retire_resident_sessions(base, tokens, keep_ids=(aborted_root,))
         notify = runpy.run_path(str(Path(__file__).with_name("smoke_web_notify.py")))
         notify["check_notifications"](browser, base, tokens, artifacts, live_sid=aborted_root)
+        runpy.run_path(str(Path(__file__).with_name("smoke_web_turn_error.py")))["check_turn_error"](browser, base, tokens, artifacts, live_sid=aborted_root)
         retire_resident_sessions(base, tokens)
 
 

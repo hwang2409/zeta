@@ -288,7 +288,8 @@ function renderLoadedRows(state) {
   if (!sessions.length) {
     $("list-status").textContent = offset ? "No sessions on this page. Go back or refresh." :
       project ? "No sessions in this project." :
-        "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh.";
+        $("new-session").hidden ? "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh." :
+          "No sessions on this server yet. Use New session to start one.";
   } else if (query) {
     $("list-status").textContent = filtered.length ?
       `Showing ${filtered.length} of ${sessions.length} loaded (${offset + 1}–${offset + sessions.length})${state.next !== null ? " · more available" : ""}` :

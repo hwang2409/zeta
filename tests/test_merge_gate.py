@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import fcntl
 import importlib.util
 import inspect
@@ -562,7 +563,7 @@ def test_a_member_that_needs_a_hand_merge_is_dropped_and_the_rest_ride(gate: Har
     assert [parents[1] for parents in train_parents(gate)] == [heads[14], heads[12]]
 
 
-def test_a_train_whose_member_moved_fails_closed_and_merges_nothing(gate: Harness) -> None:
+def test_a_member_whose_head_moved_withdraws_and_the_rest_merge_in_a_rebuilt_train(gate: Harness) -> None:
     heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13)}
     train_scenario(gate, heads)
     go_train = gate.tmp / "go-train"
@@ -576,14 +577,14 @@ def test_a_train_whose_member_moved_fails_closed_and_merges_nothing(gate: Harnes
     go.touch()
     a.wait_for(f"gate train #{TRAIN}")
     go_train.touch()
-    assert a.finish() == 3, a.output
+    assert a.finish() == 0, a.output
     assert b.finish() == 1, b.output
     assert first.finish() == 0, first.output
-    assert [argv[2] for argv in gate.merges()] == ["11"]
+    # the moved member withdrew: its train closed unmerged, and the rest merged in a rebuilt train with its own CI
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN + 1)]
     assert f"PATCH pulls/{TRAIN}" in gate.call_keys()
-    assert not git(gate.repo.origin, "branch", "--list", "train/*")
-    # the driver keeps its place; the moved member goes back to its lane
-    assert [e["pr"] for e in json.loads((gate.state / "queue.json").read_text())] == [12]
+    assert [parents[1] for parents in train_parents(gate, 2)] == [heads[12]]
+    assert json.loads((gate.state / "queue.json").read_text()) == []
 
 
 def merging_receipts(gate: Harness) -> list[str]:
@@ -610,8 +611,9 @@ def test_a_refused_train_merge_call_merges_nothing_and_blocks_no_rerun(gate: Har
     assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN), str(TRAIN + 1)]
 
 
-@pytest.mark.parametrize("rerun", [False, True])
-def test_a_train_member_killed_during_the_train_checks_still_rides_its_train(gate: Harness, rerun: bool) -> None:
+@pytest.mark.parametrize("stop, rerun", [("kill", False), ("kill", True), ("term", False), ("term", True)])
+def test_a_train_member_whose_run_stops_during_the_train_checks_still_rides_its_train(
+        gate: Harness, stop: str, rerun: bool) -> None:
     heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13, 14)}
     train_scenario(gate, heads)
     go_train = gate.tmp / "go-train"
@@ -621,8 +623,12 @@ def test_a_train_member_killed_during_the_train_checks_still_rides_its_train(gat
     first, go, (a, b, c) = queue_behind_11(gate, heads)
     go.touch()
     a.wait_for(f"gate train #{TRAIN}")
-    b.proc.kill()
-    b.proc.wait(timeout=GUARD)
+    if stop == "term":  # its lane stops it: the signal is not a withdrawal, and its train keeps its admission
+        b.proc.terminate()
+        assert b.finish() == 128 + signal.SIGTERM, b.output
+    else:
+        b.proc.kill()
+        b.proc.wait(timeout=GUARD)
     again = None
     if rerun:  # its caller re-runs with the same reviewed head while the train waits
         again = gate.start("run", "13", "--lane", "l13", "--head", heads[13])
@@ -638,6 +644,96 @@ def test_a_train_member_killed_during_the_train_checks_still_rides_its_train(gat
     assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
     members = gate.receipt(merge_sha(TRAIN))["members"]
     assert [json.loads(admission_path(gate, m["admission_key"]).read_text())["state"] for m in members] == ["green"] * 3
+    assert stop == "kill" or "gate train keeps its admission" in b.output, b.output
+    stopped = json.loads(admission_path(gate, members[1]["admission_key"]).read_text()).get("run_stopped")
+    assert bool(stopped) == (stop == "term" and not rerun), stopped  # a re-run that follows it clears the mark
+
+
+def pause_outside_state_lock(gate: Harness, proc: subprocess.Popen) -> None:
+    """SIGSTOP proc at a moment it does not hold state.lock, so the other gate processes keep going."""
+    for _ in range(200):
+        proc.send_signal(signal.SIGSTOP)
+        _, status = os.waitpid(proc.pid, os.WUNTRACED)  # returns once the child is stopped
+        assert os.WIFSTOPPED(status), status
+        fd = os.open(gate.state / "state.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            proc.send_signal(signal.SIGCONT)
+        finally:
+            os.close(fd)
+    pytest.fail("state.lock never free while the run was stopped")
+
+
+def test_a_train_member_whose_queue_bound_passes_while_its_train_runs_still_merges(gate: Harness) -> None:
+    heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13)}
+    train_scenario(gate, heads)
+    go_train = gate.tmp / "go-train"
+    for pr in (12, 13):
+        gate.set(f"GET commits/{heads[pr]}/check-runs", TRAIN_GREEN)
+    gate.set("GET commits/*/check-runs", {**PENDING, "until": str(go_train)}, TRAIN_GREEN)
+    started = time.monotonic()
+    first, go, (a, b) = queue_behind_11(gate, heads, **{"13": ["--queue-max-min", "0.1"]})
+    pause_outside_state_lock(gate, b.proc)  # a stalled host: #13's 6 s queue bound passes while its train runs
+    go.touch()
+    a.wait_for(f"gate train #{TRAIN}")
+    time.sleep(max(0.0, 7 - (time.monotonic() - started)))
+    b.proc.send_signal(signal.SIGCONT)
+    assert b.finish() == 3, b.output
+    go_train.touch()
+    assert a.finish() == 0, a.output
+    assert first.finish() == 0, first.output
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN)]
+    members = gate.receipt(merge_sha(TRAIN))["members"]
+    records = [json.loads(admission_path(gate, m["admission_key"]).read_text()) for m in members]
+    assert [(r["pr"], r["state"]) for r in records] == [(12, "green"), (13, "green")]
+    assert "queue bound reached" in records[1]["run_stopped"]["reason"]
+    assert "queue bound reached" in b.output and "gate train keeps its admission" in b.output, b.output
+
+
+def test_a_stopped_member_of_a_train_that_failed_closed_keeps_its_queue_place(gate: Harness) -> None:
+    heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13)}
+    train_scenario(gate, heads)
+    go_train = gate.tmp / "go-train"
+    for pr in (12, 13):
+        gate.set(f"GET commits/{heads[pr]}/check-runs", TRAIN_GREEN)
+    gate.set("GET commits/*/check-runs", {**PENDING, "until": str(go_train)}, TRAIN_GREEN)
+    gate.set(f"merge {TRAIN}", {"exit": 1, "stderr": "GraphQL: Base branch was modified."})
+    first, go, (a, b) = queue_behind_11(gate, heads)
+    go.touch()
+    a.wait_for(f"gate train #{TRAIN}")
+    b.proc.terminate()
+    assert b.finish() == 128 + signal.SIGTERM, b.output
+    go_train.touch()
+    assert a.finish() == 3, a.output
+    assert first.finish() == 0, first.output
+    # no run of #13 is left to take its exit 3: the driver keeps its FIFO place for a re-run
+    places = json.loads((gate.state / "places.json").read_text())
+    assert "13" in places, places
+    assert [e["pr"] for e in json.loads((gate.state / "queue.json").read_text())] == [12]
+
+
+def test_a_member_that_leaves_mid_train_is_dropped_and_the_rest_merge_after_a_rebuilt_ci_round(gate: Harness) -> None:
+    heads = {pr: gate.repo.pull(pr, {f"{pr}.txt": str(pr)}) for pr in (11, 12, 13, 14)}
+    train_scenario(gate, heads)
+    go_train = gate.tmp / "go-train"
+    for pr in (12, 13, 14):
+        gate.set(f"GET commits/{heads[pr]}/check-runs", TRAIN_GREEN)
+    gate.set("GET commits/*/check-runs", {**PENDING, "until": str(go_train)}, TRAIN_GREEN)
+    first, go, (a, b, c) = queue_behind_11(gate, heads)
+    go.touch()
+    a.wait_for(f"gate train #{TRAIN}")
+    assert gate.run("leave", "13")[0] == 0
+    assert b.finish() == 3, b.output
+    go_train.touch()  # the driver's next poll sees the ended admission before it reads a verdict
+    assert a.finish() == 0, a.output
+    assert c.finish() == 0, c.output
+    assert first.finish() == 0, first.output
+    assert [argv[2] for argv in gate.merges()] == ["11", str(TRAIN + 1)]
+    assert f"PATCH pulls/{TRAIN}" in gate.call_keys()  # the train with #13 closed unmerged
+    assert [parents[1] for parents in train_parents(gate, 2)] == [heads[14], heads[12]]
+    assert json.loads((gate.state / "queue.json").read_text()) == []
 
 
 def test_a_member_whose_checks_are_not_done_stays_queued_and_rides_once_green(gate: Harness) -> None:
@@ -3243,3 +3339,34 @@ def test_a_train_member_past_its_queue_bound_keeps_its_admission_while_its_train
         assert record["state"] == "active", f"#12 abandoned an admission its running train still tests: {record}"
     finally:
         driver.release()
+
+
+def test_ci_facts_is_stdlib_only_and_loads_by_path_isolated(tmp_path: Path) -> None:
+    facts = Path(__file__).parents[1] / "src/zeta/fleet_board/_ci_facts.py"
+    tree = ast.parse(facts.read_text(), filename=str(facts))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                assert root in sys.stdlib_module_names, f"_ci_facts.py imports non-stdlib module {alias.name!r}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, f"_ci_facts.py uses relative import at line {node.lineno}"
+            assert node.module is not None
+            root = node.module.split(".", 1)[0]
+            assert root in sys.stdlib_module_names, f"_ci_facts.py imports non-stdlib module {node.module!r}"
+    loader = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('_ci_facts_isolated', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "assert mod.check_outcome({'status': 'completed', 'conclusion': 'success'}) == 'success'\n"
+        "assert not any(m == 'zeta' or m.startswith('zeta.') for m in sys.modules)\n"
+    )
+    # The gate runs under whatever python3 a shell resolves, including macOS /usr/bin/python3 (3.9).
+    interpreters = [sys.executable, *(p for p in ("/usr/bin/python3",) if Path(p).is_file())]
+    for interpreter in interpreters:
+        proc = subprocess.run(
+            [interpreter, "-I", "-c", loader, str(facts)],
+            cwd=tmp_path, capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, f"{interpreter}: {proc.stderr}"

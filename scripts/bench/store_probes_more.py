@@ -123,12 +123,33 @@ async def _evict_event(store: Any, assembler: Any, event: int) -> dict[str, Any]
     }
 
 
+def _append_mirrors(store: Any, event: int, count: int) -> None:
+    """Append ``count`` root completion mirrors in the shape this build writes."""
+    from types import SimpleNamespace
+
+    from zeta.agent.conversation_channel import root_mirror_data
+    from zeta.core.checkpoints import ConversationEntry
+
+    lead = SimpleNamespace(session_dir=store.session_dir / "agents" / "1")
+    for index in range(count):
+        child = f"evict-probe:{event}:{index}"
+        full = store._agent_notification_data(
+            child, child_session_path=str(lead.session_dir / "agents" / str(index + 1)),
+            description="probe child", status="completed", text="probe report " * 200,
+            display_only=True, report={"status": "done", "summary": "probe summary " * 150},
+        )
+        receipt = ConversationEntry(1, f"{event:08d}{index:024d}", None, "main", "notification",
+                                    {**full, "display_only": False})
+        store.append_agent_notification_if_absent(root_mirror_data(store, full, (lead, receipt)))
+
+
 def probe_evict(args: argparse.Namespace) -> dict[str, Any]:
     """ContextAssembler.assemble_context(force=True, bypass_eviction_hysteresis=True).
 
     This is the manual /compact deterministic eviction path. No backend is
     given, so no model is called. Before each event the probe appends 20
-    user/assistant pairs of about 2 KB, so every event has new material.
+    user/assistant pairs of about 2 KB, so every event has new material, and
+    ``--mirror-rows`` root completion mirrors (never in the eviction view).
     """
     from zeta.core.session import SessionManager
 
@@ -150,6 +171,7 @@ def probe_evict(args: argparse.Namespace) -> dict[str, Any]:
                         user_message(f"evict probe {event}.{index} {filler}")
                     )
                     store.append_message(_assistant(f"reply {event}.{index} {filler}"))
+                _append_mirrors(store, event, args.mirror_rows)
                 events.append(await _evict_event(store, assembler, event))
             times = []
             for event in range(args.n):

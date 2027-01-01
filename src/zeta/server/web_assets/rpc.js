@@ -46,7 +46,7 @@ export function openSocket(token, onClose, onEvent) {
     if (!entry) return;
     pending.delete(response.id);
     clearTimeout(entry.timer);
-    if (response.error) entry.reject({code: response.error.code, reason: response.error.data?.code});
+    if (response.error) entry.reject({code: response.error.code, reason: response.error.data?.code, data: response.error.data});
     else entry.resolve(response.result);
   });
   socket.addEventListener("close", () => {
