@@ -192,8 +192,10 @@ async def _turn(
     if control is not None:
         control.begin_completion()
     yield StreamEvent(StreamEventType.TURN_START)
+    # Cards follow the native rule: a card a failed turn already showed does not show again.
+    publications = flow.accepted_publications()
     # Delivery already admitted to the vendor must never re-enter the request queue after a crash.
-    publications = await child._acknowledge_step_delivery(flow, set())
+    await child._acknowledge_step_delivery(flow, set())
     for event in child._delivery_publication_events(publications):
         child._publish_background_event(event)
     # Vendor text reaches the live child stream as it arrives; the stored reply is the whole message once.
