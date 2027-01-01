@@ -45,11 +45,12 @@ _DATA_COMMANDS = frozenset({
     "printf", "pwd", "readlink", "realpath", "rev", "seq", "sleep", "sort", "stat", "tac",
     "tail", "tr", "true", "wc", "xxd",
 })
-# Python reads `>` as a comparison; it reaches a shell only through these names.
+# Python reads `>` as a comparison; it reaches a shell only through identifiers
+# naming these. A name joined to `-` is a path part (`popen-gw0`), not Python.
 _PYTHON = re.compile(r"python[0-9.]*")
 _PYTHON_RUNS_SHELL = re.compile(
-    r"system|subprocess|popen|spawn|exec|eval|compile|pty|ctypes|import_|getattr|globals"
-    r"|builtins|commands",
+    r"(?<![\w-])(\w*(system|popen|spawn|exec|eval)\w*|subprocess|compile|pty|ctypes"
+    r"|__import__|importlib|getattr|globals|builtins|commands)(?![\w-])",
     re.IGNORECASE,
 )
 _DEVICE = re.compile(r"/dev/(null|stdout|stderr|tty|fd/[0-9]+)")

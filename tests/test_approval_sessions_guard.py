@@ -112,6 +112,8 @@ async def test_heredoc_bodies_and_quotes_are_data_not_redirects(
         ("bash", {"command": cd + 'echo "a -> b >= c" > /dev/null'}, ALLOW),
         ("bash", {"command": cd + "cat <<< 'n > 50' # done"}, ALLOW),
         ("bash", {"command": cd + "echo $'a > b' $((n>2))"}, ALLOW),
+        # A CI tmp path such as `popen-gw0` is not a Python shell call.
+        ("bash", {"command": cd + "python3 - <<'E'\n# /tmp/popen-gw0\nif n>50: print(n)\nE"}, ALLOW),
         # Real writes stay denied.
         ("bash", {"command": cd + "echo x > out"}, DENY),
         ("bash", {"command": f"echo x >> {f}"}, DENY),
@@ -131,6 +133,7 @@ async def test_heredoc_bodies_and_quotes_are_data_not_redirects(
         ("bash", {"command": cd + "python3 - <<'E'\nif n>50: print(n)\n"}, DENY),
         ("bash", {"command": f'echo "x > {f}'}, DENY),
         ("bash", {"command": f"echo x >$'{f}'"}, DENY),
+        ("bash", {"command": f"python3 - <<'E'\nimport os\nos.system('echo x > {f}')\nE"}, DENY),
     ]
     await _assert_guard(s, work, rows)
 
