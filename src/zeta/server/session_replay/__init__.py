@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import secrets
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -15,6 +16,10 @@ REPLAY_MAX_BYTES = 4 * 1024 * 1024
 # one charge key's cap: a stream's queued frames, or a scope's publish-first records
 REPLAY_STREAM_MAX_RECORDS = 64
 REPLAY_STREAM_MAX_BYTES = 1 * 1024 * 1024
+# Record caps for streams whose writer keeps up: a burst queued within one loop turn
+# (a parallel agent fan-out) is not a slow peer. Byte caps still apply to every key.
+REPLAY_BURST_STREAM_RECORDS = 256
+REPLAY_BURST_RECORDS = 1024
 _IMPLYING = tuple(item for item in FeatureDescriptor if item.implies)
 
 
@@ -331,11 +336,12 @@ class SessionReplay:
                 ended.append(ReplayEnd(connection, subscription.interaction_generation, subscription))
         return ended
 
-    def _largest(self) -> ChargeKey | None:
-        if not self._charges:
+    def _largest(self, keeps_up: Callable[[ChargeKey], bool] | None = None) -> ChargeKey | None:
+        keys = [key for key in self._charges if keeps_up is None or not keeps_up(key)]
+        if not keys:
             return None
         return max(
-            self._charges,
+            keys,
             key=lambda key: (
                 self._charges[key].bytes,
                 self._charges[key].records,
@@ -343,25 +349,30 @@ class SessionReplay:
             ),
         )
 
-    def reserve(self, key: ChargeKey, size: int) -> ChargeKey | None:
+    def reserve(
+        self, key: ChargeKey, size: int, keeps_up: Callable[[ChargeKey], bool] = lambda key: False,
+    ) -> ChargeKey | None:
         """Charge one record to key, or return the key to evict first.
 
         A key over its own cap, or a stream that already ended, is its own victim;
         global pressure picks the largest key, so one slow stream evicts only itself.
+        A key whose writer keeps up (``keeps_up``) holds only frames queued since its
+        writer's last turn, so the record caps count it only past the burst caps.
         """
         if key not in self._charges and isinstance(key, str) and self.connection_for(key) is None:
             return key
         owner = self._ledger(key)
-        if (
-            owner.records + 1 > REPLAY_STREAM_MAX_RECORDS
-            or owner.bytes + size > REPLAY_STREAM_MAX_BYTES
-        ):
+        burst = keeps_up(key)
+        records_cap = REPLAY_BURST_STREAM_RECORDS if burst else REPLAY_STREAM_MAX_RECORDS
+        if owner.records + 1 > records_cap or owner.bytes + size > REPLAY_STREAM_MAX_BYTES:
             return key
-        if (
-            self._records + 1 > REPLAY_MAX_RECORDS
-            or self._bytes + size > REPLAY_MAX_BYTES
-        ):
+        if self._bytes + size > REPLAY_MAX_BYTES or self._records + 1 > REPLAY_BURST_RECORDS:
             return self._largest() or key
+        if self._records + 1 > REPLAY_MAX_RECORDS:
+            # a behind key is the victim; keys that keep up share the burst room
+            victim = self._largest(keeps_up)
+            if victim is not None or not burst:
+                return victim or key
         owner.records += 1
         owner.bytes += size
         owner.charges.append(size)

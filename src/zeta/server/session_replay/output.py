@@ -174,7 +174,7 @@ class ReplayOutput:
 
     def _reserve_replay(self, key: ChargeKey, size: int) -> bool:
         """Charge key, evicting the chosen victims; False once key itself was evicted."""
-        while (victim := self.replay.reserve(key, size)) is not None:
+        while (victim := self.replay.reserve(key, size, self._stream_keeps_up)) is not None:
             if isinstance(victim, ReplayScopeId):
                 self.invalidate_replay_scope(victim, "evicted")
             elif (connection := self.replay.connection_for(victim)) is not None:
@@ -185,6 +185,16 @@ class ReplayOutput:
             if victim == key:
                 return False
         return True
+
+    def _stream_keeps_up(self, key: ChargeKey) -> bool:
+        """An active stream whose writer is not stuck in a write: its backlog is one burst."""
+        if not isinstance(key, str):
+            return False
+        connection = self.replay.connection_for(key)
+        if connection is None or self.replay.is_pending(connection):
+            return False
+        state = self._connections.get(connection)
+        return state is not None and state.output is not None and self._writer_keeps_up(state.output)
 
     def close_deferred_replay_when_done(
         self, session_id: str, task: asyncio.Task[Any]

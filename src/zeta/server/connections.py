@@ -76,6 +76,10 @@ MAX_CONNECTIONS = 32
 MAX_OBSERVERS = 8
 OUTPUT_MAX_BYTES = 4 * 1024 * 1024
 OUTPUT_MAX_FRAMES = 256
+# frame cap for a ready peer whose writer keeps up (see _writer_keeps_up); bytes still cap it
+OUTPUT_BURST_FRAMES = 1024
+# a peer whose one frame write has waited this long has stopped reading
+WRITER_STALL_SECONDS = 1.0
 OUTPUT_OVERFLOW_CLOSE_DEADLINE = 1.0
 # Open child history readers kept per server; idle readers past this are closed LRU-first.
 CHILD_READER_CAPACITY = 8
@@ -117,6 +121,7 @@ class _OutputState:
     writer_task: asyncio.Task[None] | None = None
     current_frame: _OutputFrame | None = None
     current_write: asyncio.Task[tuple[bool, FrameWriteCancelled | None]] | None = None
+    write_started: float = 0.0  # loop time current_write started
     ready: asyncio.Future[bool] | None = None
     callers_settled: asyncio.Event = field(default_factory=asyncio.Event)
     pending_callers: int = 0
@@ -840,8 +845,11 @@ class ConnectionRegistry(ReplayOutput):
     ) -> None:
         output.current_frame = item
         try:
-            output.current_write = asyncio.create_task(
-                self._write_physical(state.connection, item.payload)
+            # eager: a write the peer accepts at once ends in this step, so one
+            # writer turn drains a whole burst instead of one frame per few turns
+            output.write_started = self.loop.time()
+            output.current_write = asyncio.Task(
+                self._write_physical(state.connection, item.payload), eager_start=True
             )
             result, _ = await output.current_write
         except asyncio.CancelledError:
@@ -903,12 +911,25 @@ class ConnectionRegistry(ReplayOutput):
         output.ready = self.loop.create_future()
         output.phase = "claimed_buffering"
 
+    def _writer_keeps_up(self, output: _OutputState) -> bool:
+        """A ready writer whose frames keep leaving: its backlog is one burst, not a slow peer.
+
+        Writes start eagerly, so each writer turn drains the whole queue while the
+        peer reads. A write pending past WRITER_STALL_SECONDS means it stopped.
+        """
+        write = output.current_write
+        return output.phase == "ready" and not output.overflowed and (
+            write is None or write.done()
+            or self.loop.time() - output.write_started < WRITER_STALL_SECONDS
+        )
+
     def _fits(self, output: _OutputState, size: int, frames: int = 1) -> bool:
         control = output.overflow_frame
         assert control is not None
+        cap = OUTPUT_BURST_FRAMES if self._writer_keeps_up(output) else OUTPUT_MAX_FRAMES
         return (
             output.retained_bytes + size + len(control) <= OUTPUT_MAX_BYTES
-            and output.retained_frames + frames + 1 <= OUTPUT_MAX_FRAMES
+            and output.retained_frames + frames + 1 <= cap
         )
 
     def _admit(self, state: _Connection, frame: _Frame) -> bool:

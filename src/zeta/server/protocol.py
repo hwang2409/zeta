@@ -1001,7 +1001,8 @@ async def finish_frame_write(
     the transport; either way it raises ``FrameWriteCancelled``.
     """
 
-    task = asyncio.ensure_future(codec.write(writer, payload))
+    # eager: a write the transport accepts at once finishes here, without a loop turn
+    task = asyncio.Task(codec.write(writer, payload), eager_start=True)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
