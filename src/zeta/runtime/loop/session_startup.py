@@ -8,6 +8,7 @@ import logging
 import os
 import uuid
 from collections.abc import Callable
+from typing import Any
 
 from ...agent import recovery_lease
 from ...core.checkpoints.mutation import ConversationDedupeConflict
@@ -43,6 +44,8 @@ from ...storage_format import (
     open_writer,
     storage_upgrade,
 )
+from ..offload import JoinedLifetime, await_joined_offload, join_offload
+from .resume_notice import announce_resume
 
 logger = logging.getLogger(__name__)
 # Seconds before each re-drain of a window outbox that a drain could not deliver; the last repeats.
@@ -70,6 +73,17 @@ def _resident_status(snapshot: BudgetSnapshot | BudgetWindowSnapshot | None) -> 
 
 class SessionStartupMixin:
     _budget_window_redrain: asyncio.Task[None] | None = None
+    _child_recovery_sources: tuple[Any, ...] = ()
+    _role_opened: Any = None
+    _role_activation: asyncio.Task[None] | None = None
+    _role_close: asyncio.Task[None] | None = None
+    # The host's upgrade fence (`RoleHost`), set by a host that has one; lanes start nothing while it is paused.
+    role_host: Any = None
+    _lane_supervisor: Any = None
+    # A serve host's work-changed sink (any thread): the lane supervisor calls it when its `live` flips.
+    work_changed_sink: Callable[[], None] | None = None
+    _lane_notices: tuple[str, ...] = ()
+    _recovery_source: Any = None
 
     def show_model_notice(self, event: StreamEvent | None) -> None:
         """Show a ``model_successor`` notice now, or at the next turn start when no frontend listens yet."""
@@ -370,6 +384,39 @@ class SessionStartupMixin:
 
     async def activate(self) -> None:
         """Run frontend startup hooks after the frontend installs its sinks."""
+        if self._role_opened is None:
+            await self._activate_session()
+        elif self._role_close is None:
+            if self._role_activation is None:
+                self._role_activation = asyncio.create_task(self._activate_role())
+            await self._role_activation
+
+    async def _activate_role(self) -> None:
+        for prepare in self._role_opened.sources:
+            source, cancelled = await join_offload(prepare, self.tool_registry.enforce_approvals)
+            self._child_recovery_sources += (source,)
+            if cancelled is not None:
+                raise cancelled
+        await self._activate_session()
+        from ...durable_roles.lane_supervisor import start_lane_supervisor
+
+        start_lane_supervisor(self)
+
+    async def _close_role_producers(self, lifetime: JoinedLifetime, background_task_cause: str) -> None:
+        # Role teardown must still quiesce root producers if an earlier component failed.
+        await lifetime.step("role project recovery close", self._close_project_context_recovery())
+        if self.memory_reconciler is not None:
+            await lifetime.step("role memory close", self.memory_reconciler.close())
+        self._background_owner.set_wake_callback(None)
+        self._notification_hold.close()
+        await lifetime.step("role relay close", self._close_relay())
+        await lifetime.step("role transcript refresh close", self._drain_transcript_refreshes())
+        self.tool_registry.background_tasks.begin_shutdown(background_task_cause)
+        await lifetime.step(
+            "role root child close", self._background_owner.close_children(join_registrations=True),
+        )
+
+    async def _activate_session(self) -> None:
         if self._activated:
             return
         if self.one_shot and self.memory_reconciler is not None:
@@ -381,6 +428,7 @@ class SessionStartupMixin:
             return
         self.store.bind_owner_thread()
         self._activated = True
+        resumed = self.agent_depth == 0 and bool(self.store.branch_refs())
         if budget is not None:
             budget.on_window_events = self._drain_budget_window_events
             await budget.snapshot()
@@ -396,7 +444,7 @@ class SessionStartupMixin:
                 registry_state=self.tool_registry.project_registry_state,
             ).recover()
 
-        await asyncio.to_thread(recover_attention)
+        await await_joined_offload(recover_attention)
         flow = await self._ensure_step_delivery()
         # a session restored on a held account arms its release before any wake
         self._notification_hold.refresh(self)
@@ -404,8 +452,10 @@ class SessionStartupMixin:
             await self.tool_registry.background_tasks.deliver_recovered_exit(item)
         self._pending_task_recovery = ()
         await self._recover_nested_approvals()
-        await recovery_lease.activate_agent_children(self)
+        reattached = await recovery_lease.activate_agent_children(self)
         self._background_owner.notification_recovery_ready(self.store)
+        if resumed:
+            await announce_resume(self, reattached)
         await self._activate_fleet_receiver(flow)
         self.session_start()
         account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)

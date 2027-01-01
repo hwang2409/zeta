@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from ...protocol.types import Message, MessageOrigin, MessageRole, TextContent
+from ...session_incarnation import SessionOwner, current_owner
+from ...storage_format import StorageFeature, feature_enabled
 from ..checkpoints import ConversationEntry
+from ..checkpoints.mutation import ConversationGenerationConflict
 from ..child_notice import CHILD_CATEGORY, CHILD_DISPOSITION, board_only
 from ..child_questions import answer_question_id
 from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
@@ -37,6 +41,7 @@ type JSONValue = (
 )
 type DeliveryKind = Literal[
     "task_exit",
+    "watch_result",
     "inbox",
     "fleet_message",
     "child_idle",
@@ -69,6 +74,10 @@ type NotificationSelector = Callable[
     ],
     tuple[list[ConversationEntry], Message | None, bool],
 ]
+
+def is_reserved_watch_notice(entry: ConversationEntry) -> bool:
+    return entry.data.get("kind") == "watch_result" and entry.data["result"].get("selector") != "child"
+
 
 _LOGGER = logging.getLogger(__name__)
 _MUTATION_ONLY_KINDS = {
@@ -119,6 +128,7 @@ TERMINAL_DISPOSITION: Mapping[str, TerminalRoute] = MappingProxyType(
         PROJECT_INBOX_NOTIFICATION_KIND: TerminalRoute("keep", "keep"),
         FLEET_NOTIFICATION_KIND: TerminalRoute("keep", "keep"),
         TASK_EXITED_NOTIFICATION_KIND: TerminalRoute("ack_moot", "ack_moot"),
+        "watch_result": TerminalRoute("keep", "keep"),
         CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND: TerminalRoute("ack_moot", "ack_moot"),
     }
 )
@@ -196,9 +206,39 @@ def _run_after_commit(item: NotificationInput, *, default: bool) -> bool:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class AdmittedWatchInput:
+    data: dict[str, Any]
+    message: Message
+    route: tuple[str, str]
+    generation: int
+    authorize: Callable[[], AbstractContextManager[None]]
+
+
+def _commit_watch_input(store: ConversationStore, item: AdmittedWatchInput) -> ProducerResult:
+    data = item.data
+    with store._append_lock():
+        if item.generation != store.conversation_generation:
+            raise ConversationGenerationConflict(item.generation, store.conversation_generation)
+        _require_watch_owner(store, data)
+        if store.pending_prompt_queue._queue_closed_unlocked():
+            raise TerminalTargetSealedError("watch owner is terminal")
+        with item.authorize():
+            if data["result_id"] in store._delivery_fold.watch_results:
+                raise ValueError("watch input is already committed")
+            entry = store._append_row_unlocked(
+                "message", {"message": item.message.to_dict(), "watch_input": data, "watch_route": list(item.route)},
+                row_id=data["result_id"],
+            )
+            notice = store._delivery_fold.active_notifications[entry.id]
+            return ProducerResult((store._snapshot_entry(notice),), True, 1)
+
+
 def _commit_delivery_input(
-    store: ConversationStore, item: DeliveryInput
+    store: ConversationStore, item: DeliveryInput | AdmittedWatchInput
 ) -> ProducerResult:
+    if isinstance(item, AdmittedWatchInput):
+        return _commit_watch_input(store, item)
     if isinstance(item, PromptInput):
         entry = store.pending_prompt_queue.append(
             item.text,
@@ -222,11 +262,17 @@ def _commit_delivery_input(
     data["kind"] = durable_kind
     data.setdefault("origin", MessageOrigin.NOTIFICATION.value)
     validate_notification_data(data)
+    if kind == "watch_result" and data["result"].get("selector") != "child":
+        raise ValueError("external watch results require admitted request input")
     result_entries: tuple[ConversationEntry, ...]
     default_changed: bool
     added = 0
     with store._append_lock(deadline=item.deadline):
         store.pending_prompt_queue._check_deadline(item.deadline)
+        if kind == "watch_result":
+            _require_watch_owner(store, data)
+            if store.pending_prompt_queue._queue_closed_unlocked():
+                raise TerminalTargetSealedError("watch owner is terminal")
         if (
             store.pending_prompt_queue.seal.drained
             and TERMINAL_DISPOSITION[durable_kind].late == "reroute"
@@ -249,6 +295,8 @@ def _commit_delivery_input(
                 return ProducerResult((), False)
         existing = _existing_notification(store, kind, data, item.dedupe_key)
         if existing is not None:
+            if kind == "watch_result" and existing.data != data:
+                raise ValueError("watch result conflicts with the accepted input")
             pending_mirror = existing.id in store._delivery_fold.active_notifications
             if (
                 not is_waking_notification(existing.data)
@@ -309,6 +357,26 @@ def _commit_delivery_input(
     return ProducerResult(result_entries, changed, added)
 
 
+def _require_watch_owner(store: ConversationStore, data: Mapping[str, Any]) -> None:
+    """Call under the execution-fenced append lock before reading duplicates."""
+    if not feature_enabled(store.observed_storage_epoch, StorageFeature.CHILD_PARK):
+        raise ValueError("watch acceptance requires a newer home epoch")
+    owner = data["owner"]
+    expected = SessionOwner(owner["session_id"], owner["incarnation_id"])
+    home = store._storage_lease.home
+    if expected != current_owner(home, expected.source_session_id):
+        raise ValueError("watch owner generation changed")
+    target = home / "sessions" / expected.source_session_id
+    if owner["run_id"] is not None:
+        from ._child_runs import child_run_segments, verify_child_run_directory
+
+        for segment in child_run_segments(expected.source_session_id, owner["run_id"]):
+            target = target / "agents" / str(segment)
+        verify_child_run_directory(store.directory_fd, owner["run_id"])
+    if target.absolute() != store.session_dir.absolute():
+        raise ValueError("watch result is scoped to another destination")
+
+
 def _existing_notification(
     store: ConversationStore,
     kind: DeliveryKind,
@@ -321,6 +389,8 @@ def _existing_notification(
             return store._delivery_fold.completions_by_child.get(child_id)
     if dedupe_key is None:
         return None
+    if kind == "watch_result":
+        return store._delivery_fold.watch_results.get(dedupe_key)
     if kind == "task_exit":
         task_id = data.get("task_id")
         if type(task_id) is str:
@@ -485,6 +555,7 @@ def _stage_delivery_request(
         priority = [
             entry for entry in store._delivery_fold.active_notifications.values()
             if is_waking_notification(entry.data)
+            and not is_reserved_watch_notice(entry)
         ]
         prompt_entry, prompt_message, prompt_persisted = _select_prompt_delivery(
             store, pending_prompts
@@ -672,6 +743,7 @@ def validate_delivery_input(item: DeliveryInput) -> DeliverySource:
         raise TypeError("delivery input must be PromptInput or NotificationInput")
     if item.kind not in {
         "task_exit",
+        "watch_result",
         "inbox",
         "fleet_message",
         "child_idle",
@@ -692,6 +764,8 @@ def validate_delivery_input(item: DeliveryInput) -> DeliverySource:
         and not item.dedupe_key
     ):
         raise ValueError(f"{item.kind} requires a dedupe key")
+    if item.kind == "watch_result" and (not item.dedupe_key or item.dedupe_key != item.data.get("result_id")):
+        raise ValueError("watch result must have one stable result ID")
     if item.kind == FLEET_NOTIFICATION_KIND and (item.dedupe_key != item.data.get("event_id") or item.tui_presented):
         raise ValueError("fleet input requires the exact event ID and no presentation marker")
     if item.after_commit is not None and item.kind not in {
@@ -719,7 +793,7 @@ class StepDeliveryStoreMixin:
     def _warm_step_delivery_writer(self) -> None:
         return None
 
-    def _commit_delivery_input(self, item: DeliveryInput) -> ProducerResult:
+    def _commit_delivery_input(self, item: DeliveryInput | AdmittedWatchInput) -> ProducerResult:
         return _commit_delivery_input(self, item)
 
     def _stage_delivery_request(

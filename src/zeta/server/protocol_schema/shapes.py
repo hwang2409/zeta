@@ -378,6 +378,11 @@ NOTICES: dict[str, dict[str, object]] = {
         "task_exited", {"task_id": _TEXT, "headline": _TEXT, "exit_code": _nullable(INTEGER)},
         {"output_tail": STRING, "background_phase": STRING, "note": STRING},
     ),
+    "watch_result": {"data": _object(
+        {"kind": {"const": "watch_result"}, "result_id": _TEXT, "status": {"const": "accepted"}},
+        {"origin": {"const": "notification"}, "notification_id": STRING, "tui_presented": BOOLEAN},
+        closed=True,
+    )},
     "fleet_message": _notice("fleet_message", {
         "event_id": {"type": "string", "pattern": "^fleet:[0-9a-f]{32}$"},
         "operation_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},

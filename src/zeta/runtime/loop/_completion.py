@@ -38,7 +38,7 @@ from ...protocol.types import (
     ToolUseContent,
 )
 from ...protocol.usage import provider_input_tokens
-from ...providers.rate_limit_hold import local_stamp
+from ...providers.rate_limit_hold import _AccountSelection, local_stamp
 
 if TYPE_CHECKING:
     from ...providers.completion import CompletionRetryBudget
@@ -279,6 +279,16 @@ def held_attempt_failure(
     return replace(error, message=message)
 
 
+def account_generation(loop: Any) -> Callable[[], object]:
+    """Read the session's backend and account identity; a change ends a rate-limit hold."""
+
+    context = getattr(loop, "account_context", None)
+    return _AccountSelection(lambda: (
+        loop.backend,
+        None if context is None else (context.active_provider, context.switch_sequence),
+    ))
+
+
 def hold_probes(loop: Any) -> dict[str, Callable[[], object] | None]:
     """The ``CompletionControl`` probes a rate-limit hold stats on each poll.
 
@@ -292,10 +302,7 @@ def hold_probes(loop: Any) -> dict[str, Callable[[], object] | None]:
     context = getattr(loop, "account_context", None)
     home = getattr(getattr(context, "store", None), "home", None)
     return {
-        "account_generation": lambda: (
-            loop.backend,
-            None if context is None else (context.active_provider, context.switch_sequence),
-        ),
+        "account_generation": account_generation(loop),
         "pool_wake": None if home is None or (
             loop.agent_instance_id is None and getattr(loop, "root_failover", None) is None
         ) else lambda: pool_wake_stamp(home),

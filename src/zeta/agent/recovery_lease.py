@@ -9,13 +9,21 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ..core.agent_state import BrokenAgentLifecycle, read_agent_lifecycle_state
+from ..core.agent_state import (
+    BrokenAgentLifecycle,
+    LoadedAgentLifecycle,
+    read_agent_lifecycle_state,
+)
 from ..core.session_execution import SessionOwnedError
 from ..core.store import ConversationIntegrityError, ConversationStore
+from ..runtime.offload import JoinedLifetime
 
 if TYPE_CHECKING:
     from ..core.checkpoints import ConversationEntry
     from ..core.delivery_tool_policy import PolicyRevision
+    from ..core.session_execution import OwnerSurface
+    from ..runtime.loop import AgentLoop
+    from .source_recovery import SourceRecovery
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,7 +50,9 @@ class _DetachedRecoveryLoop:
         self._background_owner = _RecoveryOwner(notification_store, shown)
 
 
-def open_child_store(store: ConversationStore, path: Path) -> ConversationStore | None:
+def open_child_store(
+    store: ConversationStore, path: Path, *, surface: OwnerSurface | None = None,
+) -> ConversationStore | None:
     try:
         parts = path.relative_to(store.session_dir).parts
     except ValueError:
@@ -59,7 +69,9 @@ def open_child_store(store: ConversationStore, path: Path) -> ConversationStore 
         session_id=path.name,
         cwd=store.cwd,
         _storage_lease=store._storage_lease,
-        _owner_surface="recovery",
+        _owner_surface=surface or "recovery",
+        _must_exist=surface is not None,
+        _child_source=surface is not None,
         _recovery_owner=True,
     )
 
@@ -70,6 +82,7 @@ def acquire_recovery_subtree(
     leases: ExitStack,
     recovery_stores: dict[Path, ConversationStore],
     *, retained: set[ConversationStore] | None = None,
+    source: SourceRecovery | None = None,
 ) -> bool:
     """Lease a complete child subtree before any recovery mutation.
 
@@ -78,14 +91,17 @@ def acquire_recovery_subtree(
     """
 
     try:
-        child_store = open_child_store(parent_store, child_path)
+        child_store = open_child_store(
+            parent_store, child_path,
+            surface=source._background_owner.child_owner_surface if source is not None else None,
+        )
     except SessionOwnedError:
         return False
-    except ConversationIntegrityError as exc:
+    except (OSError, ConversationIntegrityError) as exc:
         _LOGGER.warning("child recovery skipped for %s: %s", child_path, exc)
         return False
     if child_store is None:
-        return True
+        return source is None
     if retained is None:
         leases.enter_context(child_store)
     else:
@@ -105,15 +121,21 @@ def acquire_recovery_subtree(
             lifecycle.reason,
         )
         return False
+    if source is not None and isinstance(lifecycle, LoadedAgentLifecycle):
+        relative = child_path.relative_to(source.root_session_dir)
+        handle = ":".join((source.source.root_id, *relative.parts[1::2]))
+        if lifecycle.value.get("handle") != handle:
+            return False
     recovery_stores[child_path] = child_store
     return all(
-        acquire_recovery_subtree(
+        (source is None or source.admit(child_store, key, marker))
+        and acquire_recovery_subtree(
             child_store,
             Path(marker["child_session_path"]),
             leases,
-            recovery_stores, retained=retained,
+            recovery_stores, retained=retained, source=source,
         )
-        for marker in child_store.agent_children().values()
+        for key, marker in child_store.agent_children().items()
     )
 
 
@@ -142,22 +164,73 @@ def _has_recovery_work(loop: AgentLoopForRecovery) -> bool:
     )
 
 
-async def activate_agent_children(loop: AgentLoopForRecovery) -> None:
+async def _close_sources(
+    loop: AgentLoop, sources: tuple[SourceRecovery, ...], lifetime: JoinedLifetime,
+) -> None:
+    await asyncio.gather(*(
+        lifetime.step("child recovery source close", source.close(loop, lifetime=lifetime))
+        for source in sources
+    ))
+
+
+async def activate_agent_children(loop: AgentLoop) -> int:
+    """Re-attach the root's saved child tree and its sources; return how many children re-attached."""
+    attached = await _activate_tree(loop)
+    if loop._child_recovery_sources:
+        async with loop._source_recovery_lock:
+            if loop._closed:
+                return attached
+            newly_claimed: list[SourceRecovery] = []
+            try:
+                for source in loop._child_recovery_sources:
+                    was_claimed = source.is_claimed_by(loop)
+                    try:
+                        await source.claim(loop, loop.store.execution_lease.surface)
+                    finally:
+                        if not was_claimed and source.is_claimed_by(loop):
+                            newly_claimed.append(source)
+                    attached += await _activate_tree(source, source=source)
+            except BaseException as exc:
+                if newly_claimed:
+                    lifetime = JoinedLifetime()
+                    lifetime.record("child recovery source activation", exc)
+                    await lifetime.join(
+                        "child recovery source rollback", _close_sources(loop, tuple(newly_claimed), lifetime),
+                    )
+                raise
+    return attached
+
+
+async def close_child_recovery_sources(loop: AgentLoop, lifetime: JoinedLifetime) -> None:
+    async def close_sources() -> None:
+        async with loop._source_recovery_lock:
+            await _close_sources(loop, loop._child_recovery_sources, lifetime)
+
+    await lifetime.join("child recovery source close", close_sources())
+
+
+async def _activate_tree(
+    loop: AgentLoop | SourceRecovery, *, source: SourceRecovery | None = None,
+) -> int:
+    attached = 0
     if not loop._children_recovered:
-        if _has_recovery_work(loop):
-            bounds = await recover_agent_children_off_loop(loop)
+        if source is not None or _has_recovery_work(loop):
+            bounds = await recover_agent_children_off_loop(loop, source=source)
             if loop.store.child_recovery_enabled:
                 from .resume_child import resume_agent_children
 
                 owners = await loop._background_owner.deferred_policies.resolve(bounds)
-                await resume_agent_children(loop, {
+                attached = await resume_agent_children(loop, {
                     bound: owners[bound.causal_policy_id]
                     for bound in bounds if bound.causal_policy_id in owners
-                })
+                }, source=source)
         loop._children_recovered = True
+    return attached
 
 
-async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> set[PolicyRevision]:
+async def recover_agent_children_off_loop(
+    loop: AgentLoop | SourceRecovery, *, source: SourceRecovery | None = None,
+) -> set[PolicyRevision]:
     """Repair orphaned child trees without lease or close work on the loop."""
 
     from .background_lifecycle import (
@@ -172,7 +245,10 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> set[Pol
     # built without a manager (test builders) aborts reasonlessly, which is the
     # safe old behavior.
     manager = getattr(loop, "manager", None)
-    home_epoch = manager.observed_storage_epoch if manager is not None else 0
+    home_epoch = (
+        root.observed_storage_epoch if source is not None else
+        manager.observed_storage_epoch if manager is not None else 0
+    )
 
     stop_recovery = threading.Event()
     shown: list[ConversationEntry] = []
@@ -180,6 +256,8 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> set[Pol
     root_state = root._snapshot_log_state()
 
     def recover() -> set[PolicyRevision]:
+        if source is not None:
+            source.assert_authorized()
         with ConversationStore(
             root.root_dir,
             session_id=root.session_id,
@@ -192,7 +270,7 @@ async def recover_agent_children_off_loop(loop: AgentLoopForRecovery) -> set[Pol
                 return _recover_agent_children(
                     _DetachedRecoveryLoop(worker_root, worker_root, shown),
                     home_epoch,
-                    should_stop=stop_recovery.is_set,
+                    should_stop=stop_recovery.is_set, source=source,
                 )
             with ConversationStore(
                 notification.root_dir,

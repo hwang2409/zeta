@@ -22,6 +22,7 @@ from ...project_inbox_sent import SentMessageTracker
 from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...project_registry import ProjectRegistryError
 from ...protocol.types import Message, StreamEvent, StreamEventType, harness_notice
+from ..offload import await_joined_offload
 
 _MAX_SENT_STATUS_LINES = 10
 # The inbox supervisor's fast period; the channel backstop derives from it.
@@ -59,7 +60,7 @@ class ProjectInboxNotificationMixin:
     async def _activate_project_inbox(self) -> None:
         if "inbox" not in self.tool_registry.registered_names or self.agent_depth > 0:
             return
-        self._inbox_scanner = await asyncio.to_thread(
+        self._inbox_scanner = await await_joined_offload(
             self._new_project_inbox_scanner
         )
         sent_outcome = self._inbox_scanner._activation_sent_outcome
@@ -201,15 +202,7 @@ class ProjectInboxNotificationMixin:
         found = False
         poll = getattr(self, "_pending_project_inbox_poll", None)
         if poll is None:
-            worker = asyncio.create_task(asyncio.to_thread(scanner.poll))
-            try:
-                result = await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                # join the held thread, but its error must not replace the cancel.
-                await asyncio.wait([worker])
-                if not worker.cancelled():
-                    worker.exception()
-                raise
+            result = await await_joined_offload(scanner.poll)
             poll = _PollResult.of(result)
             self._pending_project_inbox_poll = poll
             found = scanner.moved and bool(poll.messages or poll.sent or poll.reply_notices)
@@ -318,19 +311,9 @@ class ProjectInboxNotificationMixin:
             # A retired message was not delivered: settle it without a "completed" note.
             if status in DISPOSITIONS or (status == "done" and record.get("reply_id") is not None):
                 if self._inbox_scanner is not None:
-                    worker = asyncio.create_task(
-                        asyncio.to_thread(
-                            self._inbox_scanner.mark_reported, iter((key,))
-                        )
+                    await await_joined_offload(
+                        self._inbox_scanner.mark_reported, iter((key,))
                     )
-                    try:
-                        await asyncio.shield(worker)
-                    except asyncio.CancelledError:
-                        # join the held thread; its error must not replace the cancel.
-                        await asyncio.wait([worker])
-                        if not worker.cancelled():
-                            worker.exception()
-                        raise
                 continue
             if isinstance(reported, list) and status not in reported:
                 pending[key] = record
@@ -399,7 +382,7 @@ class ProjectInboxNotificationMixin:
             if scanner is None:
                 scanner = self._new_project_inbox_scanner()
                 self._inbox_scanner = scanner
-            result = await asyncio.to_thread(scanner.poll)
+            result = await await_joined_offload(scanner.poll)
             await ProjectInboxNotificationMixin._deliver_project_inbox_poll(
                 self, scanner, _PollResult.of(result)
             )

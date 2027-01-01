@@ -388,10 +388,10 @@ async def _resume_counting_recovery_reloads(
         reloads += recovering.is_set()
         original_full(store, *args, **kwargs)
 
-    async def flag_offloop(loop: object):
+    async def flag_offloop(loop: object, *, source: object = None):
         recovering.set()
         try:
-            return await original_offloop(loop)
+            return await original_offloop(loop, source=source)
         finally:
             recovering.clear()
 

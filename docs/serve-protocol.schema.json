@@ -176,6 +176,7 @@
             "failed",
             "finishing",
             "idle",
+            "parked",
             "running",
             "suspended"
           ]
@@ -7264,6 +7265,54 @@
       "data_code": "result_too_large",
       "meaning": "not even one item fits one frame"
     },
+    "role_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "role_busy"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "role_busy",
+      "meaning": "another process hosts the role and cannot be taken over now"
+    },
+    "role_conflict": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "role_conflict"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "role_conflict",
+      "meaning": "the role changed; reread it and decide again"
+    },
+    "role_root_superseded": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "role_root_superseded"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "role_root_superseded",
+      "meaning": "this root handed its role to a newer root"
+    },
     "secret_detected": {
       "code": -32602,
       "data": {
@@ -8260,6 +8309,22 @@
       },
       "data_code": "unauthorized",
       "meaning": "the method is not allowed for this connection's role"
+    },
+    "watch_access_refused": {
+      "code": -32012,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "watch_access_refused"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "watch_access_refused",
+      "meaning": "watch is unavailable to this caller"
     },
     "web_devices_unavailable": {
       "code": -32005,
@@ -11343,6 +11408,36 @@
                 "type": "object"
               },
               {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "watch_result"
+                  },
+                  "notification_id": {
+                    "type": "string"
+                  },
+                  "origin": {
+                    "const": "notification"
+                  },
+                  "result_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "accepted"
+                  },
+                  "tui_presented": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "result_id",
+                  "status"
+                ],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "event_id": {
                     "pattern": "^fleet:[0-9a-f]{32}$",
@@ -12049,6 +12144,62 @@
         "type": "object"
       }
     },
+    "watch_result": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "watch_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "watch_result"
+              },
+              "notification_id": {
+                "type": "string"
+              },
+              "origin": {
+                "const": "notification"
+              },
+              "result_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "status": {
+                "const": "accepted"
+              },
+              "tui_presented": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "result_id",
+              "status"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "watch_result"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "zeta_updated": {
       "access": "read",
       "destination": "global",
@@ -12206,6 +12357,10 @@
       "requires": []
     },
     "delivery_tool_policy_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "durable_roles_v1": {
       "implies": [],
       "requires": []
     },
@@ -12553,6 +12708,12 @@
     "user_message_event": {
       "implies": [],
       "requires": []
+    },
+    "watch_v1": {
+      "implies": [],
+      "requires": [
+        "child_runs"
+      ]
     },
     "web_devices_v1": {
       "implies": [],
@@ -13852,6 +14013,7 @@
               "failed",
               "finishing",
               "idle",
+              "parked",
               "running",
               "suspended"
             ]
@@ -15998,6 +16160,141 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "lane_mutate": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "create",
+              "queue",
+              "hold",
+              "release",
+              "retry",
+              "skip"
+            ]
+          },
+          "lane_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "tickets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "worktree": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "lane": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt": {
+                "type": "integer"
+              },
+              "blocker": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "current_ticket": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "lane_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "lead_run": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "omitted_tickets": {
+                "type": "integer"
+              },
+              "queue": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "type": "integer"
+              },
+              "role_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "idle",
+                  "ready",
+                  "reserved",
+                  "confirmed",
+                  "held"
+                ]
+              }
+            },
+            "required": [
+              "attempt",
+              "blocker",
+              "current_ticket",
+              "lane_id",
+              "lead_run",
+              "name",
+              "omitted_tickets",
+              "queue",
+              "revision",
+              "role_id",
+              "status"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "lane"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "list_projects": {
       "access": "controller_read",
@@ -18787,6 +19084,125 @@
       },
       "since": "1.1"
     },
+    "role_open": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "new": {
+            "type": "boolean"
+          },
+          "role_id": {
+            "pattern": "^([0-9a-f]{32}|[a-z][a-z0-9-]{0,63})$",
+            "type": "string"
+          },
+          "switch_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "attached": {
+            "const": "live_turn"
+          },
+          "name": {
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionMetadata"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
+          },
+          "session_tree_budget_window": {
+            "$ref": "#/$defs/SessionTreeBudgetWindow"
+          },
+          "took_over": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "pid": {
+                    "type": "integer"
+                  },
+                  "surface": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pid",
+                  "surface"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "role_id",
+          "session",
+          "took_over"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
+    "role_release": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "root_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role_id",
+          "root_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "released": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "released"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
     "run_work_list": {
       "access": "controller_read",
       "control_lane": false,
@@ -20598,6 +21014,100 @@
       },
       "since": "1.0"
     },
+    "state_lanes": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "lanes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "attempt": {
+                  "type": "integer"
+                },
+                "blocker": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "current_ticket": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "lane_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "lead_run": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "omitted_tickets": {
+                  "type": "integer"
+                },
+                "queue": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "revision": {
+                  "type": "integer"
+                },
+                "role_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "idle",
+                    "ready",
+                    "reserved",
+                    "confirmed",
+                    "held"
+                  ]
+                }
+              },
+              "required": [
+                "attempt",
+                "blocker",
+                "current_ticket",
+                "lane_id",
+                "lead_run",
+                "name",
+                "omitted_tickets",
+                "queue",
+                "revision",
+                "role_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lanes"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
     "state_memory": {
       "access": "read",
       "control_lane": false,
@@ -20833,6 +21343,72 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "state_roles": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "roles": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "brief": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "current_root": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "generation": {
+                  "type": "integer"
+                },
+                "hosted_by": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "role_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "brief",
+                "current_root",
+                "generation",
+                "hosted_by",
+                "name",
+                "role_id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roles"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "state_session": {
       "access": "read",
@@ -23851,6 +24427,57 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "watch": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "watch_v1",
+      "params": {
+        "properties": {
+          "action": {
+            "enum": [
+              "register",
+              "list",
+              "cancel",
+              "retry"
+            ]
+          },
+          "child_run_id": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "spec": {
+            "type": "object"
+          },
+          "watch_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "watches": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "watches"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     }
   },
   "protocol_versions": [

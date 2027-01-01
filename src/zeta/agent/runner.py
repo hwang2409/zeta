@@ -666,7 +666,8 @@ async def _run_child(
                 session_id=str(child_number),
                 cwd=child_cwd,
                 _storage_lease=loop.store._storage_lease,
-                _owner_surface="child",
+                _owner_surface=loop._background_owner.child_owner_surface or "child",
+                _child_source=loop._background_owner.child_owner_surface is not None,
             )
             opened.append(store)
             return store

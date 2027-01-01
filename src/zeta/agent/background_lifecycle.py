@@ -58,6 +58,7 @@ from .turn_limit import (
 
 if TYPE_CHECKING:
     from ..runtime.loop import AgentLoop
+    from .source_recovery import SourceRecovery
 
 
 async def _publish_background_start(
@@ -415,21 +416,21 @@ def _recover_agent_children(
     home_epoch: int,
     *,
     should_stop: Callable[[], bool] | None = None,
+    source: SourceRecovery | None = None,
 ) -> set[PolicyRevision]:
     policy_bounds: set[PolicyRevision] = set()
     child_markers = loop.store.agent_children()
-    if not child_markers:
-        recover_orphaned_questions(loop)
-        return policy_bounds
     surviving: set[str] = set()
     for marker_key, marker in child_markers.items():
         if should_stop is not None and should_stop():
             return policy_bounds
+        if source is not None and not source.admit(loop.store, marker_key, marker):
+            continue
         child_path = Path(marker["child_session_path"])
         recovery_stores: dict[Path, ConversationStore] = {}
         with ExitStack() as recovery_leases:
             if not acquire_recovery_subtree(
-                loop.store, child_path, recovery_leases, recovery_stores
+                loop.store, child_path, recovery_leases, recovery_stores, source=source
             ):
                 # A busy or unreadable subtree is left as it is.
                 surviving.add(marker.get(
@@ -439,7 +440,8 @@ def _recover_agent_children(
             _decide_recovered_child(
                 loop, loop.store, marker_key, marker, recovery_stores, home_epoch, surviving, policy_bounds
             )
-    recover_orphaned_questions(loop, excluded_child_subtrees=surviving)
+    if source is None:
+        recover_orphaned_questions(loop, excluded_child_subtrees=surviving)
     return policy_bounds
 
 BuildResult = Callable[..., dict[str, object]]
