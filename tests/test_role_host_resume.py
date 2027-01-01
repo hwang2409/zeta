@@ -260,7 +260,7 @@ async def test_serve_lease_records_only_a_bounded_absolute_socket(tmp_path, cont
         os.close(fd)
 
 
-def test_serve_control_clear_keeps_a_later_serves_socket():
+async def test_serve_control_clear_keeps_a_later_serves_socket():
     publish_serve_control(Path("/s/first.sock"), home_epoch=_CONTROL_EPOCH)
     publish_serve_control(Path("/s/second.sock"), home_epoch=_CONTROL_EPOCH)
     try:
