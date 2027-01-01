@@ -116,14 +116,14 @@ def _hydrate(receipt: Mapping[str, Any], mirror: Mapping[str, Any]) -> dict[str,
     }
 
 
-# Receipt row bytes by (root dev, root inode, session, receipt id). The cache holds the
+# Receipt row bytes by (root dev, root inode, session, receipt id, seq). The cache holds the
 # raw row line, so the byte bound is the memory it holds; a hit decodes the line again.
-_cache: OrderedDict[tuple[int, int, str, str], bytes] = OrderedDict()
+_cache: OrderedDict[tuple[int, int, str, str, int], bytes] = OrderedDict()
 _cache_bytes = 0
 _cache_lock = threading.Lock()
 
 
-def _cached(key: tuple[int, int, str, str]) -> bytes | None:
+def _cached(key: tuple[int, int, str, str, int]) -> bytes | None:
     with _cache_lock:
         line = _cache.get(key)
         if line is not None:
@@ -131,7 +131,7 @@ def _cached(key: tuple[int, int, str, str]) -> bytes | None:
         return line
 
 
-def _remember(key: tuple[int, int, str, str], line: bytes) -> None:
+def _remember(key: tuple[int, int, str, str, int], line: bytes) -> None:
     global _cache_bytes
     with _cache_lock:
         if key in _cache:
@@ -171,7 +171,7 @@ def _receipt(root_fd: int, mirror: Mapping[str, Any]) -> Mapping[str, Any]:
     except OSError:
         raise _Unavailable("session closed") from None
     # Receipt rows are append-only and ids never repeat, so a hit never goes stale.
-    key = (root.st_dev, root.st_ino, session, receipt_id)
+    key = (root.st_dev, root.st_ino, session, receipt_id, seq)
     if (line := _cached(key)) is not None:
         return _checked(load_session_json(line)["data"], mirror)
     try:

@@ -370,3 +370,47 @@ async def test_transcript_search_indexes_the_report_of_a_compact_mirror(tmp_path
     (row,) = [row for row in read.rows if row["id"] == mirror.id]
     assert row["data"]["text"] == TEXT
     assert row["data"]["status"] == "completed" and row["data"]["description"] == "nested work"
+
+
+def test_receipt_lookup_by_seq_finds_every_row_of_a_long_log(tmp_path: Path) -> None:
+    import uuid
+
+    from zeta.core.store.completion_mirror import mirror_payload
+
+    (tmp_path / "agents" / "1").mkdir(parents=True)
+    header = {"data": {"schema": "header"}, "type": "header"}
+    lines = [encode_json(header)]
+    receipts = {}
+    for seq in range(1, 401):
+        entry_id = uuid.uuid4().hex
+        if seq % 97 == 0:  # a large row of another type between receipts
+            big = ConversationEntry(seq, entry_id, None, "main", "warning", {"blob": "y" * 300_000})
+            lines.append(encode_json(big.to_dict()))
+            continue
+        # rows of different sizes, with a nested "seq" and "id" inside data
+        text = "x" * (seq * 7) + ',"seq":1,"id":"' + entry_id + '"'
+        data = {
+            "origin": "notification", "kind": "agent_completion", "child_instance_id": f"root:1:{seq}",
+            "child_session_path": "/s", "description": "d", "status": "completed", "text": text,
+        }
+        lines.append(encode_json(ConversationEntry(seq, entry_id, None, "main", "notification", data).to_dict()))
+        receipts[seq] = (entry_id, text)
+    # a torn tail row: not committed, never found
+    torn = encode_json(ConversationEntry(401, "t" * 32, None, "main", "notification", data).to_dict())[:-9]
+    (tmp_path / "agents" / "1" / "conversation.jsonl").write_bytes(b"\n".join(lines) + b"\n" + torn)
+    root_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        def read(seq: int, entry_id: str) -> object:
+            mirror = {
+                "origin": "notification", "kind": "agent_completion", "child_instance_id": f"root:1:{seq}",
+                "child_session_path": "/s", "description": "d", "status": "completed", "display_only": True,
+                "mirror_of": {"session": "agents/1", "id": entry_id, "seq": seq},
+            }
+            return mirror_payload(root_fd, mirror)["text"]
+
+        for seq, (entry_id, text) in receipts.items():
+            assert read(seq, entry_id) == text, seq
+        assert read(401, "t" * 32) == "child report unavailable: receipt not found"
+        assert read(7, receipts[8][0]) == "child report unavailable: receipt not found"
+    finally:
+        os.close(root_fd)
