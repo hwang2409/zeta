@@ -16029,6 +16029,38 @@ async def test_draft_persistence_round_trip_and_clear(tmp_path: Path) -> None:
     assert not (tmp_path / "draft").exists()
 
 
+@pytest.mark.asyncio
+async def test_submission_during_a_running_draft_write_leaves_no_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A slow command can outlast the draft debounce: the idle write of the
+    # submitted text is still running when the submission clears the draft.
+    persistence = DraftPersistence(tmp_path / "draft", delay=0)
+    started = threading.Event()
+    release = threading.Event()
+    original_write = persistence_module.write_json_file
+
+    def gated_write(*args: object, **kwargs: object) -> None:
+        started.set()
+        assert release.wait(hang_guard(10))
+        original_write(*args, **kwargs)
+
+    monkeypatch.setattr(persistence_module, "write_json_file", gated_write)
+    try:
+        persistence.schedule("/checkpoint before-fleet")
+        persistence.flush()
+        assert await asyncio.to_thread(started.wait, hang_guard(10))
+        persistence.clear_submitted(persistence.mark_submitted())
+        release.set()
+        await persistence.flush_pending()
+
+        assert persistence.load() == "", "the submitted text came back as the saved draft"
+    finally:
+        release.set()
+        await persistence.shutdown_pending()
+
+
 def test_draft_persistence_restores_attachment_metadata(tmp_path: Path) -> None:
     staged = tmp_path / "clipboard-image.png"
     persistence = DraftPersistence(tmp_path / "draft")

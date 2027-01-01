@@ -652,6 +652,14 @@ async def test_tui_pty_crash_recovers_pending_fleet_and_can_fork(tmp_path: Path)
             while not (roots := await asyncio.to_thread(list_active_fleet_roots, home)).items:
                 await asyncio.sleep(0)
         root, = roots.items
+        # The checkpoint row can print before the draft writer thread removes
+        # the submitted command's saved draft; a crash in that gap would
+        # restore the command into the resumed composer, so freeze only after
+        # the draft is gone.
+        draft = home / "sessions" / root.session_id / "draft"
+        async with asyncio.timeout(hang_guard(30)):
+            while await asyncio.to_thread(draft.exists):
+                await asyncio.sleep(0)
         owner = await asyncio.to_thread(current_owner, home, root.session_id)
         assert owner is not None
         request = _request(root.address.to_wire())
