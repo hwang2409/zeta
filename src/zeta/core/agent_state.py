@@ -1052,19 +1052,21 @@ class AgentStateMixin:
         ):
             post_child_progress(self, self._agent_lifecycle)
 
-    def persist_child_activity(self, *, state: str | None, turns: int | None, current_step: str | None = None) -> None:
+    def persist_child_activity(self, *, state: str | None, turns: int | None, current_step: str | None = None) -> bool:
+        """Write live activity to the lifecycle; return whether it was written."""
         with self._append_lock():
             self._load_session_state_with_live_lifecycle()
             if self._agent_lifecycle is None or self._agent_lifecycle["state"] not in {"running", "idle", "finishing"}:
-                return
+                return False
             if (state, turns, current_step) == (None, None, None) and self._agent_lifecycle["state"] != "running":
-                return  # a progress save queued behind a rest must not write the rested state
+                return False  # a progress save queued behind a rest must not write the rested state
             self.update_agent_lifecycle(
                 state=state, turns_used=turns,
                 current_step=current_step or {"idle": "idle, waiting for follow-up", "running": "running follow-up"}.get(state),
                 idle_since=_now() if state == "idle" else None,
             )
             self._write_agent_lifecycle()
+            return True
 
     def transition_agent_suspension(
         self, *, reason: str | None = None, activate: int | None = None, blocked: str | None = None,
