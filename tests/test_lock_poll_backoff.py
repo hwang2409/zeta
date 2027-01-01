@@ -4,6 +4,7 @@ import fcntl
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -37,21 +38,41 @@ def test_backoff_gives_no_sleep_when_the_timeout_is_already_spent() -> None:
 
 
 _HOLDER = """
-import fcntl, os, sys, time
+import fcntl, os, select, sys, time
 fd = os.open(sys.argv[1], os.O_RDWR)
 fcntl.flock(fd, fcntl.LOCK_EX)
 print("held", flush=True)
-sys.stdin.readline()
+# release on the waiter's "go", or after 10 s so a blocking waiter cannot deadlock the test
+select.select([sys.stdin], [], [], 10)
 time.sleep(0.005)
 fcntl.flock(fd, fcntl.LOCK_UN)
-print(repr(time.monotonic()), flush=True)
+print("released", flush=True)
 """
 
 
 @pytest.mark.platform
-def test_waiter_gets_a_short_held_lock_soon_after_another_process_releases_it(
-    tmp_path: Path,
+def test_lock_waiter_retries_on_the_backoff_schedule_while_another_process_holds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from zeta.locking.poll import LOCK_POLL_CAP_SECONDS, LOCK_POLL_FIRST_SECONDS
+
+    # Record the waiter's sleeps instead of timing it: wall time after the
+    # release depends on runner load, but the retry schedule does not. Only
+    # this thread's sleeps count, and the holder is told to release from the
+    # waiter's first sleep, so the waiter has always failed once by then.
+    sleeps: list[float] = []
+    real_sleep = time.sleep
+    waiter = threading.get_ident()
+    release = []
+
+    def recording_sleep(seconds: float) -> None:
+        if threading.get_ident() == waiter:
+            if not sleeps:
+                release[0]()
+            sleeps.append(seconds)
+        real_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", recording_sleep)
     path = tmp_path / ".lock"
     path.write_bytes(b"")
     holder = subprocess.Popen(
@@ -64,20 +85,28 @@ def test_waiter_gets_a_short_held_lock_soon_after_another_process_releases_it(
     try:
         assert holder.stdout is not None and holder.stdin is not None
         assert holder.stdout.readline().strip() == "held"
-        holder.stdin.write("go\n")
-        holder.stdin.flush()
+        stdin = holder.stdin
+
+        def tell_holder_to_release() -> None:
+            stdin.write("go\n")
+            stdin.flush()
+
+        release.append(tell_holder_to_release)
         ProjectLockingMixin._acquire_lock_with_timeout(
             fd, fcntl.LOCK_EX, timeout_seconds=5.0
         )
-        acquired = time.monotonic()
-        released = float(holder.stdout.readline())
+        assert holder.stdout.readline().strip() == "released"
         fcntl.flock(fd, fcntl.LOCK_UN)
-        # monotonic is one system-wide clock on Linux and macOS, so the two
-        # processes' readings compare directly
-        waited_after_release = acquired - released
-        assert waited_after_release < 0.03, (
-            f"waiter took {waited_after_release * 1e3:.1f} ms after a ~5 ms holder released"
-        )
+        # The waiter really contended (the holder had the lock), and it retried
+        # on the backoff schedule: 1 ms, doubling, capped at 50 ms. So after any
+        # release it tries again within one step of that schedule, however long
+        # the holder took on a loaded runner; a fixed poll interval fails here.
+        assert sleeps, "the waiter never had to wait for the holder"
+        want = [
+            min(LOCK_POLL_FIRST_SECONDS * 2**step, LOCK_POLL_CAP_SECONDS)
+            for step in range(len(sleeps))
+        ]
+        assert sleeps == pytest.approx(want)
     finally:
         os.close(fd)
         holder.kill()
