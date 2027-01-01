@@ -327,7 +327,6 @@ async def _response_admission_failure(
 ) -> None:
     server, client, session_id = await _started(tmp_path, transport)
     monkeypatch.setattr(connection_module, "OUTPUT_MAX_FRAMES", 1)
-    monkeypatch.setattr(connection_module, "OUTPUT_BURST_FRAMES", 1)
     assert server.connections is not None
     activated = False
     original_activate = server.connections.replay.activate_join
@@ -583,8 +582,6 @@ async def _global_cap(
             assert replay.reserve(scope, 200) is None
     else:
         monkeypatch.setattr("zeta.server.session_replay.REPLAY_MAX_RECORDS", 16)
-        # a burst never evicts a scope below the burst cap; test the hard cap
-        monkeypatch.setattr("zeta.server.session_replay.REPLAY_BURST_RECORDS", 16)
         monkeypatch.setattr("zeta.server.session_replay.REPLAY_STREAM_MAX_RECORDS", 4)
         for scope in incumbents:
             for _ in range(4):

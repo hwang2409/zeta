@@ -364,10 +364,11 @@ class SessionReplay:
 
         A key over its own cap, or a stream that already ended, is its own victim;
         global pressure picks the largest key, so one slow stream evicts only itself.
-        A key whose writer keeps up (``keeps_up``) holds only frames queued since its
-        writer's last turn, so the record caps count it only past the burst caps;
-        between the normal and burst global record caps its victim is the largest
-        stalled or ended stream, never a scope or a pending join.
+        A stream whose writer keeps up (``keeps_up``) holds only frames queued since its
+        writer's last turn, so the record caps end it only past the burst caps: when
+        such a stream is the largest key between the normal and burst global record
+        caps, the largest stalled or ended stream is the victim instead, and with none
+        a stream that does not keep up ends itself while anything else is charged.
         """
         if key not in self._charges and isinstance(key, str) and self.connection_for(key) is None:
             return key
@@ -378,6 +379,8 @@ class SessionReplay:
         if self._bytes + size > REPLAY_MAX_BYTES or self._records + 1 > REPLAY_BURST_RECORDS:
             return self._largest() or key
         if self._records + 1 > REPLAY_MAX_RECORDS:
+            if not keeps_up(largest := self._largest() or key):
+                return largest  # the base order; burst room spares only a fast stream
             if stalled := self._largest_stalled(keeps_up):
                 return stalled
             if isinstance(key, str) and not keeps_up(key):

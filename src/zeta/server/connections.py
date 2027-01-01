@@ -76,10 +76,6 @@ MAX_CONNECTIONS = 32
 MAX_OBSERVERS = 8
 OUTPUT_MAX_BYTES = 4 * 1024 * 1024
 OUTPUT_MAX_FRAMES = 256
-# frame cap for a ready peer whose writer keeps up (see _writer_keeps_up); bytes still cap it
-OUTPUT_BURST_FRAMES = 1024
-# a peer whose one frame write has waited this long has stopped reading
-WRITER_STALL_SECONDS = 1.0
 OUTPUT_OVERFLOW_CLOSE_DEADLINE = 1.0
 # Open child history readers kept per server; idle readers past this are closed LRU-first.
 CHILD_READER_CAPACITY = 8
@@ -913,25 +909,12 @@ class ConnectionRegistry(ReplayOutput):
         output.ready = self.loop.create_future()
         output.phase = "claimed_buffering"
 
-    def _writer_keeps_up(self, output: _OutputState) -> bool:
-        """A ready writer whose frames keep leaving: its backlog is one burst, not a slow peer.
-
-        Writes start eagerly, so each writer turn drains the whole queue while the
-        peer reads. A write pending past WRITER_STALL_SECONDS means it stopped.
-        """
-        write = output.current_write
-        return output.phase == "ready" and not output.overflowed and (
-            write is None or write.done()
-            or self.loop.time() - output.write_started < WRITER_STALL_SECONDS
-        )
-
     def _fits(self, output: _OutputState, size: int, frames: int = 1) -> bool:
         control = output.overflow_frame
         assert control is not None
-        cap = OUTPUT_BURST_FRAMES if self._writer_keeps_up(output) else OUTPUT_MAX_FRAMES
         return (
             output.retained_bytes + size + len(control) <= OUTPUT_MAX_BYTES
-            and output.retained_frames + frames + 1 <= cap
+            and output.retained_frames + frames + 1 <= OUTPUT_MAX_FRAMES
         )
 
     def _admit(self, state: _Connection, frame: _Frame) -> bool:
@@ -1095,8 +1078,9 @@ class ConnectionRegistry(ReplayOutput):
         if (
             writer_task is None
             or writer_task is current_task
-            # not matched during an eager write's first step (current_write is set on return)
             or output.current_write is current_task
+            # inside an eager write's first step: its frame is set, its task not yet
+            or (output.current_frame is not None and output.current_write is None)
         ):
             return
         if output.current_frame is not None:

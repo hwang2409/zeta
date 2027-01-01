@@ -14,7 +14,6 @@ import pytest
 
 from tests import test_server_websocket as websocket
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
 from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_server import TIMEOUT
 from zeta.core.store import ConversationStore
@@ -653,9 +652,12 @@ async def test_ready_output_overflow_uses_shared_bound_and_reserved_control(
         + len(payload(EventDescriptor.ASSISTANT_DELTA, "session", delta="tail"))
         + len(control)
     )
-    for cap in ("OUTPUT_MAX_FRAMES", "OUTPUT_BURST_FRAMES"):
-        # the frame bound holds for a peer mid-burst too
-        monkeypatch.setattr(connections_module, cap, 3 if bound == "frames" else 256, raising=False)
+    monkeypatch.setattr(
+        connections_module,
+        "OUTPUT_MAX_FRAMES",
+        3 if bound == "frames" else 256,
+        raising=False,
+    )
     monkeypatch.setattr(
         connections_module,
         "OUTPUT_MAX_BYTES",
@@ -736,7 +738,6 @@ async def test_controller_overflow_does_not_cancel_active_turn(
     transport: Transport,
 ) -> None:
     monkeypatch.setattr(connections_module, "OUTPUT_MAX_FRAMES", 3, raising=False)
-    monkeypatch.setattr(connections_module, "OUTPUT_BURST_FRAMES", 3, raising=False)
     monkeypatch.setattr(connections_module, "OUTPUT_MAX_BYTES", 16_384, raising=False)
     backend = FakeBackend([ScriptedTurn([TextContent("completed")])])
     server = ZetaServer(
@@ -1046,7 +1047,6 @@ async def test_overflow_deadline_closes_without_promising_error_frame(
     transport: Transport,
 ) -> None:
     monkeypatch.setattr(connections_module, "OUTPUT_MAX_FRAMES", 2, raising=False)
-    monkeypatch.setattr(connections_module, "OUTPUT_BURST_FRAMES", 2, raising=False)
     monkeypatch.setattr(connections_module, "OUTPUT_MAX_BYTES", 16_384, raising=False)
     deadline_armed = asyncio.Event()
     release_deadline = asyncio.Event()
@@ -1057,7 +1057,7 @@ async def test_overflow_deadline_closes_without_promising_error_frame(
         nonlocal deadline_calls
         deadline_calls += 1
         deadline_armed.set()
-        await await_or_fail(release_deadline.wait(), what="release the overflow deadline")
+        await release_deadline.wait()
         deadline_fired.set()
 
     # test-contract: seam fires the production deadline without a wall clock
@@ -1105,12 +1105,12 @@ async def test_overflow_deadline_closes_without_promising_error_frame(
         await asyncio.wait_for(later_started.wait(), 10)
 
         if trigger.done():
-            await await_or_fail(deadline_armed.wait(), what="overflow deadline armed")
+            await deadline_armed.wait()
             deadline_task = output.overflow_deadline_task
             assert deadline_task is not None
             release_deadline.set()
-            await await_or_fail(deadline_fired.wait(), what="overflow deadline fired")
-            await await_or_fail(deadline_task, what="overflow deadline task")
+            await deadline_fired.wait()
+            await deadline_task
         else:
             release_head.set()
 
@@ -1120,8 +1120,8 @@ async def test_overflow_deadline_closes_without_promising_error_frame(
         )
         assert deadline_calls == 1
         assert trigger.done() and await asyncio.wait_for(trigger, 10) is False
-        assert later.done() and await await_or_fail(later, what="later offer") is False
-        await await_or_fail(asyncio.gather(head, return_exceptions=True), what="head offer")
+        assert later.done() and await later is False
+        await asyncio.gather(head, return_exceptions=True)
         assert _retained(output) == (0, 0)
     finally:
         release_deadline.set()

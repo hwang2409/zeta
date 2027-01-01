@@ -60,6 +60,7 @@ from .handlers.resources._home_approval import HomeApproval
 from .handlers.resources._mcp_auth import MCPAuth, MCPAuthConnection
 from .parking import ParkedPairs
 from .protocol import (
+    FRAME_CANCEL_GRACE,
     MAX_FRAME_BYTES,
     ErrorDescriptor,
     EventDescriptor,
@@ -1086,9 +1087,24 @@ class _Client:
             if error is not None:
                 await self._write_physical(self.codec.error_response(error.request_id, error.descriptor, error.message))
         self._cancel_pending_read()
+        if error is not None and getattr(self.writer, "can_write_eof", lambda: False)():
+            await self._linger_after_refusal()
         self.writer.close()
         with contextlib.suppress(OSError):
             await self.writer.wait_closed()
+
+    async def _linger_after_refusal(self) -> None:
+        """Half-close, then drain the peer until its EOF (at most FRAME_CANCEL_GRACE).
+
+        A stream socket closed with the peer's unread hello resets it, and a peer whose
+        hello arrives after the close gets EPIPE; either way it loses the refusal it
+        has not read yet. The write finishes in the same loop turn, so this is common.
+        """
+        with contextlib.suppress(OSError, TimeoutError):
+            self.writer.write_eof()
+            async with asyncio.timeout(FRAME_CANCEL_GRACE):
+                while await self._read_raw():
+                    pass
 
     def _claims_attachment(self) -> bool:
         """A legacy hello binds the server's one session; in multi mode the controller role or a subscription is a claim."""

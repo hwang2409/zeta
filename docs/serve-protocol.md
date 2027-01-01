@@ -5810,11 +5810,12 @@ error code and message. Provider status and origin remain internal.
   loop turn (for example a parallel agent fan-out) is not a slow connection:
   while a stream's connection is ready and its pending write is younger than
   1.0 second, its record limits are 256 per stream and 1,024 globally. Past
-  256 global records, any charge ends the largest stalled stream (one whose
+  256 global records the largest holder is still ended, unless it is such a
+  fast stream; then the charge ends the largest stalled stream (one whose
   connection is not ready or whose pending write is older than 1.0 second) or
-  frees an ended stream's records, and never a scope or a pending join; with
-  no stalled stream, a stream or pending join that does not keep up ends
-  itself, and a scope charges up to the 1,024 limit. Byte
+  frees an ended stream's records; with none, a stream
+  that does not keep up ends itself and any other charge is admitted up to
+  the 1,024 limit. Byte
   limits are the same
   for every stream. A scope holds at
   most two waiting events (one `assistant_message`, one echo). They count in
@@ -7020,4 +7021,4 @@ observers are limited to `list_sessions`, `status`, `session_tree`, `session_his
 
 observer `list_sessions` returns the same catalog rows, fields, bounded `first_message_preview` values, frame-size handling, and `list_sessions_paging` `offset`/`limit`/`next_offset` behavior as a controller. Both roles use one shared catalog projection. The observer remains read-only; project-filtered catalog requests remain unavailable.
 
-this is serve-only; no tui surface is added. serve owns connection output. each claimed connection has one retained-output bound of 256 frames or 4 MiB; a ready connection whose pending write is younger than 1.0 second (a burst, not a stalled peer) may hold up to 1,024 frames within the same 4 MiB. the bound includes the frame being written, queued ordinary frames, and one reserved overflow error. a controller that exceeds the bound receives `-32011` (`controller output overflow`) when output can progress; an observer receives `-32011` (`observer output overflow`). after the error, the connection closes. if output cannot progress within the 1.0-second overflow deadline, serve aborts the transport and closes the connection without promising delivery of the error or a websocket close frame. requests are read and dispatched sequentially, except the control lane (see "ordering and lifecycle rules").
+this is serve-only; no tui surface is added. serve owns connection output. each claimed connection has one retained-output bound of 256 frames or 4 MiB. the bound includes the frame being written, queued ordinary frames, and one reserved overflow error. a controller that exceeds the bound receives `-32011` (`controller output overflow`) when output can progress; an observer receives `-32011` (`observer output overflow`). after the error, the connection closes. if output cannot progress within the 1.0-second overflow deadline, serve aborts the transport and closes the connection without promising delivery of the error or a websocket close frame. requests are read and dispatched sequentially, except the control lane (see "ordering and lifecycle rules").

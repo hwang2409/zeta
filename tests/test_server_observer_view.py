@@ -74,6 +74,8 @@ async def _read_during_replay_eviction(
             # A's send publishes replay frames. The production replay budget evicts
             # the observer stream, but A's controller and record stay live.
             patch.setattr("zeta.server.session_replay.REPLAY_MAX_RECORDS", 0)
+            # a fast stream is spared below the burst cap; at 0 both caps are main's one cap
+            patch.setattr("zeta.server.session_replay.REPLAY_BURST_RECORDS", 0)
             sent = await a.request(5, "send", {"text": "evict alpha replay"})
             assert "result" in sent, sent
             ended = await observer.event("replay_stream_ended")

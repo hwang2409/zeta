@@ -212,18 +212,22 @@ async def test_a_stuck_observer_is_still_evicted_within_the_record_cap(
         await server.close()
 
 
-def test_burst_pressure_never_evicts_a_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Past the normal global record cap, a burst evicts only a stalled active stream.
-
-    A scope (publish-first records) is not a stream: ending it would end every
-    stream of its session, so a burst with no stalled stream charges instead.
-    """
+def test_burst_room_spares_only_a_fast_largest_holder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Past the normal global record cap the largest holder is the victim, as on main,
+    unless it is a stream that keeps up: burst room is not a new global order."""
     replay = session_replay.SessionReplay(session_replay._ReceiptLedger())
-    holder, burst = session_replay.ReplayScopeId.top("holder"), session_replay.ReplayScopeId.top("burst")
-    assert replay.reserve(holder, 1) is None
+    monkeypatch.setattr(replay, "connection_for", lambda key: object())
+    holder, fast = session_replay.ReplayScopeId.top("holder"), "fast-stream"
+
+    def keeps_up(key: object) -> bool:
+        return key == fast
+
+    assert replay.reserve(holder, 5) is None
     monkeypatch.setattr(session_replay, "REPLAY_MAX_RECORDS", 1)
-    assert replay.reserve(burst, 1, lambda key: key == burst) is None, "the burst evicted a scope"
-    assert replay.reserve(holder, 1) is None, "a scope with no stalled stream charges up to the burst cap"
+    assert replay.reserve(fast, 1, keeps_up) == holder, "a fast charge did not end the largest holder"
+    replay.drop_charges(holder)
+    for _ in range(3):
+        assert replay.reserve(fast, 10, keeps_up) is None, "a fast largest holder was ended below the burst cap"
 
 
 def test_a_stalled_charge_never_evicts_a_fast_stream(monkeypatch: pytest.MonkeyPatch) -> None:
