@@ -237,6 +237,9 @@ def test_merge_gate_runs_from_a_sandboxed_lead_worktree(layout: Layout) -> None:
     origin, worktree = _linked_worktree(layout)
     (layout.checkout / "scripts").mkdir()
     shutil.copy(ROOT / "scripts" / "merge_gate.py", layout.checkout / "scripts" / "merge_gate.py")
+    facts = layout.checkout / "src" / "zeta" / "fleet_board" / "_ci_facts.py"
+    facts.parent.mkdir(parents=True)
+    shutil.copy(ROOT / "src" / "zeta" / "fleet_board" / "_ci_facts.py", facts)
     git(worktree, "commit", "-q", "--allow-empty", "-m", "pr 7")
     pr_head = git(worktree, "rev-parse", "HEAD")
     git(worktree, "push", "-q", "origin", f"{pr_head}:refs/pull/7/head")
