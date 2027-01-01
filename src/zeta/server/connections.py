@@ -636,9 +636,12 @@ class ConnectionRegistry(ReplayOutput):
         """Release physical role/output state, retaining the client until close."""
         self.invalidate_replay_connection(connection)
         state = self._connections.get(connection)
-        if state is None or state.role is None:
+        if state is None:
             return
+        # the connection's last claim is gone, with or without a role: wake a waiter
         state.released.set()
+        if state.role is None:
+            return
         state.paused = True
         if state in self._observers:
             self._observers.remove(state)
