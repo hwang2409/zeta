@@ -373,21 +373,24 @@ class WebSocketServer:
         )
         if self.server.sockets:
             self.port = int(self.server.sockets[0].getsockname()[1])
+        payload: dict[str, object] = {
+            "port": self.port,
+            # ``token`` remains the controller credential for existing clients.
+            "token": self.controller_token,
+            "controller_token": self.controller_token,
+            "observer_token": self.observer_token,
+            "pid": os.getpid(),
+            "instance_id": self.instance_id,
+            "origins": list(self.origins),
+            "ws_auth": ["subprotocol", "query", *(("device", "pair") if self.devices is not None else ())],
+        }
+        if self.web and self.web.proxy_origin:
+            payload["web_origin"] = self.web.proxy_origin
         await asyncio.to_thread(
             write_connection_file,
             self.path,
             secure_parent=self.secure_parent,
-            payload={
-                "port": self.port,
-                # ``token`` remains the controller credential for existing clients.
-                "token": self.controller_token,
-                "controller_token": self.controller_token,
-                "observer_token": self.observer_token,
-                "pid": os.getpid(),
-                "instance_id": self.instance_id,
-                "origins": list(self.origins),
-                "ws_auth": ["subprotocol", "query", *(("device", "pair") if self.devices is not None else ())],
-            },
+            payload=payload,
         )
         if self.devices is not None:
             await self.check_devices()
