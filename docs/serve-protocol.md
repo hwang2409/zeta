@@ -5980,7 +5980,9 @@ fields, as with the other 1.1 extensions. No feature negotiation is required.
     with `-32001`. In multi-controller mode, a lost controller keeps its
     sessions the same way; a `resume` of one of them, or a controller `hello`
     with its `session_id`, waits up to one handoff deadline for the release
-    instead of failing at once with `-32014 session_controlled`. Old clients
+    instead of failing at once with `-32014 session_controlled`. As in legacy
+    mode, a waiting acquisition cancels the lost holder's running request if it
+    has not ended within a short drain (5 s) after the wait starts. Old clients
     are otherwise unchanged.
 
 ## size and pagination rules
