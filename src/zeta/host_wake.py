@@ -577,16 +577,26 @@ class PollPace:
     _busy: bool = field(default=False, repr=False)
     _event: asyncio.Event | None = field(default=None, repr=False)
     _woke: bool = field(default=False, repr=False)
+    _announced: bool | None = field(default=None, repr=False)
 
     @property
     def backstop(self) -> float:
         return max(self.fast, min(BACKSTOP_SECONDS, 30 * self.fast))
 
+    def scanned(self) -> None:
+        """Mark the end of the pass's read, before it acknowledges what it found.
+
+        A wake that arrived by now announced the input, including this process's
+        own writes during the read (local dispatch). The pass's later writes
+        (a delivery claim) announce nothing it found.
+        """
+        self._announced = self._woke or (self._event is not None and self._event.is_set())
+
     def passed(self, *, found: bool, retry: bool, failed: bool = False) -> None:
         """Record one pass. ``found``: new durable input first seen on this pass."""
-        # Announced: a wake arrived between the start of the wait and the end of
-        # the pass, which includes this process's own writes (local dispatch).
-        announced = self._woke or (self._event is not None and self._event.is_set())
+        announced, self._announced = self._announced, None
+        if announced is None:
+            announced = self._woke or (self._event is not None and self._event.is_set())
         if found and not announced:
             self.hold_until = time.monotonic() + HOLD_SECONDS  # a writer did not wake us
         self._busy = failed or retry or found

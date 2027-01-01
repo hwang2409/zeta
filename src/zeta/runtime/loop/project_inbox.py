@@ -213,6 +213,8 @@ class ProjectInboxNotificationMixin:
             poll = _PollResult.of(result)
             self._pending_project_inbox_poll = poll
             found = scanner.moved and bool(poll.messages or poll.sent or poll.reply_notices)
+            if self._inbox_pace is not None:
+                self._inbox_pace.scanned()  # before the delivery claim writes
         await self._deliver_project_inbox_poll(scanner, poll)
         self._pending_project_inbox_poll = None
         warning = scanner.recovery_warning
