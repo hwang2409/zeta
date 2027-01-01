@@ -423,8 +423,10 @@ async def test_serve_maps_plan_status_and_a_confirmed_apply_over_the_real_handsh
             status = (await client.request("status", "upgrade_status", {}))["result"]
             assert status == {"state": "none", "running": False, "attempt": None, "steps": []}
             plan = (await client.request("plan", "upgrade_plan", {}))["result"]
-            # This test runs from a worktree, which is not an upgradable install.
-            assert plan["blockers"] and plan["up_to_date"] is False
+            # This serve was not started by a console entry, so it cannot prove its build: a blocker on any
+            # checkout. up_to_date depends on whether the checkout's head is the fetched target (true on a
+            # main push in CI), so only its type is fixed here.
+            assert plan["blockers"] and isinstance(plan["up_to_date"], bool)
             refused = (await client.request("apply", "upgrade_apply", {"target": "a" * 40}))["result"]
             assert refused["state"] == "refused" and refused["reason"]
             bad = await client.request("bad", "upgrade_apply", {"target": "not-a-sha"})

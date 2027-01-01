@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ...locking import open_created
 from ..encrypted_stage import FaultCallback, TransformIntegrityError
 from ..facts import Batch as FactBatch
 from ..health import (
@@ -252,7 +253,7 @@ def _connect(path: Path, **options: Any) -> sqlite3.Connection:
 
 def open_database(path: Path, clock_ns: Callable[[], int] = time.time_ns, progress: StartupProgress | None = None) -> None:
     """Create or migrate the database to ``SCHEMA_VERSION``; the receiver's writer thread calls it before serving."""
-    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    descriptor = open_created(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     os.close(descriptor); os.chmod(path, 0o600)
     connection = _connect(path)
     if progress is not None: progress.watch(connection)
