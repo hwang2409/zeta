@@ -22,7 +22,7 @@ from concurrent.futures import Executor
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..storage_format import release_later
+from ..locking._lease_release import release_later
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ class _Handoff:
 
     Every callback this module schedules on the loop goes through schedule(), so
     a dropped one always runs its dropped action: at once when the loop refuses
-    it, otherwise at the next release point (zeta.storage_format.drain_releases).
+    it, otherwise at the next release point (zeta.locking._lease_release.drain_releases).
     A finalizer only queues the action; it must not run it.
     """
 

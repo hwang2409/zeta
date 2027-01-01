@@ -15,6 +15,7 @@ from typing import Any
 
 from ...agent.receipt import encode_json
 from ...locking import shape_lock
+from ...locking._lease_release import release_later
 from ...protocol.types import (
     Message,
     MessageRole,
@@ -29,7 +30,6 @@ from ...storage_format import (
     WriterLease,
     feature_enabled,
     open_writer,
-    release_later,
 )
 from .. import session_execution
 from ..agent_state import AgentStateMixin
@@ -585,6 +585,8 @@ class ConversationStore(
             raise ConversationIntegrityError(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
+        if entry.type == "terminal_transition" and "reason" in entry.data:
+            self._require_cancel_reason_epoch()
         if (
             entry.type == "compaction"
             and ("view_zlib" in entry.data or "view_base" in entry.data)
@@ -612,6 +614,10 @@ class ConversationStore(
         ):
             raise StorageFormatError("window budget events require an advanced storage epoch")
 
+    def _require_cancel_reason_epoch(self) -> None:
+        if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_CANCEL_REASON):
+            raise StorageFormatError("a child cancel reason requires an advanced storage epoch")
+
     @property
     def child_notice_disposition_enabled(self) -> bool:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_NOTICE_DISPOSITION)
@@ -621,6 +627,8 @@ class ConversationStore(
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.COMPACT_COMPLETION_MIRROR)
 
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
+        if entry_type == "terminal_transition" and "reason" in data:
+            self._require_cancel_reason_epoch()
         if entry_type == WINDOW_EVENT_ROW:
             self._require_budget_window_epoch()
             if "generation_id" in data and not feature_enabled(

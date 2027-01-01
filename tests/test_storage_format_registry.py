@@ -69,6 +69,7 @@ from zeta.core.transcript_recovery import (
     parse_evidence_manifest,
     parse_recovery_record,
 )
+from zeta.locking import _lease_release
 from zeta.memory import entry_store
 from zeta.memory.entry_history import EntryMemoryHistoryMixin
 from zeta.memory.entry_store import _exact_dict
@@ -155,7 +156,7 @@ def test_writer_lease_reference_lifecycle(
                 name == "_closed"
                 and value is True
                 and threading.current_thread() is not caller
-                and not storage_format._STATE.held
+                and not _lease_release._STATE.held
             ):
                 barrier.wait(timeout=10)
             super().__setattr__(name, value)
@@ -1045,6 +1046,12 @@ def test_strict_production_validators_are_bound_to_registry(
             "response_action",
             validate_terminal_transition_data,
             {"action": "cancel"},
+            frozenset({"action"}),
+        ),
+        ShapeCase(
+            "response_action_reason",
+            validate_terminal_transition_data,
+            {"action": "cancel", "reason": "superseded"},
             frozenset({"action"}),
         ),
         ShapeCase(
@@ -2218,7 +2225,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 36  # 32 INBOX_RETIREMENT, 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 36 COMPACT_COMPLETION_MIRROR
+    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2230,7 +2237,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         {"name", "path", "branch", "base", "base_sha"}
     )
     assert ACCEPTED_KEY_SETS["agent_lifecycle.worktree"] == frozenset(
-        {"name", "path", "branch", "base", "base_sha", "state"}
+        {"name", "path", "branch", "base", "base_sha", "state", "head", "dirty"}  # head, dirty: epoch 35
     )
     assert {
         storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS: 21,
@@ -2266,7 +2273,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 36  # 32 INBOX_RETIREMENT, 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 36 COMPACT_COMPLETION_MIRROR
+    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

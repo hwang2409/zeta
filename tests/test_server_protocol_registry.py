@@ -94,7 +94,7 @@ _EXPECTED_OWNERSHIP = {
         project_writes_v1:project_memory_update project_writes_v1:project_inbox_send
         project_init_v1:project_init openai_account_import_v1:account_import_key login_callback_submit_v1:login_complete
         session_tree_budget_set_v1:session_tree_budget_set
-        session_compact_v1:session_compact
+        session_compact_v1:session_compact upgrade_v1:upgrade_apply
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -127,6 +127,7 @@ _EXPECTED_OWNERSHIP = {
         agent_run_catalog_v1:agent_run_catalog home_settings_v1:home_settings_get
         mcp_management_v1:mcp_auth_status process_status_v1:process_status
         resident_health_v1:resident_health resume_candidates_v1:resume_candidates usage_read_v1:usage_query
+        upgrade_v1:upgrade_plan upgrade_v1:upgrade_status
         fleet_read_v1:fleet.list fleet_read_v1:fleet.brief
         fleet_send_v1:fleet.send
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
@@ -337,6 +338,9 @@ _OWNER_FAILURE_CASES = {
     ),
     "resume_candidates": ("zeta.server.handlers.resources.resume_candidates.read_candidates", {}),
     "usage_query": ("zeta.server.handlers.usage.query_usage", {"by": "model"}),
+    "upgrade_plan": ("zeta.upgrade.coordinator.plan", {}),
+    "upgrade_status": ("zeta.upgrade.coordinator.status", {}),
+    "upgrade_apply": ("zeta.upgrade.coordinator.plan", {"target": "a" * 40}),
 }
 
 
@@ -678,6 +682,7 @@ def test_builtin_busy_policy_is_explicit_and_read_only() -> None:
         "resident-health",
         "retention",
         "status",
+        "upgrade",
         "usage",
         "vim",
     }
@@ -2085,7 +2090,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.ATTENTION_DEFAULT,
         StorageFeature.CATALOG_LOGIN_ID,
         StorageFeature.MODEL_LISTING,
-        StorageFeature.INBOX_RETIREMENT,
+        StorageFeature.INBOX_RETIREMENT, StorageFeature.CHILD_CANCEL_REASON,
         StorageFeature.COMPACT_COMPLETION_MIRROR,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
@@ -2117,6 +2122,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.CATALOG_LOGIN_ID,
         StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT,
+        StorageFeature.CHILD_CANCEL_REASON,
         StorageFeature.COMPACT_COMPLETION_MIRROR,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
@@ -2134,6 +2140,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.CATALOG_LOGIN_ID,
         StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT,
+        StorageFeature.CHILD_CANCEL_REASON,
         StorageFeature.COMPACT_COMPLETION_MIRROR,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == [
@@ -2145,7 +2152,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
         StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
-        StorageFeature.INBOX_RETIREMENT,
+        StorageFeature.INBOX_RETIREMENT, StorageFeature.CHILD_CANCEL_REASON,
         StorageFeature.COMPACT_COMPLETION_MIRROR,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == ["fleet_send_v1"]
@@ -2155,6 +2162,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
         StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.INBOX_RETIREMENT,
+        StorageFeature.CHILD_CANCEL_REASON,
         StorageFeature.COMPACT_COMPLETION_MIRROR,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
@@ -2164,7 +2172,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_28 is not None and upgrade_28.features == (
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
-        StorageFeature.INBOX_RETIREMENT,
+        StorageFeature.INBOX_RETIREMENT, StorageFeature.CHILD_CANCEL_REASON,
         StorageFeature.COMPACT_COMPLETION_MIRROR,
     )
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == ["fleet_send_v1"]
@@ -2173,6 +2181,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_29 is not None and upgrade_29.features == (
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.INBOX_RETIREMENT,
+        StorageFeature.CHILD_CANCEL_REASON,
         StorageFeature.COMPACT_COMPLETION_MIRROR,
     )
     assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == ["fleet_send_v1"]
@@ -2180,24 +2189,34 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     upgrade_30 = storage_upgrade(30)
     assert upgrade_30 is not None and upgrade_30.features == (
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.INBOX_RETIREMENT,
+        StorageFeature.CHILD_CANCEL_REASON,
         StorageFeature.COMPACT_COMPLETION_MIRROR,
     )
     assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == ["fleet_send_v1"]
-    # a home at 32 upgrades to fleet delivery (epoch 33) and child notice disposition (epoch 34).
+    # a home at 32 upgrades to fleet delivery (epoch 33), child notice disposition (epoch 34),
+    # the child cancel reason (epoch 35), and compact completion mirrors (epoch 36).
     upgrade_32 = storage_upgrade(32)
     assert upgrade_32 is not None
     assert upgrade_32.features == (
-        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.CHILD_CANCEL_REASON,
         StorageFeature.COMPACT_COMPLETION_MIRROR,
     )
     assert storage_upgrade_signal(upgrade_32)["unavailable_features"] == ["fleet_send_v1"]
     # child notice disposition (epoch 34) changes stored notification rows only, no serve method or field.
     upgrade_33 = storage_upgrade(33)
     assert upgrade_33 is not None
-    assert upgrade_33.features == (StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.COMPACT_COMPLETION_MIRROR)
+    assert upgrade_33.features == (
+        StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
+    )
     assert storage_upgrade_signal(upgrade_33)["unavailable_features"] == []
-    # compact completion mirrors (epoch 36) change stored notification rows only, no serve method or field.
+    # the cancel reason changes no negotiated feature: older rows omit cancel_reason, head, and dirty
     upgrade_34 = storage_upgrade(34)
-    assert upgrade_34 is not None and upgrade_34.features == (StorageFeature.COMPACT_COMPLETION_MIRROR,)
+    assert upgrade_34 is not None
+    assert upgrade_34.features == (StorageFeature.CHILD_CANCEL_REASON, StorageFeature.COMPACT_COMPLETION_MIRROR)
     assert storage_upgrade_signal(upgrade_34)["unavailable_features"] == []
+    # compact completion mirrors (epoch 36) change stored notification rows only, no serve method or field.
+    upgrade_35 = storage_upgrade(35)
+    assert upgrade_35 is not None and upgrade_35.features == (StorageFeature.COMPACT_COMPLETION_MIRROR,)
+    assert storage_upgrade_signal(upgrade_35)["unavailable_features"] == []
     assert storage_upgrade(36) is None
