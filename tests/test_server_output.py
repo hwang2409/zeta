@@ -14,6 +14,7 @@ import pytest
 
 from tests import test_server_websocket as websocket
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.owned import await_or_fail
 from tests.support.sockets import short_socket_path as _socket_path
 from tests.test_server import TIMEOUT
 from zeta.core.store import ConversationStore
@@ -1056,7 +1057,7 @@ async def test_overflow_deadline_closes_without_promising_error_frame(
         nonlocal deadline_calls
         deadline_calls += 1
         deadline_armed.set()
-        await release_deadline.wait()
+        await await_or_fail(release_deadline.wait(), what="release the overflow deadline")
         deadline_fired.set()
 
     # test-contract: seam fires the production deadline without a wall clock
@@ -1104,12 +1105,12 @@ async def test_overflow_deadline_closes_without_promising_error_frame(
         await asyncio.wait_for(later_started.wait(), 10)
 
         if trigger.done():
-            await deadline_armed.wait()
+            await await_or_fail(deadline_armed.wait(), what="overflow deadline armed")
             deadline_task = output.overflow_deadline_task
             assert deadline_task is not None
             release_deadline.set()
-            await deadline_fired.wait()
-            await deadline_task
+            await await_or_fail(deadline_fired.wait(), what="overflow deadline fired")
+            await await_or_fail(deadline_task, what="overflow deadline task")
         else:
             release_head.set()
 
@@ -1119,8 +1120,8 @@ async def test_overflow_deadline_closes_without_promising_error_frame(
         )
         assert deadline_calls == 1
         assert trigger.done() and await asyncio.wait_for(trigger, 10) is False
-        assert later.done() and await later is False
-        await asyncio.gather(head, return_exceptions=True)
+        assert later.done() and await await_or_fail(later, what="later offer") is False
+        await await_or_fail(asyncio.gather(head, return_exceptions=True), what="head offer")
         assert _retained(output) == (0, 0)
     finally:
         release_deadline.set()
