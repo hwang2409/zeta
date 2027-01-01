@@ -677,25 +677,80 @@ function editLineRange(args, structured) {
   return first === last ? `:${first}` : `:${first}-${last}`;
 }
 
+function validEdit(edit) {
+  return isRecord(edit) && typeof edit.old_string === "string" && typeof edit.new_string === "string";
+}
+
+function countValidEdits(edits) {
+  return Array.isArray(edits) ? edits.filter(validEdit).length : 0;
+}
+
+function trailingRemovedRun(lines) {
+  return lines.length >= MAX_CARD_LINES && lines.slice(MAX_CARD_LINES - 1).every((line) => line.startsWith("-"));
+}
+
+// Port of zeta.tui.cards.tool._edits_argument_diff: stop diffing once the card rows are full,
+// count the replacements left un-diffed, and still sum +/- counts over every edit.
+function editsArgumentDiff(edits, {rowLimit = MAX_CARD_LINES, opcodeCache = null} = {}) {
+  const lines = [];
+  let omitted = 0;
+  let omittedEdits = 0;
+  let added = 0;
+  let removed = 0;
+  for (let i = 0; i < edits.length; i++) {
+    if (lines.length >= rowLimit && (lines.length >= MAX_CARD_LINES || !lines[lines.length - 1].startsWith("-"))) {
+      const rest = edits.slice(i);
+      omittedEdits = countValidEdits(rest);
+      const [restAdded, restRemoved] = editListChangeCounts(rest, opcodeCache);
+      added += restAdded;
+      removed += restRemoved;
+      break;
+    }
+    const edit = edits[i];
+    if (!validEdit(edit)) continue;
+    const snippet = boundedUnifiedDiffDetailed(edit.old_string, edit.new_string, {opcodeCache});
+    if (snippet.lines.length) {
+      let body = unnumberedHunks(snippet.lines);
+      if (body.length && body[0] === "@@") body = body.slice(1);
+      lines.push(`@@ replacement ${i + 1} @@`, ...body);
+      omitted += snippet.omitted;
+      added += snippet.added;
+      removed += snippet.removed;
+    }
+  }
+  const [visible, hidden] = capDiffLines(lines);
+  return {lines: visible, omitted: omitted + hidden, omittedEdits, added, removed};
+}
+
 function editArgumentDiffDetailed(args, {startLine = null, opcodeCache = null} = {}) {
   if (!isRecord(args)) return null;
   if (Array.isArray(args.files)) {
     const lines = [];
     let omitted = 0;
+    let omittedEdits = 0;
     let added = 0;
     let removed = 0;
+    let full = false;
     for (let i = 0; i < args.files.length; i++) {
       const file = args.files[i];
-      if (!isRecord(file) || typeof file.path !== "string") continue;
-      if (i < 16) {
-        const diff = editArgumentDiffDetailed({edits: file.edits}, {opcodeCache});
-        if (diff && diff.lines.length) {
+      if (i < 16 && !full && lines.length >= MAX_CARD_LINES && !trailingRemovedRun(lines)) {
+        full = true;
+        omittedEdits += args.files.slice(i, 16)
+          .filter((rest) => isRecord(rest) && typeof rest.path === "string")
+          .reduce((sum, rest) => sum + countValidEdits(rest.edits), 0);
+      }
+      if (!isRecord(file) || typeof file.path !== "string" || !Array.isArray(file.edits)) continue;
+      if (i < 16 && !full) {
+        const rowLimit = Math.max(1, MAX_CARD_LINES - lines.length - 2);
+        const diff = editsArgumentDiff(file.edits, {rowLimit, opcodeCache});
+        if (diff.lines.length) {
           const path = stripTerminalControls(file.path).slice(0, MAX_CARD_COLUMNS);
           lines.push(`--- ${path}`, `+++ ${path}`, ...diff.lines);
           omitted += diff.omitted;
-          added += diff.added;
-          removed += diff.removed;
+          omittedEdits += diff.omittedEdits;
         }
+        added += diff.added;
+        removed += diff.removed;
       } else {
         const [fileAdded, fileRemoved] = editListChangeCounts(file.edits, opcodeCache);
         added += fileAdded;
@@ -703,7 +758,7 @@ function editArgumentDiffDetailed(args, {startLine = null, opcodeCache = null} =
       }
     }
     const [visible, hidden] = capDiffLines(lines);
-    return {lines: visible, note: `${args.files.length} files`, omitted: omitted + hidden, added, removed};
+    return {lines: visible, note: `${args.files.length} files`, omitted: omitted + hidden, omittedEdits, added, removed};
   }
   const oldStr = args.old_string;
   const newStr = args.new_string;
@@ -712,38 +767,18 @@ function editArgumentDiffDetailed(args, {startLine = null, opcodeCache = null} =
     const lines = Number.isSafeInteger(startLine) && startLine >= 1 ?
       result.lines.map((line) => (line.startsWith("@@") ? offsetHunkHeader(line, startLine - 1, startLine - 1) : line)) :
       unnumberedHunks(result.lines);
-    return {lines, note: "", omitted: result.omitted, added: result.added, removed: result.removed};
+    return {lines, note: "", omitted: result.omitted, omittedEdits: 0, added: result.added, removed: result.removed};
   }
   if (Array.isArray(args.edits)) {
-    const lines = [];
-    let omitted = 0;
-    let added = 0;
-    let removed = 0;
-    for (let i = 0; i < args.edits.length; i++) {
-      const edit = args.edits[i];
-      if (!isRecord(edit)) continue;
-      const oldPart = edit.old_string;
-      const newPart = edit.new_string;
-      if (typeof oldPart !== "string" || typeof newPart !== "string") continue;
-      const snippet = boundedUnifiedDiffDetailed(oldPart, newPart, {opcodeCache});
-      if (snippet.lines.length) {
-        let body = unnumberedHunks(snippet.lines);
-        if (body.length && body[0] === "@@") body = body.slice(1);
-        lines.push(`@@ replacement ${i + 1} @@`, ...body);
-        omitted += snippet.omitted;
-        added += snippet.added;
-        removed += snippet.removed;
-      }
-    }
-    const [visible, hidden] = capDiffLines(lines);
-    return {lines: visible, note: `${args.edits.length} replacements`, omitted: omitted + hidden, added, removed};
+    const diff = editsArgumentDiff(args.edits, {opcodeCache});
+    return {...diff, note: `${args.edits.length} replacements`};
   }
   return null;
 }
 
 export function editArgumentDiff(args) {
   const result = editArgumentDiffDetailed(args);
-  return result ? [result.lines, result.note, result.omitted] : null;
+  return result ? [result.lines, result.note, result.omitted, result.omittedEdits] : null;
 }
 
 function diffFromStructured(structured, path) {
@@ -820,7 +855,7 @@ export function buildToolDiff({name, args, structured, hasResult, isError, isCan
     if (editDiff) {
       const lineRange = isSingle ? editLineRange(args, structured) : "";
       if (editDiff.lines.length) {
-        const canExpand = editDiff.omitted > 0 ||
+        const canExpand = editDiff.omitted > 0 || editDiff.omittedEdits > 0 ||
           (Array.isArray(args.files) && args.files.length > 16) ||
           hasPreviewArtifact(editDiff.lines) ||
           editHasLongLine(args);
@@ -831,7 +866,7 @@ export function buildToolDiff({name, args, structured, hasResult, isError, isCan
         return {
           path, lineRange, lines: [],
           note: "arguments truncated · diff unavailable past 8000-byte limit",
-          omitted: 0, added: 0, removed: 0, truncated: true, canExpand: false, buildFull: null,
+          omitted: 0, omittedEdits: 0, added: 0, removed: 0, truncated: true, canExpand: false, buildFull: null,
         };
       }
     }
@@ -874,7 +909,7 @@ export function sameDiff(a, b) {
   if (a === b) return true;
   if (!a || !b) return false;
   if (a.path !== b.path || a.lineRange !== b.lineRange || a.note !== b.note ||
-      a.omitted !== b.omitted || a.added !== b.added || a.removed !== b.removed ||
+      a.omitted !== b.omitted || (a.omittedEdits ?? 0) !== (b.omittedEdits ?? 0) || a.added !== b.added || a.removed !== b.removed ||
       a.truncated !== b.truncated || Boolean(a.canExpand) !== Boolean(b.canExpand) ||
       a.lines.length !== b.lines.length) return false;
   for (let i = 0; i < a.lines.length; i++) {
@@ -923,6 +958,14 @@ function annotateDiffLines(lines, {maxColumns = MAX_CARD_COLUMNS} = {}) {
     }
   }
   return {annotated, hasNumbers};
+}
+
+// Port of zeta.tui.cards.tool._omitted_label.
+function omittedLabel(count, unit, omittedEdits) {
+  const more = omittedEdits === 1 ? "1 more edit" : `${omittedEdits} more edits`;
+  if (count > 0 && omittedEdits > 0) return `… +${count} ${unit} and ${more}`;
+  if (count > 0) return `… +${count} ${unit}`;
+  return `… +${more}`;
 }
 
 function el(tag, className, text = "") {
@@ -1030,8 +1073,9 @@ export function renderToolCard(details, row, opts = {}) {
     }
 
     const actions = el("div", "diff-actions");
-    if (!expanded && diff.omitted > 0) {
-      actions.append(el("p", "diff-omitted", `… +${diff.omitted} diff lines`));
+    const omittedEdits = diff.omittedEdits ?? 0;
+    if (!expanded && (diff.omitted > 0 || omittedEdits > 0)) {
+      actions.append(el("p", "diff-omitted", omittedLabel(diff.omitted, "diff lines", omittedEdits)));
     } else if (expanded && active.capped > 0) {
       actions.append(
         el("p", "diff-omitted", `Showing first ${MAX_FULL_DIFF_LINES} diff lines (${active.capped} more omitted · ${MAX_FULL_DIFF_LINES}-line display limit)`),
