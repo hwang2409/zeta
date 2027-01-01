@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+import zeta.core.session_execution as execution
 from tests.support.account_homes import build_account_home
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail, hang_guard, owned_app
@@ -28,7 +29,11 @@ from zeta.core.session import SessionManager
 from zeta.core.session_execution import (
     OwnerHint,
     SessionExecutionLease,
+    _control_address,
+    clear_serve_control,
     execution_owner_state,
+    publish_serve_control,
+    session_owner_address,
 )
 from zeta.core.session_files import SessionError, session_directory
 from zeta.durable_roles import claim_role, host
@@ -37,6 +42,7 @@ from zeta.durable_roles.host import RoleHeld, open_root
 from zeta.runtime.loop.resume_notice import resume_line
 from zeta.server.handlers import roles as serve_roles
 from zeta.server.server import ZetaServer
+from zeta.storage_format import FEATURE_EPOCHS, StorageFeature
 from zeta.tui.bootstrap import create_app
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -194,25 +200,75 @@ async def test_takeover_reaches_the_serve_on_its_own_socket_never_another_serve(
                 await asyncio.to_thread(opened.close)
 
 
-@pytest.mark.parametrize(("control", "recorded"), [
-    ("/s/serve.sock", "/s/serve.sock"), ("relative/serve.sock", None), ("/" + "s" * 1024, None), (None, None),
-])
-async def test_serve_lease_records_only_a_bounded_absolute_socket(tmp_path, control, recorded):
-    from zeta.core.session_execution import publish_serve_control, session_owner_address
+async def test_takeover_refuses_when_control_socket_peer_pid_differs(role_home):
+    home, manager, _, root, _, _, _ = role_home
+    socket_path = short_socket_path(home, "imposter")
+    received: list[bytes] = []
+    done = asyncio.Event()
 
+    async def accept(reader, writer):
+        try:
+            # test-contract: transport an imposter socket that must never receive the takeover line
+            line = await reader.readline()
+            if line:
+                received.append(line)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            done.set()
+
+    server = await asyncio.start_unix_server(accept, path=str(socket_path))
+    try:
+        with child_handshake() as handshake:
+            child = await asyncio.to_thread(_hold, handshake, home, root, "serve", control=socket_path)
+            try:
+                with pytest.raises(RoleHeld) as held:
+                    await asyncio.to_thread(open_root, manager, root, foreground=True)
+                assert held.value.holder == f"serve pid {child.pid}"
+                await await_or_fail(done.wait(), what="imposter socket sees disconnect")
+                assert received == []
+            finally:
+                child.kill()
+                await asyncio.to_thread(child.wait, hang_guard())
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+_CONTROL_EPOCH = FEATURE_EPOCHS[StorageFeature.CHILD_PARK]
+
+
+@pytest.mark.parametrize(("control", "epoch", "recorded"), [
+    ("/s/serve.sock", _CONTROL_EPOCH, "/s/serve.sock"),
+    ("/s/serve.sock", _CONTROL_EPOCH - 1, None),
+    ("relative/serve.sock", _CONTROL_EPOCH, None),
+    ("/" + "s" * 1024, _CONTROL_EPOCH, None),
+])
+async def test_serve_lease_records_only_a_bounded_absolute_socket(tmp_path, control, epoch, recorded):
     directory = tmp_path / "session"
     directory.mkdir()
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    publish_serve_control(None if control is None else Path(control))
+    publish_serve_control(Path(control), home_epoch=epoch)
     try:
-        lease = SessionExecutionLease.acquire(fd, session_id="c" * 32, owner=OwnerHint("serve"), home=tmp_path)
+        lease = SessionExecutionLease.acquire(fd, session_id="c" * 32, owner=OwnerHint("serve"))
         try:
             assert session_owner_address(fd) == ("serve", os.getpid(), recorded)
         finally:
             lease.close()
     finally:
-        publish_serve_control(None)
+        clear_serve_control(Path(control))
         os.close(fd)
+
+
+async def test_serve_control_clear_keeps_a_later_serves_socket():
+    publish_serve_control(Path("/s/first.sock"), home_epoch=_CONTROL_EPOCH)
+    publish_serve_control(Path("/s/second.sock"), home_epoch=_CONTROL_EPOCH)
+    try:
+        clear_serve_control(Path("/s/first.sock"))
+        assert execution._SERVE_CONTROL == _control_address("/s/second.sock")
+    finally:
+        clear_serve_control(Path("/s/second.sock"))
+    assert execution._SERVE_CONTROL is None
 
 
 @pytest.mark.parametrize("multi", [False, True])
@@ -233,20 +289,23 @@ async def test_attached_serve_client_gives_role_busy(role_home, tmp_path, monkey
 _HOLDER = """
 import os, signal, sys
 from pathlib import Path
-from zeta.core.session_execution import OwnerHint, SessionExecutionLease
+from zeta.core.session_execution import OwnerHint, SessionExecutionLease, publish_serve_control
 from zeta.core.session_files import session_directory
+from zeta.storage_format import WRITER_EPOCH
 
-home, root, surface = sys.argv[1:]
+home, root, surface, control = sys.argv[1:]
+if control:
+    publish_serve_control(Path(control), home_epoch=WRITER_EPOCH)
 with session_directory(Path(home) / 'sessions', root, lifetime=True) as (_, fd):
-    lease = SessionExecutionLease.acquire(fd, session_id=root, owner=OwnerHint(surface))
+    lease = SessionExecutionLease.acquire(fd, session_id=root, owner=OwnerHint(surface), home=Path(home))
     os.write(int(os.environ['ZETA_TEST_READY_FD']), b'ZETA_TEST_READY\\n')
     signal.pause()
 """
 
 
-def _hold(handshake, home, root, surface):
+def _hold(handshake, home, root, surface, *, control: Path | None = None):
     child = subprocess.Popen(
-        [sys.executable, "-c", _HOLDER, str(home), root, surface],
+        [sys.executable, "-c", _HOLDER, str(home), root, surface, "" if control is None else str(control)],
         env={**os.environ, **handshake.child_env(), "ZETA_HOME": str(home)}, pass_fds=handshake.pass_fds,
     )
     handshake.wait_sync(process=child, timeout=hang_guard())

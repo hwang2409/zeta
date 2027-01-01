@@ -19,7 +19,7 @@ from ..accounts.remote_login import LoginBroker
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError, env_home
-from ..core.session_execution import publish_serve_control
+from ..core.session_execution import clear_serve_control, publish_serve_control
 from ..locking._lease_release import (
     drain_releases,
     pending_releases,
@@ -516,7 +516,9 @@ class ZetaServer:
                 )
                 self._server = self._unix_listener.server
                 # Role leases this serve takes name this socket, so a takeover reaches this serve.
-                publish_serve_control(self.socket_path)
+                publish_serve_control(
+                    self.socket_path, home_epoch=self.manager._storage_lease.observed_epoch
+                )
         else:
             try:
                 self._server = await asyncio.start_server(
@@ -642,7 +644,7 @@ class ZetaServer:
             if self._websocket is not None:
                 await attempt(self._websocket.close())
             if self._unix_listener is not None:
-                publish_serve_control(None)
+                clear_serve_control(self.socket_path)
                 await attempt(self._unix_listener.close())
             elif self._server is not None:
                 self._server.close()
