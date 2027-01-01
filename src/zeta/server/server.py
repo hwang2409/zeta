@@ -1229,6 +1229,14 @@ class _Client:
         if release is not None:
             await asyncio.shield(release)
 
+    async def wait_for_lost_holder(self, session_id: str, deadline: float) -> None:
+        """A multi controller lost while its request runs still holds its
+        sessions until that request ends; an acquisition of one of them waits
+        for the release, as a legacy controller hello waits for the slot."""
+        holder = self.server.controllers.holder_of(session_id)
+        if holder is not None and holder is not self:
+            await self.connections.wait_for_lost_controller(deadline, holder)
+
     def _release_dead_connection(self) -> None:
         if self._local_close or self.connections.frozen:
             return
@@ -1310,6 +1318,9 @@ class _Client:
         if hello.role == "controller":
             start = time.monotonic()
             await self.connections.wait_for_lost_controller(deadline)
+            requested_id = params.get("session_id")
+            if "multi_controller" in hello.features and isinstance(requested_id, str):
+                await self.wait_for_lost_holder(requested_id, max(0.0, deadline - (time.monotonic() - start)))
             deadline = max(0.0, deadline - (time.monotonic() - start))
         self.protocol_version = hello.protocol_version
         self._client_version = hello.client_version

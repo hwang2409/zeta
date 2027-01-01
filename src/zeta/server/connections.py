@@ -394,10 +394,11 @@ class ConnectionRegistry(ReplayOutput):
     async def peer_gone(self, connection: Any) -> None:  # a read nobody will receive can stop
         await (state.gone.wait() if (state := self._connections.get(connection)) else asyncio.sleep(0))
 
-    async def wait_for_lost_controller(self, deadline: float) -> None:
-        """If the controller slot is held by a lost holder, signal contention
-        and wait up to ``deadline`` seconds for the slot to be released."""
-        state = self.legacy_controller_holder
+    async def wait_for_lost_controller(self, deadline: float, connection: Any | None = None) -> None:
+        """If ``connection`` (by default the legacy controller slot's holder) is
+        lost while its request runs, signal contention and wait up to
+        ``deadline`` seconds for it to be released."""
+        state = self.legacy_controller_holder if connection is None else self._connections.get(connection)
         if state is None or not state.lost:
             return
         state.contended.set()
