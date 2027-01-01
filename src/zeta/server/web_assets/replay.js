@@ -220,11 +220,9 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
         }
       }
       flushText();
-      if (row.role === "user") failed = false;
-      if (row.failed_turn) {
-        text("notice", turnErrorText(row.failed_turn), rowId ? `row:${rowId}:failed` : undefined, baseMeta);
-        failed = true;
-      }
+      // Same rule as the TUI: the newest user or assistant row decides, so a later reply clears a failed turn.
+      failed = Boolean(row.failed_turn);
+      if (failed) text("notice", turnErrorText(row.failed_turn), rowId ? `row:${rowId}:failed` : undefined, baseMeta);
     } else if (row.event === "delivery_status" && row.status === "dropped") {
       const droppedText = contentText(row.content);
       markDropped(row.delivery_id);
@@ -377,7 +375,15 @@ export function projection(toolNames = null, {fidelity = false} = {}) {
       case "served_turn_end":
       case "agent_end": settleTurn(frame.data?.reason === "aborted" || frame.data?.reason === "user_stop"); break;
       case "delivery_status": message(frame); break;
-      case "error": text("notice", turnErrorText(frame.error)); failed = true; break;
+      case "error": {
+        // The failed row is stored before the live error frame, so a join between them gets both: show it once.
+        // A new turn (turn_start or agent_start) clears `failed`, so a repeat failure still shows.
+        const notice = turnErrorText(frame.error);
+        const [tailKey, tail] = [...entries].at(-1) ?? [];
+        if (!(failed && String(tailKey).endsWith(":failed") && tail.text === clipped(notice))) text("notice", notice);
+        failed = true;
+        break;
+      }
     }
   }
   return {

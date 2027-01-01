@@ -2,9 +2,31 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 FAILED_STATUS = "Turn failed"
+RETRY_REPLY = "RETRY_OK reply"
+
+
+def _append_retry_reply(client) -> None:
+    """A TUI retry stores the reply right after the failed row, with no new user row: add it to every history page."""
+    upstream = client.connect_to_server()
+
+    def response(raw):
+        frame = json.loads(raw) if isinstance(raw, str) else None
+        result = frame.get("result") if isinstance(frame, dict) else None
+        messages = result.get("messages") if isinstance(result, dict) else None
+        messages = messages if isinstance(messages, list) else []
+        turns = [i for i, row in enumerate(messages) if isinstance(row, dict) and row.get("role") in ("user", "assistant")]
+        if turns and messages[turns[-1]].get("failed_turn"):
+            reply = {"id": "retry-ok", "role": "assistant", "content": [{"type": "text", "text": RETRY_REPLY}]}
+            messages.insert(turns[-1] + 1, reply)
+            raw = json.dumps(frame)
+        client.send(raw)
+
+    client.on_message(upstream.send)
+    upstream.on_message(response)
 
 
 def _connect(page, base: str, token: str) -> None:
@@ -96,6 +118,26 @@ def check_turn_error(browser, base: str, tokens: dict, artifacts: Path, *, live_
             }""")
             assert child == {"texts": ["<b>child failed</b>"], "bold": 0, "failed": True}, f"child: {child!r}"
 
+        # History [user, failed row, successful reply] (a TUI retry): the reply clears the failed status.
+        with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as retry_ctx:
+            retry = retry_ctx.new_page()
+            retry.on("pageerror", lambda err: page_errors.append(str(err)))
+            retry.route_web_socket("**/web/socket", _append_retry_reply)
+            _connect(retry, base, tokens["controller_token"])
+            retry.locator(f'.session-select[data-session="{live_sid}"]').click()
+            expect(retry.locator("#entries")).to_contain_text(RETRY_REPLY, timeout=15000)
+            retry.evaluate("document.querySelectorAll('#entries > li').forEach((li) => { li.dataset.beforeReload = '1'; })")
+            retry.get_by_role("button", name="Reload transcript").click()
+            expect(retry.locator("#entries > li[data-before-reload]")).to_have_count(0, timeout=15000)
+            expect(retry.locator("#entries")).to_contain_text(RETRY_REPLY, timeout=15000)
+            retry_notices = _notices(retry)
+            assert retry_notices.count(error_text) == 1, (
+                f"retry: expected the earlier turn error {error_text!r} once; got notices {retry_notices!r}"
+            )
+            retry_status = retry.locator("#session-status").inner_text()
+            assert retry_status == "Ready", f"retry: expected status 'Ready' after reload, got {retry_status!r}"
+            retry.screenshot(path=artifacts / "turn-error-retry.png")
+
         assert live_status == FAILED_STATUS, f"live: expected status {FAILED_STATUS!r}, got {live_status!r}"
         assert not page_errors, f"turn-error page errors: {page_errors!r}"
-    print("turn-error smoke: live, reload, fresh tab, and child transcript show the failed turn")
+    print("turn-error smoke: live, reload, fresh tab, and child transcript show the failed turn; a later reply clears it")
