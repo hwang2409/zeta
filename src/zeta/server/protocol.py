@@ -459,6 +459,7 @@ class FeatureDescriptor(StrEnum):
     FLEET_READ_V1 = "fleet_read_v1"
     FLEET_SEND_V1 = "fleet_send_v1"
     USAGE_READ_V1 = "usage_read_v1"
+    UPGRADE_V1 = "upgrade_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -871,6 +872,15 @@ class MethodDescriptor(Enum):
         return sorted(methods) if role in {"observer", "fleet_controller"} else methods
 
 
+def settles_admitted_work(wire: str, features: frozenset[str]) -> bool:
+    """A request an upgrade drain still admits: a read, or an approval or abort
+    that settles work admitted before the fence. Unknown methods start work."""
+    descriptor = MethodDescriptor.for_wire(wire, features)
+    return descriptor is not None and (
+        descriptor.control_lane or descriptor.access in (Access.READ, Access.CONTROLLER_READ)
+    )
+
+
 def served_methods() -> tuple[MethodDescriptor | ResourceDescriptor, ...]:
     """One ordered descriptor view for serve negotiation, dispatch, and telemetry."""
     return _SERVED_METHODS
@@ -1001,7 +1011,10 @@ async def finish_frame_write(
     the transport; either way it raises ``FrameWriteCancelled``.
     """
 
-    task = asyncio.ensure_future(codec.write(writer, payload))
+    # eager: a write the transport accepts at once finishes here, without a loop turn
+    task = asyncio.Task(
+        codec.write(writer, payload), loop=asyncio.get_running_loop(), eager_start=True
+    )
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:

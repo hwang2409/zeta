@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from zeta.core.session import SessionManager
 from zeta.project_inbox import InboxError, ProjectInboxScanner
 from zeta.project_registry import ProjectRegistry
@@ -17,15 +17,17 @@ from zeta.skills import SkillCatalog
 
 
 async def _yield_until(predicate: Callable[[], bool], *, what: str) -> None:
-    """Yield the event loop until predicate holds, without sleeping."""
-    loop = asyncio.get_running_loop()
-    for _ in range(10_000):
-        if predicate():
-            return
-        waker = loop.create_future()
-        loop.call_soon(waker.set_result, None)
-        await asyncio.wait_for(waker, 10)
-    raise AssertionError(f"{what} did not happen")
+    """Yield the event loop until predicate holds, bounded by wall-clock time.
+
+    Not by loop turns: close() first hops to a thread for fleet presence
+    (file lock and sqlite write), which can outlast any fixed turn count on CI.
+    """
+    try:
+        async with asyncio.timeout(hang_guard(10)):
+            while not predicate():
+                await asyncio.sleep(0)
+    except TimeoutError:
+        raise AssertionError(f"{what} did not happen") from None
 
 
 @pytest.mark.asyncio
@@ -71,6 +73,7 @@ async def test_close_finishes_when_inbox_poll_fails_during_cancel(
         root_project_id=project_id,
         project_registry=registry,
     )
+    close_task: asyncio.Task[None] | None = None
     try:
         await loop.activate()
         supervisor = loop._project_inbox_poll_task
@@ -92,4 +95,8 @@ async def test_close_finishes_when_inbox_poll_fails_during_cancel(
         assert supervisor.done()
     finally:
         release.set()
+        if close_task is not None and not close_task.done():
+            # a failed wait must not leave close() running into the owner-leak gate.
+            close_task.cancel()
+            await asyncio.wait({close_task}, timeout=hang_guard(10))
         session.store.close()

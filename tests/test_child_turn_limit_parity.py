@@ -190,16 +190,16 @@ async def _unset_child_snapshot(
                 model="offline",
                 console=Console(file=tui_output, force_terminal=False),
             )
-            async with owned_app(app):
-                await app._rebuild_transcript_async()
-            rendered = Text.from_ansi(tui_output.getvalue()).plain
             # the baseline is the row a client without tool_timing_v1 receives
             serve_rows = shape_history_rows([
                 row
                 for entry in branch_entries(store)
                 if entry.type in {"message", "notification"}
-                for row in _history_entry_rows(entry, {}, fidelity=True)
+                for row in _history_entry_rows(entry, {}, fidelity=True, mirror_payload=store.completion_mirror_payload)
             ], include_restart_reason=True, tool_timing=False)
+            async with owned_app(app):
+                await app._rebuild_transcript_async()
+            rendered = Text.from_ansi(tui_output.getvalue()).plain
             assert "2 tool calls · offline" in rendered
             assert "nested child" not in rendered
             completion, = (row["notification"] for row in serve_rows if "notification" in row)

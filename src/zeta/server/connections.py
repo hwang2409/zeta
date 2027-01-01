@@ -117,6 +117,7 @@ class _OutputState:
     writer_task: asyncio.Task[None] | None = None
     current_frame: _OutputFrame | None = None
     current_write: asyncio.Task[tuple[bool, FrameWriteCancelled | None]] | None = None
+    write_started: float = 0.0  # loop time current_write started
     ready: asyncio.Future[bool] | None = None
     callers_settled: asyncio.Event = field(default_factory=asyncio.Event)
     pending_callers: int = 0
@@ -840,8 +841,13 @@ class ConnectionRegistry(ReplayOutput):
     ) -> None:
         output.current_frame = item
         try:
-            output.current_write = asyncio.create_task(
-                self._write_physical(state.connection, item.payload)
+            # eager: a write the peer accepts at once ends in this step, so one
+            # writer turn drains a whole burst instead of one frame per few turns
+            output.write_started = self.loop.time()
+            output.current_write = asyncio.Task(
+                self._write_physical(state.connection, item.payload),
+                loop=self.loop,  # py3.12 Task(eager_start=True) needs an explicit loop
+                eager_start=True,
             )
             result, _ = await output.current_write
         except asyncio.CancelledError:
@@ -1073,6 +1079,8 @@ class ConnectionRegistry(ReplayOutput):
             writer_task is None
             or writer_task is current_task
             or output.current_write is current_task
+            # inside an eager write's first step: its frame is set, its task not yet
+            or (output.current_frame is not None and output.current_write is None)
         ):
             return
         if output.current_frame is not None:
