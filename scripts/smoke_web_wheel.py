@@ -2415,7 +2415,11 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 def check_diffs(browser, base, tokens, home, release, artifacts):
     from playwright.sync_api import expect
 
-    from zeta.tui.cards.tool import bounded_unified_diff, edit_argument_diff
+    from zeta.tui.cards.tool import (
+        bounded_unified_diff,
+        edit_argument_diff,
+        render_diff,
+    )
 
     release.set()
     (home / "big_diff.txt").write_text("header_old\n" + _DIFF_BIG_PAD, encoding="utf-8")
@@ -2561,12 +2565,34 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
                     for i in range(18)
                 ],
             },
+            # Capped batches: generation stops at the card's row limit and counts the un-diffed edits.
+            {"edits": [{"old_string": f"e{i}\n", "new_string": f"E{i}\n"} for i in range(12)]},
+            {
+                "files": [
+                    {"path": "src/long.py", "edits": [{"old_string": "".join(f"r{i}\n" for i in range(14)), "new_string": "w\n"}]},
+                    *({"path": f"src/g_{i}.py", "edits": [{"old_string": "a\n", "new_string": "b\n"}] * 2} for i in range(20)),
+                ],
+            },
         ]
         js_parity = page.evaluate(
             """async (cases) => {
               const mod = await import("/web/diff.js");
               return cases.map((arg) => ({
                 edit: mod.editArgumentDiff(arg),
+                omittedNote: (() => {
+                  const diff = mod.buildToolDiff({
+                    name: "edit", args: arg, structured: {},
+                    hasResult: true, isError: false, isCanceled: false, state: "Done", argumentsTruncated: false,
+                  });
+                  if (!diff) return null;
+                  const details = document.createElement("details");
+                  details.open = true;
+                  document.body.append(details);
+                  mod.renderToolCard(details, {name: "edit", state: "Done", diff, text: ""});
+                  const note = details.querySelector(".diff-omitted")?.textContent ?? "";
+                  details.remove();
+                  return note;
+                })(),
                 bounded: typeof arg.old_string === "string" && typeof arg.new_string === "string"
                   ? mod.boundedUnifiedDiff(arg.old_string, arg.new_string)
                   : null,
@@ -2577,8 +2603,12 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
         for index, (arg, js_out) in enumerate(zip(tui_parity_cases, js_parity, strict=True)):
             py_edit = edit_argument_diff(arg)
             assert py_edit is not None
-            assert js_out["edit"] == [py_edit[0], py_edit[1], py_edit[2]], (
+            assert js_out["edit"] == list(py_edit), (
                 f"TUI parity mismatch on edit_argument_diff case {index}:\nJS={js_out['edit']!r}\nPY={py_edit!r}"
+            )
+            py_notes = [row for row in render_diff(*py_edit).plain.split("\n") if row.startswith("… +")]
+            assert [js_out["omittedNote"]] == (py_notes or [""]), (
+                f"TUI parity mismatch on omitted note case {index}:\nJS={js_out['omittedNote']!r}\nPY={py_notes!r}"
             )
             if "old_string" in arg and "new_string" in arg:
                 py_bounded = bounded_unified_diff(arg["old_string"], arg["new_string"])
