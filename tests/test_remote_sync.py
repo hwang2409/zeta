@@ -37,7 +37,11 @@ from zeta.core.session_files import (
     reservation_path,
 )
 from zeta.core.store import ConversationStore
-from zeta.fleet.machine_identity import valid_machine_id
+from zeta.fleet.machine_identity import (
+    MachineIdError,
+    ensure_machine_id,
+    valid_machine_id,
+)
 from zeta.memory.entry_store import _KIND_KEY
 from zeta.memory.profiles import memory_profile
 from zeta.project_registry import MAX_MEMORY_FILE_SIZE, ProjectRegistry
@@ -3579,6 +3583,35 @@ def test_corrupt_machine_id_repaired_once_under_concurrency(tmp_path: Path) -> N
     assert values[0] == path.read_text(encoding="ascii").strip()
     assert len(values[0]) == 32
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_reader_of_a_replaced_corrupt_id_reads_the_published_id(tmp_path: Path, monkeypatch) -> None:
+    # Forced interleaving: a winner publishes right after this reader opened
+    # the corrupt name, so the reader holds the unlinked old inode.
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / ".machine-id").write_text("not-an-id\n", encoding="ascii")
+    published = "0123456789abcdef" * 2
+    real_open = os.open
+    replaced: list[int] = []
+
+    def open_then_publish(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == ".machine-id" and not replaced:
+            replaced.append(fd)
+            stage = home / "winner.tmp"
+            stage.write_text(published + "\n", encoding="ascii")
+            stage.chmod(0o600)
+            os.replace(stage, home / ".machine-id")
+        return fd
+
+    monkeypatch.setattr(os, "open", open_then_publish)
+    try:
+        value = ensure_machine_id(home)
+    except MachineIdError as exc:
+        value = repr(exc.__cause__)
+    assert value == published
+    assert replaced
 
 
 @pytest.mark.platform

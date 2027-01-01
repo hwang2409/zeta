@@ -20,8 +20,7 @@ def valid_machine_id(value: object) -> bool:
     return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
 
 
-def _owned_regular(fd: int) -> int:
-    info = os.fstat(fd)
+def _owned_regular(info: os.stat_result) -> int:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
         raise MachineIdError("unsafe machine identity file")
     return stat.S_IMODE(info.st_mode)
@@ -33,7 +32,12 @@ def _read_id(home_fd: int, *, repair_mode: bool = False) -> str | None:
     except FileNotFoundError:
         return None
     try:
-        mode = _owned_regular(fd)
+        info = os.fstat(fd)
+        if info.st_nlink == 0:
+            # A concurrent publish replaced the name after this open; the
+            # caller reads the new file again under the lock.
+            return None
+        mode = _owned_regular(info)
         raw = os.read(fd, 257)
         value = raw.decode("ascii", errors="replace").strip()
         if len(raw) == 257 or not valid_machine_id(value):
@@ -77,7 +81,7 @@ def ensure_machine_id(home: Path) -> str:
             lock = open_created(".machine-id.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                                 0o600, dir_fd=home_fd)
             try:
-                if _owned_regular(lock) != 0o600:
+                if _owned_regular(os.fstat(lock)) != 0o600:
                     os.fchmod(lock, 0o600)
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 if (value := _read_id(home_fd, repair_mode=True)) is not None:
