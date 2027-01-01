@@ -723,7 +723,7 @@ def test_one_shot_resume_leaves_a_large_memory_backlog_to_next_long_lived_run(
 
     one_shot = parser.parse_args(["--provider", "codex", "--continue", "-p", "one more"])
     with monkeypatch.context() as patch:
-        # a backlog larger than one request: a smaller one the one-shot would extract itself
+        # test-contract: seam a backlog of more than one request; a one-shot extracts a smaller one
         patch.setattr(auto_module, "_MAX_TRANSCRIPT_CHUNK_BYTES", 64)
         assert run_headless(one_shot, one_shot.prompt) == 0
     capsys.readouterr()

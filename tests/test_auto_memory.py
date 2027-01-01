@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
 from tests.support.server_backend import StopThenFailBackend
 from tests.support.server_client import event as server_event
@@ -2332,8 +2332,9 @@ async def test_own_rows_only_extracts_its_own_turn_and_leaves_a_large_backlog(
         _runner, tmp_path, invoke, minimum_interval=0, shutdown_grace_seconds=0, token_threshold=1
     )
     with monkeypatch.context() as patch:
-        # the four backlog rows need more than one request, and a resume would skip all but the last
+        # test-contract: seam the four backlog rows need more than one request
         patch.setattr(auto_module, "_MAX_TRANSCRIPT_CHUNK_BYTES", 64)
+        # test-contract: seam a resume skip would close every backlog row but the last
         patch.setattr(auto_module, "_CATCH_UP_WINDOW_TOKENS", 1)
         runner.own_rows_only()
         # activation before the run persists anything starts no work
@@ -2408,7 +2409,8 @@ async def test_own_rows_idle_wait_is_not_due_for_a_retry_below_the_floor(tmp_pat
     async def idle_wait(wake: asyncio.Event, timeout: float | None) -> None:
         timeouts.append(timeout)
         waiting.set()
-        await wake.wait()
+        # a wake or close ends the wait; the guard only bounds a broken worker
+        await asyncio.wait_for(wake.wait(), hang_guard())
 
     runner, *_ = await asyncio.to_thread(
         _runner,
