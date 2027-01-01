@@ -170,6 +170,9 @@ class IteratorProviderAttempt:
             self._accept_activity = False
             await self._queue.put(error)
         await self._queue.put(_ATTEMPT_END)
+        # the done task keeps its context, and the reporter in it holds this
+        # attempt: drop it so a closed attempt is freed without a cycle pass.
+        _ACTIVITY_REPORTER.set(None)
 
     def _in_producer_task(self) -> bool:
         try:
@@ -179,8 +182,8 @@ class IteratorProviderAttempt:
 
     async def __anext__(self) -> AttemptSignal:
         if self._producer is None:
-            # the reporter lives only in the producer's own context, so no
-            # exit path (not even a garbage-collected close) has to reset it.
+            # the reporter lives only in the producer's own context, so only
+            # the producer resets it (a garbage-collected close does not).
             context = copy_context()
             context.run(_ACTIVITY_REPORTER.set, self._report)
             context.run(_ATTEMPT_USAGE.set, self._usage)
@@ -203,7 +206,11 @@ class IteratorProviderAttempt:
             raise StopAsyncIteration
         if isinstance(item, BaseException):
             self._error_delivered = True
-            raise item
+            try:
+                raise item
+            finally:
+                # the raised error's traceback holds this frame: no cycle.
+                del item
         if isinstance(item, _WireMarker):
             if item is self._transport_pending:
                 self._transport_pending = None
@@ -230,16 +237,25 @@ class IteratorProviderAttempt:
             raise
 
     async def _close_source(self) -> None:
+        try:
+            await self._close_producer_and_source()
+        finally:
+            # a kept error's traceback holds a frame that holds this attempt;
+            # the close has settled the outcome, so drop the reference.
+            self._producer_error = None
+
+    async def _close_producer_and_source(self) -> None:
         producer = self._producer
         if producer is not None:
             if producer.cancel():
                 await _drain_cancelled(producer)
                 # this close cancelled the producer; a bare cancellation is not
                 # a source outcome (a chained one still carries the source error).
-                if (
-                    isinstance(self._producer_error, asyncio.CancelledError)
-                    and self._producer_error.__cause__ is None
-                ):
+                error = self._producer_error
+                if isinstance(error, asyncio.CancelledError) and error.__cause__ is None:
+                    # its traceback holds the producer frame, which holds this
+                    # attempt (the error stays queued): one cycle per request.
+                    error.with_traceback(None)
                     self._producer_error = None
             else:
                 # test-contract: seam producer completion must drain fully
