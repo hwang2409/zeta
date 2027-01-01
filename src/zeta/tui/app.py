@@ -1142,7 +1142,8 @@ class TUIApp(
             self._submit_input(f"/{verb} {key}", internal=True)
 
     def _submit_input(self, value: str, *, internal: bool = False, steer: bool = False) -> bool:
-        if not tui_input_admission(self):
+        settles = internal or self._slash_commands.reads_only(value.strip())
+        if not tui_input_admission(self, settles=settles):
             return False
         if not internal:  # an accepted submission retires the first-screen resume keys
             self.resume_choices.dismiss()
