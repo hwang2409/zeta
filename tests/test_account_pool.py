@@ -183,6 +183,19 @@ def test_a_malformed_pool_file_is_rebuilt_empty_with_one_warning(
     assert {account: len(picks) for account, picks in stored.picks.items()} == {"codex:first": 1}
 
 
+def test_status_polls_of_one_malformed_pool_file_warn_once(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    home, store = _home(tmp_path)
+    assert store.pool.choose((MODEL,), FIRST) is not None  # creates accounts/pool.*
+    _pool_file(home).write_bytes(b'{"version": 1, "pi')
+    with caplog.at_level(logging.WARNING, logger="zeta.accounts.pool"):
+        for _ in range(3):
+            # serve's account_pool_status builds a new store per request; none of these reads repairs the file
+            assert AccountStore(home).pool.status() is not None
+    assert [record.getMessage() for record in caplog.records] == [
+        "account pool file is malformed; starting it empty"
+    ], "one warning per malformed file, not one per poll"
+
+
 def test_a_crash_mid_write_keeps_the_old_pool_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home, store = _home(tmp_path)
     assert store.pool.commit([_mark(FIRST)])

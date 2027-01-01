@@ -31,6 +31,7 @@ from zeta.cli.main import main
 from zeta.core.session import SessionManager
 from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
+from zeta.server import ZetaServer
 from zeta.server.transport import PAIRING_FAILURE_LIMIT, WebSocketServer
 from zeta.skills import SkillCatalog
 from zeta.storage_format import advance
@@ -220,6 +221,48 @@ async def test_pairing_flow_rate_limit_revoke_and_restart(tmp_path, monkeypatch)
         assert value not in output and value.replace("-", "") not in output
 
 
+@pytest.mark.asyncio
+async def test_hosted_app_socket_admits_a_device_and_checks_origin_before_pairing(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    await asyncio.to_thread(advance, home, expected_epoch=0)
+    store = WebDevices(home)
+    code, _expires = await asyncio.to_thread(store.pair_start)
+    digest = await asyncio.to_thread(store.pending_code, code)
+    _device_id, token = await asyncio.to_thread(store.pair_complete, digest, "phone")
+    server = ZetaServer(home=home, port=0, web=True, provider="codex")
+    await await_or_fail(server.start(), what="start serve")
+    try:
+        ws = server._websocket
+        assert ws is not None
+        uri, local = f"ws://127.0.0.1:{ws.port}/web/socket", f"http://127.0.0.1:{ws.port}"
+        socket = await await_or_fail(
+            connect(uri, origin=local, subprotocols=["zeta.v1", f"zeta.device.{token}"]), what="device connect",
+        )
+        try:
+            client = ServeClient(websocket=socket)
+            hello = await client.request("h", "hello", {"protocol_version": "1.1", "features": FEATURES})
+            assert "result" in hello, "a paired device on the hosted app socket signs in as a controller"
+            assert "device_pair_complete" not in hello["result"]["capabilities"]["requests"]
+        finally:
+            await await_or_fail(socket.close(), what="close device socket")
+        code, _expires = await asyncio.to_thread(store.pair_start)
+        for _ in range(PAIRING_FAILURE_LIMIT):
+            with pytest.raises(InvalidStatus) as refused:
+                await await_or_fail(
+                    connect(uri, origin="http://evil.example:80", subprotocols=["zeta.v1", "zeta.pair.ZZZZ-ZZZZ"]),
+                    what="foreign-origin pairing",
+                )
+            assert refused.value.response.status_code == 403
+        # a refused origin spends no pairing failure: the pending code still pairs
+        pairing = await await_or_fail(
+            connect(uri, origin=local, subprotocols=["zeta.v1", f"zeta.pair.{code}"]), what="pairing connect",
+        )
+        await await_or_fail(pairing.close(), what="close pairing socket")
+    finally:
+        await await_or_fail(server.close(), what="close serve")
+
+
 class _WatchedDevices(WebDevices):
     """Records each pairing-code check and void in server order; the first check waits until every guess arrived."""
 
@@ -323,6 +366,29 @@ async def test_below_epoch_refuses_device_auth_and_pairing_commands(tmp_path, ca
     assert await asyncio.to_thread(main, ["serve", "devices", "pair"]) == 1
     assert "update the storage format first" in capsys.readouterr().err
     assert not (home / "run" / "web-devices.json").exists()
+
+
+@pytest.mark.parametrize(("code", "kept"), [(errno.EMFILE, True), (errno.ENFILE, True), (errno.ELOOP, False)])
+def test_a_transient_open_failure_keeps_device_auth_on(tmp_path, monkeypatch, code, kept):
+    store = WebDevices(tmp_path / "home")
+    device_id, _token = store.pair_complete(store.pending_code(store.pair_start()[0]), "phone")
+    real_open = os.open
+
+    def failing_open(path, *args, **kwargs):
+        if path == web_devices.DEVICES_FILE:
+            raise OSError(code, os.strerror(code))
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        # test-contract: seam the host is out of descriptors (EMFILE/ENFILE) or the file is a symlink (ELOOP)
+        patch.setattr(web_devices.os, "open", failing_open)
+        if kept:
+            # the serve poll keeps every paired socket on an OSError and reads again next second
+            with pytest.raises(OSError):
+                store.device_ids()
+        else:
+            assert store.device_ids() is None, "a refused file turns device auth off"
+    assert store.device_ids() == frozenset({device_id})
 
 
 def test_store_refuses_bad_files_expires_codes_and_bounds_devices(tmp_path, caplog, monkeypatch):

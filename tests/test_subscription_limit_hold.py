@@ -210,6 +210,32 @@ async def test_subscription_limit_hold_without_failover_ends_at_a_user_switch(
 
 
 @pytest.mark.asyncio
+async def test_one_shot_root_ends_at_a_subscription_limit_instead_of_holding(tmp_path: Path) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    held.loop.one_shot = True
+
+    async def switch_at_the_first_poll(delay: float) -> None:
+        # a hold would wait here until reset; the switch only keeps a regression from hanging the test
+        held.waits.append(delay)
+        await held.switch_to_second()
+
+    held.on_wait(switch_at_the_first_poll)
+    try:
+        events = await await_or_fail(
+            _collect(held.loop.run_turn("hello", origin=MessageOrigin.USER)),
+            what="one-shot turn",
+        )
+    finally:
+        await held.close()
+
+    errors = [event.error.code for event in events if event.type is StreamEventType.ERROR]
+    assert errors == ["subscription_limit"], "headless -p has no user to log in: the limit ends the turn"
+    assert held.waits == [], "a one-shot root never waits for the reset"
+    assert held.tokens() == [f"Bearer {_codex_token('first')}"]
+    assert [event.data["account"] for event in events if event.type is StreamEventType.ACCOUNT_LIMIT] == ["codex:first"]
+
+
+@pytest.mark.asyncio
 async def test_relogin_wakes_subscription_hold_and_probes(tmp_path: Path) -> None:
     held = await asyncio.to_thread(_Held, tmp_path)
     relogin = _codex_token("relogin")

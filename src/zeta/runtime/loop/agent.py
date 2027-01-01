@@ -117,7 +117,6 @@ from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
     ObservedCompletion,
-    ProviderRecoveryMixin,
     _error_info,
     account_safe_message,
     can_retry_context,
@@ -178,7 +177,6 @@ class AgentLoop(
     ProjectInboxNotificationMixin,
     RelayMixin,
     FleetDeliveryMixin,
-    ProviderRecoveryMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
     SessionStartupMixin,
@@ -877,6 +875,8 @@ class AgentLoop(
         provider_budget_prompt_id: str | None = None
         # a root wake before its first output ends on a holdable limit; the notification gate releases it
         root_wake = notification_turn and self.agent_instance_id is None
+        # a one-shot root (headless -p) never holds at a subscription limit: no user logs in to end it
+        hold_subscription = not root_wake and not (self.one_shot and self.agent_instance_id is None)
         wake_acknowledged = False
         owner = getattr(self, "_child_run_owner", None)
         delivery_published = False
@@ -997,7 +997,7 @@ class AgentLoop(
                         provider_retry_budget is None
                         or prepared_delivery.prompt_id != provider_budget_prompt_id
                     ):
-                        provider_retry_budget = CompletionRetryBudget(hold_subscription_limit=not root_wake)
+                        provider_retry_budget = CompletionRetryBudget(hold_subscription_limit=hold_subscription)
                         provider_budget_prompt_id = prepared_delivery.prompt_id
                         self._turn_provider_retry_records = provider_retry_budget.records
                     admitted_request = prepared_delivery.admitted_request

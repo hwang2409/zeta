@@ -943,27 +943,44 @@ class SessionAccountContext:
         self, loop: Any, build_backend: Callable[[SessionMetadata], Any]
     ) -> None:
         previous = copy.deepcopy(self.metadata)
+        for _ in range(3):
+            if await self._recover_once(loop, previous, build_backend):
+                return
+        raise AccountError("session metadata kept changing during account recovery")
+
+    async def _recover_once(
+        self, loop: Any, previous: SessionMetadata, build_backend: Callable[[SessionMetadata], Any]
+    ) -> bool:
+        """Apply the stored metadata; False when it was written between the read and the lock."""
+        assert self.manager is not None
+        manager = self.manager
+        # Read and build off the metadata lock: a backend build takes home storage locks
+        # ranked below it. Backend preparation may probe Ollama; only publication is on the loop.
+        stored = await asyncio.to_thread(manager._read, previous.session_id)
+        stored._execution_lease = self.metadata._execution_lease
+        state = await asyncio.to_thread(
+            self._prepare_from_metadata, loop, previous, stored, build_backend
+        )
+        backend = getattr(state.backend_state, "backend", state.backend_state)
+        discard = (
+            backend
+            if backend is not loop.backend and is_owned_completion_backend(backend)
+            else None
+        )
+        unchanged = True
 
         def recover(
             directory_fd: int,
         ) -> tuple[None, Callable[[], Any], Any]:
-            assert self.manager is not None
-            metadata = self.manager._read(
-                previous.session_id, directory_fd=directory_fd
-            )
-            # Backend preparation may probe Ollama; only publication belongs on the loop.
-            state = self._prepare_from_metadata(
-                loop, previous, metadata, build_backend
-            )
-            backend = getattr(state.backend_state, "backend", state.backend_state)
-            discard = (
-                backend
-                if backend is not loop.backend and is_owned_completion_backend(backend)
-                else None
-            )
+            nonlocal unchanged
+            current = manager._read(previous.session_id, directory_fd=directory_fd)
+            if not self._metadata_equal(current, stored):
+                unchanged = False  # drop this build and stay unknown
+                return None, lambda: discard, discard
             return None, lambda: self._apply(loop, state), discard
 
         await self._run_locked_apply(loop, build_backend, recover)
+        return unchanged
 
     async def subscription_limit_event(
         self, failure: object

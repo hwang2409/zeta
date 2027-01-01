@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -21,7 +23,7 @@ from rich.text import Text
 
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail, owned_app
+from tests.support.owned import await_or_fail, hang_guard, owned_app
 from tests.support.replay_transport import connect_replay, negotiate
 from tests.support.serve_contract import check_schema
 from tests.support.sockets import short_socket_path
@@ -161,6 +163,52 @@ async def test_resume_model_override_persists_unless_a_root_failover_switched_mo
         persisted = json.loads(await asyncio.to_thread(meta.read_text))
     expected = "gpt-5.4" if failover else MODEL
     assert (persisted["model"], loop.backend.model) == (expected, expected), "the model the session runs is stored"
+
+
+@pytest.mark.asyncio
+async def test_resume_model_override_stands_down_after_a_cancel_inside_the_failover_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex = Codex()
+    home = await asyncio.to_thread(_home, tmp_path, monkeypatch, codex)
+    monkeypatch.chdir(tmp_path)
+    # test-contract: seam the suite scripts the TUI backend; this test needs the real Codex one
+    monkeypatch.setattr(tui_app, "build_backend", build_backend)
+    stored = await asyncio.to_thread(SessionManager(home).create, provider="codex", model="gpt-5.4-mini", cwd=tmp_path)
+    stored.store.close()
+    args = build_parser().parse_args(
+        ["--resume", stored.metadata.session_id, "--model", MODEL, "--force-provider", "--no-auto-memory"],
+    )
+    app = await asyncio.to_thread(create_app, args)
+    async with owned_app(app):
+        loop = app.loop
+        context = loop.account_context
+        entered, release = threading.Event(), threading.Event()
+        real_worker = SessionAccountContext._locked_apply_worker
+
+        def gated_worker(self: SessionAccountContext, *worker_args: object) -> object:
+            entered.set()
+            release.wait(hang_guard())
+            return real_worker(self, *worker_args)
+
+        # test-contract: seam hold the commit worker so the Esc lands inside the switch commit window
+        monkeypatch.setattr(SessionAccountContext, "_locked_apply_worker", gated_worker)
+        switch = asyncio.create_task(loop.root_failover._commit(context, Switch(SECOND, "gpt-5.4")))
+        try:
+            assert await await_or_fail(asyncio.to_thread(entered.wait, hang_guard()), what="commit worker"), "started"
+            switch.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(switch, what="cancelled failover commit")
+        # test-contract: seam the next turn runs the real worker again
+        monkeypatch.setattr(SessionAccountContext, "_locked_apply_worker", real_worker)
+        # the next turn rebuilds the unknown account state from the committed metadata
+        await context.ensure_account_state(loop)
+        await loop.on_completion_success()
+        meta = loop.store.session_dir / "meta.json"
+        persisted = json.loads(await asyncio.to_thread(meta.read_text))
+    assert (persisted["model"], loop.backend.model) == ("gpt-5.4", "gpt-5.4"), "the committed failover model stands"
 
 
 @pytest.mark.asyncio
@@ -457,3 +505,24 @@ async def test_exhausted_root_files_the_spent_accounts_item_unless_a_model_fallb
 
 def _attention_items(home: Path) -> list[dict]:
     return [json.loads(path.read_bytes()) for path in sorted((home / "sessions").glob("*/attention/*.json"))]
+
+
+class _WaitLoop:
+    """The loop facts ``RootFailover.can_wait`` reads: a codex root on a pool account, no model fallback."""
+
+    def __init__(self, *, one_shot: bool) -> None:
+        self.one_shot = one_shot
+        self.backend = SimpleNamespace(model=MODEL)
+        self.account_context = SimpleNamespace(
+            snapshot=lambda: {"codex": FIRST}, metadata=SimpleNamespace(model_fallback=None),
+        )
+
+
+@pytest.mark.parametrize("one_shot", [False, True])
+def test_a_one_shot_root_never_waits_for_an_account(one_shot: bool) -> None:
+    loop = _WaitLoop(one_shot=one_shot)
+    failover = RootFailover(
+        loop, build_backend=lambda *a, **k: pytest.fail("no build"), approval_default=lambda: "ask",
+        model_class=None, model_classes={},
+    )
+    assert failover.can_wait() is not one_shot, "headless -p has no user to log in: it ends with the refusal"
