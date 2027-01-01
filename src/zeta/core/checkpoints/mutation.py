@@ -509,9 +509,12 @@ def _execute_store_command[ResultT](
         if 0 < baseline_count <= len(store._resident_rows.rows)
         else None
     )
+    # Rows are replaced only when they changed in a way a tail install cannot
+    # express. An accepted external generation alone changes no row: an external
+    # append before this command reaches the resident through the writer's prelude,
+    # and one the command itself loads is a tail in ``entries``.
     replace_entries = (
-        command.accept_external_generation
-        or not writer_baseline_matches
+        not writer_baseline_matches
         or store._full_reload_count != full_reload_count
         or bool(entries and entries[0].parent_id != baseline_parent_id)
     )

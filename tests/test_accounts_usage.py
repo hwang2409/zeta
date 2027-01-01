@@ -536,6 +536,48 @@ def test_canceled_refresh_keeps_account_and_records_retry_action(
     assert read_usage(store, account, now=NOW).error == "refresh canceled; retry"
 
 
+def test_a_cancel_during_the_success_write_keeps_the_fresh_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("anthropic", "work")
+    _seed(store, account)
+    usage = AccountUsage(store, clock=lambda: NOW)
+
+    async def succeed(*args: object) -> httpx.Response:
+        return httpx.Response(200, json=_fixture("anthropic_oauth_usage.json"))
+
+    # test-contract: seam the provider answers at once
+    monkeypatch.setattr(usage, "_request", succeed)
+    writing, release = threading.Event(), threading.Event()
+    write = usage._write
+
+    def parked_write(*args: object, **kwargs: object) -> None:
+        if args[4] == "succeeded":
+            writing.set()
+            release.wait(hang_guard())
+        write(*args, **kwargs)
+
+    # test-contract: seam hold the success write on its thread while the refresh is canceled
+    monkeypatch.setattr(usage, "_write", parked_write)
+
+    async def cancel_during_write() -> None:
+        task = asyncio.create_task(usage.refresh_stale())
+        try:
+            assert await asyncio.to_thread(writing.wait, hang_guard()), "the success write never started"
+            task.cancel()  # cancels the shielded wait at once; the write is still parked
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(task, what="the canceled refresh")
+
+    asyncio.run(cancel_during_write())
+
+    state = read_usage(store, account, now=NOW)
+    assert state.error is None, f"a cancel after the fetch must not overwrite the fresh row: {state.error!r}"
+    assert state.snapshot is not None
+
+
 def _write_in_flight(store: AccountStore, account: AccountId, started: datetime) -> None:
     store._write_usage_bytes(
         account,
@@ -820,7 +862,8 @@ async def test_root_starts_one_background_refresh_and_close_cancels_it(
     async def blocked(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         del self
         requests.append(str(request.url))
-        request_started.set()
+        if request.url.path == "/api/oauth/usage":
+            request_started.set()
         # only the root's stop ends this request
         await await_or_fail(asyncio.Event().wait(), timeout=60, what="root stop to cancel the request")
         raise AssertionError("unreachable")
@@ -831,15 +874,16 @@ async def test_root_starts_one_background_refresh_and_close_cancels_it(
     home = await asyncio.to_thread(homes.open, tmp_path)
     closed = False
     try:
-        home.start_usage_refresh()
-        home.start_usage_refresh()
+        home.start_refresh()
+        home.start_refresh()
         assert await await_or_fail(
             asyncio.to_thread(request_started.wait, hang_guard()), what="background usage request"
         )
-        home.start_usage_refresh()
+        home.start_refresh()
         await await_or_fail(homes.close(), what="account homes close")
         closed = True
-        assert requests == ["https://api.anthropic.com/api/oauth/usage"]
+        # the listing refresher's own request runs at start too; usage sends exactly one
+        assert [url for url in requests if "/v1/models" not in url] == ["https://api.anthropic.com/api/oauth/usage"]
         assert read_usage(home.store, account).error == "refresh canceled; retry"
         assert not [task for task in asyncio.all_tasks() if task.get_name() == "usage refresher"]
     finally:

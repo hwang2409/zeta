@@ -19,13 +19,16 @@ from ...protocol.types import (
     _validate_json_value,
     bounded_child_harness,
 )
-from ...storage_format import reject_unknown_keys
+from ...storage_format import reject_unknown_keys, require_closed_variant
+from ..child_notice import validate_child_notice
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
     public_notification_fields,
     read_policy_bounds,
 )
 from .eviction_view import MAX_VIEW_ZLIB_BYTES
+
+FLEET_NOTIFICATION_KIND = "fleet_message"
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
 _MAX_ORPHANED_FROM_LENGTH = 512
@@ -80,6 +83,8 @@ def validate_terminal_transition_data(data: Mapping[str, Any]) -> None:
     report = data.get("report")
     if "report" in data:
         reject_unknown_keys(data, "response_action_report")
+    elif "reason" in data:
+        reject_unknown_keys(data, "response_action_reason")
     else:
         reject_unknown_keys(data, "response_action")
     if isinstance(report, dict):
@@ -87,8 +92,10 @@ def validate_terminal_transition_data(data: Mapping[str, Any]) -> None:
     if action not in {"finish", "cancel"}:
         raise ValueError("invalid terminal transition")
     if action == "cancel":
-        if set(data) != {"action"}:
+        if set(data) - {"action", "reason"}:
             raise ValueError("cancel transition cannot contain a report")
+        if "reason" in data:
+            require_closed_variant("child_cancel.reason", data["reason"])
         return
     if (
         set(data) != {"action", "report"}
@@ -270,8 +277,32 @@ def validate_task_exited_notification_data(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid task notification")
 
 
+def validate_compact_completion_mirror(data: Mapping[str, Any]) -> None:
+    """A root display mirror that keeps folded facts and points at its receipt.
+
+    Load checks only the folded facts. The pointer is checked where it is read,
+    so a bad pointer shows "child report unavailable" instead of failing the load;
+    writers check it with ``valid_receipt_pointer``.
+    """
+    reject_unknown_keys(data, "agent_completion_mirror")
+    if (
+        data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND) != AGENT_COMPLETION_NOTIFICATION_KIND
+        or data.get("display_only") is not True
+        or any(
+            type(data.get(key)) is not str or not data[key]
+            for key in ("child_instance_id", "child_session_path", "description")
+        )
+        or data.get("status") not in {"completed", "error", "canceled"}
+        or data.get("report_status", "done") not in {"done", "blocked", "failed"}
+    ):
+        raise ValueError("invalid agent completion mirror")
+
+
 def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the shared append/load contract for an agent notification."""
+    if "mirror_of" in data:
+        validate_compact_completion_mirror(data)
+        return
     resolve_recorded_child_model(data)
     _validate_orphaned_from(data)
 
@@ -341,7 +372,15 @@ def validate_child_recovered(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid child recovery notice")
 
 
+def _validate_fleet_notification(data: Mapping[str, Any]) -> None:
+    # Fleet also uses session publication helpers; defer that import until decode.
+    from ...fleet.provenance import validate_fleet_notification
+
+    validate_fleet_notification(data)
+
+
 NOTIFICATION_VALIDATORS = {
+    FLEET_NOTIFICATION_KIND: _validate_fleet_notification,
     "child_recovered": validate_child_recovered,
     "child_suspended": validate_child_recovered,
     AGENT_COMPLETION_NOTIFICATION_KIND: validate_agent_notification_data,
@@ -369,11 +408,16 @@ def validate_notification_data(data: Mapping[str, Any]) -> None:
         validator = NOTIFICATION_VALIDATORS[kind]
     except (KeyError, TypeError):
         raise ValueError("unknown notification kind") from None
+    if kind == FLEET_NOTIFICATION_KIND:
+        validate_child_notice(data)
+        validator(data)
+        return
     if DELIVERY_POLICY_BOUNDS in data:
         read_policy_bounds(data)
         data = public_notification_fields(data)
     if "origin" not in data:
         data = {**data, "origin": "notification"}
+    validate_child_notice(data)
     validator(data)
 
 

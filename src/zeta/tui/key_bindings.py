@@ -34,8 +34,9 @@ from prompt_toolkit.layout import Dimension
 from prompt_toolkit.output import Output
 
 from ..input_redaction import redact_oauth_callbacks
-from . import hyperlinks
+from . import hyperlinks, scroll_diff
 from .errors import TerminalRenderError
+from .runtime.key_redraw import InputFirstKeyProcessor
 from .word_wrap import WordWrapWindow
 
 # --- keybinding remap layer ------------------------------------------------
@@ -299,11 +300,13 @@ class FullScreenPromptSession(PromptSession[str]):
             application.erase_when_done,
         ) = True, True, False
         hyperlinks.install(application.output, application.layout.container)
+        scroll_diff.install(application.output)
         application.output.enable_mouse_support = partial(
             _enable_wheel_reporting, application.output
         )
         _report_modified_keys_with_paste(application.output)
         _guard_redraw(application)
+        application.key_processor.__class__ = InputFirstKeyProcessor
         return application
 
     def restore_terminal(self) -> None:
@@ -314,6 +317,10 @@ class FullScreenPromptSession(PromptSession[str]):
 
         self.app.output.disable_mouse_support()
         self.app.output.write_raw(MODIFY_OTHER_KEYS_OFF)
+        # A draw that died mid-write must not leave a scroll region behind.
+        # This runs on the main screen (prompt-toolkit has already left the
+        # alternate screen), and DECSTBM homes the cursor, so save and restore it.
+        self.app.output.write_raw(f"\x1b7{scroll_diff.RESET_SCROLL_REGION}\x1b8")
         self.app.output.quit_alternate_screen()
         self.app.output.show_cursor()
         self.app.output.flush()
@@ -375,6 +382,7 @@ def build_key_bindings(
     on_telemetry_key: Callable[[str], None] | None = None,
     on_page_up: Callable[[], None] | None = None,
     on_page_down: Callable[[], None] | None = None,
+    on_history_top: Callable[[], None] | None = None,
     on_history_bottom: Callable[[], None] | None = None,
     on_finder_open: Callable[[], None] | None = None,
     on_history_previous: Callable[[Buffer], None],
@@ -1178,6 +1186,19 @@ def build_key_bindings(
         def page_down(event: KeyPressEvent) -> None:
             del event
             on_page_down()
+
+    if on_history_top is not None:
+        # At the composer's start (or when empty) Home has nothing to edit, so it jumps to the transcript top.
+        composer_at_start = Condition(
+            lambda: not get_app().current_buffer.text
+            or get_app().current_buffer.cursor_position == 0
+        )
+
+        @bindings.add("home", filter=composer_at_start & ~panel_mode)
+        @bindings.add("c-home", filter=~panel_mode)
+        def history_top(event: KeyPressEvent) -> None:
+            del event
+            on_history_top()
 
     if on_history_bottom is not None:
         # At the composer's end these keys have nothing to edit, so they go to the transcript tail.

@@ -453,6 +453,23 @@ async def test_child_run_list_and_safe_point_send_over_real_transport(
         assert "handle" not in before
         assert (before["execution_kind"], before["harness"]) == ("native", None)
         assert before.get("account_status") == account_status, "child_run_list must expose the held account"
+        assert before["child_count"] == 0
+
+        # test-contract: seam a nested run of the live child; one branch lists from its lifecycle files
+        nested_slot = root.session_dir / "agents" / "1" / "agents" / "1"
+        nested_slot.mkdir(parents=True)
+        (nested_slot / "agent_lifecycle.json").write_text(json.dumps({
+            **lifecycle, "handle": f"{run_id}:1", "depth": 2, "description": "nested child",
+        }))
+        relisted = await observer.request("observer-relist", "child_run_list", {"session_id": session_id})
+        assert [row["child_count"] for row in relisted["result"]["runs"]] == [1], relisted
+        for reader in (client, observer):
+            branch = await reader.request("branch", "child_run_list", {"session_id": session_id, "parent_run_id": run_id})
+            assert [(row["run_id"], row["parent_run_id"], row["description"], row["accepts_send"], row["child_count"])
+                    for row in branch["result"]["runs"]] == [(f"{run_id}:1", run_id, "nested child", False, 0)], branch
+        for parent, code in ((f"{session_id}:9", -32012), (f"{run_id}:1:x", -32602), ("other:1", -32602)):
+            refused = await client.request("branch-refused", "child_run_list", {"session_id": session_id, "parent_run_id": parent})
+            assert refused["error"]["code"] == code, (parent, refused)
 
         assert sent["result"] == {"accepted": True, "run_id": run_id}
         backend.release_children.set()
@@ -596,7 +613,7 @@ async def test_suspension_projection_and_recovered_notice_over_serve(tmp_path: P
         )
         try:
             owner = ChildRunTransitionOwner(child, "agent-call", background=True)
-            assert await owner.cancel()
+            assert await owner.cancel("unspecified")
         finally:
             await asyncio.to_thread(child.close)
         listed = await client.request("after-cancel", "child_run_list", {"session_id": session_id})
@@ -738,21 +755,32 @@ async def test_child_run_spawn_reports_busy_credentials(tmp_path: Path, monkeypa
 async def test_accepts_send_is_false_for_running_profile_without_follow_ups_and_canceled_run(
     tmp_path: Path,
 ) -> None:
+    from tests.test_server_idempotent_child_spawn import _init_repo
+    from zeta import storage_format
+
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo, remote=tmp_path / "remote.git")
+    home = tmp_path / "home"
+    # epoch 35 records the cancel reason and the kept worktree's HEAD
+    storage_format.advance(home, expected_epoch=0, target_epoch=35)
     backend = _GatedChild()
     server = ZetaServer(
-        provider="codex", home=tmp_path / "home", cwd=tmp_path, socket_path=short_socket_path(tmp_path),
+        provider="codex", home=home, cwd=repo, socket_path=short_socket_path(tmp_path),
         backend_factory=lambda provider, model, home: (backend, model or "offline"),
     )
     client = await _start_client(server)
     try:
         await client.request("hello", "hello", {
-            "protocol_version": "1.2", "features": ["child_runs", "child_run_control_v1"],
+            "protocol_version": "1.2",
+            "features": ["child_runs", "child_run_control_v1", "idempotent_child_run_spawn_v1"],
         })
         created = await client.request("new", "new_session", {"provider": "codex"})
         session_id = created["result"]["session"]["session_id"]
         spawned = await client.request("spawn", "child_run_spawn", {
-            "session_id": session_id, "agent_type": "explore", "task": "inspect", "cwd": str(tmp_path),
+            "session_id": session_id, "agent_type": "explore", "task": "inspect",
+            "worktree": {"name": "w1", "base": "main"}, "operation_id": "op-cancel-1",
         })
+        assert "result" in spawned, spawned
         run_id = spawned["result"]["data"]["run_id"]
         await await_or_fail(backend.started.wait(), what="child enters model call")
         await _send_agrees_with_row(client, session_id, run_id, False, "running-explore")
@@ -764,6 +792,14 @@ async def test_accepts_send_is_false_for_running_profile_without_follow_ups_and_
         owner = server.controllers.attached().runtime.loop._background_owner
         await await_or_fail(owner.wait(), what="canceled child settles")
         await _send_agrees_with_row(client, session_id, run_id, False, "canceled")
+        [row] = (await client.request("list", "child_run_list", {"session_id": session_id}))["result"]["runs"]
+        worktree = repo / ".worktrees/w1"
+        assert row["status"] == "canceled" and row["cancel_reason"] == "user_cancelled", row
+        assert worktree.is_dir(), "a canceled child's worktree is kept"
+        # the child made no commit, so its kept HEAD is the base it started from
+        assert (row["worktree"]["head"], row["worktree"]["dirty"], row["worktree"]["state"]) == (
+            base_sha, False, "kept: canceled",
+        ), row
     finally:
         backend.release.set()
         await client.close()
@@ -1265,11 +1301,16 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
 
         async def check(kind, *, live=True):
             [notice] = [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind]
-            assert notice.data.get("harness") == harness, f"canonical {kind} must keep the external lifecycle identity"
-            assert ("harness" in notice.data) == (harness is not None)
+            # a compact root mirror keeps the identity in the receipt it points at
+            stored = root.completion_mirror_payload(notice.data)
+            assert stored.get("harness") == harness, f"canonical {kind} must keep the external lifecycle identity"
+            assert ("harness" in stored) == (harness is not None)
             history = await client.request("history", "session_history", scope)
             [data] = [row["notification"] for row in history["result"]["messages"] if row.get("id") == notice.id]
             assert data.get("harness") == harness
+            if "mirror_of" in notice.data:
+                # serve shows a compact root mirror as the full row it replaced
+                assert "mirror_of" not in data and data["text"] == stored["text"]
             if live:
                 wire = "sub_agent_receipt" if kind == "agent_completion" else kind
                 frame = await await_or_fail(client.event(wire), what=f"live {kind}")
@@ -1340,16 +1381,24 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             await publish(lambda: channel.publish_completion(**facts, text=text))
             first = await check(kind, live=parent is None)
             if parent is None:
+                # Only an urgent completion reaches the root model; success and cancel are board-only.
                 assert any(
                     item.get("notification_id") == first.id and item["status"] == facts["status"]
                     for request, _ in backend.calls for message in request
                     for item in message.metadata.get("notifications", ())
-                )
+                ) == (scenario == "error")
+                assert (first.data.get("child_disposition") == "board_only") == (scenario != "error")
             await channel.publish_completion(**facts, text="duplicate")
             assert [row for row in root.agent_notifications(pending_only=False) if row.data["kind"] == kind] == [first]
             if parent is not None:
                 [receipt] = parent.agent_notifications(pending_only=False)
-                assert {**receipt.data, "display_only": True} == first.data
+                # Only root admission differs: the lead's receipt is delivered, the root mirror is board-only.
+                assert first.data.get("child_disposition") == "board_only" and "child_disposition" not in receipt.data
+                assert "text" not in first.data and first.data["mirror_of"]["id"] == receipt.id
+                assert {**receipt.data, "display_only": True} == {
+                    key: value for key, value in root.completion_mirror_payload(first.data).items()
+                    if key != "child_disposition"
+                }
             return
         notice = await check(kind)
         if scenario == "note":
@@ -1362,7 +1411,9 @@ async def test_child_lifecycle_notice_identity(tmp_path, monkeypatch, scenario, 
             assert "result" in sent, sent
             await await_or_fail(client.event("turn_end"), what="digest turn end")
             (request,) = backend.request_bytes
-            assert b"Ordinary child updates" in request
+            # A root note is board-only: it never reaches the model, not even as a digest.
+            assert notice.data["child_disposition"] == "board_only"
+            assert b"Ordinary child updates" not in request and notice.data["text"].encode() not in request
             assert notice.id not in root.delivery_fold.active_notifications
             after = await client.request("runs-after", "child_run_list", scope)
             [after_row] = after["result"]["runs"]

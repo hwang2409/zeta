@@ -18,6 +18,7 @@ from ..protocol.types import (
     ToolCall,
     ToolResult,
     ToolUseContent,
+    harness_notice,
 )
 from ..storage_format import reject_unknown_keys
 
@@ -107,6 +108,11 @@ def receipt_tokens(text: str) -> tuple[str, ...] | None:
         while index < len(rest) and rest[index].isspace():
             index += 1
     return tuple(tokens) or None
+
+
+def eviction_notice(text: str) -> Message:
+    """The provider form of an eviction receipt: a harness notice, never a reply."""
+    return harness_notice("context eviction", text, event="eviction_receipt", visible=False)
 
 
 def is_receipt_echo(message: Message) -> bool:

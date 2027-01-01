@@ -33,6 +33,7 @@ from zeta.core.context import ContextAssembler
 from zeta.core.session_files import session_directory
 from zeta.core.store import (
     MAX_AGENT_NOTIFICATION_TEXT,
+    RECENT_ROW_WINDOW,
     ConversationEntry,
     ConversationIntegrityError,
     ConversationStore,
@@ -178,7 +179,8 @@ def test_history_index_file_is_private(tmp_path: Path, legacy_mode: bool) -> Non
 def test_large_fork_load_trims_payloads_in_linear_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    row_count = 50_000
+    row_count = 5_000
+    assert row_count > 4 * RECENT_ROW_WINDOW
     store = ConversationStore(tmp_path, session_id="large-fork")
     path = store.path
     store.close()
@@ -1531,7 +1533,7 @@ def test_cancel_transition_persists_live_counters(tmp_path: Path) -> None:
     _start_agent_lifecycle(store)
     store.update_agent_lifecycle(turns_used=2, tool_calls=3)
 
-    store.mark_agent_canceled("call-1")
+    store.mark_agent_canceled("call-1", reason="unspecified")
 
     reopened = ConversationStore(tmp_path, session_id=store.session_id)
     lifecycle = reopened.agent_lifecycle()
@@ -1864,7 +1866,9 @@ async def test_async_publish_loads_large_branch_off_loop_with_bounded_install(
         "status": "completed",
         "text": "done",
     }
-    rows = [("warning", {"message": f"row {index}"}) for index in range(49_996)]
+    row_count = 5_000
+    assert row_count > 4 * RECENT_ROW_WINDOW
+    rows = [("warning", {"message": f"row {index}"}) for index in range(row_count - 4)]
     rows.extend(
         [
             (
@@ -3001,7 +3005,7 @@ _OTHER_HANDLE_ON_RESIDENT = ("resident", _lifecycle_file(handle="other"), {}, _F
             lambda store, _: store.finish_agent_parent(),
             _TODO_ON_WRITER,
         ),
-        (_no_setup, lambda store, _: store.mark_agent_canceled("call-parent"), _TODO_ON_WRITER),
+        (_no_setup, lambda store, _: store.mark_agent_canceled("call-parent", reason="unspecified"), _TODO_ON_WRITER),
         (
             lambda store: store.append_checkpoint("cp"),
             lambda store, _: _on_writer(store).append_fork("cp"),
@@ -4277,7 +4281,7 @@ def _apply_delivery_script(store: ConversationStore) -> None:
     store.append_task_notification(task_id="task-7", command="sleep 1", exit_code=0)
     store.append_message(_delivery_receipt(completion_b.id))
     store.append_many([("turn_end", {"turn_id": "a" * 32, "reason": "completed"})])
-    assert store.pending_prompt_queue.cancel_explicit_child()
+    assert store.pending_prompt_queue.cancel_explicit_child("unspecified")
 
 
 _DELIVERY_ROUTES = (

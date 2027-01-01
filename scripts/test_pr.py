@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from test_pr_owner import Interrupted, Owner
+from test_slot import enter_group
 
 USAGE = """usage: sh scripts/test-pr.sh [--plan] [--record PATH] [TEST_PATH[::NODE]...]
 
@@ -424,6 +425,17 @@ def run_tests(owner, options):
         env.pop(name, None)
     if owner.run(["uv", "sync", "--locked", "--quiet"], env=env)[0]:
         raise Refused("uv sync --locked failed (is uv.lock out of date with pyproject.toml?)")
+    if sys.platform == "darwin":
+        # zeta.worktrees needs only the stdlib and zeta.locking; import it from this checkout's
+        # src/ without writing bytecode there before the test plan.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+        dont_write, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            from zeta.worktrees import exclude_from_spotlight
+        finally:
+            sys.dont_write_bytecode = dont_write
+            del sys.path[0]
+        exclude_from_spotlight(root / ".venv")
 
     # Allocate into a local before checking for a pending signal. No handler can
     # unwind between allocation and publication to this finally block.
@@ -495,19 +507,33 @@ def run_isolated(owner, options, root, scratch, record, prune):
         for index, (label, paths) in enumerate(runs):
             run_dir = scratch / f"r{index}"
             env = isolated_env(run_dir, venv)
-            cmd = [python, "-m", "pytest", "-q", *paths]
+            cmd = [python, "-m", "pytest"]
+            if os.environ.get("GITHUB_ACTIONS") != "true":
+                cmd.extend(["-p", "scripts.test_pr_xdist"])
+            cmd.extend(["-q", *paths])
             header = f"\ncommand: isolated {' '.join(cmd)}\n"
             write(header)
             print(header, end="", flush=True)
             output_start = log.tell()
             code, _ = owner.run(cmd, env=env, log=log)
+            leaked = owner.leaked
             with record.open("rb") as output:
                 output.seek(output_start)
                 counts = "".join(f"{os.fsdecode(match)} " for line in output for match in COUNTS.findall(line))
-            write(f"\nrun: {label}\ncounts: {counts or 'not reported'}\npytest exit {code}\n")
+            footer = f"\nrun: {label}\ncounts: {counts or 'not reported'}\npytest exit {code}\n"
+            if leaked:
+                pids = ", ".join(map(str, leaked))
+                footer += f"leaked live descendants killed ({len(leaked)}): {pids}\n"
+            write(footer)
             remove_scratch(run_dir)
             if code:
                 print(f"test-pr: failed: {label} (pytest exit {code})", file=sys.stderr)
+                return 1
+            if leaked:
+                print(
+                    f"test-pr: failed: {label} (leaked {len(leaked)} live descendant(s) after pytest exit: {pids})",
+                    file=sys.stderr,
+                )
                 return 1
     print("test-pr: passed")
     return 0
@@ -561,4 +587,5 @@ def main():
 
 
 if __name__ == "__main__":
+    enter_group()
     sys.exit(main())

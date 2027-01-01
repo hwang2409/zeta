@@ -214,9 +214,15 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("mcp_auth_complete_v1", "mcp_auth_complete"): _O,
     ("process_status_v1", "process_status"): _N,
     ("resident_health_v1", "resident_health"): _N,
+    ("fleet_read_v1", "fleet.list"): _N,
+    ("fleet_read_v1", "fleet.brief"): _N,
+    ("fleet_send_v1", "fleet.send"): _N,
     ("session_compact_v1", "session_compact"): _O,
     ("resume_candidates_v1", "resume_candidates"): _N,
     ("usage_read_v1", "usage_query"): _N,
+    ("upgrade_v1", "upgrade_plan"): _N,
+    ("upgrade_v1", "upgrade_status"): _N,
+    ("upgrade_v1", "upgrade_apply"): _O,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
     # login_callback_submit_v1
@@ -248,6 +254,8 @@ def _valid_resolve_policy(descriptor: MethodDescriptor | ResourceDescriptor, pol
     if isinstance(descriptor, ResourceDescriptor) and descriptor.access is Access.SESSION_MUTATION:
         return policy is Resolve.OWNED
     access = descriptor.access
+    if access is Access.FLEET_WRITE:
+        return isinstance(descriptor, ResourceDescriptor) and policy is Resolve.NONE
     return (
         policy is not Resolve.INTERACTION_JOIN
         and (policy is Resolve.OWNED_FIRST) == (access is Access.SESSION_MUTATION)
@@ -546,7 +554,10 @@ async def set_settings(client, request_id, params, controller):
         if mode == "allow" and runtime.enforce_approvals:
             error = ErrorDescriptor.APPROVAL_MODE_ENFORCED
             raise ProtocolError(error, error.meaning)
-    changed = await model_selection.apply_rpc(runtime, model, mode, authorize_commit=authorize_commit)
+    changed = await model_selection.apply_rpc(
+        runtime, model, mode, typed_refusal="model_availability_v1" in client.features,
+        authorize_commit=authorize_commit,
+    )
     event_data = settings.settings(runtime, include_relay_assignment_senders=True)
     if changed:
         client.server.publish_session_event(
@@ -739,10 +750,16 @@ async def revoke_session_grants(client, request_id, params, controller):
 
 
 async def child_run_list(client, request_id, params, controller):
-    with client.server.controllers.selected(
-        client, validation.required_string(params, "session_id")
-    ) as selected:
-        return await child_runs.list_runs(client, params, selected)
+    try:
+        with client.server.controllers.selected(
+            client, validation.required_string(params, "session_id")
+        ) as selected:
+            return await child_runs.list_runs(client, params, selected)
+    except ProtocolError as error:
+        if not child_runs.not_resident(error):
+            raise
+    # not resident here (stored, or another process owns it): read-only stored rows
+    return await child_runs.list_stored_runs(client, params)
 
 
 async def child_run_send(client, request_id, params, controller):
@@ -907,6 +924,7 @@ async def dispatch(
         getattr(client, "role", None), method, descriptor.access if descriptor is not None else None,
         # home_settings_v1 shipped on main before the shared resource codes and keeps main's reply
         resource=isinstance(descriptor, ResourceDescriptor) and descriptor.feature != "home_settings_v1",
+        feature=descriptor.feature if descriptor is not None else None,
     )
     if descriptor is None:
         raise ProtocolError(

@@ -84,6 +84,7 @@ class DeliveryPreparation:
     include_update_digest: bool
     retrying_context: bool
     overflow_context_tokens: int | None
+    fleet_only: bool = False
 
 
 async def prepare_delivery(
@@ -102,12 +103,12 @@ async def prepare_delivery(
     claim = await watchdog.wait(
         "delivery claim", "claiming delivery",
         partial(flow.claim_request, options.cause, foreground=foreground,
-                include_update_digest=options.include_update_digest),
+                include_update_digest=options.include_update_digest, fleet_only=options.fleet_only),
     )
     if (event := flow.announce_notification_context(claim)) is not None:
         yield event
     loop._set_pre_dispatch_step("preparing context")
-    await watchdog.wait("MCP setup", "preparing context", loop._ensure_mcp_servers)
+    await watchdog.wait("MCP setup", "preparing context", loop.ensure_mcp_servers_for_dispatch)
     while True:
         if loop.tool_registry.delivery_policy is not claim.binding:
             scope.close()

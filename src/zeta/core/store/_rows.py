@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 import re
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from operator import attrgetter
 from pathlib import Path
 
 from ...agent.receipt import encode_json
@@ -89,6 +91,20 @@ class TranscriptRows:
 
 
 @dataclass(frozen=True, slots=True)
+class NotificationHistorySnapshot:
+    """The rows one fresh eviction may rebuild notification receipts from.
+
+    A staged receipt joins raw rows on its own branch, except a fleet send: that
+    raw row is root-owned and may sit on any branch, and its receipt counts only
+    on the lineage that delivered it (``settled_fleet``).
+    """
+
+    branch: TranscriptRows
+    fleet_ids: frozenset[str]
+    settled_fleet: Mapping[str, RowRef]
+
+
+@dataclass(frozen=True, slots=True)
 class RowRef:
     seq: int
     id: str
@@ -98,6 +114,7 @@ class RowRef:
     offset: int = 0
     length: int = 0
     facts: object | None = None
+    marker_facts_verified: bool = False
 
 
 def sent_message_receipts(entry: ConversationEntry) -> tuple[tuple[str, str], ...]:
@@ -387,7 +404,9 @@ class ResidentRows:
 
     def __init__(self, entries: Iterable[ConversationEntry] = ()) -> None:
         self.rows: list[RowRef] = []
-        self._registration_count: int | None = 0
+        # Registration rows among the physical refs, active branch or not.
+        # Every ref list owner (append, truncate_to, warm, clone) keeps it.
+        self._registration_count = 0
         self._rows_by_id: dict[str, RowRef] = {}
         self._branch_refs: list[RowRef] = []
         self._unresolved_notices: dict[str, NotificationEvidence] = {}
@@ -506,9 +525,11 @@ class ResidentRows:
             offset,
             size,
             row_facts(entry, message_json),
+            # These facts come directly from the in-process payload, not a sidecar.
+            marker_facts_verified=entry.type == "compaction",
         )
         self.rows.append(row)
-        if row.type == _REGISTRATION_ROW and self._registration_count is not None:
+        if row.type == _REGISTRATION_ROW:
             self._registration_count += 1
         self._rows_by_id[row.id] = row
         self._store_payload(row, entry)
@@ -535,7 +556,7 @@ class ResidentRows:
         removed = self.rows[length:]
         del self.rows[length:]
         for row in removed:
-            if row.type == _REGISTRATION_ROW and self._registration_count is not None:
+            if row.type == _REGISTRATION_ROW:
                 self._registration_count -= 1
             self._drop_payload(row.seq)
         self._rows_by_id = {row.id: row for row in self.rows}
@@ -550,12 +571,11 @@ class ResidentRows:
     def warm(
         cls,
         raw_rows: Sequence[tuple[object, ...]],
-        payload_entries: Iterable[ConversationEntry],
+        payload_entries: Sequence[ConversationEntry],
     ) -> ResidentRows:
+        # The only source is HistoryIndex.warm_snapshot, which projects compaction
+        # facts from payloads it checked against the log's prefix digest.
         rows = cls()
-        # A warm sidecar is not physical ingestion. Do not use it to prove
-        # registration absence, even after appending validated rows to it.
-        rows._registration_count = None
         for raw in raw_rows:
             seq, entry_id, parent_id, lane, entry_type, offset, length, facts = raw
             rows.rows.append(
@@ -568,8 +588,12 @@ class ResidentRows:
                     offset=int(offset),
                     length=int(length),
                     facts=decode_row_facts(facts),
+                    marker_facts_verified=entry_type == "compaction",
                 )
             )
+        # The snapshot carries every physical row (count and prefix digest
+        # checked against the log stat), so its types count like an ingest.
+        rows._registration_count = sum(row.type == _REGISTRATION_ROW for row in rows.rows)
         rows._rows_by_id = {row.id: row for row in rows.rows}
         rows._rebuild_branch()
         for entry in payload_entries:
@@ -647,14 +671,97 @@ class ResidentRows:
     def branch_refs(self) -> tuple[RowRef, ...]:
         return tuple(self._branch_refs)
 
+    def branch_tip_id(self) -> str | None:
+        return self._branch_refs[-1].id if self._branch_refs else None
+
+    def recall_range_refs(self, seq_start: int, seq_end: int) -> tuple[RowRef, ...] | None:
+        """Select without reading payloads; None requires a full-scan recall."""
+        refs = self.branch_refs()
+        seq = attrgetter("seq")
+        start = bisect_left(refs, seq_start, key=seq)
+        end = bisect_right(refs, seq_end, lo=start, key=seq)
+        window = refs[start:end]
+        if not self._valid_recall_window(refs, start, end, seq_start, seq_end):
+            return None
+        markers = tuple(ref for ref in window if ref.type == "compaction")
+        if any(not ref.marker_facts_verified for ref in markers):
+            return None
+        summaries = {ref.seq for ref in markers if self._compaction_values(ref)[3] != "evict"}
+        ranges = self._live_marker_ranges(refs) if summaries else ()
+        if ranges is None:
+            return None
+        return tuple(
+            ref for ref in window
+            if ref.type == "message"
+            or (ref.seq in summaries and any(lo <= ref.seq <= hi for lo, hi in ranges))
+        )
+
+    def _valid_recall_window(
+        self, refs: Sequence[RowRef], start: int, end: int, lo: int, hi: int,
+    ) -> bool:
+        # Check the whole window, including omitted row types, plus its neighbors.
+        # Parent links prove bisect did not skip rows at either cut (even for an empty slice).
+        before = refs[start - 1] if start else None
+        after = refs[end] if end < len(refs) else None
+        if (before is not None and before.seq >= lo) or (after is not None and after.seq <= hi):
+            return False
+        parent = before.id if before is not None else None
+        prev_seq = lo - 1
+        for i in range(start, end):
+            ref = refs[i]
+            if not prev_seq < ref.seq <= hi or ref.parent_id != parent:
+                return False
+            if ref.type in {"message", "compaction"} and not self._active_source_ref(ref):
+                return False
+            prev_seq, parent = ref.seq, ref.id
+        if after is not None:
+            return after.parent_id == parent
+        return parent == (self.rows[-1].id if self.rows else None)
+
+    def _active_source_ref(self, ref: RowRef) -> bool:
+        return ref.seq in self._context_source_seqs and self._rows_by_id.get(ref.id) is ref
+
+    def _live_marker_ranges(self, refs: Sequence[RowRef]) -> list[tuple[int, int]] | None:
+        # Even a superseded marker contributes its replacement ids; only live
+        # markers contribute coverage. Either may be outside the recall window.
+        markers = []
+        parent = None
+        for ref in refs:
+            if ref.parent_id != parent:
+                return None
+            parent = ref.id
+            if ref.type == "compaction":
+                if not ref.marker_facts_verified or not self._active_source_ref(ref):
+                    return None
+                markers.append((ref.id, self._compaction_values(ref)))
+        if parent != (self.rows[-1].id if self.rows else None):
+            return None
+        replaced = {
+            marker_id
+            for _, (_, _, replaces, _, _) in markers
+            if isinstance(replaces, tuple)
+            for marker_id in replaces
+        }
+        return [
+            (lo, hi)
+            for marker_id, (lo, hi, _, _, _) in markers
+            if marker_id not in replaced and type(lo) is int and type(hi) is int
+        ]
+
     def branch_length(self) -> int:
         return len(self._branch_refs)
 
-    def notification_branch_snapshot(self, path: Path) -> TranscriptRows:
+    def notification_branch_snapshot(
+        self, path: Path, fleet_ids: frozenset[str], settled_fleet_ids: Iterable[str],
+    ) -> NotificationHistorySnapshot:
         identity = self._source_identity
         if identity is None and self._branch_refs:
             raise ConversationIntegrityError("notification snapshot lacks transcript identity")
-        return TranscriptRows(path, tuple(self._branch_refs), identity or (0, 0))
+        return NotificationHistorySnapshot(
+            TranscriptRows(path, tuple(self._branch_refs), identity or (0, 0)),
+            fleet_ids,
+            {row_id: self._rows_by_id[row_id] for row_id in settled_fleet_ids},
+        )
 
     def resident_refs(self) -> tuple[RowRef, ...]:
         return tuple(self.rows)

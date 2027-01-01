@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import weakref
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +25,7 @@ from ...protocol.types import StructuredContentValue, ToolCall
 if TYPE_CHECKING:
     from ...core.checkpoints import ConversationEntry
     from ...core.store._delivery_fold import DeliveryFold
+    from ...core.store._rows import RowRef
 
 
 def _caller_handle(store: ConversationStore) -> str:
@@ -117,19 +120,80 @@ _DISCOVERY_ROW_TYPES = frozenset(
 )
 
 
-def _read_snapshot(
-    store: ConversationStore, *, with_follow_ups: bool = False
-) -> _Snapshot:
-    # One transcript descriptor for every row not in the payload cache, and
-    # no change to a live caller store's cache from this worker thread.
-    entries = tuple(
-        store.stream_rows(
-            ref for ref in store.branch_refs() if ref.type in _DISCOVERY_ROW_TYPES
-        )
+@dataclass(frozen=True)
+class _CallerFold:
+    """Discovery facts folded over one prefix of a live caller's branch."""
+
+    source: tuple[int, int] | None
+    refs: tuple[RowRef, ...]
+    started: tuple[ConversationEntry, ...]
+    calls: dict[str, ToolCall]
+
+
+# One fold per live caller store, dropped with the store. Calls run on worker
+# threads, so the lock guards only the swap, never a transcript read.
+_CALLER_FOLDS: weakref.WeakKeyDictionary[ConversationStore, _CallerFold] = (
+    weakref.WeakKeyDictionary()
+)
+_CALLER_FOLDS_LOCK = threading.Lock()
+
+
+def _caller_discovery(
+    store: ConversationStore,
+) -> tuple[tuple[ConversationEntry, ...], dict[str, ToolCall]]:
+    """Fold only the discovery rows appended since the last call.
+
+    The fold extends only when the cached refs are an exact prefix of the
+    current branch in the same transcript file; any rewrite, branch switch, or
+    replaced file folds the whole branch again.
+    """
+    try:
+        source: tuple[int, int] | None = store.transcript_rows(()).source_identity
+    except OSError:
+        source = None
+    refs = tuple(ref for ref in store.branch_refs() if ref.type in _DISCOVERY_ROW_TYPES)
+    with _CALLER_FOLDS_LOCK:
+        fold = _CALLER_FOLDS.get(store)
+    if (
+        fold is None
+        or source is None
+        or fold.source != source
+        or len(fold.refs) > len(refs)
+        or refs[: len(fold.refs)] != fold.refs
+    ):
+        fold = _CallerFold(source, (), (), {})
+    # Always stream, even an empty suffix: it keeps the store's stale-source
+    # and owner-thread checks on every call.
+    entries = tuple(store.stream_rows(refs[len(fold.refs):]))
+    calls = dict(fold.calls)
+    calls.update(_active_agent_calls(entries))
+    started = fold.started + tuple(
+        entry for entry in entries if entry.type == "child_run_started"
     )
+    with _CALLER_FOLDS_LOCK:
+        _CALLER_FOLDS[store] = _CallerFold(source, refs, started, calls)
+    return started, dict(calls)
+
+
+def _read_snapshot(
+    store: ConversationStore, *, with_follow_ups: bool = False, caller: bool = False
+) -> _Snapshot:
+    if caller:
+        started, calls = _caller_discovery(store)
+        entries: tuple[ConversationEntry, ...] = ()
+    else:
+        # One transcript descriptor for every row not in the payload cache, and
+        # no change to a live caller store's cache from this worker thread.
+        entries = tuple(
+            store.stream_rows(
+                ref for ref in store.branch_refs() if ref.type in _DISCOVERY_ROW_TYPES
+            )
+        )
+        started = tuple(entry for entry in entries if entry.type == "child_run_started")
+        calls = _active_agent_calls(entries)
     return _Snapshot(
-        started=tuple(entry for entry in entries if entry.type == "child_run_started"),
-        calls=_active_agent_calls(entries),
+        started=started,
+        calls=calls,
         receipts=store.active_agent_receipts(),
         children=tuple(store.agent_children().values()),
         parent_marker=getattr(store, "_agent_parent", None),
@@ -298,13 +362,14 @@ def _observe_status_child(
 class _OutputObservation:
     identity: tuple[int, int, int]
     output: str
+    full_bytes: int
     cacheable: bool
     error: str | None = None
 
 
 def _observe_output_child(
     path: Path,
-    cached: tuple[tuple[int, int, int], str] | None = None,
+    cached: tuple[tuple[int, int, int], str, int] | None = None,
 ) -> tuple[_Snapshot | Exception | None, _OutputObservation]:
     from . import _observed_transcript_messages, _serialize_agent_transcript
 
@@ -324,7 +389,7 @@ def _observe_output_child(
                             parent_marker=_read_parent_marker_fd(directory_fd, path),
                             follow_ups=(),
                         ),
-                        _OutputObservation(before_key, cached[1], True),
+                        _OutputObservation(before_key, cached[1], cached[2], True),
                     )
                 observation = TranscriptObservation(fd, directory_fd)
                 try:
@@ -337,10 +402,13 @@ def _observe_output_child(
                         after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
                     except (OSError, ValueError):
                         return None, _OutputObservation(
-                            (0, 0, 0), "", False, "could not read child transcript"
+                            (0, 0, 0), "", 0, False, "could not read child transcript"
                         )
                     return None, _OutputObservation(
-                        after_key, output, after_key == before_key
+                        after_key,
+                        output,
+                        len(output.encode("utf-8")),
+                        after_key == before_key,
                     )
                 try:
                     try:
@@ -349,7 +417,7 @@ def _observe_output_child(
                         snapshot = exc.with_traceback(None)
                     if isinstance(snapshot, Exception):
                         return snapshot, _OutputObservation(
-                            (0, 0, 0), "", False, "could not read child transcript"
+                            (0, 0, 0), "", 0, False, "could not read child transcript"
                         )
                     messages = [
                         observation.messages[ref.seq + 1]
@@ -360,7 +428,10 @@ def _observe_output_child(
                     after = os.fstat(fd)
                     after_key = (after.st_ino, after.st_size, after.st_mtime_ns)
                     return snapshot, _OutputObservation(
-                        after_key, output, after_key == before_key
+                        after_key,
+                        output,
+                        len(output.encode("utf-8")),
+                        after_key == before_key,
                     )
                 finally:
                     store._transcript_observation = None
@@ -369,7 +440,7 @@ def _observe_output_child(
                 os.close(fd)
     except (OSError, ValueError):
         return None, _OutputObservation(
-            (0, 0, 0), "", False, "could not read child transcript"
+            (0, 0, 0), "", 0, False, "could not read child transcript"
         )
 
 
@@ -472,7 +543,7 @@ class _SubtreeDiscovery:
         observations: dict[Path, _StatusObservation] | None,
         tree: _FinishedTree | None = None,
         output_observations: dict[Path, _OutputObservation] | None = None,
-        cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str]] | None = None,
+        cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str, int]] | None = None,
     ) -> None:
         self.store = store
         self.requested_handle = requested_handle
@@ -494,7 +565,7 @@ class _SubtreeDiscovery:
         while self.pending:
             parent = self.pending.pop()
             snapshot = (
-                _read_snapshot(self.store)
+                _read_snapshot(self.store, caller=True)
                 if parent == self.caller
                 else self._snapshot(parent)
             )
@@ -648,7 +719,7 @@ def _discover(
     observations: dict[Path, _StatusObservation] | None = None,
     tree: _FinishedTree | None = None,
     output_observations: dict[Path, _OutputObservation] | None = None,
-    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str]] | None = None,
+    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str, int]] | None = None,
 ) -> dict[str, Path]:
     return _SubtreeDiscovery(
         store,
@@ -667,8 +738,8 @@ def read_output_result(
     offset: int,
     limit: int | None,
     max_bytes: int,
-    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str]] | None = None,
-) -> tuple[Path, tuple[int, int, int], str, bool, dict[str, object]]:
+    cached_outputs: Mapping[Path, tuple[tuple[int, int, int], str, int]] | None = None,
+) -> tuple[Path, tuple[int, int, int], str, int, bool, dict[str, object]]:
     from . import _agent_output_page
 
     output_observations: dict[Path, _OutputObservation] = {}
@@ -690,10 +761,18 @@ def read_output_result(
         offset=offset,
         limit=limit,
         max_bytes=max_bytes,
+        full_size=observed.full_bytes,
     )
     if result is None:
         raise ValueError("transcript page exceeds response limit")
-    return child_path, observed.identity, observed.output, observed.cacheable, result
+    return (
+        child_path,
+        observed.identity,
+        observed.output,
+        observed.full_bytes,
+        observed.cacheable,
+        result,
+    )
 
 
 def read_status_result(
@@ -706,7 +785,7 @@ def read_status_result(
     max_bytes: int,
     running_handles: frozenset[str] | None = None,
     account_context: SessionAccountContext | None = None,
-    sandbox_states: Mapping[str, Mapping[str, str | None]] | None = None,
+    sandbox_states: Mapping[str, Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     from . import (
         _AGENT_STATES_REQUIRING_OWNER,

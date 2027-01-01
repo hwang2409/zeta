@@ -921,7 +921,7 @@ def _open_project_attention(home: Path, project_id: str) -> tuple[str, str]:
 def _inbox_ids(manager: SessionManager, project_id: str) -> set[str]:
     state = ProjectInbox(
         manager.project_registry, sessions_root=manager.sessions_dir
-    ).read(project_id)
+    ).snapshot(project_id)
     return {item["id"] for status in ("new", "claimed", "done") for item in state[status]}
 
 

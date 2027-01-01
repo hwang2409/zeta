@@ -1,4 +1,4 @@
-"""Single owner for test-pr subprocesses. Never signal a process group."""
+"""Process ownership for test-pr and the host test-slot shim."""
 
 import ctypes
 import errno
@@ -11,6 +11,8 @@ import sys
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+
+from test_slot import GATE, Pool
 
 CATCHABLE = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)
 
@@ -31,11 +33,30 @@ class LinuxTree:
         pid = os.getpid()
         self.children = Path(f"/proc/{pid}/task/{pid}/children")
 
+    def _live(self, pid):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return False
+        _, sep, rest = stat.rpartition(b")")
+        if not sep:
+            return False
+        fields = rest.split()
+        return bool(fields) and fields[0] not in (b"Z", b"X", b"x")
+
     def clean(self):
+        leaked = set()
         while True:
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                return tuple(sorted(leaked))
             for pid in map(int, self.children.read_text().split()):
                 # We alone reap, below: a listed child's PID cannot be recycled
                 # between reading it and sending the signal, even if it exits.
+                if pid not in leaked and self._live(pid):
+                    leaked.add(pid)
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -43,7 +64,7 @@ class LinuxTree:
             try:
                 waited, _ = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
-                return
+                return tuple(sorted(leaked))
             if not waited:
                 # A /proc scan can omit live children when another exits; waiting
                 # for a child exit could hang before we kill an omitted child.
@@ -120,11 +141,11 @@ class DarwinTree:
             if error != errno.ESRCH:
                 raise OSError(error, os.strerror(error))
 
-    def stopped(self, pid):
+    def state(self, pid):
         # PROC_PIDT_SHORTBSDINFO: the fourth uint32 is p_stat.
         status = (ctypes.c_uint32 * 16)()
         size = self.lib.proc_pidinfo(pid, self.PROC_PIDT_SHORTBSDINFO, ctypes.c_uint64(0), status, ctypes.sizeof(status))
-        return size == ctypes.sizeof(status) and status[3] in (4, 5)  # SSTOP, SZOMB
+        return status[3] if size == ctypes.sizeof(status) else None
 
     def clean(self):
         # The live responsibility anchor keeps ownership of naturally orphaned
@@ -133,8 +154,14 @@ class DarwinTree:
         # any parent: an inner scope's tag can disappear with its owner, so keep
         # the discovered identities and ensure nothing can fork in that scope.
         owned = {self.root}
+        leaked = {}
         previous = None
         while True:
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                pass
             found = {}
             for pid in self.pids():
                 if (ident := self.identity(pid)) is None:
@@ -156,14 +183,24 @@ class DarwinTree:
                     del found[pid]
                     owned.add(ident)
 
-            running = [(pid, version) for pid, (_, version) in batch.items() if not self.stopped(pid)]
+            running = []
+            for pid, (ident, version) in batch.items():
+                pstat = self.state(pid)
+                if pstat is None or pstat == 5:  # exited or SZOMB
+                    continue
+                cur = self.identity(pid)
+                if cur is None or cur[0] != ident or cur[2] != version:
+                    continue
+                leaked.setdefault(ident, pid)
+                if pstat != 4:  # SSTOP
+                    running.append((pid, version))
             for pid, version in running:
                 self.send(pid, version, signal.SIGSTOP)
             # Rescan after all discovered owners are stopped to catch forks
             # that raced discovery. Unrelated PIDs do not affect convergence.
             if not running and previous == batch:
                 if not batch:
-                    return
+                    return tuple(sorted(leaked.values()))
                 for pid, (_, version) in batch.items():
                     self.send(pid, version, signal.SIGKILL)
                 previous = None
@@ -200,8 +237,8 @@ def _child_wakeup():
         previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
         cleanup.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
 
-        def wait():
-            if selector.select():
+        def wait(timeout=None):
+            if selector.select(timeout):
                 os.read(read_fd, 4096)
 
         yield wait
@@ -228,7 +265,9 @@ class Owner:
             self.tree = LinuxTree()
         else:
             raise OSError(f"no safe test subprocess ownership on {sys.platform}")
+        self.grouped = os.environ.pop(GATE, None) is not None
         self.active = False
+        self.leaked = ()
 
     def on_signal(self, signum, _frame):
         if self.interrupted is None:
@@ -249,11 +288,14 @@ class Owner:
 
     def clean(self):
         if self.active:
-            self.tree.clean()
+            leaked = self.tree.clean()
             self.active = False
+            return leaked
+        return ()
 
     def run(self, cmd, *, env=None, capture=False, log=None):
         self.check()
+        self.leaked = ()
         output = bytearray()
         # Claim the launch before Popen: cleanup still owns a fork that fails
         # before its handle is published, and all later paths use this finally.
@@ -261,7 +303,7 @@ class Owner:
         try:
             try:
                 proc = subprocess.Popen(
-                    cmd, env=env, start_new_session=True,
+                    cmd, env=env, start_new_session=not self.grouped,
                     stdout=subprocess.PIPE if capture or log is not None else None,
                     stderr=subprocess.STDOUT if log is not None else None,
                 )
@@ -273,6 +315,7 @@ class Owner:
                     while proc.poll() is None:
                         self.check()
                         wait()
+                self.leaked = self.clean()
             else:
                 with proc.stdout, selectors.DefaultSelector() as selector:
                     selector.register(proc.stdout, selectors.EVENT_READ)
@@ -286,7 +329,7 @@ class Owner:
                                 selector.unregister(proc.stdout)
                     # A detached descendant may still hold the pipe open. Clean
                     # the tree before draining it to EOF, not after.
-                    self.clean()
+                    self.leaked = self.clean()
                     while chunk := os.read(proc.stdout.fileno(), 65536):
                         self.emit(chunk, log, output if capture else None)
             self.check()
@@ -297,6 +340,38 @@ class Owner:
             # Record interrupted children as reaped for Popen (we already own
             # and reap them in clean()). Do not use this status for the record.
             if "proc" in locals():
+                proc.poll()
+
+    def run_slot_command(self, cmd):
+        # Keep this group leader alive until cleanup; the command can exit
+        # while its shell/package-manager workers still hold the lease.
+        proc = None
+        self.active = True
+        try:
+            self.check()
+            proc = subprocess.Popen(cmd)
+            with _child_wakeup() as wait:
+                deadline = None
+                while True:
+                    if self.interrupted is not None and deadline is None:
+                        sig = self.interrupted
+                        if sig in (signal.SIGINT, signal.SIGTERM) and os.getpgrp() == os.getpid():
+                            os.killpg(os.getpid(), sig)
+                        else:
+                            # A nested shim borrows the surrounding group;
+                            # never broadcast into someone else's lease.
+                            proc.send_signal(sig)
+                        deadline = time.monotonic() + 2
+                    if (rc := proc.poll()) is not None:
+                        return rc
+                    timeout = None if deadline is None else deadline - time.monotonic()
+                    if timeout is not None and timeout <= 0:
+                        # A stubborn leader must not keep the lease forever.
+                        return 1
+                    wait(timeout)
+        finally:
+            self.clean()
+            if proc is not None:
                 proc.poll()
 
     def emit(self, chunk, log, output):
@@ -313,10 +388,23 @@ class Owner:
                 self.forwarding = False
 
 
-def relay():
-    # A caller can exec test-pr with its own live children. Start the owner in
-    # a new process so neither backend can mistake those children for test jobs.
-    # The relay owns no test state; it only routes signals and exit status.
+def _needs_slot(argv):
+    skip = False
+    for arg in argv:
+        if skip:
+            skip = False
+        elif arg == "--":
+            break
+        elif arg == "--record":
+            skip = True
+        elif arg in ("-h", "--help", "--plan"):
+            return False
+    return True
+
+
+def relay(entry, argv, *, pool=None):
+    # Keep the public PID outside the new group. Cleanup owns only the fresh
+    # owner's descendants, even when a caller execs us with live children.
     first = None
 
     def receive(sig, _frame):
@@ -324,21 +412,57 @@ def relay():
         if first is None:
             first = sig
 
+    def spawn(*, inherit_group=False, gate=None):
+        child_env = os.environ.copy()
+        child_env.pop(GATE, None)
+        if gate is not None or inherit_group:
+            child_env[GATE] = str(gate if gate is not None else -1)
+        return subprocess.Popen(
+            [sys.executable, "-E", "-S", str(entry), *argv],
+            start_new_session=not inherit_group, env=child_env,
+            pass_fds=() if gate is None else (gate,),
+        )
+
     for sig in CATCHABLE:
         signal.signal(sig, receive)
-    forwarded = False
-    entry = Path(__file__).with_name("test_pr.py")
-    with subprocess.Popen(
-        [sys.executable, "-E", "-S", str(entry), *sys.argv[1:]], start_new_session=True,
-    ) as owner, _child_wakeup() as wait:
-        while (rc := owner.poll()) is None:
-            if first is not None and not forwarded:
-                owner.send_signal(first)
-                forwarded = True
-            wait()
+    rc = 0
+    with _child_wakeup() as wait:
+        admission = None
+        if pool is None:
+            admission = spawn(), None
+        else:
+            label = f"{os.getcwd()}: {entry.name} {' '.join(argv)}".replace("\n", " ")[:200]
+            start = time.monotonic()
+            next_notice = 0
+            while first is None:
+                if admission := pool.launch(spawn, label):
+                    break
+                waited = time.monotonic() - start
+                if waited >= next_notice:
+                    print(f"test-slot: all {pool.count} test slots busy, waiting ({int(waited)}s)", file=sys.stderr)
+                    next_notice += 60
+                # test-contract: allow cross-process lease release to wake admission within 200 ms.
+                wait(0.2)
+        if admission is not None:
+            owner, slot = admission
+            forwarded = False
+            try:
+                with owner:
+                    while (rc := owner.poll()) is None:
+                        if first is not None and not forwarded:
+                            owner.send_signal(first)
+                            forwarded = True
+                        wait()
+            finally:
+                if slot is not None:
+                    try:
+                        pool.release(slot, owner.pid)
+                    except OSError as exc:
+                        print(f"test-slot: could not release {slot}: {exc}", file=sys.stderr)
     if first is not None or rc < 0:
         sig = first if first is not None else -rc
-        signal.signal(sig, signal.SIG_DFL)
+        if sig != signal.SIGKILL:
+            signal.signal(sig, signal.SIG_DFL)
         os.kill(os.getpid(), sig)
     return rc
 
@@ -351,6 +475,20 @@ def _plan_only_exit(argv):
     return test_pr.main_plan_if_selected(argv)
 
 
+def main(argv):
+    plan_rc = _plan_only_exit(argv)
+    if plan_rc is not None:
+        return plan_rc
+    local = os.environ.get("GITHUB_ACTIONS") != "true"
+    try:
+        return relay(
+            Path(__file__).with_name("test_pr.py"), argv,
+            pool=Pool() if local and _needs_slot(argv) else None,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"test-pr: refusing: {exc}", file=sys.stderr)
+        return 2
+
+
 if __name__ == "__main__":
-    plan_rc = _plan_only_exit(sys.argv[1:])
-    sys.exit(relay() if plan_rc is None else plan_rc)
+    sys.exit(main(sys.argv[1:]))

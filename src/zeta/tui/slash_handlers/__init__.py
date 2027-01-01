@@ -34,6 +34,7 @@ from ...accounts.login import (
     oauth_named_account,
     same_identity_warning,
 )
+from ...accounts.model_admission import wake_listing_refresh
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
@@ -53,9 +54,11 @@ from ...core.transcript_recovery.runtime import (
     TranscriptRepairRequiresUpgrade,
     repair_transcript_for_runtime,
 )
+from ...fleet.slash import run_fleet_slash
 from ...fleet_brief import child_run_id_for_path, read_fleet_brief, render_brief
 from ...memory.user_authorization import MemoryMutationAuthorization
 from ...model_input import ModelInputEnvelope
+from ...models.catalog import live_model_names
 from ...project_inbox import InboxError, ProjectInbox
 from ...project_memory_commands import run_memory_command
 from ...project_registry import ProjectRegistryError
@@ -237,7 +240,7 @@ class SlashHandlerMixin(UsagePanelMixin):
     def model_choices(self) -> tuple[str, ...]:
         """Models the picker and the composer completer offer for this provider."""
 
-        return known_models(self.provider, self._model_catalog)
+        return known_models(self.provider)
 
     @property
     def _picker_active(self) -> bool:
@@ -298,6 +301,7 @@ class SlashHandlerMixin(UsagePanelMixin):
             label = self._picker_loading_name
             message = " · pending · finish in browser or esc cancel" if label == "OpenRouter login" else " · loading…"
             return Text(label + message, style=_theme.CHROME)
+        self._fold_model_picker()  # the listing refresher may have published since the last paint
         picker = self._accounts_picker or self._model_picker or self._remote_picker
         return None if picker is None else picker.render()
 
@@ -800,23 +804,15 @@ class SlashHandlerMixin(UsagePanelMixin):
         return "usage: /retention [arm|disarm]"
 
     def _open_model_command(self) -> None:
-        self._start_model_catalog_load()
-        choices = self.model_choices()
-        if choices:
-            self._open_model_picker(choices, query="")
-            return
-
-        async def wait_for_catalog() -> str:
-            await self._model_catalog_load_finished.wait()
-            return self._open_model_picker(self.model_choices(), query="")
-
-        self._open_loading_picker("models", wait_for_catalog)
+        wake_listing_refresh(self.loop.backend)
+        if output := self._open_model_picker(self.model_choices(), query=""):
+            self._handle_slash_output(output)
 
     async def slash_model(self, args: str) -> str:
         """Pick a model from a card, or switch straight to a named one."""
 
         requested = args.strip()
-        self._start_model_catalog_load()
+        wake_listing_refresh(self.loop.backend)
         busy = bool(self.active or self.pending_approvals)
         if not requested:
             if busy:
@@ -824,8 +820,6 @@ class SlashHandlerMixin(UsagePanelMixin):
                     f"model: {self.model} (cannot change model while a turn or "
                     "approval is active)"
                 )
-            if not self.model_choices():
-                await self._model_catalog_load_finished.wait()
             return self._open_model_picker(self.model_choices(), query="")
         if busy:
             return "model unchanged: cannot change model while a turn or approval is active"
@@ -878,8 +872,8 @@ class SlashHandlerMixin(UsagePanelMixin):
         self._dismiss_model_picker()
         self._invalidate_prompt()
 
-    def refresh_model_picker(self) -> None:
-        """Fold a freshly loaded catalog into an open picker."""
+    def _fold_model_picker(self) -> None:
+        """Fold newly published listings into an open picker; pure, so it runs on every paint."""
 
         picker = self._model_picker
         if picker is None:
@@ -887,21 +881,20 @@ class SlashHandlerMixin(UsagePanelMixin):
         choices = self.model_choices()
         if picker.query:
             choices = match_models(picker.query, choices)
-        if not choices or choices == picker.choices:
-            return
-        self._model_picker = picker.with_choices(choices)
-        self._invalidate_prompt()
+        if choices and choices != picker.choices:
+            self._model_picker = picker.with_choices(choices)
 
     async def _switch_model(self, model: str) -> str:
         try:
             _validate_model_name(self.provider, model)
         except ValueError as exc:
             return f"model unchanged: {exc}"
-        if self._model_catalog is None:
+        listed = live_model_names(self.provider)
+        if not listed:
             catalog_warning = (
                 f"model catalog unavailable for {self.provider} — using anyway"
             )
-        elif model not in self._model_catalog:
+        elif model not in listed:
             catalog_warning = (
                 f"model not found in {self.provider} catalog — using anyway"
             )
@@ -1230,6 +1223,23 @@ class SlashHandlerMixin(UsagePanelMixin):
     async def slash_resident_health(self, args: str) -> str:
         home = self._zeta_home or env_home()
         return await asyncio.to_thread(run_resident_health_slash, home, args)
+
+    async def slash_fleet(self, args: str) -> str:
+        home = self._zeta_home or env_home()
+        current_session_id = (
+            self.loop.store.session_id
+            if self._viewed_session_path() == self.loop.store.session_dir
+            else None
+        )
+        home_epoch = self.loop.store._storage_lease.observed_epoch
+        return await asyncio.to_thread(
+            run_fleet_slash,
+            home,
+            args,
+            current_session_id=current_session_id,
+            allow_send=True,
+            home_epoch=home_epoch,
+        )
 
     def slash_theme(self, args: str) -> str:
         """Show, list, or switch the active TUI theme."""

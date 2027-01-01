@@ -1,9 +1,10 @@
 name: CI macOS PR
 
-# PR macOS runs only on request (ZETA-639): adding the `macos` label runs it on the current head (remove and re-add
-# it for a fresh run), and the merge gate does that itself when the red-main hold needs a result. A push starts
-# nothing: the account's few hosted macOS slots go to main macOS, the auto-revert controller's backstop. A push
-# (synchronize) and a close only join the PR's group, so they cancel a run on the old head and start no job.
+# PR macOS runs only when the merge gate requests it (ZETA-639, ZETA-643): adding the `macos-run` label runs it on
+# the current head, and only the gate's red-main hold adds it (remove and re-add for a fresh run). A push and the
+# `macos` label start nothing: the account's few macOS slots go to main macOS, the auto-revert controller's backstop,
+# and stay off the required Linux jobs' queue. A push (synchronize) and a close only join the PR's group, so they
+# cancel a run on the old head and start no job.
 on:
   pull_request:
     types: [labeled, synchronize, closed]
@@ -11,7 +12,7 @@ on:
 concurrency:
   # An unrelated label event must not cancel an active macOS run. A closed event joins the PR's group
   # with no jobs, so it cancels the running run on the head that will never merge again.
-  group: ${{ contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos') && format('ci-macos-pr-{0}', github.event.pull_request.number) || format('ci-macos-skip-{0}', github.run_id) }}
+  group: ${{ contains(github.event.pull_request.labels.*.name, 'macos-run') && (github.event.action != 'labeled' || github.event.label.name == 'macos-run') && format('ci-macos-pr-{0}', github.event.pull_request.number) || format('ci-macos-skip-{0}', github.run_id) }}
   cancel-in-progress: true
 
 permissions:
@@ -23,7 +24,7 @@ jobs:
   # changes a test file red main macOS fails pass the red-main hold, with one read and no wait; with no result on
   # the head it re-adds the label once and refuses until a re-run finds it green.
   macos-shards:
-    if: ${{ github.event.action == 'labeled' && github.event.label.name == 'macos' }}
+    if: ${{ github.event.action == 'labeled' && github.event.label.name == 'macos-run' }}
     name: pytest (macos-latest, shard ${{ matrix.shard }}/2)
     # While the repository variable MACOS_RUNNER is `self-hosted` (scripts/ci_runner/supervise.sh sets
     # it from cron while the ghrunner runner is idle), both shards of a PR from a branch of this
@@ -81,7 +82,7 @@ jobs:
   macos:
     name: pytest (macos-latest)
     needs: macos-shards
-    if: ${{ github.event.action == 'labeled' && github.event.label.name == 'macos' && always() && !cancelled() }}
+    if: ${{ github.event.action == 'labeled' && github.event.label.name == 'macos-run' && always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:

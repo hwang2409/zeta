@@ -269,11 +269,12 @@ async def test_child_finish_and_cancel_withdraw_pending_questions(
             assert not channel.has_pending_question(handle)
             assert (handle, reason) not in parent.delivery_fold.question_cards
 
-        pending = parent.agent_notifications()
-        assert [entry.data["kind"] for entry in pending] == [
-            "child_question_withdrawn",
-            "child_question_withdrawn",
+        assert not parent.agent_notifications(), "a root withdrawal is board-only, never pending"
+        pending = [
+            entry for entry in parent.agent_notifications(pending_only=False)
+            if entry.data["kind"] == "child_question_withdrawn"
         ]
+        assert [entry.data["child_disposition"] for entry in pending] == ["board_only", "board_only"]
         for entry in pending:
             assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=entry.data)) is None
         assert [entry.data["text"] for entry in pending] == [
@@ -309,11 +310,12 @@ async def test_resume_closes_question_for_child_that_no_longer_runs_once(
         FakeBackend([]), resumed, max_turns=1, skill_catalog=SkillCatalog.empty()
     )
     await loop.activate()
-    pending = resumed.agent_notifications()
-    assert [entry.data["kind"] for entry in pending] == [
-        "child_question_withdrawn",
-        "agent_completion",
+    assert [entry.data["kind"] for entry in resumed.agent_notifications()] == ["agent_completion"]
+    withdrawn, = [
+        entry for entry in resumed.agent_notifications(pending_only=False)
+        if entry.data["kind"] == "child_question_withdrawn"
     ]
+    assert withdrawn.data["child_disposition"] == "board_only"
 
     resumed.close()
     reopened = ConversationStore(
@@ -323,7 +325,7 @@ async def test_resume_closes_question_for_child_that_no_longer_runs_once(
         FakeBackend([]), reopened, max_turns=1, skill_catalog=SkillCatalog.empty()
     )
     await second.activate()
-    assert len(reopened.agent_notifications()) == 2
+    assert len(reopened.agent_notifications(pending_only=False)) == 3, "a second resume closes nothing again"
     assert loop is not second
 
 
@@ -348,9 +350,12 @@ async def test_resume_with_no_child_marker_withdraws_orphaned_question(
     )
     loop = AgentLoop(FakeBackend([]), resumed, skill_catalog=SkillCatalog.empty())
     await loop.activate()
-    pending = resumed.agent_notifications()
-    assert len(pending) == 1
-    assert pending[0].data["kind"] == "child_question_withdrawn"
+    assert not resumed.agent_notifications(), "a root withdrawal is board-only, never pending"
+    pending = [
+        entry for entry in resumed.agent_notifications(pending_only=False)
+        if entry.data["kind"] == "child_question_withdrawn"
+    ]
+    assert len(pending) == 1 and pending[0].data["child_disposition"] == "board_only"
     assert pending[0].data["text"] == "question withdrawn: child canceled"
 
 

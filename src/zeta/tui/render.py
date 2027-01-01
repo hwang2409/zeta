@@ -168,6 +168,34 @@ def _generated_image_label(structured: object) -> str | None:
     return f"generated {size} {image_format} -> {path}"
 
 
+def _inbox_summary(call: ToolCall, structured: object) -> str | None:
+    """One line for a paged inbox list/sent result from its structured payload."""
+
+    if not isinstance(structured, dict):
+        return None
+    action = call.arguments.get("action")
+    if action not in {"list", "sent"}:
+        return None
+    messages = structured.get("messages")
+    total = structured.get("total")
+    offset = structured.get("offset")
+    next_offset = structured.get("next_offset")
+    if not isinstance(messages, list) or type(total) is not int or type(offset) is not int:
+        return None
+    parts = [f"inbox {action}"]
+    status = structured.get("status")
+    if action == "list" and isinstance(status, str) and status:
+        parts.append(_strip_terminal_controls(status))
+    cursor = f"offset {offset}"
+    if type(next_offset) is int:
+        cursor += f", next {next_offset}"
+    parts.append(f"{len(messages)}/{total} ({cursor})")
+    invalid = structured.get("invalid")
+    if isinstance(invalid, list) and invalid:
+        parts.append(f"{len(invalid)} invalid")
+    return " · ".join(parts)
+
+
 def _receipt_arguments(
     call: ToolCall,
     content: str,
@@ -564,6 +592,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.ERROR,
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
+    StreamEventType.MODEL_SUCCESSOR,
 })
 STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
@@ -579,6 +608,7 @@ STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.CHILD_MESSAGE_DELIVERED,
     StreamEventType.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN,
+    StreamEventType.MODEL_SUCCESSOR,
     StreamEventType.TOOL_EXECUTION_START,
     StreamEventType.TOOL_EXECUTION_UPDATE,
     StreamEventType.TOOL_EXECUTION_END,
@@ -657,6 +687,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.TOOL_EXECUTION_END: EventRow.ECHO,
     StreamEventType.ACCOUNT_LIMIT: EventRow.NOTICE,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
+    StreamEventType.MODEL_SUCCESSOR: EventRow.NOTICE,
     StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
 }
@@ -703,6 +734,22 @@ def _project_notification(
         # the same startup notice a local session prints
         text = event.data.get("text")
         return Text(text, style=theme.DIM) if isinstance(text, str) else None
+    if kind == "fleet_message":
+        from ..fleet.provenance import FleetExternalMessage, InvalidFleetSend
+
+        try:
+            message = FleetExternalMessage.from_wire(event.data.get("fleet"))
+        except InvalidFleetSend:
+            return Text("fleet message unavailable", style=theme.ERROR)
+        source = f"fleet · {message.ingress.value} · external, information only"
+        if message.on_behalf_of is not None:
+            source += f" · claimed on behalf of {message.on_behalf_of.label}"
+        card = Text(source, style=theme.NOTICE)
+        body = _NOTIFICATION_SGR_RE.sub("", _strip_terminal_controls(message.text))
+        # Indent every line so the external body cannot look like a new card.
+        for line in body.split("\n"):
+            card.append(f"\n  {line}", style=theme.DIM)
+        return card
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):
@@ -877,7 +924,13 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         line = f"skill {_strip_terminal_controls(skill)}"
     elif name == "mcp_discover" and (label := mcp_discover_label(call, result.structured_content)) is not None:
         line = f"mcp_discover · {label}"
-    elif name == "generate_image" and (label := _generated_image_label(result.structured_content)):
+    elif (
+        name == "generate_image"
+        and (label := _generated_image_label(result.structured_content))
+    ) or (
+        name == "inbox"
+        and (label := _inbox_summary(call, result.structured_content))
+    ):
         line = label
     else:
         return _tool_receipt(event, scan)
@@ -1039,6 +1092,15 @@ def render_event(
         return Text(
             "account state unknown · rechecking before provider call · use /accounts if it fails",
             style=theme.WARNING,
+        )
+    if event.type is StreamEventType.MODEL_SUCCESSOR:
+        data = event.data
+        return Text(
+            f"model {data.get('configured_model')} is not served by any {data.get('provider')} account; "
+            f"using {data.get('successor_model')} ({data.get('account')})",
+            style=theme.DIM,
+            overflow="ellipsis",
+            no_wrap=True,
         )
     if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call:
         message_render = render_agent_tool_message(event, True, identity_index)

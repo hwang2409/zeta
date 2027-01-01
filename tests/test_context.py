@@ -26,6 +26,7 @@ from zeta.core.context import (
     ContextAssembler,
     StaleBranchError,
     SummaryCompletionError,
+    working_directory_notice,
 )
 from zeta.context_eviction import EVICTION_KIND
 from zeta.core.context_parts.admission import RequestBudgetExceeded
@@ -2761,7 +2762,8 @@ async def test_ephemeral_host_instruction_counts_toward_context_budget_without_p
 
     assembler = ContextAssembler(
         store,
-        token_budget=100,
+        # the working-directory notice rides with every request
+        token_budget=100 + exact_text_tokens(working_directory_notice(store.cwd)),
         system_prompt="base",
         token_counter=exact_text_tokens,
     )
@@ -2791,7 +2793,9 @@ async def test_ephemeral_system_append_with_empty_base_is_used(tmp_path: Path) -
         assembled = await assembler.assemble_context(system_append=instruction)
         system_messages = [msg for msg in assembled.messages if msg.role is MessageRole.SYSTEM]
 
-        assert system_messages == [text(MessageRole.SYSTEM, instruction)], (
+        assert system_messages == [
+            text(MessageRole.SYSTEM, instruction), working_directory_notice(store.cwd),
+        ], (
             "the system append must be the system message when the base is empty"
         )
         assert assembled.messages[0] == system_messages[0]
@@ -3018,6 +3022,34 @@ async def test_measure_compaction_pressure_matches_production_floor(owned_contex
 
 
 @pytest.mark.asyncio
+async def test_a_compaction_summary_is_counted_once_across_assemblies(owned_context_store):
+    # A cold prepare counted every summary on each count of the context (the
+    # tail search counts once per candidate), so a session with 20 large
+    # summaries spent seconds of CPU per wake on a loaded runner.
+    store = owned_context_store
+    store.append_message(text(MessageRole.USER, "covered"))
+    store.append_compaction_marker("summary sentinel", 1, 1)
+    for turn in range(6):
+        store.append_message(text(MessageRole.USER, f"prompt {turn}"))
+        store.append_message(text(MessageRole.ASSISTANT, f"answer {turn} " * 40))
+    summary_counts = []
+
+    def count(message: Message) -> int:
+        body = "".join(block.text for block in message.content if isinstance(block, TextContent))
+        if "summary sentinel" in body:
+            summary_counts.append(body)
+        return max(1, len(body) // 4)
+
+    assembler = ContextAssembler(store, token_budget=100_000, retained_tail=1, token_counter=count)
+    summary_counts.clear()  # the resume display estimate counts it once, before any assembly
+    first = await assembler.assemble_context()
+    second = await assembler.assemble_context()
+    assert any("summary sentinel" in str(m.to_dict()) for m in first.messages)
+    assert first.token_count == second.token_count
+    assert len(summary_counts) == 1, f"the summary was counted {len(summary_counts)} times"
+
+
+@pytest.mark.asyncio
 async def test_pressure_measurement_retries_changed_branch_and_prompt(owned_context_store):
     store = owned_context_store
     entered, release = threading.Event(), threading.Event()
@@ -3040,7 +3072,34 @@ async def test_pressure_measurement_retries_changed_branch_and_prompt(owned_cont
         _update_prompt(assembler, new_prompt)
         release.set()
         measured = await await_or_fail(task, what="pressure measurement")
-        assert (measured.fixed_floor_tokens, measured.pressured_context_tokens) == (21, 31)
+        # 20 prompt + 1 working-directory notice + 1 tail (+ 10 pressured)
+        assert (measured.fixed_floor_tokens, measured.pressured_context_tokens) == (22, 32)
     finally:
         release.set()
         await await_or_fail(task, what="pressure measurement")
+
+
+@pytest.mark.asyncio
+async def test_working_directory_follows_the_cached_system_block(tmp_path: Path) -> None:
+    # The prompt names instruction files relative to the checkout, so the
+    # absolute working directory must reach the model after the system
+    # breakpoint, never inside the cached system block.
+    checkout = tmp_path / "repo" / ".worktrees" / "alpha"
+    checkout.mkdir(parents=True)
+    store = ConversationStore(tmp_path / "session", cwd=checkout)
+    try:
+        store.append_message(text(MessageRole.USER, "hello"))
+        assembler = ContextAssembler(store, token_budget=50_000, system_prompt="system rules")
+        assembled = await assembler.assemble_context()
+        payload = build_messages_payload(
+            assembled.messages, [], model="claude-test", max_tokens=4096, thinking_budget=0
+        )
+    finally:
+        store.close()
+
+    assert payload["system"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert str(checkout) not in json.dumps(payload["system"])
+    head = payload["messages"][0]
+    assert head["role"] == "user"
+    assert f"working directory: {checkout}" in json.dumps(head["content"]), "cwd missing after the system block"
+    assert payload["messages"][-1]["content"][-1]["text"] == "hello"

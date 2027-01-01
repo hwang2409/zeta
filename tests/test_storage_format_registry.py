@@ -14,11 +14,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
 
+from tests.support.notification_fixtures import notification_payloads
 from zeta import storage_format
+from zeta.accounts import model_listings
 from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
 from zeta.agent.receipt import encode_json
@@ -66,10 +69,12 @@ from zeta.core.transcript_recovery import (
     parse_evidence_manifest,
     parse_recovery_record,
 )
+from zeta.locking import _lease_release
 from zeta.memory import entry_store
 from zeta.memory.entry_history import EntryMemoryHistoryMixin
 from zeta.memory.entry_store import _exact_dict
 from zeta.memory.entry_sync import parse_resolution_candidates
+from zeta.models.catalog import CatalogRoute, HomeIdentity
 from zeta.project_errors import ProjectRegistryError
 from zeta.project_inbox_sent import _v2
 from zeta.project_memory_history import ProjectMemoryHistoryMixin
@@ -151,7 +156,7 @@ def test_writer_lease_reference_lifecycle(
                 name == "_closed"
                 and value is True
                 and threading.current_thread() is not caller
-                and not storage_format._STATE.held
+                and not _lease_release._STATE.held
             ):
                 barrier.wait(timeout=10)
             super().__setattr__(name, value)
@@ -455,6 +460,15 @@ def test_strict_production_validators_are_bound_to_registry(
     account_dir.mkdir()
     account_fd = os.open(account_dir, os.O_RDONLY | os.O_DIRECTORY)
 
+    listing_route = CatalogRoute(HomeIdentity(1, 2, "/home"), "codex", "codex:work1", "a" * 32)
+    listing: dict[str, Any] = {
+        "version": 1, "account": "codex:work1", "login_id": "a" * 32,
+        "home": {"device": 1, "inode": 2, "path": "/home"}, "source": "b" * 64, "complete": True,
+        "checked_at": 1.0, "expires_at": 2.0, "etag": None,
+        "models": [{"id": "gpt-a", "rank": 1, "listed": True}],
+        "attempt": {"started_at": 1.0, "outcome": "succeeded", "error": None},
+    }
+
     def publication(payload: dict[str, object]) -> object:
         (account_dir / "publish-pending.json").write_text(json.dumps(payload))
         return bool(_read_publication_pending(account_fd))
@@ -662,6 +676,14 @@ def test_strict_production_validators_are_bound_to_registry(
         },
     }
     window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
+    fleet = notification_payloads()["fleet_message"]
+    compact_mirror = {
+        "origin": "notification", "kind": "agent_completion", "child_instance_id": "root:1:1",
+        "child_session_path": "/sessions/root/agents/1/agents/1", "description": "work", "status": "completed",
+        "report_status": "done", "child_category": "completed", "child_disposition": "board_only",
+        "display_only": True, "mirror_of": {"session": "agents/1", "id": "a" * 32, "seq": 3},
+    }
+    fleet_envelope = {**fleet["fleet"], "on_behalf_of": {"label": "ops"}}
     cases = [
         ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
         ShapeCase(
@@ -679,6 +701,20 @@ def test_strict_production_validators_are_bound_to_registry(
         ShapeCase("child_resume_preset", lambda data: validate_child_resume({**resume, "preset": data}), preset, frozenset(preset)),
         ShapeCase("child_recovered_notification", validate_child_recovered, recovered, frozenset(recovered)),
         ShapeCase("child_suspended_notification", validate_child_recovered, suspended, frozenset(suspended) - {"code", "next_retry_at"}),
+        ShapeCase("fleet_notification", store_entry("notification"), fleet, frozenset(fleet)),
+        ShapeCase("agent_completion_mirror", store_entry("notification"), compact_mirror, frozenset({
+            "child_instance_id", "child_session_path", "description", "status", "display_only", "mirror_of",
+        })),
+        ShapeCase(
+            "agent_completion_mirror.mirror_of",
+            lambda pointer: store._validate_row_write("notification", {**compact_mirror, "mirror_of": pointer}),
+            compact_mirror["mirror_of"], frozenset({"session", "id", "seq"}),
+        ),
+        ShapeCase("fleet_message_envelope", lambda data: store_entry("notification")({**fleet, "fleet": data}),
+                  fleet_envelope, frozenset(fleet_envelope) - {"on_behalf_of"}),
+        ShapeCase("fleet_attribution_claim",
+                  lambda data: store_entry("notification")({**fleet, "fleet": {**fleet_envelope, "on_behalf_of": data}}),
+                  {"label": "ops"}, frozenset({"label"})),
         ShapeCase("hook_config", hook_root, {"hook": []}, frozenset()),
         ShapeCase(
             "hook_record",
@@ -942,6 +978,21 @@ def test_strict_production_validators_are_bound_to_registry(
             frozenset({"provider", "name", "sha256"}),
         ),
         ShapeCase(
+            "account_model_listing",
+            lambda row: model_listings._decode(row, listing_route, 1.0),
+            listing,
+            frozenset(listing),
+        ),
+        ShapeCase("account_model_listing.home", model_listings._home, listing["home"], frozenset(listing["home"])),
+        ShapeCase(
+            "account_model_listing.model", model_listings._model, listing["models"][0],
+            frozenset(listing["models"][0]),
+        ),
+        ShapeCase(
+            "account_model_listing.attempt", model_listings._attempt, listing["attempt"],
+            frozenset(listing["attempt"]),
+        ),
+        ShapeCase(
             "memory_history_provenance",
             ProjectMemoryHistoryMixin._validate_provenance,
             {
@@ -995,6 +1046,12 @@ def test_strict_production_validators_are_bound_to_registry(
             "response_action",
             validate_terminal_transition_data,
             {"action": "cancel"},
+            frozenset({"action"}),
+        ),
+        ShapeCase(
+            "response_action_reason",
+            validate_terminal_transition_data,
+            {"action": "cancel", "reason": "superseded"},
             frozenset({"action"}),
         ),
         ShapeCase(
@@ -2168,7 +2225,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 29  # 28 REPLY_CAUSE, 29 ATTENTION_DEFAULT
+    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2180,7 +2237,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         {"name", "path", "branch", "base", "base_sha"}
     )
     assert ACCEPTED_KEY_SETS["agent_lifecycle.worktree"] == frozenset(
-        {"name", "path", "branch", "base", "base_sha", "state"}
+        {"name", "path", "branch", "base", "base_sha", "state", "head", "dirty"}  # head, dirty: epoch 35
     )
     assert {
         storage_format.StorageFeature.RELAY_ASSIGNMENT_SENDERS: 21,
@@ -2216,7 +2273,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 29  # 28 REPLY_CAUSE, 29 ATTENTION_DEFAULT
+    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

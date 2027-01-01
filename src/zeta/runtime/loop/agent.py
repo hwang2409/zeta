@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from ...accounts import AccountCredentials
+from ...accounts.model_admission import wake_on_provider_refusal
 from ...accounts.static import StaticCredentials
 from ...agent.background_owner import BackgroundAgentOwner
 from ...agent.budget import (
@@ -115,6 +116,7 @@ from ..backend_state import effective_backend_budget
 from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
     ObservedCompletion,
+    ProviderRecoveryMixin,
     _error_info,
     account_generation,
     account_safe_message,
@@ -140,6 +142,7 @@ from .empty_turn import (
     read_turn_metadata,
     toolless_transition,
 )
+from .fleet_delivery import FleetDeliveryMixin
 from .idle_compaction import IdleCompaction
 from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
@@ -173,6 +176,8 @@ class AgentLoop(
     AgentNotificationMixin,
     ProjectInboxNotificationMixin,
     RelayMixin,
+    FleetDeliveryMixin,
+    ProviderRecoveryMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
     SessionStartupMixin,
@@ -270,6 +275,7 @@ class AgentLoop(
         self._background_child_cancellers: dict[str, Callable[[], None]] = {}
         self._background_child_watchers: dict[str, asyncio.Task[Any]] = {}
         self._background_event_sink: Callable[[StreamEvent], None] | None = None
+        self._model_notices: list[StreamEvent] = []
         self._mcp_notice_sink: Callable[[str], None] | None = None
         self._mcp_prompt_refresh: Callable[[MCPMount], None] | None = None
         self._activated = False
@@ -576,7 +582,9 @@ class AgentLoop(
                         raise error
                     raise RuntimeError("shutdown delivery admission timed out")
                 for task in done:
-                    task.result()
+                    # A late task cancelled with its turn is shutdown, not a close failure.
+                    if not task.cancelled():
+                        task.result()
         finally:
             if self.agent_depth == 0:
                 await self._background_owner.wait_for_store_closes()
@@ -586,7 +594,7 @@ class AgentLoop(
                     )
                     self.step_delivery = None
                 await self.store._to_thread_store(
-                    self._background_owner.store_leases.close
+                    self._background_owner.close_leases
                 )
         return killed
     async def close(
@@ -598,6 +606,7 @@ class AgentLoop(
         """Close owned resources and return task ids killed during close."""
         self._closed = True
         killed: tuple[str, ...] = ()
+        await self._close_fleet()
         await self.idle_compaction.close()
         try:
             # A failed child close must not strand hooks or MCP servers in a long-lived serve process.
@@ -696,7 +705,7 @@ class AgentLoop(
                 )
 
         try:
-            await self._ensure_mcp_servers()
+            await self.ensure_mcp_servers()
             state = await self.store.approval_state(tool_call.id)
             if state is None or state[1] is None:
                 return None
@@ -771,19 +780,6 @@ class AgentLoop(
         return self._finalize_tool_results([tool_call], [None])[0]
     def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None:
         return self.store.tool_result(tool_call_id)
-    @staticmethod
-    def _can_recover_provider(owner, budget: CompletionRetryBudget | None) -> bool:
-        return (
-            owner is not None and owner.provider_recovery_enabled and budget is not None
-            and budget.exhausted and budget.first_failure_retryable and not budget.committed
-        )
-
-    @staticmethod
-    async def _suspend_for_provider(owner, budget: CompletionRetryBudget, *, reset: bool) -> AsyncIterator[StreamEvent]:
-        if reset:
-            yield StreamEvent(StreamEventType.ASSISTANT_RESET)
-        await owner.provider_suspend(budget.first_failure_code, budget.failure_elapsed)
-
     async def _run_turn_impl(
         self,
         user_text: str,
@@ -801,11 +797,16 @@ class AgentLoop(
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
+        fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
-        runtime_admission(self, notification_turn=notification_turn)
+        await runtime_admission(self, notification_turn=notification_turn)
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
+        async for event in self._model_gate(step_delivery):
+            yield event
+            if event.type is StreamEventType.AGENT_END:
+                return  # the serving account cannot use the model
         foreground = self.tool_registry.delivery_policy
         self._viewed_delivery_binding = foreground
         cause = step_delivery.wake_turn_cause() if notification_turn else None
@@ -961,7 +962,7 @@ class AgentLoop(
                                 host_instruction,
                                 turn_number == 1 and not notification_turn and system_message is None
                                 and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
-                                retrying_context, overflow_context_tokens,
+                                retrying_context, overflow_context_tokens, fleet_only=fleet_only,
                             ),
                         )) as preparation:
                             async for result in preparation:
@@ -1077,7 +1078,7 @@ class AgentLoop(
                             if has_active_delivery and not delivery_announced:
                                 delivery_announced = True
                                 for publication in self._delivery_publication_events(
-                                    step_delivery.active_publications
+                                    step_delivery.accepted_publications()
                                 ):
                                     yield publication
                         if owner is not None and event.type in {StreamEventType.MESSAGE_UPDATE, StreamEventType.MESSAGE_END}:
@@ -1183,6 +1184,8 @@ class AgentLoop(
                     provider_error = _error_info(cleanup_error, provider_error=True)
                     provider_error_source = cleanup_error
                 inference.error = None if provider_error is None else provider_error_source or provider_error
+                if provider_error is not None:
+                    wake_on_provider_refusal(self.backend, provider_error, provider_error_source)
             if provider_error is not None and can_retry_context(
                 provider_error, retrying_context, partial_blocks, assistant_message
             ):

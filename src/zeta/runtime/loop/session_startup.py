@@ -71,6 +71,15 @@ def _resident_status(snapshot: BudgetSnapshot | BudgetWindowSnapshot | None) -> 
 class SessionStartupMixin:
     _budget_window_redrain: asyncio.Task[None] | None = None
 
+    def show_model_notice(self, event: StreamEvent | None) -> None:
+        """Show a ``model_successor`` notice now, or at the next turn start when no frontend listens yet."""
+        if event is None:
+            return
+        if self._background_event_sink is not None:
+            self._background_event_sink(event)
+        else:
+            self._model_notices.append(event)
+
     async def prepare_session_tree_budget(self) -> SessionTreeBudget | None:
         return await self.configure_session_tree_budget()
 
@@ -363,6 +372,10 @@ class SessionStartupMixin:
         """Run frontend startup hooks after the frontend installs its sinks."""
         if self._activated:
             return
+        if self.one_shot and self.memory_reconciler is not None:
+            # before any recovery step can append: a one-shot exits after its turn, so it
+            # extracts only its own rows and leaves a large backlog to the next long-lived owner
+            self.memory_reconciler.own_rows_only()
         budget = await self.prepare_session_tree_budget()
         if self._activated:
             return
@@ -385,7 +398,7 @@ class SessionStartupMixin:
             ).recover()
 
         await asyncio.to_thread(recover_attention)
-        await self._ensure_step_delivery()
+        flow = await self._ensure_step_delivery()
         # a session restored on a held account arms its release before any wake
         self._notification_hold.refresh(self)
         for item in self._pending_task_recovery:
@@ -394,14 +407,16 @@ class SessionStartupMixin:
         await self._recover_nested_approvals()
         await recovery_lease.activate_agent_children(self)
         self._background_owner.notification_recovery_ready(self.store)
+        await self._activate_fleet_receiver(flow)
         self.session_start()
         account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)
         if account_runtime is not None:
-            account_runtime.start_usage_refresh()
+            account_runtime.start_refresh()
         if self.memory_reconciler is not None:
             self.memory_reconciler.activity()
         await self._activate_project_inbox()
         await self._activate_relay()
+        await self._activate_fleet_presence()
         # Render now; MCP-dependent operations await the background connection.
         if not self._mcp_mount_attempted and self._mcp_mount_task is None:
             self._mcp_mount_task = asyncio.create_task(self._mount_mcp_servers())

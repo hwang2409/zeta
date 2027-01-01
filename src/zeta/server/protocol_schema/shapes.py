@@ -376,6 +376,16 @@ NOTICES: dict[str, dict[str, object]] = {
         "task_exited", {"task_id": _TEXT, "headline": _TEXT, "exit_code": _nullable(INTEGER)},
         {"output_tail": STRING, "background_phase": STRING, "note": STRING},
     ),
+    "fleet_message": _notice("fleet_message", {
+        "event_id": {"type": "string", "pattern": "^fleet:[0-9a-f]{32}$"},
+        "operation_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "fleet": _object({
+            "origin": {"const": "fleet"}, "author": {"const": "external"},
+            "authority": {"const": "information"}, "from": _enum("fleet_controller", "local_tui"),
+            "text": {"type": "string", "minLength": 1, "maxLength": 8192},
+        }, {"on_behalf_of": _object({"label": {"type": "string", "minLength": 1, "maxLength": 192}}, closed=True)},
+            closed=True),
+    }),
     "project_inbox_notification": _notice("project_inbox", {
         "status": {"const": "new"}, "project_id": _TEXT, "message_ids": {"type": "array", "items": _TEXT, "minItems": 1},
         "text": _TEXT,
@@ -442,6 +452,10 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
         "action": _enum("none", "switch", "accounts"), "alternative": _nullable(STRING),
     }, {"reset_known": BOOLEAN, "detail": STRING})}, {}),
     "account_state_unknown": (_DATA, {}),
+    "model_successor": ({"data": _object({
+        "configured_model": STRING, "successor_model": STRING, "provider": STRING,
+        "source": _enum("profile", "settings", "default"), "account": STRING,
+    })}, {}),
     # every builder sends tool_calls; the agent loop also sends turn and sometimes completion
     "turn_end": ({"data": _object({"tool_calls": INTEGER}, {"turn": INTEGER, "completion": True})}, {}),
     # a session_history row only; never sent live
@@ -642,6 +656,13 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "SESSION_OUT_OF_SCOPE": ({"reason": STRING, "session_id": STRING, "scope_project_id": _nullable(STRING)}, {}),
     "MCP_TOOL_REFRESH_FAILED": ({"session_id": STRING, "reason": STRING}, {"server": STRING}),
     "CORRUPT_STATE": ({"resource": STRING}, {}),
+    "MODEL_UNAVAILABLE": ({
+        "reason": {"const": "model_not_in_accessible_catalog"}, "model": STRING, "account": STRING,
+        "available_models": {"type": "array", "maxItems": 12, "items": STRING},
+        "available_count": _NONNEGATIVE,
+        "available_on": {"type": "array", "maxItems": 12, "items": STRING},
+        "checked_at": STRING,
+    }, {}),
     "TRACE_NOT_FOUND": ({"id": STRING}, {}),
     "TELEMETRY_OPERATION_NOT_FOUND": ({"operation_id": STRING}, {}),
     "TELEMETRY_EVIDENCE_NOT_FOUND": ({"operation_id": STRING, "relation": STRING, "series_id": STRING}, {}),
@@ -661,7 +682,7 @@ HELLO_PARAMS = _object(
     {
         "client_version": STRING,
         "features": STRINGS,
-        "role": _enum("controller", "observer"),
+        "role": _enum("controller", "observer", "fleet_controller"),
         "session_id": STRING,
         "mcp_bindings": {"type": "array", "items": OBJECT},
         "token": STRING,

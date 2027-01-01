@@ -50,7 +50,7 @@ from ..context_eviction import _fact_floor
 from ..context_eviction.source_messages import SourceMessages
 from ..context_eviction.notification_lanes import (
     PendingQuestionSnapshot, RawNotificationSource,
-    is_notification_receipt, notification_lane_candidate, parse_bundle,
+    is_inherited_notification_history, is_notification_receipt, notification_lane_candidate, parse_bundle,
 )
 from ..compaction import (
     CompactionPolicy,
@@ -75,9 +75,18 @@ from ..protocol.types import (
     StreamEvent,
     TextContent,
     ToolUseContent,
+    harness_notice,
 )
 
 SummaryCompletionError = _SummaryCompletionError
+
+
+def working_directory_notice(cwd: str) -> Message:
+    """The session's absolute working directory, sent after the cached system prompt."""
+
+    return harness_notice(
+        "session", f"working directory: {cwd}", event="session_cwd", visible=False
+    )
 SummaryInputTooLarge = _SummaryInputTooLarge
 
 logger = logging.getLogger(__name__)
@@ -217,12 +226,8 @@ class ContextAssembler(ContextMarkerMixin):
             branch, active_source_seqs=self.store.context_source_seqs(),
             pinned_source_seqs={row.id: self.store.pinned_source_seq(row) for row in branch if row.type == "compaction"},
         )
-        system_prompt = self._system_prompt_message()
         return self._count(
-            [
-                *([] if system_prompt is None else [system_prompt]),
-                *(item.message for item in items),
-            ]
+            [*self._system_messages(), *(item.message for item in items)]
         )
 
     def update_system_prompt(self, system_prompt: Message) -> None:
@@ -757,8 +762,7 @@ class ContextAssembler(ContextMarkerMixin):
             if item.entry is not None and item.message.tool_result is not None
         }
         boundary = self._tail_boundary(items)
-        system_prompt = self._system_prompt_message(system_append, system_prompt)
-        system_messages = [] if system_prompt is None else [system_prompt]
+        system_messages = self._system_messages(system_append, system_prompt)
         latest_user = self._latest_user_index(items)
         committed_messages = self._committed_messages(
             items, boundary, system_messages, latest_user
@@ -1039,7 +1043,10 @@ class ContextAssembler(ContextMarkerMixin):
             allows=lambda seq: seq not in unconsumed and source_start <= seq <= source_end,
         )
         records = lanes.records
-        sources = sources.without(seq for seq, message in records if is_notification_receipt(message))
+        sources = sources.without(
+            seq for seq, message in records
+            if is_notification_receipt(message) or is_inherited_notification_history(message)
+        )
         fixed = [
             *system_messages,
             *([] if latest_user_item is None else [latest_user_item.message]),
@@ -1321,31 +1328,39 @@ class ContextAssembler(ContextMarkerMixin):
             if item.count_source is not None
         )
 
-    def _system_prompt_message(
+    def _system_messages(
         self, system_append: str = "", system_prompt: Message | None = None
-    ) -> Message | None:
+    ) -> list[Message]:
+        """The system prompt, then the session working directory as harness data.
+
+        The prompt names instruction files relative to the checkout root, so
+        sibling worktrees share its cached prefix. The absolute directory is
+        sent after the prompt, which every provider sends as a marked user
+        turn after the cached system block.
+        """
         prompt = self.system_prompt if system_prompt is None else system_prompt
         base = "".join(block.text for block in prompt.content if isinstance(block, TextContent))
         has_base = bool(base.strip())
         if not system_append:
-            return prompt if has_base else None
-        combined = f"{base}\n\n{system_append}" if has_base else system_append
-        return Message(MessageRole.SYSTEM, [TextContent(combined)])
+            if not has_base:
+                return []
+        else:
+            combined = f"{base}\n\n{system_append}" if has_base else system_append
+            prompt = Message(MessageRole.SYSTEM, [TextContent(combined)])
+        return [prompt, working_directory_notice(self.store.cwd)]
 
     def _total_tokens(self, messages: Sequence[Message]) -> int:
         return self._request_budget.calibrated_tokens(self._count(messages))
 
-    def _is_pending_delivery_metadata(self, metadata: Mapping[str, Any]) -> bool:
+    def _is_undelivered_input(self, metadata: Mapping[str, Any]) -> bool:
         prompt_id = metadata.get("zeta.pending_prompt_id")
         if (
             type(prompt_id) is str
             and prompt_id in self.store.delivery_fold.active_prompts
         ):
             return True
-        return any(
-            notification_id in self.store.delivery_fold.active_notifications
-            for notification_id in staged_notification_ids(metadata)
-        )
+        fold = self.store.delivery_fold
+        return any(fold.undelivered(notification_id) for notification_id in staged_notification_ids(metadata))
 
     def _visible_items(
         self,
@@ -1414,14 +1429,14 @@ class ContextAssembler(ContextMarkerMixin):
                 covered
                 and type(raw_metadata) is dict
                 and not raw_metadata.get(FAILED_TURN_MARKER)
-                and not self._is_pending_delivery_metadata(raw_metadata)
+                and not self._is_undelivered_input(raw_metadata)
             ):
                 if excluded is not None:
                     excluded[Decision.EXCLUDED_SUPERSEDED] += 1
                 continue
             # Read-only: the cache owns this object; items get provider copies.
             message = projections.decoded(entry)
-            if self._is_pending_delivery_metadata(message.metadata):
+            if self._is_undelivered_input(message.metadata):
                 if excluded is not None:
                     excluded[Decision.EXCLUDED_ROLE] += 1
                     excluded[Decision.NOTIFICATION_PENDING] += len(staged_notification_ids(message.metadata))

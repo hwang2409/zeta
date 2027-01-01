@@ -66,6 +66,9 @@ MAX_TAIL_LINES = 20
 MAX_RECEIPT_LINES = 8
 MAX_RECEIPT_DESCRIPTION = 60
 STALE_PROGRESS_SECONDS = 15.0
+_TURN_RE = re.compile(r"\bturn\s+(\d+)\b", re.IGNORECASE)
+_TRAILING_TURN_RE = re.compile(r"\bturn\s*\Z", re.IGNORECASE)
+_LEADING_TURN_NUMBER_RE = re.compile(r"\A\s*(\d+)\b")
 
 
 class _Receipt:
@@ -297,6 +300,7 @@ class AgentCard:
         self._finished = False
         self._started_at = time.monotonic()
         self._turns = 0
+        self._pending_turn = False
         self._child_session_path = ""
         self._expanded = True
         self._failed = False
@@ -350,11 +354,22 @@ class AgentCard:
     @classmethod
     def _turns_from_content(cls, content: str) -> int:
         # Progress lines name the turn in progress; the turns used are the ones before it.
-        turns = [
-            int(match.group(1))
-            for match in re.finditer(r"\bturn\s+(\d+)\b", content, re.IGNORECASE)
-        ]
+        turns = [int(match.group(1)) for match in _TURN_RE.finditer(content)]
         return max(max(turns, default=1) - 1, 0)
+
+    def _update_turns(self, text: str) -> None:
+        turns = self._turns_from_content(text)
+        if self._pending_turn:
+            match = _LEADING_TURN_NUMBER_RE.match(text)
+            if match is not None:
+                turns = max(turns, max(int(match.group(1)) - 1, 0))
+        self._turns = max(self._turns, turns)
+        stripped = text.rstrip()
+        if stripped:
+            self._pending_turn = (
+                stripped[-4:].lower() == "turn"
+                and _TRAILING_TURN_RE.search(stripped[-5:]) is not None
+            )
 
     @classmethod
     def _step(cls, content: str) -> str:
@@ -708,7 +723,8 @@ class AgentCard:
         if isinstance(sandbox := structured.get("sandbox"), dict) and isinstance(sandbox.get("state"), str):
             reason = sandbox.get("reason")
             sandbox_line = strip_terminal_controls(
-                f"child sandbox: {describe_sandbox(sandbox['state'], reason if isinstance(reason, str) else None)}"
+                "child sandbox: "
+                + describe_sandbox(sandbox["state"], reason if isinstance(reason, str) else None, sandbox.get("denials"))
             )
             worktree_line = f"{worktree_line}\n{sandbox_line}" if worktree_line else sandbox_line
         if structured_status == "running":
@@ -958,7 +974,7 @@ class AgentCard:
         text = getattr(rendered, "plain", None)
         if isinstance(text, str):
             self._output.append(text)
-            self._turns = max(self._turns, self._turns_from_content("\n".join(self._output)))
+            self._update_turns(text)
         if event is not None:
             path = event.data.get("child_session_path")
             if isinstance(path, str) and path:

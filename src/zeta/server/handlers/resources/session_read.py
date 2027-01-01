@@ -86,6 +86,7 @@ def _page(store, request_id, features, source, start, backward, limit, max_bytes
         projection = history_projection_from_groups(
             indexed.groups, indexed.approval_calls, served_turn_end=served_turn_end,
             nested_anchors=indexed.nested_anchors, association_owners=indexed.association_owners or {},
+            mirror_payload=store.completion_mirror_payload,
         )
         base, current, endpoint = indexed.start, indexed.total, indexed.endpoint
         repair_generation = indexed.repair_generation

@@ -325,6 +325,24 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'and `cause`/`outcome` on `compaction_start`/`compaction_end`; see '
         '[idle-time compaction](#idle-time-compaction-session_compact_v1-feature)'
     ),
+    FeatureDescriptor.FLEET_READ_V1: (
+        'enables read-only `fleet.list`, `fleet.brief`, `/fleet [list [cursor]]`, and sessionless `role: "fleet_controller"` hello '
+        'over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature)'
+    ),
+    FeatureDescriptor.FLEET_SEND_V1: (
+        'protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless '
+        '`role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature)'
+    ),
+    FeatureDescriptor.MODEL_AVAILABILITY_V1: (
+        '`set_settings`, `new_session`, `child_run_spawn`, `send`, `send_images`, and `steer` refuse a model '
+        'the serving account cannot use '
+        'with `-32005` `model_unavailable` and bounded typed data; see '
+        '[model availability](#model-availability-model_availability_v1-feature)'
+    ),
+    FeatureDescriptor.MODEL_SUCCESSOR_V1: (
+        'adds the `model_successor` event: a configured default model no account can serve runs on its '
+        'successor; see [model successor](#model-successor-model_successor_v1-feature)'
+    ),
     FeatureDescriptor.OPERATOR_NOTIFICATION_V1: (
         'adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval '
         'waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature)'
@@ -333,6 +351,14 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`state_attention` and `state_session` `collection: "attention"` rows read by a controller add '
         '`options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a '
         'client can show a decision card: the one-line `title` ask, options, and default before the context'
+    ),
+    FeatureDescriptor.ATTENTION_FYI_NOTED_V1: (
+        '`state_attention` `list: "fyi"` also lists auto-acknowledged answer and decided notes (`status: "done"`), '
+        'the same notes the TUI FYI panel and `/decisions fyi` list'
+    ),
+    FeatureDescriptor.UPGRADE_V1: (
+        'protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see '
+        '[local upgrade](#local-upgrade-upgrade_v1-feature)'
     ),
 }
 
@@ -414,8 +440,11 @@ def _error_data(item: ErrorDescriptor) -> dict[str, object]:
             ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT,
             ErrorDescriptor.SESSION_TREE_BUDGET_SET_OPERATION_LIMIT,
             ErrorDescriptor.SESSION_TREE_BUDGET_STORAGE_ERROR,
+            ErrorDescriptor.FLEET_TARGET_OFFLINE,
+            ErrorDescriptor.FLEET_OPERATION_CONFLICT,
+            ErrorDescriptor.FLEET_SPOOL_FULL,
         }
-        or item is ErrorDescriptor.SECRET_DETECTED
+        or item in {ErrorDescriptor.SECRET_DETECTED, ErrorDescriptor.MODEL_UNAVAILABLE}
     ):
         schema["additionalProperties"] = False
     fields = ERROR_DATA_FIELDS.get(item.name, ({}, {}))

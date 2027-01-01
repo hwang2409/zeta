@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import hashlib
+import json
 import os
 import pty
 import shlex
@@ -94,6 +96,181 @@ def test_cli_has_zeta_foreground_command(tmp_path: Path) -> None:
         assert Path(command).name == "zeta"
         # Startup reached the CLI again after exec without a loop or a leftover alias.
         assert not list(tmp_path.glob(f"zeta-exec-{pid}-*"))
+
+
+def _tree(root: Path) -> dict[str, tuple[int, int, int, bytes | None]]:
+    tree = {}
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        content = path.read_bytes() if stat.S_ISREG(info.st_mode) else None
+        tree[str(path.relative_to(root))] = (info.st_ino, info.st_mode, info.st_mtime_ns, content)
+    return tree
+
+
+@pytest.mark.platform
+def test_installed_zeta_inbox_inspection_writes_nothing_in_the_home(tmp_path: Path) -> None:
+    home = initialize_storage_home(tmp_path / "home")
+    registry = ProjectRegistry(home / "projects")
+    try:
+        registry.create_project("demo", "inspection")
+    finally:
+        registry._storage_lease.close()
+    before = _tree(home)
+    env = {**os.environ, "ZETA_HOME": str(home), "_ZETA_TEST_PROCESS_NAME": "1"}
+    for name in ("PYTHONEXECUTABLE", "PYTHONHOME", "_ZETA_ORIGINAL_PYTHON"):
+        env.pop(name, None)
+    # The installed launcher by its shebang: the path that publishes the macOS alias.
+    result = subprocess.run(
+        [str(Path(sys.executable).with_name("zeta")), "inbox", "--project", "demo"],
+        env=env, capture_output=True, text=True, timeout=hang_guard(60), check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert '"name": "demo"' in result.stdout
+    assert _tree(home) == before, "inbox inspection changed the home"
+
+
+# Records each exec of the installed launcher: which image ran it, what was
+# imported first, and every open of the interpreter it hashes for the alias key.
+_EXEC_AUDIT = """
+import json, os, sys
+_log = os.environ["_ZETA_TEST_EXEC_LOG"]
+_source = os.path.realpath(sys._base_executable)
+_opens = []
+def _audit(event, args):
+    if event == "open" and isinstance(args[0], str) and os.path.realpath(args[0]) == _source:
+        _opens.append(args[0])
+    elif event == "os.exec":
+        with open(_log, "a") as out:
+            out.write(json.dumps({
+                "path": os.fsdecode(args[0]),
+                "argv": [os.fsdecode(a) for a in args[1]],
+                "cli_main": "zeta.cli.main" in sys.modules,
+                "source_opens": len(_opens),
+            }) + "\\n")
+sys.addaudithook(_audit)
+"""
+
+
+def _run_installed_zeta(tmp_path: Path, home: Path, *argv: str) -> list[dict[str, object]]:
+    log = tmp_path / "exec.jsonl"
+    log.unlink(missing_ok=True)
+    site = tmp_path / "site"
+    site.mkdir(exist_ok=True)
+    (site / "sitecustomize.py").write_text(_EXEC_AUDIT, encoding="utf-8")
+    env = {
+        **os.environ, "ZETA_HOME": str(home), "TMPDIR": str(tmp_path),
+        "PYTHONPATH": str(site), "_ZETA_TEST_EXEC_LOG": str(log),
+    }
+    for name in ("PYTHONEXECUTABLE", "PYTHONHOME", "_ZETA_ORIGINAL_PYTHON"):
+        env.pop(name, None)
+    result = subprocess.run(
+        [str(Path(sys.executable).with_name("zeta")), *argv], cwd=tmp_path, env=env,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=hang_guard(60),
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS stable process alias")
+def test_installed_zeta_execs_alias_before_importing_the_cli(tmp_path: Path) -> None:
+    _require_uv_darwin_python()
+    home = initialize_storage_home(tmp_path / "home")
+    zeta_bin = str(Path(sys.executable).with_name("zeta"))
+    source = Path(sys._base_executable).resolve()
+
+    first, = _run_installed_zeta(tmp_path, home, "session", "list")
+    alias = Path(str(first["path"]))
+    assert alias.name == "zeta" and alias.is_relative_to(home.resolve())
+    assert first["argv"] == [str(alias), zeta_bin, "session", "list"]
+    assert first["cli_main"] is False, "the launcher imported the CLI before the alias exec"
+
+    # A stale alias at the build's path is republished from the interpreter.
+    alias.unlink()
+    alias.write_bytes(b"stale")
+    alias.chmod(0o700)
+    second, = _run_installed_zeta(tmp_path, home, "session", "list")
+    assert second["path"] == str(alias)
+    assert alias.stat().st_size == source.stat().st_size
+    assert os.path.samestat(alias.stat(), source.stat()) or alias.read_bytes() == source.read_bytes()
+
+    # Once the alias and its digest are current, a start reads no interpreter bytes.
+    _run_installed_zeta(tmp_path, home, "session", "list")
+    warm, = _run_installed_zeta(tmp_path, home, "session", "list")
+    assert warm["path"] == str(alias)
+    assert warm["source_opens"] == 0, "the launcher hashed an unchanged interpreter"
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS stable process alias")
+@pytest.mark.parametrize(
+    "argv", [("--help",), ("session", "-h"), ("inbox", "--project", "demo")],
+)
+def test_installed_zeta_keeps_its_name_on_help_and_inspection(
+    tmp_path: Path, argv: tuple[str, ...]
+) -> None:
+    _require_uv_darwin_python()
+    home = initialize_storage_home(tmp_path / "home")
+    registry = ProjectRegistry(home / "projects")
+    try:
+        registry.create_project("demo", "inspection")
+    finally:
+        registry._storage_lease.close()
+    before = _tree(home)
+    assert _run_installed_zeta(tmp_path, home, *argv) == []
+    assert _tree(home) == before
+
+
+def test_early_naming_defers_every_route_the_parser_leaves_unnamed() -> None:
+    parser = build_parser()
+    unnamed: set[str] = set()
+
+    def walk(command: str, sub: argparse.ArgumentParser) -> None:
+        if sub.get_default("names_process") is False:
+            unnamed.add(command)
+        for action in sub._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for child in action.choices.values():
+                    walk(command, child)
+
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sub in action.choices.items():
+                walk(name, sub)
+    assert unnamed and unnamed <= process_name._UNNAMED_ROUTES
+    for argv in (["inbox"], ["--model", "m", "inbox", "apply"], ["-h"], ["-ch"], ["--he"],
+                 ["session", "list", "--help"]):
+        assert not process_name._names_before_parse(argv), argv
+    for argv in ([], ["session", "list"], ["--print", "check the inbox"], ["-c"], ["serve"]):
+        assert process_name._names_before_parse(argv), argv
+
+
+@pytest.mark.platform
+def test_darwin_process_name_rehashes_an_interpreter_changed_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = initialize_storage_home(tmp_path / "zeta-home")
+    exec_paths: list[Path] = []
+    monkeypatch.setattr(os, "execve", lambda path, *_args: exec_paths.append(Path(path)))
+    base, venv, py = _make_fake_uv_python(
+        tmp_path / "uv", "cpython-3.14.10-macos-aarch64-none", b"#!/bin/sh\necho build-a\n"
+    )
+    _configure_fake_darwin_launch(monkeypatch, home, base, venv, py)
+    source = base / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for _ in range(2):  # the second start takes the digest from the cache
+        process_name._name_console_process()
+    assert exec_paths[0] == exec_paths[1]
+
+    # Same size, same mtime: only the content (and so st_ctime) changes.
+    info = source.stat()
+    source.write_bytes(b"#!/bin/sh\necho build-b\n")
+    os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+    process_name._name_console_process()
+    assert exec_paths[2] != exec_paths[0]
+    assert exec_paths[2].read_bytes() == b"#!/bin/sh\necho build-b\n"
 
 
 @pytest.mark.platform
@@ -304,7 +481,7 @@ def test_darwin_process_name_concurrent_copy_fallback_is_atomic(
     alias_dir = home / "run" / "process-name" / "cpython-3.14.10-macos-aarch64-none-0123456789abcdef"
     alias_dir.mkdir(parents=True, mode=0o700)
     source_stat = source.stat()
-    source_digest = process_name._file_sha256(source)
+    source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
 
     workers = 6
     barrier = threading.Barrier(workers)
@@ -377,7 +554,7 @@ def test_darwin_process_name_reopens_lock_after_create_race(
     assert exec_paths[0].is_relative_to(home.resolve())
     assert exec_paths[0].read_bytes() == payload
     first, second = lock_opens
-    assert second == (first[0] & ~os.O_CREAT, first[1])
+    assert second == first, "the loser retries the same create-open on the winner's lock"
 
 
 @pytest.mark.platform
@@ -917,7 +1094,7 @@ def test_cli_account_error_exit_is_unchanged(
 ) -> None:
     from zeta.accounts import AccountError
 
-    def raise_account_error(_: list[str] | None) -> int:
+    def raise_account_error(_: list[str] | None, **_kwargs: object) -> int:
         raise AccountError("account failed")
 
     # test-contract: seam patch the console entry point to verify AccountError identity.

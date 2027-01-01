@@ -705,9 +705,7 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
             block["text"]
             for message in payload["messages"]
             for block in message["content"]
-            if block.get("text", "").startswith(
-                HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
-            )
+            if block.get("text", "").startswith(expected_prefix)
         )
         assert payload["messages"][-1]["role"] == "user"
         assert all(
@@ -721,9 +719,7 @@ async def test_new_session_inbox_notification_is_actionable_provider_input(
             part["text"]
             for item in payload["input"]
             for part in item.get("content", [])
-            if part.get("text", "").startswith(
-                HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER
-            )
+            if part.get("text", "").startswith(expected_prefix)
         )
         assert payload["input"][-1]["role"] == "user"
         assert HARNESS_INJECTED_SYSTEM_MESSAGE_MARKER not in payload["instructions"]
@@ -3364,7 +3360,7 @@ async def test_child_setup_failure_does_not_cancel_parallel_sibling(
     store = ConversationStore(tmp_path)
     backend = ParallelChildFailureBackend()
     loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
-    original_ensure = AgentLoop._ensure_mcp_servers
+    original_ensure = AgentLoop.ensure_mcp_servers_for_dispatch
     child_ids: list[str] = []
     sibling_ended = asyncio.Event()
 
@@ -3388,7 +3384,7 @@ async def test_child_setup_failure_does_not_cancel_parallel_sibling(
             ):
                 sibling_ended.set()
 
-    with patch.object(AgentLoop, "_ensure_mcp_servers", fail_first_child):
+    with patch.object(AgentLoop, "ensure_mcp_servers_for_dispatch", fail_first_child):
         await asyncio.wait_for(run(), 10)
 
     assert "1" in child_ids

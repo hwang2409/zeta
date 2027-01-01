@@ -43,6 +43,7 @@ from ..runtime.loop.persistence import DraftPersistence
 from ..submission.pipeline import SubmissionPipeline
 from ..telemetry import Telemetry
 from ..tools._shared.user_discovery import ExternalToolDiscovery
+from ..upgrade.hooks import tui_input_admission
 from . import overlay, render, theme
 from .agent_card import (
     AgentNavigation,
@@ -66,8 +67,6 @@ from .composer import (
 from .fork_session import ForkRuntimeMixin, OwnedApproval, own_approvals
 from .hyperlinks import link_wrapped
 from .layout import CONTENT_MARGIN, content_width, status_toolbar
-from .models import MODEL_CATALOGS
-from .models import load_model_catalog as _load_model_catalog
 from .overlay import OverlayControl
 from .paste_runtime import PasteRuntime
 from .runtime.overlay_opener import OverlayOpenerMixin
@@ -183,7 +182,6 @@ class TUIApp(
         vim_mode: bool = True,
         on_vim_mode_change: Callable[[bool], Awaitable[None]] | None = None,
         on_budget_change: Callable[[int], Awaitable[None]] | None = None,
-        model_catalog_loader: Callable[[str], frozenset[str] | None] | None = None,
         startup_notices: Sequence[str] = (),
         startup_warnings: Sequence[str] = (),
         startup_alerts: Sequence[str] = (),
@@ -308,15 +306,6 @@ class TUIApp(
         self.vim_mode = vim_mode
         self._on_vim_mode_change = on_vim_mode_change
         self._on_budget_change = on_budget_change
-        account_context = getattr(loop, "account_context", None)
-        self._model_catalog_loader = model_catalog_loader or (lambda provider: _load_model_catalog(provider, account_context=account_context))
-        self._model_catalog: frozenset[str] | None = MODEL_CATALOGS.get(provider)
-        self._model_catalog_loaded = self._model_catalog is not None
-        self._model_catalog_task: asyncio.Task[None] | None = None
-        self._model_catalog_refresh_requested = False
-        self._model_catalog_load_finished = asyncio.Event()
-        if self._model_catalog_loaded:
-            self._model_catalog_load_finished.set()
         self._model_picker: ModelPicker | None = None
         self._accounts_picker: AccountsPicker | None = None
         self._picker_loading: asyncio.Future[Any] | None = None
@@ -460,39 +449,6 @@ class TUIApp(
     def approval_policy(self) -> ApprovalPolicy | None:
         return self._approval_policy
 
-    def _start_model_catalog_load(self) -> None:
-        if self._model_catalog_task is not None:
-            self._model_catalog_refresh_requested = True
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        self._model_catalog_loaded = False
-        self._model_catalog_load_finished.clear()
-        self._model_catalog_task = loop.create_task(
-            self._load_model_catalog_in_background()
-        )
-
-    async def _load_model_catalog_in_background(self) -> None:
-        try:
-            catalog = await asyncio.to_thread(
-                self._model_catalog_loader, self.provider
-            )
-            if catalog is not None:
-                self._model_catalog = catalog
-        except Exception:  # noqa: S110 - catalog refresh must not affect the TUI
-            pass
-        finally:
-            self._model_catalog_loaded = True
-            self._model_catalog_task = None
-            self._model_catalog_load_finished.set()
-            if not (self._closing or self._closed):
-                self.refresh_model_picker()
-                if self._model_catalog_refresh_requested:
-                    self._model_catalog_refresh_requested = False
-                    self._start_model_catalog_load()
-
     def _prompt_style(self) -> Style:
         focused = get_app().current_buffer.name == "DEFAULT_BUFFER"
         style = self._prompt_styles.get(focused)
@@ -572,6 +528,7 @@ class TUIApp(
             on_telemetry_key=lambda key: app._telemetry_key(key),
             on_page_up=lambda: app._page_history_up(),
             on_page_down=lambda: app._page_history_down(),
+            on_history_top=lambda: app._history_top(),
             on_history_bottom=lambda: app._history_bottom(),
             on_finder_open=lambda: app._finder_open(),
             on_history_finder_open=lambda buffer: app._history_finder_open(buffer),
@@ -779,6 +736,38 @@ class TUIApp(
 
     def _scroll_history_down(self) -> None:
         self._move_history("newer", lambda: self._viewed_transcript().scroll_down())
+
+    def _history_top(self) -> None:
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            navigation.child_top()
+            return
+        navigation.transcript_control.cancel_finder_return()
+        transcript = self._viewed_transcript()
+        pager = navigation.transcript_control.history_pager
+        if transcript is self._transcript and pager.can_load_older:
+            asyncio.create_task(self._reveal_history_top())
+            return
+        transcript.scroll_to_top()
+        self._invalidate_prompt()
+
+    async def _reveal_history_top(self) -> None:
+        owner = self._agent_navigation.transcript_control
+        pager = owner.history_pager
+        path = self._viewed_session_path()
+        transcript = self._viewed_transcript()
+        target = await pager.reveal_first()
+        if (
+            target is None
+            or self._exit_requested
+            or path != self._viewed_session_path()
+            or pager is not owner.history_pager
+        ):
+            return
+        self._render_active_resident_history()
+        if not transcript.restore_durable_scroll_anchor((target, 0, 0)):
+            transcript.scroll_to_top()
+        self._invalidate_prompt()
 
     def _history_bottom(self) -> None:
         navigation = self._agent_navigation
@@ -1153,6 +1142,9 @@ class TUIApp(
             self._submit_input(f"/{verb} {key}", internal=True)
 
     def _submit_input(self, value: str, *, internal: bool = False, steer: bool = False) -> bool:
+        settles = internal or self._slash_commands.reads_only(value.strip())
+        if not tui_input_admission(self, settles=settles):
+            return False
         if not internal:  # an accepted submission retires the first-screen resume keys
             self.resume_choices.dismiss()
         if not internal and self._open_panel_command(value):
@@ -1386,6 +1378,8 @@ class TUIApp(
         if front is not None and pager.descriptors[0].key != front:
             # The pager evicted its oldest segment: the widget drops what it showed.
             self._transcript.drop_older_than(pager.descriptors[0].page.units)
+        # A row printed outside a turn (a notice, a command result) has no stream paint to ride.
+        self._invalidate_background_prompt()
 
     def _settle_pending_answer(self, *, end: bool = False) -> None:
         """Settle the printed answer; repaint when that changed the pager's printed rows."""

@@ -58,6 +58,10 @@ _DURABILITY_CALLBACKS = {
 # evade the inventory. These are durability primitives, gated state moves, or
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
+    # Verified backup publication in the sibling repository, under both fences.
+    ("upgrade/_backup.py", "_publish_backup", "os.rename"),
+    # Private upgrade receipts under run/upgrade, fsynced and renamed in one directory fd.
+    ("upgrade/_receipt.py", "_write", "os.rename"),
     # Sanitized replacement only, under exclusive home maintenance and session leases.
     ("core/store/session_scrub.py", "_rewrite", "os.replace"),
     ("session_incarnation/__init__.py", "_create", "os.replace"),
@@ -94,6 +98,9 @@ _RAW_PUBLICATION = {
     ("subscription_proxy/status.py", "_publish", "os.replace"),
     # Lease-checked diagnostic projection, not authoritative session or budget state.
     ("resident/health.py", "write_resident_health", "os.replace"),
+    # Ephemeral lease-checked fleet presence and per-home random machine ID, not stored session/project format.
+    ("fleet/machine_identity.py", "_publish_id", "os.replace"),
+    ("core/session_execution/lifetime.py", "publish", "os.replace"),
     ("remote/descriptor.py", "publish", "os.replace"),
     # Standalone enrollment secret, not session or project stored-format state.
     ("relay/credential.py", "_publish", "os.replace"),
@@ -105,7 +112,6 @@ _RAW_PUBLICATION = {
     ("tools/_atomic_replace.py", "replace", "os.replace"),
     ("remote_sync/memory.py", "_atomic_write_file", "os.replace"),
     ("remote_sync/memory.py", "_atomic_copy_file", "os.replace"),
-    ("remote_sync/memory.py", "_machine_id", "os.replace"),
     ("remote_sync/__init__.py", "_rewrite_cwd", "os.replace"),
     ("remote_sync/__init__.py", "_atomic_copy_file", "os.replace"),
     ("remote_sync/__init__.py", "_write_json", "os.replace"),
@@ -126,6 +132,8 @@ _RAW_PUBLICATION = {
     ("telemetry/receiver/write_guard.py", "_write", "os.replace"),
     # Stable macOS executable alias under ZETA_HOME/run/process-name; not stored session or project data.
     ("cli/process_name.py", "_materialize_alias", "os.replace"),
+    # The alias build's cached interpreter digest under the same run/process-name root.
+    ("cli/process_name.py", "_source_digest", "os.replace"),
 }
 
 _RAW_DELETION = {
@@ -133,12 +141,17 @@ _RAW_DELETION = {
     ("core/store/session_scrub.py", "_drop_caches", "unlink"),  # rebuildable indexes, offline
 
     ("session_incarnation/__init__.py", "_create", "unlink"),
+    # the temporary file of a failed upgrade receipt publication
+    ("upgrade/_receipt.py", "_write", "unlink"),
+    # a host's presence record when it closes, and a finished attempt's request
+    ("upgrade/_receipt.py", "remove", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
     ("worktrees/__init__.py", "remove", "unlink"),
     # Private macOS executable alias staging temp and superseded build aliases; not stored session or project data.
     ("cli/process_name.py", "_materialize_alias", "unlink"),
     ("cli/process_name.py", "_cleanup_old_aliases", "unlink"),
+    ("cli/process_name.py", "_source_digest", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.
@@ -148,7 +161,7 @@ _RAW_DELETION = {
     ("accounts/store.py", "_delete_publication_pending", "unlink"),
     ("accounts/store.py", "_unlink_legacy_file", "unlink"),
     # A finished child's dead tmux sockets in its private /private/tmp/zt-<uid>/<h10> dir; not stored data.
-    ("tools/_shared/sandbox.py", "release", "unlink"),
+    ("tools/_shared/write_scope.py", "release", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
@@ -215,7 +228,6 @@ _RAW_DELETION = {
     ("remote_sync/memory.py", "_atomic_copy_file", "unlink"),
     ("remote_sync/memory.py", "_atomic_write_file", "unlink"),
     ("remote_sync/memory.py", "_copy_memory_file", "unlink"),
-    ("remote_sync/memory.py", "_machine_id", "unlink"),
     ("remote_sync/project_publish.py", "_prune_versions", "unlink"),
     ("remote_sync/project_publish.py", "_remove_incoming", "unlink"),
     ("remote_sync/project_publish.py", "atomic_publish_file", "unlink"),
@@ -251,6 +263,9 @@ _RAW_DELETION = {
     # private capture files and a failed model download's partial file
     ("voice/audio.py", "remove_file", "unlink"),
     ("voice/whisper_cpp.py", "download_model", "unlink"),
+    # staged temp-file cleanup on failed atomic fleet presence / machine-id write
+    ("fleet/machine_identity.py", "_publish_id", "unlink"),
+    ("core/session_execution/lifetime.py", "publish", "unlink"),
 }
 
 _VARIANT_APPEND_SEAMS = {
@@ -262,6 +277,8 @@ _APPEND_PUBLICATION = {
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "append"),
     ("core/store/_log.py", "_write_bytes", "append"),
     ("tui/stderr_capture.py", "_open_capture", "append"),
+    # the detached upgrade coordinator's own output, under run/upgrade (outside backups)
+    ("upgrade/coordinator.py", "spawn_apply", "append"),
 }
 
 # p07 owns remote project publication. It is authoritative, not a derived or

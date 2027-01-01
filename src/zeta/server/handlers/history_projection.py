@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -18,6 +18,7 @@ from ...core.store._row_history import (
     starts_next_group,
     wake_turn_start_data,
 )
+from ...core.store.completion_mirror import is_compact_mirror, unavailable_mirror
 from ...core.store.notification_context import (
     CLAIMED_EVENT,
     STAGED_CONTEXT,
@@ -68,6 +69,7 @@ def _failed_turn_history(message: Mapping[str, object]) -> dict[str, object] | N
 
 
 Generation = tuple[int, bytes]
+MirrorPayload = Callable[[Mapping[str, Any]], Mapping[str, Any]]
 HISTORY_GROUP_TRUNCATED = "[history group too large; truncated]"
 
 
@@ -84,6 +86,8 @@ class HistoryProjection:
     approval_origins: Mapping[str, object] = MappingProxyType({})
     nested_anchors: frozenset[str] = frozenset()
     association_owners: Mapping[str, dict] = MappingProxyType({})
+    # reads a compact root mirror's receipt (the session store's completion_mirror_payload)
+    mirror_payload: MirrorPayload | None = None
 
 
 @dataclass
@@ -260,7 +264,7 @@ def _history_group_body_size(
 
 
 def _project_history_group(
-    rows: list[dict[str, object]],
+    rows: list[dict[str, object]] | tuple[dict[str, object], ...],
     envelope: dict[str, object],
     *,
     codec: FrameCodec | None = None,
@@ -326,6 +330,7 @@ def history_projection_from_groups(
     served_turn_end: bool,
     nested_anchors: frozenset[str],
     association_owners: Mapping[str, dict] = MappingProxyType({}),
+    mirror_payload: MirrorPayload | None = None,
 ) -> HistoryProjection:
     groups = tuple(
         tuple(
@@ -344,6 +349,7 @@ def history_projection_from_groups(
         approval_origins=MappingProxyType(_approval_origins(entry_index.values())),
         nested_anchors=nested_anchors,
         association_owners=association_owners,
+        mirror_payload=mirror_payload,
     )
 
 
@@ -404,8 +410,14 @@ def history_projection(
             notifications[entry.id] = entry.data
             if entry.id in settling:
                 entry = replace(entry, data={**entry.data, "_settled": True})
-        elif (notification := notifications.get(shown_at.get(entry.id))) is not None:
-            entry = replace(entry, data={**entry.data, "_notification": notification})
+        elif (notification_id := shown_at.get(entry.id)) is not None:
+            notification = notifications.get(notification_id)
+            if notification is None and (
+                fleet := store.fleet_notification_dependency(notification_id, entry.seq)
+            ) is not None:
+                notification = fleet.data
+            if notification is not None:
+                entry = replace(entry, data={**entry.data, "_notification": notification})
         if entry.type == "child_run_started":
             if child_runs:
                 started = child_run_lifecycle.started_entry(store, entry, runs)
@@ -473,6 +485,7 @@ def history_projection(
         frontier_row_id=branch[-1].id if branch else None,
         approval_origins=MappingProxyType(approval_origins),
         nested_anchors=frozenset(nested_approval_anchors(branch)),
+        mirror_payload=getattr(store, "completion_mirror_payload", None),
     )
     if stable_generation is None or skip_cache:
         return built
@@ -568,10 +581,16 @@ def _transcript_recovery_history_row(entry: object) -> dict[str, object]:
     }
 
 
-def _notification_row(notification_id: str, stored: Mapping[str, Any]) -> dict[str, object]:
+def _notification_row(
+    notification_id: str, stored: Mapping[str, Any], mirror_payload: MirrorPayload | None = None,
+) -> dict[str, object]:
+    if is_compact_mirror(stored):
+        stored = mirror_payload(stored) if mirror_payload is not None else unavailable_mirror(stored, "no session")
     data = project_notification_data(stored)
     kind = data.get("kind", "agent_completion")
-    if kind == "task_exited":
+    if kind == "fleet_message":
+        text = data["fleet"]["text"]
+    elif kind == "task_exited":
         code = data.get("exit_code")
         timeout = data.get("background_phase") == "task_timeout"
         status = "timed out" if timeout else "exited"
@@ -603,6 +622,7 @@ def _history_entry_rows(
     delivery_policy: bool = False,
     window_budget: bool = False,
     notification_context: bool = False,
+    mirror_payload: MirrorPayload | None = None,
 ) -> list[dict[str, object]]:
     """Project one durable entry to one atomic group of history rows."""
 
@@ -648,10 +668,12 @@ def _history_entry_rows(
             return [{"id": entry.id, "role": "system", "event": "turn_start", "data": data}]
         return [_transcript_recovery_history_row(entry)]
     if entry_type == "notification":
-        return [] if entry.data.get("_settled") else [_notification_row(entry.id, entry.data)]
+        return [] if entry.data.get("_settled") else [_notification_row(entry.id, entry.data, mirror_payload)]
     if entry_type in NOTIFICATION_MARKERS:
         stored = entry.data.get("_notification")
-        return [] if stored is None else [_notification_row(entry.data["notification_id"], stored)]
+        return [] if stored is None else [
+            _notification_row(entry.data["notification_id"], stored, mirror_payload)
+        ]
 
     if entry_type == "notification_context_registered":
         return []  # Only the derived public owner fact appears in history.
@@ -814,6 +836,41 @@ def _annotate_nested_history(row: dict[str, object], projection: HistoryProjecti
     return row
 
 
+RawHistoryGroup = tuple[tuple[dict[str, object], ...], int]
+
+
+def _history_raw_group(
+    projection: HistoryProjection,
+    index: int,
+    *,
+    include_delivery_id: bool,
+    fidelity: bool,
+    content_read: bool,
+    approval_origin: bool,
+    delivery_policy: bool,
+    window_budget: bool,
+    notification_context: bool,
+) -> tuple[dict[str, object], ...]:
+    return tuple(
+        _annotate_nested_history(row, projection)
+        for entry in projection.entry_groups[index]
+        for row in (*_history_entry_rows(
+            entry,
+            projection.approval_calls,
+            projection.approval_origins,
+            include_delivery_id=include_delivery_id,
+            fidelity=fidelity,
+            content_read=content_read,
+            approval_origin=approval_origin,
+            delivery_policy=delivery_policy,
+            window_budget=window_budget,
+            notification_context=notification_context,
+            mirror_payload=projection.mirror_payload,
+        ), *([association_history_row(entry.id, projection.association_owners[entry.id])]
+              if entry.id in projection.association_owners else []))
+    )
+
+
 def _history_group(
     projection: HistoryProjection,
     index: int,
@@ -832,32 +889,25 @@ def _history_group(
     request_id: str | None = None,
     forward_empty_size: int | None = None,
     backward_empty_size: int | None = None,
+    sized_raw: RawHistoryGroup | None = None,
 ) -> tuple[tuple[dict[str, object], ...], int, tuple[dict[str, object], ...], int]:
-    raw = [
-        _annotate_nested_history(row, projection)
-        for entry in projection.entry_groups[index]
-        for row in (*_history_entry_rows(
-            entry,
-            projection.approval_calls,
-            projection.approval_origins,
-            include_delivery_id=include_delivery_id,
-            fidelity=fidelity,
-            content_read=content_read,
-            approval_origin=approval_origin,
-            delivery_policy=delivery_policy,
-            window_budget=window_budget,
+    if sized_raw is None:
+        raw_group = _history_raw_group(
+            projection, index, include_delivery_id=include_delivery_id,
+            fidelity=fidelity, content_read=content_read, approval_origin=approval_origin,
+            delivery_policy=delivery_policy, window_budget=window_budget,
             notification_context=notification_context,
-        ), *([association_history_row(entry.id, projection.association_owners[entry.id])]
-              if entry.id in projection.association_owners else []))
-    ]
+        )
+    else:
+        raw_group, raw_body_size = sized_raw
     if codec is None:
         codec = FrameCodec()
     if request_id is None:
         request_id = "\x00" * MAX_REQUEST_ID_BYTES
-    raw_group = tuple(raw)
-    raw_body_size = _history_group_body_size(codec, raw_group)
+    if sized_raw is None:
+        raw_body_size = _history_group_body_size(codec, raw_group)
     forward, forward_size = _project_history_group(
-        raw,
+        raw_group,
         {"next_offset": end},
         codec=codec,
         request_id=request_id,
@@ -868,7 +918,7 @@ def _history_group(
     if not backward:
         return forward, forward_size, forward, forward_size
     response, response_size = _project_history_group(
-        raw,
+        raw_group,
         {"next_before": end, "history_validator": validator},
         codec=codec,
         request_id=request_id,
@@ -890,7 +940,7 @@ def _history_group_fits(
     cursor: int,
     backward: bool,
     validator: dict[str, object] | None,
-    raw_group: tuple[object, ...],
+    index: int,
     projection: HistoryProjection,
     include_delivery_id: bool = False,
     fidelity: bool = False,
@@ -900,6 +950,7 @@ def _history_group_fits(
     window_budget: bool = False,
     notification_context: bool = False,
     empty_page_size: int | None = None,
+    sized_raw: RawHistoryGroup | None = None,
 ) -> tuple[bool, tuple[dict[str, object], ...], int]:
     candidate = body_size + int(bool(rows and group)) + size
     kwargs = (
@@ -914,28 +965,19 @@ def _history_group_fits(
     if rows:
         return False, group, size
     # Alone on its page, the group must still fit this page's real envelope.
-    raw = [
-        _annotate_nested_history(row, projection)
-        for entry in raw_group
-        for row in _history_entry_rows(
-            entry,
-            projection.approval_calls,
-            projection.approval_origins,
-            include_delivery_id=include_delivery_id,
-            fidelity=fidelity,
-            content_read=content_read,
-            approval_origin=approval_origin,
-            delivery_policy=delivery_policy,
-            window_budget=window_budget,
+    if sized_raw is None:
+        raw = _history_raw_group(
+            projection, index, include_delivery_id=include_delivery_id,
+            fidelity=fidelity, content_read=content_read, approval_origin=approval_origin,
+            delivery_policy=delivery_policy, window_budget=window_budget,
             notification_context=notification_context,
         )
-    ]
+        raw_size = None
+    else:
+        raw, raw_size = sized_raw
     group, size = _project_history_group(
-        raw,
-        kwargs,
-        codec=codec,
-        request_id=request_id,
-        empty_page_size=empty_page_size,
+        raw, kwargs, codec=codec, request_id=request_id,
+        raw_group=raw, raw_body_size=raw_size, empty_page_size=empty_page_size,
     )
     candidate = body_size + int(bool(rows and group)) + size
     return (

@@ -134,3 +134,37 @@ async def test_close_delivery_timeout_preserves_first_storage_failure(
             await await_or_fail(asyncio.gather(late_task, return_exceptions=True), what="settle late delivery")
         monkeypatch.setattr(loop.tool_registry, "close", close_registry)
         await app.close()
+
+
+@pytest.mark.asyncio
+async def test_close_ignores_late_delivery_cancelled_by_its_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ZETA-649: a serve shutdown cancels the turn that owns a late tool task;
+    # that cancellation is not a close failure and must not leave loop.close.
+    store = ConversationStore(tmp_path / "session")
+    loop = AgentLoop(_backend_with_children(), store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    app = TUIApp(loop, provider="codex", model="offline", console=Console(file=StringIO(), width=240))
+    late_task = None
+    close_registry = loop.tool_registry.close
+
+    async def close_with_cancelled_late_delivery() -> tuple[str, ...]:
+        nonlocal late_task
+        killed = await close_registry()
+        late_task = loop._create_task(await_or_fail(asyncio.Event().wait(), what="late delivery cancelled by its turn"))
+        # let the task start so its Event.wait coroutine is awaited before the cancel
+        await asyncio.sleep(0)
+        late_task.cancel()
+        return killed
+
+    # test-contract: seam admit a late delivery that its turn cancels after close drains existing tasks
+    monkeypatch.setattr(loop.tool_registry, "close", close_with_cancelled_late_delivery)
+    try:
+        try:
+            await loop.close()
+        except asyncio.CancelledError:
+            pytest.fail("loop.close re-raised a late delivery task's own cancellation")
+        assert late_task is not None and late_task.cancelled()
+    finally:
+        monkeypatch.setattr(loop.tool_registry, "close", close_registry)
+        await app.close()

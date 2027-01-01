@@ -35,12 +35,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ...locking import shape_lock
+from ...locking._lease_release import release_later, release_now
 from ...storage_format import (
     WriterLease,
     mapping_mutations,
     open_writer,
-    release_later,
-    release_now,
 )
 from ..process_env import subprocess_env
 from ..session_files import (

@@ -63,10 +63,10 @@ def _running_child(registry, tmp_path, handle):
     return child, watcher
 
 
-def _complete(registry, handle, text):
+def _complete(registry, handle, text, status="completed"):
     return registry._agent_owner.conversation_channel.publish_completion(
         child_instance_id=handle, marker_key=handle, child_session_path=f"/agents/{handle}", description="worker",
-        status="completed", text=text, stats=None, killed_task_ids=None, killed_task_count=None,
+        status=status, text=text, stats=None, killed_task_ids=None, killed_task_count=None,
         killed_task_ids_truncated=False,
     )
 
@@ -75,7 +75,7 @@ def _model_text(messages):
     return "\n".join(block.text for message in messages for block in message.content if isinstance(block, TextContent))
 
 
-async def test_wait_sees_child_completions_and_the_model_gets_each_once(tmp_path, monkeypatch, waiting):
+async def test_wait_sees_child_completions_and_the_model_gets_only_urgent_ones_once(tmp_path, monkeypatch, waiting):
     # The wall is 10 s, so the last wait's 300 s timeout is clamped to end before the wall trap.
     monkeypatch.setattr(code_tool, "run_guest", functools.partial(run_guest, wall=10.0))
     early, late = "test:1", "test:2"
@@ -93,7 +93,7 @@ async def test_wait_sees_child_completions_and_the_model_gets_each_once(tmp_path
 
         async def complete_late():
             await await_or_fail(waiting.wait(), what="second wait registers")
-            await _complete(registry, late, "late report body")
+            await _complete(registry, late, "late report body", status="error")
 
         triggers.append(asyncio.create_task(complete_late()))
 
@@ -116,15 +116,16 @@ async def test_wait_sees_child_completions_and_the_model_gets_each_once(tmp_path
     first, second, third = seen["first"], seen["second"], seen["third"]
     assert [(e["kind"], e["handle"], e["status"]) for e in first["events"]] == [("child_completion", early, "completed")]
     assert first["timed_out"] is False and first["cursor"] == first["events"][0]["seq"]
-    assert [(e["kind"], e["handle"]) for e in second["events"]] == [("child_completion", late)]
+    assert [(e["kind"], e["handle"], e["status"]) for e in second["events"]] == [("child_completion", late, "error")]
     assert second["cursor"] == second["events"][0]["seq"] > first["cursor"]
     # Nothing new after the cursor: the clamped wait times out and keeps the cursor.
     assert third == {"events": [], "cursor": second["cursor"], "timed_out": True}
     assert "report body" not in result.content  # the script gets metadata only
-    # The model gets each completion body exactly once, after the code call.
+    # A root success is board-only: wait returns it, the model never gets its body.
+    # A failure is urgent: the model gets its body exactly once, after the code call.
     assert len(calls) == 2
     after_code = _model_text(calls[1][0])
-    assert after_code.count("early report body") == 1 and after_code.count("late report body") == 1, after_code
+    assert after_code.count("early report body") == 0 and after_code.count("late report body") == 1, after_code
     assert "report body" not in _model_text(calls[0][0])
     nested = [event for event in events if event.type is StreamEventType.TOOL_EXECUTION_START
               and event.data.get("code_parent_id") == "outer"]

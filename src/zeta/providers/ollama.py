@@ -370,7 +370,7 @@ class OllamaBackend(CompletionBackend):
             payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
         stream = None
-        entered = False
+        response: httpx.Response | None = None
         observation: AttemptOutput | None = None
         completed = False
         pending_line: bytes | None = None
@@ -390,7 +390,6 @@ class OllamaBackend(CompletionBackend):
                 timeout=self.timeout,
             )
             response = await stream.__aenter__()
-            entered = True
             try:
                 if response.status_code >= 400:
                     body = bytearray()
@@ -555,7 +554,7 @@ class OllamaBackend(CompletionBackend):
             try:
                 primary_exception = await cleanup_transport(
                     stream_context=stream,
-                    entered=entered,
+                    response=response,
                     client=client,
                     owns_client=False,
                     primary_exception=primary_exception,

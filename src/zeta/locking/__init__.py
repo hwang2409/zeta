@@ -90,11 +90,18 @@ def shape_lock() -> AbstractContextManager[None]:
 _CREATE_RACE_RETRIES = 8
 
 
-def open_created(name: str, flags: int, mode: int, *, dir_fd: int) -> int:
-    """openat that survives Darwin's concurrent first create.
+def open_created(
+    name: "str | os.PathLike[str]",  # noqa: UP037 - remote_sync ships this source to Python 3.8
+    flags: int,
+    mode: int,
+    *,
+    dir_fd: "int | None" = None,  # noqa: UP037
+) -> int:
+    """open/openat that survives Darwin's concurrent first create.
 
-    Two racing ``openat(dir_fd, name, O_CREAT)`` calls can report ENOENT to the
-    loser although the winner just created the file. Only non-exclusive creates retry.
+    Two racing ``open(name, O_CREAT)`` calls can report ENOENT to the loser
+    although the winner just created the file. Only non-exclusive creates retry.
+    Every create-then-lock or create-then-append open goes through here.
     """
     for attempt in range(_CREATE_RACE_RETRIES):
         try:

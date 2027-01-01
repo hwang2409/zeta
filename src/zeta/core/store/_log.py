@@ -287,15 +287,21 @@ class _FullLoadValidator:
             self._inline_path[-1] if self._inline_path else None
         ) and (self._warm_branch_set is None or entry.id in self._warm_branch_set):
             self._inline_path.append(entry.id)
-            if self._inline_semantic_error is None:
-                try:
+            on_branch = True
+        else:
+            on_branch = False
+        if self._inline_semantic_error is None:
+            try:
+                if on_branch:
                     self.state._apply_to_working_fold(
                         entry,
                         self._inline_approvals,
                         validated_payload if isinstance(validated_payload, Message) else None,
                     )
-                except ConversationIntegrityError as exc:
-                    self._inline_semantic_error = (row, exc)
+                else:
+                    self.state._delivery_fold.apply_off_branch(entry)
+            except ConversationIntegrityError as exc:
+                self._inline_semantic_error = (row, exc)
         # One encode of the message serves its identity digest and its line.
         message_json = (
             encode_json(entry.data["message"]) if entry.type == "message" else None
@@ -354,9 +360,14 @@ class _FullLoadValidator:
         row: _PhysicalRow,
         approvals: _ApprovalValidationOverlay,
         message: Message | None = None,
+        *,
+        on_branch: bool,
     ) -> None:
         try:
-            self.state._apply_to_working_fold(entry, approvals, message)
+            if on_branch:
+                self.state._apply_to_working_fold(entry, approvals, message)
+            else:
+                self.state._delivery_fold.apply_off_branch(entry)
         except ConversationIntegrityError as exc:
             raise self._error(
                 row,
@@ -385,18 +396,21 @@ class _FullLoadValidator:
         self.state._reset_incremental_validation_state()
         self.state._entry_ids = entry_ids
         approvals = _ApprovalValidationOverlay()
+        branch_ids = {ref.id for ref in branch}
+        relevant = (ref for ref in self.state._resident_rows.rows if ref.id in branch_ids
+                    or ref.type in {"notification", "notification_ack", "notification_tui_presented"})
         if isinstance(self.source, TranscriptObservation):
-            for ref in reversed(branch):
+            for ref in relevant:
                 number = ref.seq + 1
                 self._apply_semantic_entry(
                     self.source.entries[number], self.rows_by_id[ref.id], approvals,
-                    self.source.messages.get(number),
+                    self.source.messages.get(number), on_branch=ref.id in branch_ids,
                 )
             return
-        for entry in self.state._resident_rows.stream_loaded_entries(
-            reversed(branch), self.source.fd
-        ):
-            self._apply_semantic_entry(entry, self.rows_by_id[entry.id], approvals)
+        for entry in self.state._resident_rows.stream_loaded_entries(relevant, self.source.fd):
+            self._apply_semantic_entry(
+                entry, self.rows_by_id[entry.id], approvals, on_branch=entry.id in branch_ids,
+            )
 
     @staticmethod
     def _semantic_reason(error: ConversationIntegrityError) -> str:
@@ -520,6 +534,41 @@ class ConversationLogMixin:
         digest = hashlib.sha256(previous)
         digest.update(encoded_line)
         return digest.digest()
+
+    def linear_history_append(
+        self: ConversationStore, previous: tuple[int, bytes], previous_head: str,
+        current: tuple[int, bytes], current_head: str,
+    ) -> tuple[ConversationEntry, ...] | None:
+        """Prove a small, contiguous extension of a validated log and branch."""
+        old_offset, digest = previous
+        offset, current_digest = current
+        if not 0 < offset - old_offset <= 2 * 1024 * 1024:
+            return None
+        rows = self._resident_rows
+        refs = []
+        head = current_head
+        while offset > old_offset:
+            ref = rows.row_by_id(head)
+            if (
+                len(refs) == 64 or ref is None or ref.parent_id is None
+                or ref.length <= 0 or ref.offset + ref.length != offset
+            ):
+                return None
+            refs.append(ref)
+            offset, head = ref.offset, ref.parent_id
+        if offset != old_offset or head != previous_head:
+            return None
+        entries = []
+        for ref in reversed(refs):
+            entry = self.entry(ref)
+            encoded = self._encoded_entry_line(entry)
+            if len(encoded) != ref.length or (entry.id, entry.parent_id) != (ref.id, ref.parent_id):
+                return None
+            digest = self._next_entry_prefix_digest(digest, encoded)
+            entries.append(entry)
+        # Reuse the store's rolling prefix digest: a rewritten prefix or any
+        # physical row outside the proven ancestry cannot reach this digest.
+        return tuple(entries) if digest == current_digest else None
 
     def _record_entry_prefix(self: ConversationStore, encoded_line: bytes) -> None:
         """Advance the prefix digest by one row's `_encoded_entry_line` bytes."""
@@ -1049,7 +1098,8 @@ class ConversationLogMixin:
                             str(facts["prefix_digest"])
                         )
                         for entry in payloads:
-                            self._delivery_fold.apply(entry)
+                            if entry.type == "message":
+                                self._delivery_fold.apply(entry)
                         self._task_notification_ids = set()
                         self._sent_message_receipts = []
                         # Warm snapshots exclude delivery rows and delivery metadata.

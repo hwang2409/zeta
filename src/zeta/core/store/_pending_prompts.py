@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
+from ._delivery_fold import is_waking_notification
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -74,8 +75,8 @@ class PendingPromptStoreMixin:
             return_unread_follow_ups=return_unread_follow_ups,
         )
 
-    def _cancel_explicit_child(self) -> bool:
-        return self.pending_prompt_queue.cancel_explicit_child()
+    def _cancel_explicit_child(self, reason: str) -> bool:
+        return self.pending_prompt_queue.cancel_explicit_child(reason)
 
     def _explicit_finish_report(self) -> dict[str, object] | None:
         return self.pending_prompt_queue.explicit_finish_report()
@@ -243,7 +244,7 @@ class PendingPromptQueue:
                 entry
                 for notification_id, entry in self._store._delivery_fold.active_notifications.items()
                 if notification_id not in persisted_notification_ids
-                and entry.data.get("display_only") is not True
+                and is_waking_notification(entry.data)
             ]
             if pending_notifications:
                 return "pending notification must be read before finish"
@@ -269,7 +270,7 @@ class PendingPromptQueue:
             )
             return None
 
-    def cancel_explicit_child(self) -> bool:
+    def cancel_explicit_child(self, reason: str) -> bool:
         """Close admission unless an accepted finish already owns termination."""
         with self._lock():
             transition = self._terminal_transition_unlocked()
@@ -282,7 +283,10 @@ class PendingPromptQueue:
             rows.extend(
                 [
                     ("pending_queue_closed", {}),
-                    ("terminal_transition", {"action": "cancel"}),
+                    ("terminal_transition", {
+                        "action": "cancel",
+                        **({"reason": reason} if self._store.child_cancel_reason_enabled else {}),
+                    }),
                 ]
             )
             self._store._append_many_unlocked(rows)
@@ -291,6 +295,14 @@ class PendingPromptQueue:
     def explicit_finish_report(self) -> dict[str, object] | None:
         with self._lock():
             return self.explicit_finish_report_snapshot()
+
+    def cancel_reason_snapshot(self) -> str | None:
+        """The recorded reason of a winning cancel row; None for a legacy row or no cancel."""
+        transition = self._terminal_transition_unlocked()
+        if transition is None or transition.data["action"] != "cancel":
+            return None
+        reason = transition.data.get("reason")
+        return reason if type(reason) is str else None
 
     def explicit_finish_report_snapshot(self) -> dict[str, object] | None:
         """Read a report from state already loaded by this store's owner."""
@@ -320,7 +332,7 @@ class PendingPromptQueue:
             return False
         return not any(
             notification_id not in persisted_notification_ids
-            and entry.data.get("display_only") is not True
+            and is_waking_notification(entry.data)
             for notification_id, entry in self._store._delivery_fold.active_notifications.items()
         )
 
