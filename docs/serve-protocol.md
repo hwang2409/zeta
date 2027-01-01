@@ -92,9 +92,11 @@ can run per `ZETA_HOME`. Use `--ws-discovery PATH` with an absolute path to run
 another WebSocket server in the same home; its discovery file is written at
 `PATH` and its lock at `PATH.lock`. The parent directory is created with mode
 `0700` when needed. The transport supports text
-messages, fragmentation, ping, pong, and the close handshake. It does not
-negotiate extensions. Binary messages close with code `1003`, and messages over
-1 MiB close with code `1009`.
+messages, fragmentation, ping, pong, and the close handshake. It negotiates
+`permessage-deflate` (RFC 7692; server window 12 bits) when the client offers
+it, and sends uncompressed frames to a client that does not. Binary messages
+close with code `1003`, and messages over 1 MiB (after decompression) close
+with code `1009`.
 
 Every serve start creates separate random controller and observer bearer
 credentials. New clients should supply the credential in
