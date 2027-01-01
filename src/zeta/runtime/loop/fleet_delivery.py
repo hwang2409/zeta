@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +20,7 @@ from ...fleet.spool import (
     FleetPendingSend,
     FleetSpoolError,
     acknowledge_fleet_send,
+    fleet_spool_file,
     pending_fleet_sends,
 )
 from ...session_incarnation import SessionOwner, current_owner
@@ -29,6 +32,11 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _FLEET_POLL_SECONDS = 1.0
+_FLEET_FULL_POLL_SECONDS = 60.0  # backstop for a change the stat cannot see
+# A write this close to now may share its mtime with a write still to come
+# (coarse filesystem clocks), so it proves nothing. Scan instead.
+_FLEET_RACY_NS = 2_000_000_000
+_UNKNOWN = object()  # never equal to a recorded spool signature
 
 
 def _notification(item: FleetPendingSend) -> dict[str, Any]:
@@ -43,13 +51,40 @@ class _FleetReceiver:
         self.flow = flow
         self.after = 0
         self.failed = False
+        self._spool = fleet_spool_file(home, owner.source_session_id)
+        self._seen: object = _UNKNOWN
+        self._full_at = 0.0
+
+    def _signature(self) -> object:
+        try:
+            info = os.stat(self._spool, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return _UNKNOWN
+        if time.time_ns() - info.st_mtime_ns < _FLEET_RACY_NS:
+            return _UNKNOWN
+        return (info.st_ino, info.st_size, info.st_mtime_ns)
 
     async def poll(self) -> None:
+        # Every committed send rewrites the spool file (journal_mode DELETE, no
+        # WAL), so an unchanged file since a scan that succeeded with no items
+        # has nothing new. Stat before the scan: a send that commits during the
+        # scan changes the file after this signature. Only a clean empty scan
+        # records one, so items, a page cursor, or a failure scan again at once.
+        seen = self._signature()
+        now = asyncio.get_running_loop().time()
+        if seen is not _UNKNOWN and seen == self._seen and now - self._full_at < _FLEET_FULL_POLL_SECONDS:
+            return
+        self._seen = _UNKNOWN
+        self._full_at = now
         try:
             page = await asyncio.to_thread(pending_fleet_sends, self.home, self.owner, after=self.after)
             for item in page.items:
                 await self._deliver(item)
             self.after = page.next_after or 0
+            if not page.items:
+                self._seen = seen
         except (FleetSpoolError, OSError, ConversationGenerationConflict):
             if not self.failed:
                 _LOGGER.warning("fleet delivery temporarily unavailable for %s", self.owner.source_session_id, exc_info=True)
