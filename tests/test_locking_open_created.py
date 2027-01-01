@@ -175,4 +175,5 @@ def test_real_lock_sites_survive_the_darwin_create_race(
     except FileNotFoundError as exc:
         failure = exc
     assert failure is None, f"the loser of the create race failed: {failure}"
-    assert raced == [os.fspath(lock)], "the injected race did not hit the site's lock"
+    # a site may open its lock by path or by name under a directory fd
+    assert [Path(name).name for name in raced] == [lock.name], "the injected race did not hit the site's lock"

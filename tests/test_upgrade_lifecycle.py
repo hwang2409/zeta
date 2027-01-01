@@ -286,7 +286,7 @@ def make_builds(tmp_path):
                  "subscription_proxy/status.py", "upgrade/__init__.py", "upgrade/_receipt.py",
                  "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py", "upgrade/hooks.py",
                  "upgrade/host.py", "upgrade/drain.py", "upgrade/reopen.py", "upgrade/_launch.py", "cli/__init__.py",
-                 "cli/process_name.py"):
+                 "cli/process_name.py", "locking/__init__.py"):
         destination = package / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, destination)
