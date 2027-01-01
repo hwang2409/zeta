@@ -1230,10 +1230,10 @@ async def test_p06_2_inbox_tool_stays_off_event_loop(
     assert content["messages"] == []
 
 
+# Bare /inbox is a lockless snapshot; test_project_inbox covers it under a held lock.
 _SLASH_CASES = {
     "/project": "identity",
     "/memory": "memory",
-    "/inbox": "inbox",
 }
 
 
@@ -1241,10 +1241,8 @@ def _assert_slash_output(command: str, output: object) -> None:
     assert isinstance(output, str), repr(output)
     if command == "/project":
         assert "demo" in output, output
-    elif command == "/memory":
-        assert not output.startswith("memory:"), output
     else:
-        assert json.loads(output)["new"] == [], output
+        assert not output.startswith("memory:"), output
 
 
 @pytest.mark.parametrize("command", list(_SLASH_CASES))
@@ -1276,7 +1274,7 @@ async def test_p06_2_tui_project_surfaces_stay_off_event_loop(
         await asyncio.wait_for(app.close(), 30)
 
 
-@pytest.mark.parametrize("command", ["/memory", "/inbox"])
+@pytest.mark.parametrize("command", ["/memory"])
 async def test_p06_2_serve_project_surfaces_stay_off_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:

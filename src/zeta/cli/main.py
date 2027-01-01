@@ -17,21 +17,21 @@ from typing import TYPE_CHECKING
 
 from ..config.tool_policy import parse_tool_patterns
 from ..core.commands.completion import completion_script
+from ..core.gc_policy import freeze_heap_at_exit
 from ..core.session import SessionError, account_home, env_home
 from ..models.catalog import PROVIDERS, REMOVED_PROVIDER_ERROR
 from ..remote.update import add_remote_parser, run_remote_update
 from ..storage_format import (
     StorageFeature,
     StorageFormatError,
-    advance,
     feature_enabled,
-    writer_epoch,
 )
 from ..upgrade.host import park_finished
 from ..upgrade.lifecycle import RecoveryRequired
 from .relay import add_relay_parser
 from .resident import add_resident_parser
 from .retention import create_tui_app
+from .storage_format import add_storage_format_parser
 from .upgrade.command import add_upgrade_parser
 
 if TYPE_CHECKING:
@@ -354,6 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     accounts_parser.add_argument("--profile")
     accounts_parser.add_argument("--paste", action="store_true")
     from .decisions import add_subcommand as _add_decisions_subcommand
+    from .fleet import add_subcommand as _add_fleet_subcommand
     from .inbox import add_subcommand as _add_inbox_subcommand
     from .project import add_subcommand as _add_project_subcommand
     from .session import add_subcommand as _add_session_subcommand
@@ -363,6 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_project_subcommand(commands)
     _add_inbox_subcommand(commands)
     _add_decisions_subcommand(commands)
+    _add_fleet_subcommand(commands)
     _add_usage_subcommand(commands)
 
     otel = commands.add_parser("otel", help="OpenTelemetry tools")
@@ -422,6 +424,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_parser.add_argument(
         "--ws", dest="ws_port", type=int, help="also listen for WebSocket clients"
+    )
+    serve_parser.add_argument(
+        "--web", action="store_true", help="host the web app on the loopback WebSocket listener"
+    )
+    serve_parser.add_argument(
+        "--web-origin", metavar="URL", help="private HTTPS reverse-proxy origin (requires --web)"
     )
     serve_parser.add_argument(
         "--ws-discovery", help="write WebSocket discovery data to PATH instead of the default"
@@ -494,17 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_relay_parser(commands)
     add_resident_parser(commands)
     add_upgrade_parser(commands)
-    storage_format_parser = commands.add_parser(
-        "storage-format", help="manage the home stored-format gate"
-    )
-    storage_format_commands = storage_format_parser.add_subparsers(
-        dest="storage_format_action", required=True
-    )
-    storage_format_advance = storage_format_commands.add_parser("advance")
-    storage_format_advance.add_argument("--expected-epoch", type=int, required=True)
-    storage_format_advance.add_argument(
-        "--target-epoch", type=int, default=writer_epoch()
-    )
+    add_storage_format_parser(commands)
     completion_parser = commands.add_parser(
         "completion",
         help="print a static shell completion script",
@@ -1201,15 +1199,29 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     return await run_fork_stack(app, build_fork)
 
 
-def _main(argv: list[str] | None = None) -> int:
+def _main(
+    argv: list[str] | None = None, *, name_process: Callable[[], None] | None = None,
+    enter: Callable[[], None] | None = None,
+) -> int:
     original_argv = list(sys.argv[1:] if argv is None else argv)
     entrypoint = sys.argv[0]
     if original_argv[:2] == ["subscription-proxy", "codex"]:
         from ..subscription_proxy.codex_command import run_codex
 
+        if name_process is not None:
+            name_process()
+        if enter is not None:
+            enter()
         return asyncio.run(run_codex(original_argv[2:]))
     parser = build_parser()
     args = parser.parse_args(original_argv)
+    # The installed launcher names the process only once the route is known, so a
+    # read-only route (it sets names_process=False) never publishes the alias.
+    if name_process is not None and getattr(args, "names_process", True):
+        name_process()
+    # Every route, after any naming exec: the final image consumes an upgrade handoff.
+    if enter is not None:
+        enter()
     if args.command == "relay":
         return args.relay_handler(args)
     if args.command == "resident":
@@ -1372,6 +1384,10 @@ def _main(argv: list[str] | None = None) -> int:
         from .inbox import run as _run_inbox
 
         return _run_inbox(args)
+    if args.command == "fleet":
+        from .fleet import run as _run_fleet
+
+        return _run_fleet(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
         from .process_name import ensure_darwin_process_name_after_admission
@@ -1383,6 +1399,8 @@ def _main(argv: list[str] | None = None) -> int:
                 socket_path=args.socket_path,
                 port=args.port,
                 ws_port=args.ws_port,
+                web=args.web,
+                web_origin=args.web_origin,
                 ws_discovery=args.ws_discovery,
                 ws_origins=tuple(args.ws_origins),
                 provider=args.serve_provider or args.provider,
@@ -1431,17 +1449,7 @@ def _main(argv: list[str] | None = None) -> int:
     if args.command == "remote":
         return run_remote_update(args.host)
     if args.command == "storage-format":
-        try:
-            advance(
-                env_home(),
-                expected_epoch=args.expected_epoch,
-                target_epoch=args.target_epoch,
-            )
-        except StorageFormatError as exc:
-            print(f"zeta storage-format: {exc}", file=sys.stderr)
-            return 2
-        print(f"stored format advanced to epoch {args.target_epoch}")
-        return 0
+        return args.storage_format_handler(args)
     if args.command == "completion":
         print(completion_script(args.shell), end="")
         return 0
@@ -1483,9 +1491,13 @@ def _raise_open_file_limit() -> None:
         pass  # kern.maxfilesperproc may be lower; keep the inherited limit
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None, *, name_process: Callable[[], None] | None = None,
+    enter: Callable[[], None] | None = None,
+) -> int:
+    freeze_heap_at_exit()
     _raise_open_file_limit()
-    return _run_console(lambda: _main(argv))
+    return _run_console(lambda: _main(argv, name_process=name_process, enter=enter))
 
 
 __all__ = ["build_parser", "main"]

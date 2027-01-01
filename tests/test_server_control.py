@@ -974,7 +974,9 @@ async def test_display_only_idle_reaches_serve_without_parent_turn(
             assert "result" in sent
             await read_until(reader, _is_turn_end(session_id), what="digest turn_end")
             (request,) = backend.request_bytes
-            assert b"Ordinary child updates" in request
+            # A root idle notice is board-only: it reaches clients and history, never the model.
+            assert b"Ordinary child updates" not in request
+            assert b"child is idle" not in request
             assert notice_id not in root_loop.store.delivery_fold.active_notifications
             after = (await _request(
                 reader, writer, 5, "session_history", {"session_id": session_id},
@@ -1254,7 +1256,7 @@ async def test_state_change_waits_for_wake_in_setup_before_turn_start(
     loop = server.controllers.attached().runtime.loop
     in_setup = asyncio.Event()
     release_setup = asyncio.Event()
-    original_ensure = loop._ensure_mcp_servers
+    original_ensure = loop.ensure_mcp_servers_for_dispatch
 
     async def held_ensure() -> None:
         in_setup.set()
@@ -1262,7 +1264,7 @@ async def test_state_change_waits_for_wake_in_setup_before_turn_start(
         await original_ensure()
 
     # test-contract: seam MCP startup is the slow step a wake runs before turn_start
-    monkeypatch.setattr(loop, "_ensure_mcp_servers", held_ensure)
+    monkeypatch.setattr(loop, "ensure_mcp_servers_for_dispatch", held_ensure)
     try:
         model = server.controllers.attached().runtime.model
         opened = server.controllers.attached().runtime.opened
@@ -1314,7 +1316,7 @@ async def test_running_slash_command_holds_wake_start_until_it_ends(
     # set when the wake either waits on the start gate or reaches its setup.
     wake_progressed = asyncio.Event()
     original_model = ServerSlashSession.slash_model
-    original_ensure = loop._ensure_mcp_servers
+    original_ensure = loop.ensure_mcp_servers_for_dispatch
 
     async def held_model(self, args: str) -> str:
         in_command.set()
@@ -1329,7 +1331,7 @@ async def test_running_slash_command_holds_wake_start_until_it_ends(
 
     monkeypatch.setattr(ServerSlashSession, "slash_model", held_model)
     # test-contract: seam MCP startup is the first wake step after its start gate
-    monkeypatch.setattr(loop, "_ensure_mcp_servers", observed_ensure)
+    monkeypatch.setattr(loop, "ensure_mcp_servers_for_dispatch", observed_ensure)
     # test-contract: seam signal when the wake waits on the start gate; absent on old code
     monkeypatch.setattr(
         server.controllers.attached().control,
@@ -1393,7 +1395,7 @@ async def test_wake_waits_for_change_that_takes_hold_as_first_releases(
     in_command = asyncio.Event()
     release_command = asyncio.Event()
     original_model = ServerSlashSession.slash_model
-    original_ensure = loop._ensure_mcp_servers
+    original_ensure = loop.ensure_mcp_servers_for_dispatch
 
     async def held_model(self, args: str) -> str:
         in_command.set()
@@ -1407,7 +1409,7 @@ async def test_wake_waits_for_change_that_takes_hold_as_first_releases(
     gate = _SecondHoldOnRelease(server.controllers.attached().control, order)
     monkeypatch.setattr(ServerSlashSession, "slash_model", held_model)
     # test-contract: seam MCP startup is the first wake step after its start gate
-    monkeypatch.setattr(loop, "_ensure_mcp_servers", observed_ensure)
+    monkeypatch.setattr(loop, "ensure_mcp_servers_for_dispatch", observed_ensure)
     # test-contract: seam a second state change takes the hold in the tick the first releases it
     monkeypatch.setattr(server.controllers.attached().control, "_no_state_change", gate)
     try:

@@ -3,6 +3,7 @@ import copy
 import json
 import random
 import re
+import sqlite3
 import threading
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
@@ -4377,6 +4378,257 @@ def test_oversized_recall_range_pages_one_entry_without_losing_content(
     assert '"content":"oversized result ' in expected
 
 
+def _full_scan_recall_range(
+    branch: Sequence[ConversationEntry], start: int, end: int, offset: int, max_chars: int,
+) -> str:
+    # Pre-bounding selection: resolve coverage from decoded entries, not refs.
+    ranges = eviction_module.active_compacted_ranges(branch)
+    selected = [
+        entry for entry in branch
+        if start <= entry.seq <= end and (
+            entry.type == "message"
+            or (
+                entry.type == "compaction"
+                and entry.data.get("kind") != "evict"
+                and any(lo <= entry.seq <= hi for lo, hi in ranges)
+            )
+        )
+    ]
+    if not selected:
+        return eviction_module.RECALL_NO_RANGE_MATCH
+    return eviction_module._render_range(
+        selected, offset=offset, max_chars=min(max_chars, eviction_module.RECALL_HARD_MAX_CHARS),
+        requested_start=start, requested_end=end,
+    )
+
+
+def test_recall_range_matches_full_scan(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        assert recall_history(store, seq_start=1, seq_end=2) == _full_scan_recall_range(
+            (), 1, 2, 0, 8000,
+        )
+        root = store.append_message(text(MessageRole.USER, "root"))
+        shared_marker = store.append_compaction_marker("shared summary", root.seq, root.seq)
+        forkpoint = store.append_message(with_message_origin(
+            text(MessageRole.USER, "fork point"), MessageOrigin.USER,
+        ))
+        inactive = store.append_message(text(MessageRole.ASSISTANT, "inactive"))
+        store.append_compaction_marker("inactive cover", shared_marker.seq, shared_marker.seq)
+        store.append_message_fork(forkpoint.id)
+        long = store.append_message(text(MessageRole.USER, "page café 🙂\n" * 3000))
+        uncovered = store.append_compaction_marker("uncovered", long.seq, long.seq)
+        covered = store.append_compaction_marker("covered", root.seq, root.seq)
+        fourth = store.append_compaction_marker("fourth summary", root.seq, root.seq)
+        stale = store.append_compaction_marker("stale cover", fourth.seq, fourth.seq)
+        obsolete = store.append_compaction_marker(
+            "obsolete cover", uncovered.seq, uncovered.seq, replaces=[stale.id],
+        )
+        latest = store.append_compaction_marker(
+            "live cover", covered.seq, covered.seq, replaces=[covered.id, obsolete.id],
+        )
+        tail = store.append_message(text(MessageRole.USER, "visible tail"))
+        branch = tuple(store.stream_rows(store.branch_refs()))
+        # latest replaces obsolete, but obsolete's replacement of stale still counts.
+        assert recall_history(
+            store, seq_start=fourth.seq, seq_end=fourth.seq,
+        ) == eviction_module.RECALL_NO_RANGE_MATCH
+        for case, start, end, offset, max_chars in (
+            ("visible", tail.seq, tail.seq, 0, 8000),
+            ("compacted original", root.seq, root.seq, 0, 8000),
+            ("covered, replaced marker", covered.seq, covered.seq, 0, 8000),
+            ("superseded cover", uncovered.seq, uncovered.seq, 0, 8000),
+            ("chained supersession", fourth.seq, fourth.seq, 0, 8000),
+            ("uncovered marker", latest.seq, latest.seq, 0, 8000),
+            ("inactive cover", shared_marker.seq, shared_marker.seq, 0, 8000),
+            ("branch gap", inactive.seq, inactive.seq, 0, 8000),
+            ("cross fork", root.seq, long.seq, 0, 8000),
+            ("out of range", tail.seq + 1, tail.seq + 10, 0, 8000),
+            ("first page", long.seq, tail.seq, 0, 80),
+            ("next page", long.seq, tail.seq, 80, 80),
+            ("hard cap", long.seq, tail.seq, 0, 100_000),
+            ("past last page", long.seq, tail.seq, 100_000, 80),
+        ):
+            assert recall_history(
+                store, seq_start=start, seq_end=end, offset=offset, max_chars=max_chars,
+            ) == _full_scan_recall_range(branch, start, end, offset, max_chars), case
+    finally:
+        store.close()
+
+
+def test_recall_range_seeded_full_scan_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = random.Random(2597)
+    # test-contract: seam normal recalls must not run the fallback, even on summary windows.
+    monkeypatch.setattr(eviction_module, "_scan_recall_range", lambda *_: pytest.fail("unexpected scan"))
+    for trial in range(12):
+        with ConversationStore(tmp_path / str(trial)) as store:
+            root = store.append_message(text(MessageRole.USER, "root"))
+            target = store.append_compaction_marker("target", root.seq, root.seq)
+            stale = store.append_compaction_marker("stale", target.seq, target.seq)
+            middle = store.append_compaction_marker("middle", root.seq, root.seq, replaces=[stale.id])
+            newest = store.append_compaction_marker("newest", middle.seq, middle.seq, replaces=[middle.id])
+            anchor = store.append_message(text(MessageRole.USER, "fork anchor"))
+            rows = [anchor]
+            for i in range(rng.randint(20, 45)):
+                parent = rng.choice(rows).id if rng.random() < 0.25 else None
+                if rng.random() < 0.4:
+                    lo, hi = sorted(rng.choices([root.seq, *(row.seq for row in rows)], k=2))
+                    marker_ids = [row.id for row in rows if row.type == "compaction"]
+                    rows.append(store.append_compaction_marker(
+                        f"summary {i}", lo, hi, parent_id=parent,
+                        replaces=rng.sample(marker_ids, min(len(marker_ids), rng.randrange(3))),
+                    ))
+                else:
+                    rows.append(store.append_message(
+                        text(MessageRole.ASSISTANT, f"row {i} café\n" * rng.randint(1, 250)),
+                        parent_id=parent,
+                    ))
+            branch = branch_entries(store)
+            active_seqs = {entry.seq for entry in branch}
+            last = rows[-1].seq
+            ranges = [(seq, seq) for seq in (target.seq, middle.seq, newest.seq, last + 1)]
+            ranges += [(row.seq, row.seq) for row in rows if row.seq not in active_seqs]
+            for _ in range(80):
+                lo = rng.randint(1, last + 2)
+                hi = lo if rng.random() < 0.5 else rng.randint(lo, last + 3)
+                ranges.append((lo, hi))
+            for lo, hi in ranges:
+                cap = rng.choice([1, 50, 317, 8000, 100_000])
+                offset = rng.choice([0, 0, cap, rng.randint(1, 5000), 100_000])
+                assert recall_history(
+                    store, seq_start=lo, seq_end=hi, offset=offset, max_chars=cap,
+                ) == _full_scan_recall_range(branch, lo, hi, offset, cap), (trial, lo, hi, offset, cap)
+
+
+@pytest.mark.parametrize("fault", ["bounds", "order", "branch", "window-marker", "cover-marker"])
+def test_recall_range_falls_back_when_selection_is_not_proven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    from zeta.core.store import _rows as rows_module
+
+    with ConversationStore(tmp_path) as store:
+        first = store.append_message(text(MessageRole.USER, "first"))
+        summary = store.append_compaction_marker("covered summary", first.seq, first.seq)
+        cover = store.append_compaction_marker("cover", summary.seq, summary.seq)
+        start, end = (first.seq, summary.seq) if fault == "order" else (summary.seq, summary.seq)
+        branch = branch_entries(store)
+        expected = _full_scan_recall_range(branch, start, end, 0, 8000)
+        assert "covered summary" in expected
+        resident = store._resident_rows
+        refs = store.branch_refs()
+        # test-contract: seam invalidate only the bounded selection; keep the fallback's input intact.
+        monkeypatch.setattr(store, "branch_refs", lambda: refs)
+        if fault == "bounds":
+            monkeypatch.setattr(rows_module, "bisect_right", lambda *_, **__: len(refs))
+        elif fault == "order":
+            monkeypatch.setattr(resident, "branch_refs", lambda: (refs[1], refs[0], refs[2]))
+        elif fault == "branch":
+            # test-contract: seam remove active membership from one otherwise valid ref.
+            monkeypatch.setattr(resident, "_context_source_seqs", {first.seq, cover.seq})
+        else:
+            unverified = summary.seq if fault == "window-marker" else cover.seq
+            unverified_refs = tuple(
+                replace(ref, marker_facts_verified=False) if ref.seq == unverified else ref
+                for ref in refs
+            )
+            monkeypatch.setattr(resident, "branch_refs", lambda: unverified_refs)
+            # test-contract: seam preserve branch membership while invalidating provenance only.
+            monkeypatch.setattr(resident, "_rows_by_id", {ref.id: ref for ref in unverified_refs})
+        scanned = []
+        stream = store.stream_rows
+
+        def track_stream(selected: Sequence[rows_module.RowRef]):
+            scanned.append(tuple(ref.seq for ref in selected))
+            return stream(selected)
+
+        monkeypatch.setattr(store, "stream_rows", track_stream)
+        assert recall_history(store, seq_start=start, seq_end=end) == expected
+        assert scanned == [tuple(entry.seq for entry in branch)]
+
+
+def test_recall_range_uses_payload_marker_facts_on_warm_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.core.store._rows import ResidentRows
+
+    with ConversationStore(tmp_path, session_id="warm-recall") as store:
+        original = store.append_message(text(MessageRole.ASSISTANT, "original"))
+        summary = store.append_compaction_marker("covered summary", original.seq, original.seq)
+        cover = store.append_compaction_marker(
+            "abandoned cover", summary.seq, summary.seq, replaces=[summary.id],
+        )
+        expected = _full_scan_recall_range(branch_entries(store), summary.seq, summary.seq, 0, 8000)
+        assert "covered summary" in expected
+        store.append_message(text(MessageRole.ASSISTANT, "other branch"), parent_id=summary.id)
+
+    # Only the derived bounds are stale. Indexed payloads and their digest still match.
+    with sqlite3.connect(store.session_dir / "history-index.sqlite3") as connection:
+        connection.execute(
+            "UPDATE warm_rows SET facts=? WHERE seq=?",
+            (json.dumps([original.seq, original.seq, [summary.id], "summary"]), cover.seq),
+        )
+
+    def fail_full_scan(*args: object) -> None:
+        pytest.fail("verified warm marker facts must not require a full scan")
+
+    hydrated = []
+    warm = ResidentRows.warm
+
+    def record_warm_payloads(raw_rows, payloads, **kwargs):
+        hydrated.extend(entry.seq for entry in payloads)
+        return warm(raw_rows, payloads, **kwargs)
+
+    # test-contract: seam force warm open and record hydration before resident trimming.
+    monkeypatch.setattr(ConversationStore, "_iter_physical_rows", fail_full_scan)
+    monkeypatch.setattr(ResidentRows, "warm", staticmethod(record_warm_payloads))
+    # test-contract: seam warm-open recall must use the bounded path.
+    monkeypatch.setattr(eviction_module, "_scan_recall_range", fail_full_scan)
+    with ConversationStore(tmp_path, session_id="warm-recall") as reopened:
+        assert summary.seq in hydrated
+        assert cover.seq not in hydrated
+        assert recall_history(
+            reopened, seq_start=summary.seq, seq_end=summary.seq,
+        ) == eviction_module.RECALL_NO_RANGE_MATCH
+        reopened.append_message(text(MessageRole.ASSISTANT, "reactivated"), parent_id=cover.id)
+        assert recall_history(reopened, seq_start=summary.seq, seq_end=summary.seq) == expected
+
+
+def test_recall_range_decodes_only_requested_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zeta.core.store._rows import ResidentRows, RowRef
+
+    monkeypatch.setenv("ZETA_STORE_PAYLOAD_CACHE_BYTES", "0")
+    store = ConversationStore(tmp_path)
+    try:
+        root = store.append_message(text(MessageRole.USER, "root"))
+        summary = store.append_compaction_marker("cold summary", root.seq, root.seq)
+        _long_tool_session(store)
+        refs = store.branch_refs()
+        target = refs[3].seq
+        store.append_compaction_marker(
+            "live cover", root.seq, refs[-2].seq, replaces=[summary.id],
+        )
+        decoded: list[int] = []
+        decode = ResidentRows._decode
+
+        def counted(self: ResidentRows, fd: int, ref: RowRef) -> ConversationEntry:
+            decoded.append(ref.seq)
+            return decode(self, fd, ref)
+
+        # test-contract: complexity count actual cold payload decodes, not wall time.
+        monkeypatch.setattr(ResidentRows, "_decode", counted)
+        for seq in (target, summary.seq):
+            decoded.clear()
+            assert recall_history(store, seq_start=seq, seq_end=seq).startswith(f"seq {seq}:")
+            # test-contract: complexity only the requested cold row may be decoded.
+            assert decoded == [seq]
+    finally:
+        store.close()
+
+
 def test_recall_query_mode_is_unchanged_by_range_pagination(tmp_path: Path) -> None:
     store = ConversationStore(tmp_path)
     entry = store.append_message(with_message_origin(text(MessageRole.USER, "searchable pagination needle"), MessageOrigin.USER))
@@ -4424,6 +4676,57 @@ def test_recall_query_matches_non_ascii_text(tmp_path: Path, needle: str) -> Non
 
     assert "No matching compacted messages" not in found
     assert f"seq {entry.seq}:" in found
+
+
+def test_recall_query_renders_only_shown_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ConversationStore(tmp_path)
+    try:
+        first_seq = 0
+        last_seq = 0
+        for idx in range(1_000):
+            if idx < 50:
+                body = f"entry {idx} alpha needle payload " + ("x" * 120)
+            elif idx < 55:
+                body = f"entry {idx} rare sentinel payload"
+            else:
+                body = f"entry {idx} unrelated filler payload " + ("y" * 120)
+            entry = store.append_message(
+                with_message_origin(text(MessageRole.USER, body), MessageOrigin.USER)
+            )
+            if idx == 0:
+                first_seq = entry.seq
+            last_seq = entry.seq
+        store.append_compaction_marker("summary", first_seq, last_seq)
+
+        original_render = eviction_module._render_entry
+        render_calls = 0
+
+        def counting_render(entry: ConversationEntry) -> str:
+            nonlocal render_calls
+            render_calls += 1
+            return original_render(entry)
+
+        # test-contract: complexity render count is the measured cost; no public interface exposes it
+        monkeypatch.setattr(eviction_module, "_render_entry", counting_render)
+
+        render_calls = 0
+        many = recall_history(store, query="alpha needle")
+        assert len(many.splitlines()) == 20
+        assert render_calls <= 20
+
+        render_calls = 0
+        few = recall_history(store, query="rare sentinel")
+        assert len(few.splitlines()) == 5
+        assert render_calls <= 5
+
+        render_calls = 0
+        none = recall_history(store, query="absent token")
+        assert none == eviction_module.RECALL_NO_QUERY_MATCH
+        assert render_calls == 0
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio

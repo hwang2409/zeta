@@ -106,11 +106,16 @@ class IncrementalValidationMixin:
             self._entry_ids.add(ref.id)
         approvals = _ApprovalValidationOverlay()
         fold = DeliveryFold()
-        branch = self._resident_rows.stream_rows(self._resident_rows.branch_refs())
-        for index, entry in enumerate(branch):
+        branch_ids = {ref.id for ref in self._resident_rows.branch_refs()}
+        relevant = (ref for ref in self._resident_rows.rows if ref.id in branch_ids
+                    or ref.type in {"notification", "notification_ack", "notification_tui_presented"})
+        for index, entry in enumerate(self._resident_rows.stream_rows(relevant)):
             if index and index % 64 == 0:
                 time.sleep(0.0001)
-            fold.apply(entry, approvals)
+            if entry.id in branch_ids:
+                fold.apply(entry, approvals)
+            else:
+                fold.apply_off_branch(entry)
         self._delivery_fold = fold
 
     def _validate_linear_tail(self, entries: list[ConversationEntry]) -> None:

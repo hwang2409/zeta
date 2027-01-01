@@ -414,7 +414,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                 if event == "send":
                     await owner.send(enqueue)
                 elif event == "cancel":
-                    request = owner.request_cancel()
+                    request = owner.request_cancel("unspecified")
                     assert await await_or_fail(request.confirmation, what="cancel wins")
                 elif event == "shutdown":
                     owner.quiesce()
@@ -519,7 +519,7 @@ async def test_provider_owner_transition_table(tmp_path, monkeypatch, phase, wri
                     assert state["state"] == ("canceled" if event == "cancel" else "completed")
                     assert "retrying" not in state["current_step"]
                     assert len(receipts) == 1
-                    assert not await owner.cancel(), "a second terminal transition must lose"
+                    assert not await owner.cancel("unspecified"), "a second terminal transition must lose"
                     if event in {"cancel", "finish"}:
                         assert not replayed.is_set()
             finally:

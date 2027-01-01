@@ -13,11 +13,6 @@ from pathlib import Path
 from ...locking import RETENTION_HOME_ID, domain_lock_name
 from ...storage_format import StorageFeature, feature_enabled, verify
 
-
-class RetentionYieldError(RuntimeError):
-    """Retention did not release the requested resource in time."""
-
-
 _WAIT_DEADLINE = 2.0
 
 
@@ -60,14 +55,26 @@ def _enabled(home: Path, observed_epoch: int | None) -> bool:
     return feature_enabled(epoch, StorageFeature.SESSION_RETENTION_ACTIVATION)
 
 
-def _off_loop() -> None:
+def _on_loop() -> bool:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return
-    from ..session_files import require_off_loop_lock
+        return False
+    return True
 
-    require_off_loop_lock("retention yield")
+
+def retention_home(root: Path) -> Path:
+    """Return the home whose retention gate covers stores under ``root``.
+
+    A root store lives in ``<home>/sessions``; a child store in
+    ``<home>/sessions/<id>/agents`` (nested once per level). Stripping the
+    ``<id>/agents`` levels lets child openers take the same yield path as
+    root openers instead of refusing on a missing home manifest.
+    """
+    root = Path(root)
+    while root.name == "agents" and root.parent.name:
+        root = root.parent.parent
+    return root.parent
 
 
 def acquire_after_retention_yield(
@@ -102,17 +109,20 @@ def acquire_after_retention_yield(
             refused = exc
     else:
         raise blocked(refused) from refused
+    # an event-loop thread must not wait: it keeps the typed refusal it got
+    # before the yield path existed, which its caller already handles.
+    if _on_loop():
+        os.close(active_fd)
+        raise blocked(refused) from refused
     request_fd = _existing_lock(home, "user-open-request")
     if request_fd is None:
         os.close(active_fd)
         raise blocked(refused) from refused
     try:
-        _off_loop()
         fcntl.flock(request_fd, fcntl.LOCK_SH)
         try:
             fcntl.flock(active_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            _off_loop()
             deadline = clock() + timeout
             while True:
                 try:
@@ -130,9 +140,9 @@ def acquire_after_retention_yield(
             try:
                 fcntl.flock(active_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as still_active:
-                raise RetentionYieldError(
-                    "retention did not yield to user open"
-                ) from still_active
+                # a pass that did not yield in time is the caller's typed
+                # refusal too, so every existing in-use handler covers it.
+                raise blocked(second) from still_active
             raise blocked(second) from second
     finally:
         fcntl.flock(request_fd, fcntl.LOCK_UN)

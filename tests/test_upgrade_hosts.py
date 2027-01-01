@@ -229,15 +229,15 @@ def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp
     life.publish_parked(home=home, attempt=attempt, handoff=handoff, clean_teardown=True, writers_released=True)
     life.publish_outcome(home=home, attempt=attempt, outcome="aborted", parked=(handoff,))
 
-    def inherited_launch(*, inherited_handoff):
+    def inherited_launch(inherited):
         # test-contract: seam simulate trusted waiter inheritance without host exec.
-        monkeypatch.setattr(life, "_handoff", inherited_handoff)
+        monkeypatch.setattr(life, "_handoff", inherited)
         return True
 
     # test-contract: seam the inherited channel has its own subprocess test.
     monkeypatch.setattr(_waiter, "take_handoff", lambda: handoff)
     # test-contract: seam launch capture has its own subprocess test.
-    monkeypatch.setattr(life, "_capture_launch", inherited_launch)
+    monkeypatch.setattr(life, "_inherit_handoff", inherited_launch)
     # test-contract: seam one process-wide startup slot; restored after the test.
     monkeypatch.setattr(hooks, "_startup", None, raising=False)
     host.enter_handoff()
@@ -313,7 +313,7 @@ async def test_reopen_names_a_root_whose_activation_fails(upgrade_home):  # noqa
 
 @pytest.mark.asyncio
 async def test_serve_request_declines_a_drain_then_an_idle_serve_closes_and_parks(tmp_path, monkeypatch, fresh_host):
-    from zeta.server.upgrade_host import drain_serve
+    from zeta.upgrade.serve_host import drain_serve
 
     home = tmp_path.resolve() / "home"
     home.mkdir(mode=0o700)

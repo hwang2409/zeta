@@ -14,10 +14,10 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..upgrade import drain, hooks, host, lifecycle, watch
+from . import drain, hooks, host, lifecycle, watch
 
 if TYPE_CHECKING:
-    from .server import ZetaServer
+    from ..server.server import ZetaServer
 
 
 class _ServeFence:

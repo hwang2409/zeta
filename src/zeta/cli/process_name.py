@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..upgrade import hooks as upgrade_hooks
-from ..upgrade.hooks import cli_startup
+from ..upgrade.hooks import cli_handoff, cli_startup
 
 _ORIGINAL_PYTHON = "_ZETA_ORIGINAL_PYTHON"
 _ALIAS_ROOT_NAME = "process-name"
@@ -36,12 +36,16 @@ class _QualifiedSource:
 
 
 def main() -> int:
-    _name_console_process()
-    # After naming: a Darwin alias exec must not run before the handoff is consumed.
+    # Before host imports: the install fence and the build pin (an inherited
+    # handoff stays in the environment and its channel stays open).
     cli_startup()
     from .main import main as run
 
-    return run()
+    # The CLI names the process once it has selected the route: the macOS alias
+    # writes under the home and re-executes, so a read-only route must skip it.
+    # `enter` then runs on every route, in the final image after any alias exec,
+    # and consumes an inherited upgrade handoff there.
+    return run(name_process=_name_console_process, enter=cli_handoff)
 
 
 def _name_console_process() -> None:

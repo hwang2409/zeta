@@ -378,9 +378,10 @@ from zeta.upgrade import lifecycle as life, _waiter
 home = Path('home').resolve()
 root = life.Root('lead', '1' * 32)
 try:
+    assert life._capture_launch()
     handoff = _waiter.take_handoff()
-    assert life._capture_launch(inherited_handoff=handoff)
     if handoff is not None:
+        assert life._inherit_handoff(handoff)
         claim, = life.pending_reopens(home=home, surface='serve')
         assert claim.root == root
         with Path('writer.lock').open('rb') as writer:
@@ -460,7 +461,14 @@ home = Path('home').resolve()
 root = life.Root('lead', '1' * 32)
 
 
-def run():
+named = []
+
+
+def run(*, name_process, enter):
+    # Stand-in for `cli.main._main`: name only on a writing route, then enter on every route.
+    if sys.argv[2] != 'readonly':
+        name_process()
+    enter()
     activated = []
 
     async def reopen_root(session_id):
@@ -471,7 +479,7 @@ def run():
         asyncio.run(hooks.serve_startup(home, reopen_root))
     print(json.dumps({'pid': os.getpid(), 'armed': armed, 'activated': activated,
                       'pending': [claim.root.session_id for claim in life.pending_reopens(home=home, surface='serve')],
-                      'admitting': hooks.tui_input_admission(None), 'args': sys.argv[1:]}))
+                      'admitting': hooks.tui_input_admission(None), 'args': sys.argv[1:], 'named': named}))
     return 0
 
 
@@ -480,6 +488,9 @@ if hooks.HANDOFF_ENV in os.environ or 'FIXTURE_ALIASED' in os.environ:
     from zeta.cli import process_name
 
     def name_process():
+        # The handoff is still unconsumed here; the final image consumes it.
+        assert hooks.HANDOFF_ENV in os.environ and life._handoff is None
+        named.append(sys.argv[2])
         # Stand-in for the Darwin alias exec: a fresh image with the same pid, env and fds.
         if sys.argv[2] == 'alias' and 'FIXTURE_ALIASED' not in os.environ:
             os.environ['FIXTURE_ALIASED'] = '1'
@@ -509,7 +520,7 @@ _waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, *sys.ar
 """
 
 
-@pytest.mark.parametrize("entry", ["direct", "alias"])
+@pytest.mark.parametrize("entry", ["direct", "alias", "readonly"])
 def test_relaunch_through_console_entry_reopens_its_roots(tmp_path, upgrade_home, entry):
     fixture = upgrade_home("serve")
     _, env, _, _, _ = make_builds(tmp_path)
@@ -540,7 +551,8 @@ def test_relaunch_through_console_entry_reopens_its_roots(tmp_path, upgrade_home
 
     assert host.returncode == 0, stderr
     assert json.loads(stdout) == {"pid": host.pid, "armed": True, "activated": ["lead"], "pending": [],
-                                  "admitting": True, "args": args}
+                                  "admitting": True, "args": args,
+                                  "named": [] if entry == "readonly" else [entry]}
 
 
 @pytest.mark.asyncio

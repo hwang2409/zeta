@@ -179,21 +179,26 @@ _captured = False
 _handoff: Handoff | None = None
 
 
-def _capture_launch(*, inherited_handoff: Handoff | None = None) -> bool:
+def _capture_launch() -> bool:
     """Trusted entry only, under the install fence, before host imports/admission."""
-    global _captured, _launch, _handoff
+    global _captured, _launch
     if _captured:
         raise RuntimeError("upgrade launch provenance already captured")
     _captured = True
-    _handoff = inherited_handoff  # keep failed handoffs distinct from ordinary startup
     try:
-        process = process_identity()
-        if inherited_handoff is not None and process != (inherited_handoff.pid, inherited_handoff.birth):
-            return False
-        _launch = _Launch(verify_build(), process)
+        _launch = _Launch(verify_build(), process_identity())
     except (*_INVALID, subprocess.SubprocessError, RuntimeError):
         return False
     return True
+
+
+def _inherit_handoff(handoff: Handoff) -> bool:
+    """Bind an inherited handoff to this launch's pin; True only if the parked host is this process."""
+    global _handoff
+    if _handoff is not None:
+        raise RuntimeError("upgrade handoff already inherited")
+    _handoff = handoff  # keep failed handoffs distinct from ordinary startup
+    return _launch is not None and _launch.process == (handoff.pid, handoff.birth)
 
 
 def _actual_build() -> Build | None:

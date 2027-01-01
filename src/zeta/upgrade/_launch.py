@@ -20,6 +20,8 @@ from .hooks import HANDOFF_ENV
 INSTALL_LOCK = "zeta-install.lock"
 # This image's shared install lock; never closed before exit or exec.
 _install_fd: int | None = None
+# Set by `enter` when this image inherited an upgrade handoff it has not consumed yet.
+_relaunch = False
 
 
 def install_lock(checkout: Path) -> Path | None:
@@ -74,21 +76,35 @@ def _refuse_recovery(home: Path | None) -> None:
 
 
 def enter(argv: list[str] | None = None) -> None:
-    """Console entry admission. `zeta upgrade` itself is never fenced."""
+    """Console entry admission, before host imports. `zeta upgrade` itself is never fenced.
+
+    A relaunch only pins its build here; `take_relaunch` consumes its handoff
+    in the final image.
+    """
+    global _relaunch
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["upgrade"]:
         return
     relaunch = HANDOFF_ENV in os.environ
     waited = _hold_install(notice="zeta: waiting for an upgrade of this install to finish")
-    if relaunch:
-        from .host import enter_handoff
-
-        enter_handoff()
-        return
-    if waited:
-        raise SystemExit("zeta: an upgrade finished while this command waited; run it again")
-    _refuse_recovery(_home())
+    if not relaunch:
+        if waited:
+            raise SystemExit("zeta: an upgrade finished while this command waited; run it again")
+        _refuse_recovery(_home())
     from . import lifecycle
 
-    # Ordinary startup pins its build too, so a later drain can prove it.
+    # Every launch pins its build before host imports, so a later drain or a
+    # relaunch's handoff can prove it.
     lifecycle._capture_launch()
+    _relaunch = relaunch
+
+
+def take_relaunch() -> None:
+    """After process naming, in the final image: consume an inherited handoff once."""
+    global _relaunch
+    if not _relaunch:
+        return
+    _relaunch = False
+    from .host import enter_handoff
+
+    enter_handoff()

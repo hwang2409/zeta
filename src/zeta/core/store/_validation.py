@@ -19,13 +19,16 @@ from ...protocol.types import (
     _validate_json_value,
     bounded_child_harness,
 )
-from ...storage_format import reject_unknown_keys
+from ...storage_format import reject_unknown_keys, require_closed_variant
+from ..child_notice import validate_child_notice
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
     public_notification_fields,
     read_policy_bounds,
 )
 from .eviction_view import MAX_VIEW_ZLIB_BYTES
+
+FLEET_NOTIFICATION_KIND = "fleet_message"
 
 MAX_AGENT_NOTIFICATION_TEXT = 10_000
 _MAX_ORPHANED_FROM_LENGTH = 512
@@ -80,6 +83,8 @@ def validate_terminal_transition_data(data: Mapping[str, Any]) -> None:
     report = data.get("report")
     if "report" in data:
         reject_unknown_keys(data, "response_action_report")
+    elif "reason" in data:
+        reject_unknown_keys(data, "response_action_reason")
     else:
         reject_unknown_keys(data, "response_action")
     if isinstance(report, dict):
@@ -87,8 +92,10 @@ def validate_terminal_transition_data(data: Mapping[str, Any]) -> None:
     if action not in {"finish", "cancel"}:
         raise ValueError("invalid terminal transition")
     if action == "cancel":
-        if set(data) != {"action"}:
+        if set(data) - {"action", "reason"}:
             raise ValueError("cancel transition cannot contain a report")
+        if "reason" in data:
+            require_closed_variant("child_cancel.reason", data["reason"])
         return
     if (
         set(data) != {"action", "report"}
@@ -341,7 +348,15 @@ def validate_child_recovered(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid child recovery notice")
 
 
+def _validate_fleet_notification(data: Mapping[str, Any]) -> None:
+    # Fleet also uses session publication helpers; defer that import until decode.
+    from ...fleet.provenance import validate_fleet_notification
+
+    validate_fleet_notification(data)
+
+
 NOTIFICATION_VALIDATORS = {
+    FLEET_NOTIFICATION_KIND: _validate_fleet_notification,
     "child_recovered": validate_child_recovered,
     "child_suspended": validate_child_recovered,
     AGENT_COMPLETION_NOTIFICATION_KIND: validate_agent_notification_data,
@@ -369,11 +384,16 @@ def validate_notification_data(data: Mapping[str, Any]) -> None:
         validator = NOTIFICATION_VALIDATORS[kind]
     except (KeyError, TypeError):
         raise ValueError("unknown notification kind") from None
+    if kind == FLEET_NOTIFICATION_KIND:
+        validate_child_notice(data)
+        validator(data)
+        return
     if DELIVERY_POLICY_BOUNDS in data:
         read_policy_bounds(data)
         data = public_notification_fields(data)
     if "origin" not in data:
         data = {**data, "origin": "notification"}
+    validate_child_notice(data)
     validator(data)
 
 

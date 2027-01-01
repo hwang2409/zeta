@@ -236,15 +236,15 @@ class MCPServerActor(MCPDefinitionPublisher):
             self._task = asyncio.create_task(self._run())
         return self._task
 
-    async def wait_started(
-        self,
-        notice_sink: NoticeSink | None = None,
-    ) -> MCPServerStatus:
+    async def wait_started(self, notice_sink: NoticeSink | None = None) -> MCPServerStatus:
+        return await asyncio.shield(self.request_start(notice_sink))
+
+    def request_start(self, notice_sink: NoticeSink | None = None) -> asyncio.Future[MCPServerStatus]:
+        # The actor owns the setup; the future only reports when it settled.
+        future: asyncio.Future[MCPServerStatus] = asyncio.get_running_loop().create_future()
         if self.is_terminal:
-            return _unavailable_status(self.name, self.config)
-        future: asyncio.Future[MCPServerStatus] = (
-            asyncio.get_running_loop().create_future()
-        )
+            future.set_result(_unavailable_status(self.name, self.config))
+            return future
         self._next_identifier += 1
         self._queue.put_nowait(
             _StartOperation(
@@ -256,7 +256,7 @@ class MCPServerActor(MCPDefinitionPublisher):
                 future,
             )
         )
-        return await asyncio.shield(future)
+        return future
 
     async def reconnect(
         self,

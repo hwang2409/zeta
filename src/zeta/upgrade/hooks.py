@@ -113,14 +113,25 @@ async def _hold() -> None:
 
 
 def cli_startup() -> None:
-    """Enter the installed launcher in its final image, before host imports.
+    """Enter the installed launcher before host imports: install fence and build pin.
 
-    Call after process naming: a Darwin alias exec keeps the handoff environment
-    and inheritable channel, so only the image that runs the host consumes them.
+    An inherited handoff is left unconsumed: a Darwin alias exec keeps its
+    environment and inheritable channel, and the next image enters again.
     """
     from . import _launch
 
     _launch.enter()
+
+
+def cli_handoff() -> None:
+    """Consume an inherited upgrade handoff once the route is known, on every route.
+
+    Call after process naming, so only the final image (the one that runs the
+    host, after any Darwin alias exec) consumes it.
+    """
+    from . import _launch
+
+    _launch.take_relaunch()
 
 
 def tui_root_opening(home: Path, session_id: str) -> AbstractContextManager[None]:
