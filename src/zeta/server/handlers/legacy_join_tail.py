@@ -75,7 +75,9 @@ class JoinTail:
         for entry in entries:
             closes_group = starts_next_group(entry.type, entry.data)
             if closes_group or _joins_open_group(entry, features):
-                rows = tuple(_history_entry_rows(entry, {}, **wire_features))
+                rows = tuple(_history_entry_rows(
+                    entry, {}, **wire_features, mirror_payload=store.completion_mirror_payload,
+                ))
                 if rows:
                     old_rows, size = groups[end]
                     groups[end] = (
