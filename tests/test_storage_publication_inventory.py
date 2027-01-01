@@ -64,6 +64,10 @@ _DURABILITY_CALLBACKS = {
 # evade the inventory. These are durability primitives, gated state moves, or
 # authoritative paths owned by another accepted slice.
 _RAW_PUBLICATION = {
+    # Verified backup publication in the sibling repository, under both fences.
+    ("upgrade/_backup.py", "_publish_backup", "os.rename"),
+    # Private upgrade receipts under run/upgrade, fsynced and renamed in one directory fd.
+    ("upgrade/_receipt.py", "_write", "os.rename"),
     # Sanitized replacement only, under exclusive home maintenance and session leases.
     ("core/store/session_scrub.py", "_rewrite", "os.replace"),
     ("session_incarnation/__init__.py", "_create", "os.replace"),
@@ -142,6 +146,10 @@ _RAW_DELETION = {
     ("core/store/session_scrub.py", "_drop_caches", "unlink"),  # rebuildable indexes, offline
 
     ("session_incarnation/__init__.py", "_create", "unlink"),
+    # the temporary file of a failed upgrade receipt publication
+    ("upgrade/_receipt.py", "_write", "unlink"),
+    # a host's presence record when it closes, and a finished attempt's request
+    ("upgrade/_receipt.py", "remove", "unlink"),
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
     ("worktrees/__init__.py", "remove", "unlink"),
@@ -273,6 +281,8 @@ _APPEND_PUBLICATION = {
     ("diagnostics/tui_stalls.py", "_append_bounded_record", "append"),
     ("core/store/_log.py", "_write_bytes", "append"),
     ("tui/stderr_capture.py", "_open_capture", "append"),
+    # the detached upgrade coordinator's own output, under run/upgrade (outside backups)
+    ("upgrade/coordinator.py", "spawn_apply", "append"),
 }
 
 # p07 owns remote project publication. It is authoritative, not a derived or

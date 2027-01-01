@@ -67,6 +67,8 @@ from ..tools._shared.process import (
     BackgroundTaskShutdownNotice,
 )
 from ..tools.code._guest import missing_runtime_notice
+from ..upgrade.hooks import tui_root_opening
+from ..upgrade.reopen import verify_opened_root
 from ..watch.host_authority import DeploymentGate, host_watch_effects, host_watch_notice
 from . import early_keys
 from . import theme as _theme
@@ -403,6 +405,7 @@ def _create_app_with_root(
         if ephemeral:
             raise SessionError("--role cannot run with --no-session")
         opened = _open_role_root(manager, args, invocation_cwd, foreground, account_homes)
+        cleanup.callback(close_opened, opened)
         resume_id = opened.metadata.session_id
         resuming = explicit_resume = True
     if role_id is None and resuming:
@@ -429,11 +432,16 @@ def _create_app_with_root(
                 raise SessionError("invalid resume session selection") from exc
         if resume_id is not None:
             resume_id = manager.resolve_id(resume_id, min_prefix_length=4)
+            with tui_root_opening(runtime_home, resume_id):
+                opened = _open_root(manager, resume_id, foreground, account_homes)
+                cleanup.callback(close_opened, opened)
+                # under the opened root's execution lease, before composition
+                verify_opened_root(home=runtime_home, session_id=resume_id)
         else:
             resume_id = manager.find_most_recent(cwd=invocation_cwd).session_id
-        opened = _open_root(manager, resume_id, foreground, account_homes)
+            opened = _open_root(manager, resume_id, foreground, account_homes)
+            cleanup.callback(close_opened, opened)
     if resuming:
-        cleanup.callback(close_opened, opened)
         metadata = opened.metadata
         if metadata.provider == "fake":
             raise SessionError(REMOVED_PROVIDER_ERROR)

@@ -12,6 +12,8 @@ const sharedMethod = "session_interaction_join";
 const resident = (s) => s.row.resident === true;
 const ownedKey = "zeta.web.owned";
 const maxOwned = 64;
+// Streamed text repaints at most this often; every other event still repaints at once.
+const deltaPaintMs = 125;
 // The session ids this tab owned on one server instance (ids only, never a token). sessionStorage keeps
 // them across a reload of the same tab; another tab or a link opened elsewhere starts empty.
 function ownedStore() {
@@ -285,7 +287,19 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   }, (panel) => {
     if (selected?.session_id && !inCatalog) navChanged?.({session: selected.session_id, panel});
   });
+  let deltaPaint = null;
+  let lastPaint = -Infinity;
+  // A model streams 30-100 assistant deltas a second. Each delta is already in the transcript model; only
+  // the repaint waits, so the shown text catches up within one interval and any other paint shows it at once.
+  function paintDelta() {
+    if (deltaPaint !== null) return;
+    const wait = lastPaint + deltaPaintMs - performance.now();
+    if (wait <= 0) paint();
+    else deltaPaint = setTimeout(() => { deltaPaint = null; paint(); }, wait);
+  }
   function paint(reset = false, anchor = null) {
+    if (deltaPaint !== null) { clearTimeout(deltaPaint); deltaPaint = null; }
+    lastPaint = performance.now();
     $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
     setActionDisabled($("new-session"), busy);
     notifyLink();
@@ -723,7 +737,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           scheduleParticipantCheck(s, target);
         }
       }
-      paint();
+      if (frame.event === "assistant_delta") paintDelta();
+      else paint();
     });
     receiver = feed.receive;
     let page;

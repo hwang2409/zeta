@@ -443,16 +443,21 @@ class AutoMemoryReconciler:
             worker is not None
             and not worker.done()
             and self._stall_events == stall_events
-        ) and (
+        ) and not self.idle:
+            self._drained.clear()
+            await self._drained.wait()
+
+    @property
+    def idle(self) -> bool:
+        """No extraction running or queued: a worker waiting with nothing to do writes nothing."""
+        return not (
             self._busy
             or self._pending
             or self._resume_catch_up
             or self._early_pending_end is not None
             or bool(self._ready_retries())
             or self._seen_activity_generation < self._activity_generation
-        ):
-            self._drained.clear()
-            await self._drained.wait()
+        )
 
     async def close(self) -> None:
         """Bound provider grace, then join all local effects before returning."""

@@ -14,7 +14,7 @@ _zeta() {
     local context state line command_index command_name token
     local -a commands session_verbs project_verbs project_index_verbs mcp_verbs original_words
     typeset -A opt_args
-    commands=(login accounts decisions fleet serve subscription-proxy session project inbox usage mcp otel stalls storage-format remote relay resident completion)
+    commands=(login accounts decisions fleet serve subscription-proxy session project inbox usage mcp otel stalls storage-format upgrade remote relay resident completion)
     session_verbs=(list rename delete export stats push pull scrub)
     project_verbs=(create init discover list show memory index)
     project_index_verbs=(status rebuild search)
@@ -108,6 +108,13 @@ _zeta() {
                     ;;
                 storage-format)
                     _arguments '1:action:(advance)' '--expected-epoch=[current writer epoch]:epoch:' '--target-epoch=[new writer epoch]:epoch:'
+                    ;;
+                upgrade)
+                    case ${original_words[command_index+1]} in
+                        plan|status) _arguments '1:action:(plan status)' '--json[print JSON]' ;;
+                        apply) _arguments '1:action:(apply)' '--target=[reviewed target commit]:sha:' ;;
+                        *) _arguments '1:action:(plan apply status)' ;;
+                    esac
                     ;;
                 remote)
                     _arguments '1:action:(update)' '2:host:'
@@ -240,7 +247,7 @@ def bash_script() -> str:
         verb="${COMP_WORDS[command_index+1]}"
     fi
     local top_flags="-h --help --provider --model --continue -c --resume --role --new --no-session --force-provider --verbose --yolo --no-yolo --auto-memory --no-auto-memory --token-budget --tools --disallowed-tools --require-tools --allow-hooks --max-turns --print -p --format --system-prompt --append-system-prompt"
-    local commands="login accounts decisions fleet serve subscription-proxy session project inbox usage mcp otel stalls storage-format remote relay resident completion"
+    local commands="login accounts decisions fleet serve subscription-proxy session project inbox usage mcp otel stalls storage-format upgrade remote relay resident completion"
 
     if (( command_index == 0 )); then
         if [[ "$cur" == -* ]]; then
@@ -282,6 +289,15 @@ def bash_script() -> str:
             ;;
         storage-format)
             COMPREPLY=( $(compgen -W "advance --expected-epoch --target-epoch" -- "$cur") )
+            ;;
+        upgrade)
+            if (( COMP_CWORD <= command_index + 1 )); then
+                COMPREPLY=( $(compgen -W "plan apply status" -- "$cur") )
+            elif [[ ( "$verb" == plan || "$verb" == status ) && "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--json" -- "$cur") )
+            elif [[ "$verb" == apply && "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--target" -- "$cur") )
+            fi
             ;;
         remote)
             COMPREPLY=( $(compgen -W "update" -- "$cur") )
