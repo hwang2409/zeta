@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import stat
 
 from ..core.session_files import child_directory
 from .registry import ACCOUNT_LOCK_FILES
 from .store import AccountError, AccountId, unreadable_account_directory
+
+logger = logging.getLogger(__name__)
 
 
 def _fsync_directory(directory_fd: int) -> None:
@@ -81,20 +84,39 @@ def remove_account_lock_directory(
         ):
             allowed = set(ACCOUNT_LOCK_FILES)
             if remove:
-                _remove_directory_files(account_fd, allowed)
-                try:
-                    os.rmdir(account.name, dir_fd=provider_fd)
-                except OSError as exc:
-                    # A waiter opened a lock by name after the unlink and created it again.
-                    # The account is already gone; the directory holds only locks.
-                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                        raise
-                    return
-                _fsync_directory(provider_fd)
+                _remove_lock_directory(provider_fd, account_fd, account.name, allowed)
             else:
                 _validate_directory(account_fd, allowed)
     except FileNotFoundError:
         return
+
+
+_LOCK_DIRECTORY_REMOVE_ATTEMPTS = 3
+
+
+def _remove_lock_directory(
+    provider_fd: int, account_fd: int, name: str, allowed: set[str]
+) -> None:
+    """Remove the lock directory; a usage or listing refresher may open a lock file in it meanwhile.
+
+    Those holders take their lock without the registry lock, so a new empty lock file
+    can appear between the unlink and the rmdir. It holds no data: remove it too, and
+    when new ones keep appearing, leave the directory to the startup orphan sweep
+    rather than fail a logout the registry already committed.
+    """
+    for attempt in range(_LOCK_DIRECTORY_REMOVE_ATTEMPTS):
+        _remove_directory_files(account_fd, allowed)
+        try:
+            os.rmdir(name, dir_fd=provider_fd)
+        except OSError as exc:
+            if exc.errno != errno.ENOTEMPTY:
+                raise
+            if attempt == _LOCK_DIRECTORY_REMOVE_ATTEMPTS - 1:
+                logger.warning("left an account lock directory for the startup sweep: it stayed in use")
+                return
+        else:
+            _fsync_directory(provider_fd)
+            return
 
 
 _MAX_SWEEP_WARNING_PATH_LENGTH = 160

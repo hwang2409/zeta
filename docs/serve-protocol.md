@@ -92,9 +92,11 @@ can run per `ZETA_HOME`. Use `--ws-discovery PATH` with an absolute path to run
 another WebSocket server in the same home; its discovery file is written at
 `PATH` and its lock at `PATH.lock`. The parent directory is created with mode
 `0700` when needed. The transport supports text
-messages, fragmentation, ping, pong, and the close handshake. It does not
-negotiate extensions. Binary messages close with code `1003`, and messages over
-1 MiB close with code `1009`.
+messages, fragmentation, ping, pong, and the close handshake. It negotiates
+`permessage-deflate` (RFC 7692; server window 12 bits) when the client offers
+it, and sends uncompressed frames to a client that does not. Binary messages
+close with code `1003`, and messages over 1 MiB (after decompression) close
+with code `1009`.
 
 Every serve start creates separate random controller and observer bearer
 credentials. New clients should supply the credential in
@@ -2909,6 +2911,10 @@ Nested rows are read from the child lifecycle files, as for a root that is not
 resident, so a client loads any branch of a tree of any size one level at a time.
 A finished row read from those files includes its bounded `final_result`.
 The result is `runs` and, when more rows remain, `next_offset`.
+A request with `offset` 0 reads the level (a level whose runs all finished may come from
+the last read while it is unchanged); a continuation (`offset` > 0) gets its rows
+from that read while the level is unchanged (no child added, updated, or finished), so
+its ages are those of the first page. A change between pages reads the level again.
 Every `child_run_list` row has `child_count`, the number of child slots under that
 run (a slot whose lifecycle is not written yet counts, but is not listed).
 Each row contains `run_id`, the top-level `session_id`, nullable
@@ -3605,6 +3611,14 @@ not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 and `text`. An optional `on_behalf_of: {label}` is an unverified claim, not a
 principal or delegation. History preserves the same envelope under
 `notification`. A fleet delivery is not a `user_message` or an approval.
+
+A notification event is live when the provider accepts the request that carries
+it. A turn that ends in `error` before that publishes the event once, before the
+`error`; a later turn that delivers the same notification does not publish it
+again. After a wake turn fails with an error that the notification retry policy
+does not retry (the TUI's "automatic retry stopped"), serve does not start a new
+wake for the same pending input when a controller attaches; new input, a
+client `send`, or a model, account, or login change still runs a turn.
 
 Completion, `child_idle`, `child_question`, `child_hold`, and `child_stall`
 notices delivered to a live ancestor after the direct lead ends include optional

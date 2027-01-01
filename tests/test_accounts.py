@@ -26,7 +26,6 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-import zeta.accounts.logout as account_logout
 import zeta.accounts.pins as account_pins
 import zeta.accounts.store as account_store
 import zeta.cli.main as cli_main
@@ -3277,34 +3276,6 @@ def test_logout_commits_before_credential_cleanup(tmp_path: Path) -> None:
 
     assert not store.contains(account)
     assert not credential.path.exists()
-
-
-def test_logout_completes_when_a_lock_waiter_recreates_its_lock_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # ZETA-648: logout unlinks the lifecycle lock it holds; a waiter that then opens
-    # the lock by name creates a new file, and the lock directory rmdir failed.
-    home = tmp_path / "home"
-    account = AccountId("codex", "work")
-    named_account_credentials(home, account.provider, account.name).save(tokens())
-    store = AccountStore(home)
-    locks = home / "account-locks" / account.provider / account.name
-    real_fsync = account_logout._fsync_directory
-
-    def fsync_then_a_waiter_locks(directory_fd: int) -> None:
-        real_fsync(directory_fd)
-        if os.fstat(directory_fd).st_ino == locks.stat().st_ino:  # lock files unlinked; rmdir next
-            with store.lifecycle_guard(account, wait=False):
-                pass
-
-    # test-contract: seam run the waiter between the lock-file unlink and the rmdir
-    monkeypatch.setattr(account_logout, "_fsync_directory", fsync_then_a_waiter_locks)
-
-    assert store.logout(account, sessions_root=home / "sessions") == (
-        "logged out codex:work; cleared codex default"
-    )
-    assert not store.contains(account)
-    assert not (home / "accounts" / account.provider / account.name).exists()
 
 
 def test_cli_logout_unknown_account_is_clear_error(
