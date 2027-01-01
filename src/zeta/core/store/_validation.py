@@ -277,8 +277,32 @@ def validate_task_exited_notification_data(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid task notification")
 
 
+def validate_compact_completion_mirror(data: Mapping[str, Any]) -> None:
+    """A root display mirror that keeps folded facts and points at its receipt.
+
+    Load checks only the folded facts. The pointer is checked where it is read,
+    so a bad pointer shows "child report unavailable" instead of failing the load;
+    writers check it with ``valid_receipt_pointer``.
+    """
+    reject_unknown_keys(data, "agent_completion_mirror")
+    if (
+        data.get("kind", AGENT_COMPLETION_NOTIFICATION_KIND) != AGENT_COMPLETION_NOTIFICATION_KIND
+        or data.get("display_only") is not True
+        or any(
+            type(data.get(key)) is not str or not data[key]
+            for key in ("child_instance_id", "child_session_path", "description")
+        )
+        or data.get("status") not in {"completed", "error", "canceled"}
+        or data.get("report_status", "done") not in {"done", "blocked", "failed"}
+    ):
+        raise ValueError("invalid agent completion mirror")
+
+
 def validate_agent_notification_data(data: Mapping[str, Any]) -> None:
     """Apply the shared append/load contract for an agent notification."""
+    if "mirror_of" in data:
+        validate_compact_completion_mirror(data)
+        return
     resolve_recorded_child_model(data)
     _validate_orphaned_from(data)
 

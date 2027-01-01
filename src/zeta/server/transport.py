@@ -329,7 +329,11 @@ class WebSocketServer:
             select_subprotocol=lambda _connection, protocols: (
                 "zeta.v1" if "zeta.v1" in protocols else None
             ),
-            compression=None,
+            # permessage-deflate only when the client offers it (browsers do);
+            # other clients keep raw frames. library defaults: window 12 bits,
+            # memLevel 5, about 40 KiB of zlib state per connection. max_size
+            # bounds the inflated size of incoming messages.
+            compression="deflate",
             open_timeout=_UPGRADE_TIMEOUT,
             close_timeout=1,
             max_size=MAX_FRAME_BYTES - 1,
