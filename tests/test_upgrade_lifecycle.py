@@ -466,7 +466,8 @@ named = []
 
 def run(*, name_process, enter):
     # Stand-in for `cli.main._main`: name only on a writing route, then enter on every route.
-    if sys.argv[2] != 'readonly':
+    # On macOS the console entry names a writing route itself, before the host imports.
+    if name_process is not None and sys.argv[2] != 'readonly':
         name_process()
     enter()
     activated = []
@@ -503,6 +504,7 @@ if hooks.HANDOFF_ENV in os.environ or 'FIXTURE_ALIASED' in os.environ:
         sys.modules['zeta.cli.main'] = types.SimpleNamespace(main=run)  # no real host imports
 
     process_name._name_console_process = name_process
+    process_name._UNNAMED_ROUTES = frozenset({'readonly'})
     process_name.cli_startup = startup_then_host
     sys.exit(process_name.main())
 
