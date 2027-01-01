@@ -38,6 +38,9 @@ from . import (
 if TYPE_CHECKING:
     from ..session_controllers import SessionUse
 
+# a peer whose one frame write has waited this long has stopped reading
+WRITER_STALL_SECONDS = 1.0
+
 logger = logging.getLogger(__name__)
 
 
@@ -174,7 +177,7 @@ class ReplayOutput:
 
     def _reserve_replay(self, key: ChargeKey, size: int) -> bool:
         """Charge key, evicting the chosen victims; False once key itself was evicted."""
-        while (victim := self.replay.reserve(key, size)) is not None:
+        while (victim := self.replay.reserve(key, size, self._stream_keeps_up)) is not None:
             if isinstance(victim, ReplayScopeId):
                 self.invalidate_replay_scope(victim, "evicted")
             elif (connection := self.replay.connection_for(victim)) is not None:
@@ -185,6 +188,24 @@ class ReplayOutput:
             if victim == key:
                 return False
         return True
+
+    def _stream_keeps_up(self, key: ChargeKey) -> bool:
+        """An active stream whose ready writer keeps up: its backlog is one burst, not a slow peer.
+
+        Writes start eagerly, so each writer turn drains the whole queue while the
+        peer reads. A write pending past WRITER_STALL_SECONDS means it stopped.
+        """
+        if not isinstance(key, str):
+            return False
+        connection = self.replay.connection_for(key)
+        if connection is None or self.replay.is_pending(connection):
+            return False
+        state = self._connections.get(connection)
+        output = None if state is None else state.output
+        if output is None or output.phase != "ready" or output.overflowed:
+            return False
+        write = output.current_write
+        return write is None or write.done() or self.loop.time() - output.write_started < WRITER_STALL_SECONDS
 
     def close_deferred_replay_when_done(
         self, session_id: str, task: asyncio.Task[Any]

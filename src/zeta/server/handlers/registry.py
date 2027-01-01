@@ -220,6 +220,9 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("session_compact_v1", "session_compact"): _O,
     ("resume_candidates_v1", "resume_candidates"): _N,
     ("usage_read_v1", "usage_query"): _N,
+    ("upgrade_v1", "upgrade_plan"): _N,
+    ("upgrade_v1", "upgrade_status"): _N,
+    ("upgrade_v1", "upgrade_apply"): _O,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
     # login_callback_submit_v1
@@ -747,10 +750,16 @@ async def revoke_session_grants(client, request_id, params, controller):
 
 
 async def child_run_list(client, request_id, params, controller):
-    with client.server.controllers.selected(
-        client, validation.required_string(params, "session_id")
-    ) as selected:
-        return await child_runs.list_runs(client, params, selected)
+    try:
+        with client.server.controllers.selected(
+            client, validation.required_string(params, "session_id")
+        ) as selected:
+            return await child_runs.list_runs(client, params, selected)
+    except ProtocolError as error:
+        if not child_runs.not_resident(error):
+            raise
+    # not resident here (stored, or another process owns it): read-only stored rows
+    return await child_runs.list_stored_runs(client, params)
 
 
 async def child_run_send(client, request_id, params, controller):

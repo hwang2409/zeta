@@ -54,6 +54,9 @@ class RuntimeCloseMixin:
     async def _close_runtime(self) -> None:
         self._closing = True
         await self._cancel_observer_start()
+        if (watch := getattr(self, "_upgrade_watch", None)) is not None:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
         if self._account_homes is not None:
             self._account_homes.begin_stop(close_request_admission=keep_request_admission)
         first_error: BaseException | None = None

@@ -31,6 +31,7 @@ from ..runtime.foreground_events import (
     ServeEvent,
     SessionEventSource,
 )
+from ..submission.notification_retry import NotificationFailure
 from . import abort_scope, event_contract, model_selection
 from .approval_lifecycle import (
     ApprovalKey,
@@ -44,6 +45,7 @@ from .approval_lifecycle import (
     Reclaim,
     Start,
     Terminate,
+    approval_key,
 )
 from .delivery import DeliveryRequests, PendingModelInputs, TurnOutcome
 from .handlers.resources.session_grants import event_data
@@ -527,7 +529,7 @@ class ServeControl:
         with self.hold_binding_transition():
             await loop.rebind_mcp(headers, configs)
             self._end_grace_deadline()
-            await loop._ensure_mcp_servers()
+            await loop.ensure_mcp_servers()
             self._active_mcp_bindings = headers
 
     async def controller_ready(self, *, reconnect: bool = False) -> None:
@@ -657,14 +659,15 @@ class ServeControl:
                 self._grace_task = None
 
     async def _disconnect_turn(self) -> None:
-        if self._turn_task is not None and not self._turn_task.done():
-            loop = self.runtime.loop
-            if loop is not None:
+        task = self._turn_task
+        if task is not None and not task.done():
+            if (loop := self.runtime.loop) is not None:
                 loop.abort(steering_drop_reason=None)
             self._turn_cancel_outcome = TurnOutcome.DISCONNECTED
-            self._turn_task.cancel()
-            await asyncio.gather(self._turn_task, return_exceptions=True)
-        self._turn_task = None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if self._turn_task is task:  # its done callback may start a queued wake: keep owning that turn
+            self._turn_task = None
         self._approvals.prune_ended()
 
     async def close(self) -> None:
@@ -952,6 +955,9 @@ class ServeControl:
             self._background_wake_pending = session_id
             return
         self._background_wake_pending = None
+        # As in the TUI, a wake that failed without automatic retry waits for new input or capacity.
+        if loop.step_delivery is not None and loop.step_delivery.wake_stopped:
+            return
         host_commands = self._active_host_commands
         if not self.wake_can_start() or not loop.schedule_notification_turn():
             return
@@ -1000,6 +1006,7 @@ class ServeControl:
             return
         outcome = TurnOutcome.FAILED
         started = False
+        failure: NotificationFailure | None = None
         agent_end: StreamEvent | None = None
         terminal_events: list[StreamEvent] = []
 
@@ -1053,6 +1060,7 @@ class ServeControl:
                     async for event in events:
                         if event.type is StreamEventType.ERROR:
                             success = False
+                            failure = NotificationFailure.from_event(event)
                         if event.type is StreamEventType.AGENT_END:
                             agent_end = event
                         else:
@@ -1063,6 +1071,7 @@ class ServeControl:
                 raise
             except Exception as exc:  # noqa: BLE001 - serialize all turn failures
                 outcome = TurnOutcome.FAILED
+                failure = NotificationFailure(exc)
                 terminal_events.append(
                     StreamEvent(
                         StreamEventType.ERROR,
@@ -1087,6 +1096,8 @@ class ServeControl:
                         session_id, state, turn_id, outcome,
                         agent_end=agent_end,
                     )
+        if started and loop.step_delivery is not None:
+            loop.step_delivery.settle_stopped_wake(failure, gated=loop.notification_gated)
         for event in terminal_events:
             await self._event(event, session_id=session_id, turn_id=turn_id)
         if agent_end is not None:
@@ -1293,7 +1304,7 @@ class ServeControl:
             if in_flight is not None:
                 in_flight.end_tool(fields)
             if not foreground and self._approvals.release_or_hold_terminal(
-                _approval_key(event), session_id, fields
+                approval_key(event), session_id, fields
             ):
                 return
             await self._notify(
@@ -1303,7 +1314,7 @@ class ServeControl:
             return
         if kind is StreamEventType.TOOL_APPROVAL_END:
             await self._end_approval(
-                _approval_key(event), session_id, data=dict(event.data)
+                approval_key(event), session_id, data=dict(event.data)
             )
             return
         if kind is StreamEventType.TOOL_APPROVAL_START:
@@ -1497,11 +1508,3 @@ class ServeControl:
         await self._approvals.transition(
             Terminate(foreground_only, suppress_write_errors, reason)
         )
-
-
-def _approval_key(event: StreamEvent) -> ApprovalKey:
-    raw_request_id = event.tool_call.id if event.tool_call is not None else ""
-    child_id = event.data.get("agent_instance_id")
-    if isinstance(child_id, str) and raw_request_id:
-        return child_id, raw_request_id
-    return raw_request_id

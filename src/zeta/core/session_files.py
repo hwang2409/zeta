@@ -22,11 +22,11 @@ from ..locking import (
     open_created,
     shape_lock,
 )
+from ..locking._lease_release import drain_releases
 from ..locking.poll import LockPollBackoff
 from ..storage_format import (
     StorageFeature,
     WriterLease,
-    drain_releases,
     feature_enabled,
 )
 
@@ -443,10 +443,11 @@ def session_directory(
             try:
                 from .session_execution.retention_access import (
                     acquire_after_retention_yield,
+                    retention_home,
                 )
 
                 acquire_after_retention_yield(
-                    root.parent,
+                    retention_home(root),
                     lambda: fcntl.flock(
                         session_fd,
                         (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB,

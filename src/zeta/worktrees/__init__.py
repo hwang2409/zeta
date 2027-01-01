@@ -6,8 +6,12 @@ new branch and writes the receipt; `remove` deletes an owned worktree only when
 every safety check passes and never forces. The branch always stays. A per-name
 flock makes a concurrent create or remove of the same name fail at once.
 
-Standard library only: `scripts/worktree.py` loads this file by path, so it runs
-without the zeta install. `child` holds the agent tool's side (create for a child, release at its end).
+A deferred removal moves the checked worktree to `.worktrees/.trash-<name>-<hex>`
+(a rename: the name is free at once) and deletes it in a separate process, so the
+caller does not wait for every file to be unlinked. `.trash-*` is never a valid name.
+
+Depends only on the stdlib and `zeta.locking`: `scripts/worktree.py` imports it from
+the checkout's `src/`, so it runs without the zeta install. `child` holds the agent tool's side (create for a child, release at its end).
 """
 
 from __future__ import annotations
@@ -22,10 +26,13 @@ import secrets
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
+
+from ..locking import open_created
 
 REFUSED, USAGE = 1, 2
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -35,6 +42,7 @@ _HEX_CHARS = frozenset("0123456789abcdef")
 _MAX_RECEIPT_BYTES = 65_536
 _CONFIG_LOCK_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.23, 0.25)
 _LOGGER = logging.getLogger(__name__)
+TRASH_PREFIX = ".trash-"
 
 
 class Refused(Exception):
@@ -369,7 +377,7 @@ class Repo:
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
         )
         try:
-            fd = os.open(
+            fd = open_created(
                 f"{name}.lock",
                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
                 0o644,
@@ -804,6 +812,11 @@ def verify_existing_worktree(
         return receipt
 
 
+def is_trash(repo: Repo, path: Path) -> bool:
+    """A worktree moved aside by a deferred removal; it passed the removal checks and is not live."""
+    return path.parent == repo.root / ".worktrees" and path.name.startswith(TRASH_PREFIX)
+
+
 def _check_release_path(path: Path) -> None:
     """Allow a directory or true absence beneath the canonical repo root, without following links."""
     try:
@@ -823,17 +836,26 @@ def _check_release_path(path: Path) -> None:
 
 
 def remove(
-    repo: Repo, name: str, apply: bool, allowed: Callable[[dict, str], None], *, automatic_release: bool = False,
+    repo: Repo,
+    name: str,
+    apply: bool,
+    allowed: Callable[[dict, str], None],
+    *,
+    automatic_release: bool = False,
+    defer_delete: bool = False,
 ) -> str:
     """The checks every removal shares; allowed(receipt, state) raises Refused for the caller's own refusals.
 
-    Automatic release also refuses ambiguous paths and ignored data. Returns what was or would be done.
+    Automatic release also refuses ambiguous paths and ignored data. defer_delete moves the checked
+    worktree to trash and deletes it in a background process; when the move fails, it removes
+    synchronously as without it. Returns what was (or would be) done.
     """
     path = repo.path(name)
     no_receipt = f"{name} has no receipt; this command does not touch worktrees it did not prepare"
     # check before the lock so a receipt-less name gets no lock file (list reads lock files as prepare attempts)
     if repo.read_receipt(name) is None:
         raise Refused(no_receipt)
+    trash: Path | None = None
     with repo.locked(name):
         receipt = repo.read_receipt(name)
         if receipt is None:
@@ -859,16 +881,119 @@ def remove(
             }
             raise Refused(f"refusing: {details[state]}")
         # .worktrees/ is gitignored, so `git status` does not see a worktree nested inside this one
-        nested = sorted(str(p) for p in repo.registered() if p != path.resolve() and p.is_relative_to(path.resolve()))
+        registered = repo.registered()
+        nested = sorted(str(p) for p in registered if p != path.resolve() and p.is_relative_to(path.resolve()))
         if nested:
             raise Refused(f"refusing: {path} contains other worktrees: {', '.join(nested)}")
         if automatic_release and git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"):
             raise Refused(f"refusing: {path} contains ignored paths; explicit cleanup required")
         if not apply:
             return f"dry run: would remove {path} (branch {receipt['branch']} stays) and its receipt; add --apply"
-        git(repo.root, "worktree", "remove", str(path))
+        trash = _move_to_trash(repo, path, name) if defer_delete else None
+        if trash is None:
+            git(repo.root, "worktree", "remove", str(path))
         repo.receipt(name).unlink()
+    if trash is not None:
+        # leftovers of a crash between move and delete go with it (they passed the same checks)
+        _delete_trash_later(repo, [trash, *sorted(p for p in registered if is_trash(repo, p))])
     return f"removed {path} and its receipt; branch {receipt['branch']} stays"
+
+
+def _move_to_trash(repo: Repo, path: Path, name: str) -> Path | None:
+    """Rename the checked worktree aside and detach its HEAD so its branch is free; None when git refuses the move."""
+    trash = path.with_name(f"{TRASH_PREFIX}{name}-{secrets.token_hex(4)}")
+    try:
+        # refuses a locked worktree or one with submodules, as `git worktree remove` does
+        git(repo.root, "worktree", "move", str(path), str(trash))
+    except (Refused, OSError) as error:
+        _LOGGER.info("deferred removal of %s falls back to a direct remove: %s", path, error)
+        return None
+    try:
+        git(trash, "update-ref", "--no-deref", "HEAD", git(trash, "rev-parse", "HEAD").strip())
+    except (Refused, OSError) as error:
+        _LOGGER.warning("could not detach %s; its branch stays checked out until the delete ends: %s", trash, error)
+    return trash
+
+
+# The deferred delete process: <src> <repo root> <new trash> <leftover trash>... It imports this
+# package from the parent's own checkout (-I ignores PYTHONPATH and the cwd; zeta/__init__ is lazy).
+_SRC = Path(__file__).resolve().parents[2]
+_DELETE_TRASH_CHILD = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from zeta.worktrees import _delete_trash_main; sys.exit(_delete_trash_main(sys.argv[2:]))"
+)
+
+
+def _delete_trash_later(repo: Repo, paths: list[Path]) -> None:
+    """Delete trash worktrees in a process of its own session; a thread logs its failure.
+
+    The process outlives this one when it exits first; a trash worktree it leaves is retried by the next deferred removal.
+    """
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", _DELETE_TRASH_CHILD, str(_SRC), str(repo.root), *map(str, paths)],
+            cwd=repo.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as error:
+        _LOGGER.warning("could not start the delete of %s: %s", ", ".join(map(str, paths)), error)
+        return
+
+    def watch() -> None:
+        _, err = proc.communicate()
+        if proc.returncode:
+            _LOGGER.warning("deferred worktree delete failed (exit %s): %s", proc.returncode, err.decode(errors="replace").strip())
+
+    threading.Thread(target=watch, name="zeta-worktree-delete", daemon=True).start()
+
+
+def _delete_trash(root: Path, trash: Path, *, sweep: bool) -> None:
+    """Remove one trash worktree unless another process holds it; Refused when git keeps it.
+
+    A sweep (a leftover of an earlier removal) keeps a trash git refuses without an error: it was
+    reported when it was new, and `worktree.py list` still shows it.
+    """
+    if not (trash.parent == root / ".worktrees" and trash.name.startswith(TRASH_PREFIX)):
+        raise Refused(f"{trash} is not a trash worktree of {root}")
+    try:
+        fd = os.open(trash, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # another delete owns it
+        try:
+            git(root, "worktree", "remove", str(trash))
+        except Refused:
+            # a killed delete can unlink trash/.git; git would then read the repository above it
+            top = _git_optional(trash, "rev-parse", "--show-toplevel")
+            if top is None or Path(top.strip()).resolve() != trash.resolve():
+                raise Refused(f"{trash} has no git metadata of its own; kept") from None
+            # a delete killed part way leaves only deleted tracked files: nothing is lost by finishing it
+            changes = git(trash, "status", "--porcelain", "--untracked-files=all").splitlines()
+            if changes and all(line.startswith(" D ") for line in changes):
+                git(root, "worktree", "remove", "--force", str(trash))
+            elif not sweep:
+                raise
+    finally:
+        os.close(fd)
+
+
+def _delete_trash_main(argv: list[str]) -> int:
+    root, *paths = argv
+    failed = 0
+    for index, path in enumerate(paths):
+        try:
+            _delete_trash(Path(root), Path(path), sweep=index > 0)
+        except (Refused, OSError) as error:
+            failed = 1
+            try:
+                print(f"{path} kept: {error}", file=sys.stderr)
+            except OSError:
+                pass  # the owner exited and closed the pipe; the next deferred removal retries
+    return failed
 
 
 def remove_finished(repo: Repo, name: str, owner: str) -> None:
@@ -893,4 +1018,5 @@ def remove_finished(repo: Repo, name: str, owner: str) -> None:
             noun = "commit" if unpushed == 1 else "commits"
             raise Refused(f"{unpushed} unpushed {noun} on {receipt['branch']}")
 
-    remove(repo, name, True, finished, automatic_release=True)
+    remove(repo, name, True, finished, automatic_release=True, defer_delete=True)
+

@@ -152,6 +152,20 @@ class ServerSlashSession:
             pinned=True,
         )
 
+    async def slash_upgrade(self, args: str) -> str:
+        """`/upgrade` as `upgrade_plan` and `upgrade_status` show it: cut to this connection's read scope."""
+        from functools import partial
+
+        from ..core.commands.upgrade import run_upgrade
+        from .handlers.upgrade import scoped
+
+        try:
+            scope = read_scope(self._runtime)
+        except ProtocolError:
+            scope = None  # unresolved: no root is visible
+        view = partial(scoped, scope, self._runtime.manager)
+        return await self.slash_lock.offload(partial(run_upgrade, (str(self._runtime.home), args), view))
+
     async def slash_unpin(self, args: str) -> str:
         if args.strip():
             return "usage: /unpin"
@@ -275,16 +289,60 @@ class ServerSlashSession:
             return "batch must be a JSON array of objects with id and reply"
         return await self._run_decisions_batch(batch, from_session)
 
+    @staticmethod
+    def _group_decisions_batch(
+        validated: list[tuple[str, str]],
+        items: tuple[DecisionItem, ...],
+    ) -> tuple[dict[str, list[tuple[str, str]]], list[str]]:
+        by_id = {item.record.id: item for item in items}
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        refusals: list[str] = []
+        for attention_id, reply in validated:
+            item = by_id.get(attention_id)
+            if item is None:
+                refusals.append("attention item not found")
+                continue
+            if isinstance(item.record, Broken):
+                refusals.append(
+                    f"attention record {item.record.id} is broken "
+                    f"({item.record.reason}); repair {item.record.path} before replying"
+                )
+                continue
+            grouped.setdefault(item.session_id, []).append((attention_id, reply))
+        return grouped, refusals
+
     async def _run_decisions_batch(
         self, batch: list[tuple[str, str]], from_session: str
     ) -> str:
-        outcome = await self._run_attention_operation(
-            self._attention_replies(from_session).stage_and_flush,
-            batch,
+        from ..attention_replies import AttentionReplies, ReplyConflict
+
+        validated = [
+            (attention_id, AttentionReplies.validate_reply(reply))
+            for attention_id, reply in batch
+        ]
+        items = await asyncio.to_thread(
+            open_decisions,
+            self._runtime.home,
             from_session,
+            self._runtime.manager.project_registry_state,
         )
-        refusals = [item.detail for item in outcome.items if item.detail is not None]
-        replied = len(outcome.items) - len(refusals)
+        grouped, refusals = self._group_decisions_batch(validated, items)
+        replied = 0
+        for owner, group in grouped.items():
+            try:
+                outcome = await self._run_attention_operation(
+                    self._attention_replies(owner).stage_and_flush,
+                    group,
+                    from_session,
+                )
+            except ReplyConflict as exc:
+                detail = " ".join(str(exc).splitlines()).strip() or type(exc).__name__
+                for attention_id, _ in group:
+                    refusals.append(f"{attention_id}: {detail}")
+                continue
+            refused = [entry.detail for entry in outcome.items if entry.detail is not None]
+            refusals.extend(refused)
+            replied += len(outcome.items) - len(refused)
         lines = [f"replied to {replied} attention item(s)"] if replied else []
         return "\n".join([*lines, *refusals])
 

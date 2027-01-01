@@ -129,7 +129,7 @@ async def test_codex_304_renews_only_matching_complete_entry(tmp_path: Path) -> 
     stored = CachedListing(
         route, model_fetch._source("codex"), True, old, old + 2700, (ListedModel("gpt-a", 0),), 'W/"one"',
     )
-    assert write_cached_listing(store, stored)
+    assert await asyncio.to_thread(write_cached_listing, store, stored)
     matches: list[str | None] = []
 
     def not_modified(request: httpx.Request) -> httpx.Response:
@@ -143,7 +143,7 @@ async def test_codex_304_renews_only_matching_complete_entry(tmp_path: Path) -> 
 
     # Another source (an older client_version) sends no ETag, so a 304 cannot renew it.
     other = CachedListing(route, "b" * 64, True, old, old + 2700, (ListedModel("gpt-a", 0),), 'W/"one"')
-    assert write_cached_listing(store, other)
+    assert await asyncio.to_thread(write_cached_listing, store, other)
     kept = await fetch(store, route, not_modified)
     assert matches[-1] is None
     assert kept is not None and kept.checked_at == old, "the stored listing is kept, not renewed"
