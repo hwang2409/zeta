@@ -479,7 +479,7 @@ def run(*, name_process, enter):
         asyncio.run(hooks.serve_startup(home, reopen_root))
     print(json.dumps({'pid': os.getpid(), 'armed': armed, 'activated': activated,
                       'pending': [claim.root.session_id for claim in life.pending_reopens(home=home, surface='serve')],
-                      'admitting': hooks.tui_input_admission(None), 'args': sys.argv[1:], 'named': named}))
+                      'admitting': hooks.tui_input_admission(None, settles=False), 'args': sys.argv[1:], 'named': named}))
     return 0
 
 
