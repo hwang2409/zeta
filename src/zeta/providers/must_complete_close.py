@@ -25,8 +25,14 @@ class MonotonicDeadlineClock:
 
     async def wait_until(self, deadline: float) -> None:
         loop = asyncio.get_running_loop()
-        ready = loop.create_future()
-        timer = loop.call_at(deadline, ready.set_result, None)
+        ready: asyncio.Future[None] = loop.create_future()
+
+        def fire() -> None:
+            # a waiter cancelled in the timer's own loop turn already cancelled ready
+            if not ready.done():
+                ready.set_result(None)
+
+        timer = loop.call_at(deadline, fire)
         try:
             # test-contract: seam this future is the injected deadline clock
             await ready
