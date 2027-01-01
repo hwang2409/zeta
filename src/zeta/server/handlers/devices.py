@@ -34,6 +34,9 @@ async def _run(client, call):
         return await client.connections.run_blocking(partial(call, store))
     except WebDevicesError as exc:
         raise _wire_error(exc) from None
+    except OSError:
+        # a transient errno (out of descriptors or memory) leaves the file intact; report the store as unavailable
+        raise resource_error(ErrorDescriptor.WEB_DEVICES_UNAVAILABLE) from None
 
 
 def pairing_hello(client, params) -> dict[str, object]:

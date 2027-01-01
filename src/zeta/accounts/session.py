@@ -979,7 +979,7 @@ class SessionAccountContext:
                 return None, lambda: discard, discard
             return None, lambda: self._apply(loop, state), discard
 
-        await self._run_locked_apply(loop, build_backend, recover)
+        await self._run_locked_apply(loop, build_backend, recover, discard_backend=discard)
         return unchanged
 
     async def subscription_limit_event(

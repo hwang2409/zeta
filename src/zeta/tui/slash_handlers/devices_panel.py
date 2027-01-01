@@ -38,6 +38,8 @@ class DevicesPanelMixin(UsagePanelMixin):
             lines = await self.slash_lock.offload(partial(devices_action, home, action, words[1] if action == "revoke" else None))
         except WebDevicesError as exc:
             return f"devices: {exc}"
+        except OSError as exc:
+            return f"devices: unavailable ({type(exc).__name__})"
         if action != "pair":
             return "\n".join(lines)
         self._consume_overlay_submission()
