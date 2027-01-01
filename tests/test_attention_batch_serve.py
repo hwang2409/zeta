@@ -725,7 +725,7 @@ async def test_cancelled_serve_adapter_still_checks_late_publication(
 
 
 @pytest.mark.asyncio
-async def test_cross_process_style_send_uses_existing_two_second_poll(
+async def test_a_separate_inbox_send_reaches_the_supervisor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = _seed_slash_fixtures(tmp_path)
@@ -754,10 +754,10 @@ async def test_cross_process_style_send_uses_existing_two_second_poll(
             title="cross-process style",
             body="no in-process callback",
         )
-        # no in-process callback fires, so only the supervisor's 2-second timeout
-        # poll finds the cross-process message and delivers it.
+        # no caller wakes the supervisor by hand: the send's inbox write wakes
+        # every subscriber of this home, and the supervisor delivers it.
         notices = await _await_inbox_notice(
-            loop.store, what="two-second inbox poll"
+            loop.store, what="woken inbox poll"
         )
         assert any(seeded in notice.data["message_ids"] for notice in notices)
     finally:
