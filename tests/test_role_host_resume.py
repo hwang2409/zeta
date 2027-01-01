@@ -42,6 +42,7 @@ from zeta.durable_roles.host import RoleHeld, open_root
 from zeta.runtime.loop.resume_notice import resume_line
 from zeta.server.handlers import roles as serve_roles
 from zeta.server.server import ZetaServer
+from zeta.storage_format import FEATURE_EPOCHS, StorageFeature
 from zeta.tui.bootstrap import create_app
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -207,6 +208,7 @@ async def test_takeover_refuses_when_control_socket_peer_pid_differs(role_home):
 
     async def accept(reader, writer):
         try:
+            # test-contract: transport an imposter socket that must never receive the takeover line
             line = await reader.readline()
             if line:
                 received.append(line)
@@ -233,11 +235,14 @@ async def test_takeover_refuses_when_control_socket_peer_pid_differs(role_home):
         await server.wait_closed()
 
 
+_CONTROL_EPOCH = FEATURE_EPOCHS[StorageFeature.CHILD_PARK]
+
+
 @pytest.mark.parametrize(("control", "epoch", "recorded"), [
-    ("/s/serve.sock", 38, "/s/serve.sock"),
-    ("/s/serve.sock", 37, None),
-    ("relative/serve.sock", 38, None),
-    ("/" + "s" * 1024, 38, None),
+    ("/s/serve.sock", _CONTROL_EPOCH, "/s/serve.sock"),
+    ("/s/serve.sock", _CONTROL_EPOCH - 1, None),
+    ("relative/serve.sock", _CONTROL_EPOCH, None),
+    ("/" + "s" * 1024, _CONTROL_EPOCH, None),
 ])
 async def test_serve_lease_records_only_a_bounded_absolute_socket(tmp_path, control, epoch, recorded):
     directory = tmp_path / "session"
@@ -256,8 +261,8 @@ async def test_serve_lease_records_only_a_bounded_absolute_socket(tmp_path, cont
 
 
 def test_serve_control_clear_keeps_a_later_serves_socket():
-    publish_serve_control(Path("/s/first.sock"), home_epoch=38)
-    publish_serve_control(Path("/s/second.sock"), home_epoch=38)
+    publish_serve_control(Path("/s/first.sock"), home_epoch=_CONTROL_EPOCH)
+    publish_serve_control(Path("/s/second.sock"), home_epoch=_CONTROL_EPOCH)
     try:
         clear_serve_control(Path("/s/first.sock"))
         assert execution._SERVE_CONTROL == _control_address("/s/second.sock")
