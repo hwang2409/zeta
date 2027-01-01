@@ -677,6 +677,12 @@ def test_strict_production_validators_are_bound_to_registry(
     }
     window_event["event_id"] = _window_event_id("root", "2026-12-17", "renewal", window_event)
     fleet = notification_payloads()["fleet_message"]
+    compact_mirror = {
+        "origin": "notification", "kind": "agent_completion", "child_instance_id": "root:1:1",
+        "child_session_path": "/sessions/root/agents/1/agents/1", "description": "work", "status": "completed",
+        "report_status": "done", "child_category": "completed", "child_disposition": "board_only",
+        "display_only": True, "mirror_of": {"session": "agents/1", "id": "a" * 32, "seq": 3},
+    }
     fleet_envelope = {**fleet["fleet"], "on_behalf_of": {"label": "ops"}}
     cases = [
         ShapeCase("acp_config", acp_root, {"agents": {}}, frozenset({"agents"})),
@@ -696,6 +702,14 @@ def test_strict_production_validators_are_bound_to_registry(
         ShapeCase("child_recovered_notification", validate_child_recovered, recovered, frozenset(recovered)),
         ShapeCase("child_suspended_notification", validate_child_recovered, suspended, frozenset(suspended) - {"code", "next_retry_at"}),
         ShapeCase("fleet_notification", store_entry("notification"), fleet, frozenset(fleet)),
+        ShapeCase("agent_completion_mirror", store_entry("notification"), compact_mirror, frozenset({
+            "child_instance_id", "child_session_path", "description", "status", "display_only", "mirror_of",
+        })),
+        ShapeCase(
+            "agent_completion_mirror.mirror_of",
+            lambda pointer: store._validate_row_write("notification", {**compact_mirror, "mirror_of": pointer}),
+            compact_mirror["mirror_of"], frozenset({"session", "id", "seq"}),
+        ),
         ShapeCase("fleet_message_envelope", lambda data: store_entry("notification")({**fleet, "fleet": data}),
                   fleet_envelope, frozenset(fleet_envelope) - {"on_behalf_of"}),
         ShapeCase("fleet_attribution_claim",
@@ -2290,7 +2304,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 CHILD_PARK and WATCH_INPUT
+    assert current["writer_epoch"] == 37  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR, 37 CHILD_PARK and WATCH_INPUT
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2338,7 +2352,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 CHILD_PARK and WATCH_INPUT
+    assert current["writer_epoch"] == 37  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR, 37 CHILD_PARK and WATCH_INPUT
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

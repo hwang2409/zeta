@@ -27,6 +27,7 @@ from ._validation import (
     valid_agent_stats,
     validate_agent_notification_data,
 )
+from .completion_mirror import mirror_payload, mirror_source
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -291,6 +292,14 @@ class NotificationStateMixin:
     def agent_latest_updates(self: ConversationStore) -> Mapping[str, str]:
         """Snapshot the last durable child_idle text per child on the active branch."""
         return MappingProxyType(self._delivery_fold.latest_update_by_child)
+
+    def completion_mirror_payload(self: ConversationStore, data: Mapping[str, Any]) -> Mapping[str, Any]:
+        """The payload a full root mirror holds; reads a compact mirror's receipt off-loop."""
+        return mirror_payload(self.directory_fd, data)
+
+    def completion_mirror_source(self: ConversationStore, data: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        """A full mirror payload, or None when a compact mirror's receipt cannot be read."""
+        return mirror_source(self.directory_fd, data)
 
     def sync_agent_completion_notification(
         self: ConversationStore, child_instance_id: str

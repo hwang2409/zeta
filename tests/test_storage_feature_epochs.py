@@ -200,8 +200,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
     # epoch 30 (port + 13) owns CATALOG_LOGIN_ID and MODEL_LISTING;
     # epoch 32 (port + 15) owns INBOX_RETIREMENT (31 is unassigned);
     # epoch 33 (port + 16) owns FLEET_DELIVERY; epoch 34 (port + 17) owns CHILD_NOTICE_DISPOSITION;
-    # epoch 35 (port + 18) owns CHILD_CANCEL_REASON; epoch 36 (port + 19) owns CHILD_PARK and WATCH_INPUT.
-    assert storage_format.writer_epoch() == port + 19
+    # epoch 35 (port + 18) owns CHILD_CANCEL_REASON; epoch 36 (port + 19) owns COMPACT_COMPLETION_MIRROR;
+    # epoch 37 (port + 20) owns CHILD_PARK and WATCH_INPUT.
+    assert storage_format.writer_epoch() == port + 20
     feature = storage_format.StorageFeature
     shipped = {
         feature.SESSION_TREE_BUDGET,
@@ -240,8 +241,9 @@ async def test_main_epoch_16_advances_all_final_shapes_to_17(tmp_path):
         feature.FLEET_DELIVERY: port + 16,
         feature.CHILD_NOTICE_DISPOSITION: port + 17,
         feature.CHILD_CANCEL_REASON: port + 18,
-        feature.CHILD_PARK: port + 19,
-        feature.WATCH_INPUT: port + 19,
+        feature.COMPACT_COMPLETION_MIRROR: port + 19,
+        feature.CHILD_PARK: port + 20,
+        feature.WATCH_INPUT: port + 20,
     }
     limits, policy = BudgetLimits(5, 100, 5), BudgetWindowPolicy((70, 90))
     wire = {"session_tree_budget": asdict(limits), "session_tree_budget_window": policy.to_wire()}
@@ -490,6 +492,7 @@ def test_idempotent_child_run_spawn_fixed_at_shared_epoch_21() -> None:
         storage_format.StorageFeature.FLEET_DELIVERY,
         storage_format.StorageFeature.CHILD_NOTICE_DISPOSITION,
         storage_format.StorageFeature.CHILD_CANCEL_REASON,
+        storage_format.StorageFeature.COMPACT_COMPLETION_MIRROR,
         storage_format.StorageFeature.CHILD_PARK,
         storage_format.StorageFeature.WATCH_INPUT,
     } == set(upgrade.features)
