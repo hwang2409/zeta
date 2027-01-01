@@ -126,6 +126,9 @@ A native launcher can read this file and deliver the connection details to its
 trusted frontend. `ws_auth` advertises the supported authentication methods;
 clients should prefer `subprotocol`. `token` is retained as an alias for
 `controller_token` for existing clients. Treat both credentials as secrets.
+When `zeta serve` runs with `--web` and `--web-origin <origin>`, the discovery
+file also includes `"web_origin"` set to the validated canonical origin; the key
+is omitted when `--web-origin` is not passed.
 
 Browser upgrades also require an exact allowed `Origin`. Add each origin with a
 repeatable `--ws-origin scheme://host:port` flag. Wildcards, omitted ports,
