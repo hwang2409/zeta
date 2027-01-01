@@ -171,6 +171,7 @@ from zeta.skills import SkillCatalog
 from zeta.skills.agent_catalog import AgentCatalog
 from zeta.storage_format import open_writer
 from zeta.tui.render import render_event
+from zeta.upgrade import watch as upgrade_watch
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -2526,7 +2527,7 @@ async def test_child_cancel_while_approval_pending_emits_one_matching_approval_e
         await asyncio.wait_for(parent_tool_end_written.wait(), 10)
         assert server.controllers.attached().runtime.loop is not None
         assert server.controllers.attached().runtime.loop._background_owner.cancel(
-            approval["agent_instance_id"]
+            approval["agent_instance_id"], "unspecified"
         )
         # test-contract: seam no public completion hook exists for child cancellation
         background_wait = asyncio.create_task(
@@ -2659,7 +2660,7 @@ async def test_cancel_child_with_grandchild_approval_starts_no_new_child_turn(
         # test-contract: seam no public child-completion hook exists
         child_watcher = owner._watchers[child_id]
         await await_or_fail(backend.child_held.wait(), timeout=TIMEOUT, what="child held")
-        assert owner.cancel(child_id)
+        assert owner.cancel(child_id, "unspecified")
         args, kwargs = deferred_registration.pop()
         original_register(*args, **kwargs)
         frames = deque(await _request(reader, writer, 4, "status"), maxlen=50)
@@ -2790,7 +2791,7 @@ async def test_cancel_child_publishes_grandchild_approval_end_when_child_store_c
 
         # test-contract: seam inject the closed-store write rejection without closing the lease still owned by child cleanup
         monkeypatch.setattr(grandchild_store, "resolve_approval_async", reject_resolution)
-        assert owner.cancel(child_id)
+        assert owner.cancel(child_id, "unspecified")
         frames = await _request(reader, writer, 4, "status")
         async with asyncio.timeout(TIMEOUT):
             while not any(
@@ -2884,7 +2885,7 @@ async def test_delegated_approval_history_and_live_end_keep_durable_identity(
         else:
             assert server.controllers.attached().runtime.loop is not None
             assert server.controllers.attached().runtime.loop._background_owner.cancel(
-                live_request["agent_instance_id"]
+                live_request["agent_instance_id"], "unspecified"
             )
             await asyncio.wait_for(server.controllers.attached().runtime.loop._background_owner.wait(), 10)
             frames = await _request(reader, writer, 4, "status")
@@ -9462,7 +9463,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
     rows = fixture.read_text().splitlines()
     assert rows[0] == (
         "# baseline origin/main 66c084d8; accepted deltas: "
-        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, brief, fleet, usage, watch, role, lane"
+        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, brief, fleet, usage, watch, role, lane, upgrade"
     )
     assert [without_instance_id(line) for line in observed] == rows[1:]
 
@@ -12187,7 +12188,10 @@ def _persisted_home_bytes(home: Path) -> dict[str, bytes]:
 async def test_epoch_two_serve_does_not_offer_or_run_transcript_repair(
     tmp_path: Path,
     bad_row: bytes,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The home byte snapshot covers run/upgrade/hosts: keep the presence poll from rewriting it mid-test.
+    monkeypatch.setattr(upgrade_watch, "POLL_SECONDS", 10.0**9)
     (tmp_path / "storage-format.json").write_text('{"writer_epoch":2}\n')
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     reader, writer, session_id = await _ready_extensions(server)

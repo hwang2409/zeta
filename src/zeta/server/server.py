@@ -19,6 +19,10 @@ from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError, env_home
 from ..core.session_execution import publish_serve_control
+from ..locking._lease_release import (
+    drain_releases,
+    pending_releases,
+)
 from ..runtime.cleanup import CloseOnce
 from ..runtime.foreground_events import (
     ForegroundEventPublisher,
@@ -28,12 +32,11 @@ from ..runtime.foreground_events import (
 from ..session_retention.activation import make_retention_owner
 from ..storage_format import (
     StorageFeature,
-    drain_releases,
     feature_enabled,
-    pending_releases,
 )
 from ..telemetry import Telemetry, TelemetryError
-from ..upgrade.hooks import serve_startup
+from ..upgrade.hooks import serve_request_admission, serve_startup
+from ..upgrade.serve_host import reopen_root, watch_upgrades
 from . import (
     accounts,
     login,
@@ -67,6 +70,7 @@ from .protocol import (
     ProtocolError,
     _Frame,
     resource_error,
+    settles_admitted_work,
 )
 from .role_hosting import ServeRoleHosting
 from .runtime import BackendFactory, ServerRuntime
@@ -159,6 +163,8 @@ class ZetaServer:
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
         self.home = Path(home).expanduser() if home is not None else env_home()
+        # set by a signal or an upgrade drain; `run_server` then takes the ordinary close
+        self.stop_requested = asyncio.Event()
         self.socket_path = (
             Path(socket_path).expanduser().resolve()
             if socket_path is not None
@@ -262,6 +268,7 @@ class ZetaServer:
         self._prebound_socket = prebound_socket
         self._frame_writes = FrameWriteOwner()
         self._idle_drain: asyncio.Task[None] | None = None
+        self._upgrade_watch: asyncio.Task[None] | None = None
         self._close_task: CloseOnce | None = None
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
@@ -481,7 +488,8 @@ class ZetaServer:
         )
         if (await self.refresh_home_settings())["settings_malformed"]:
             raise SessionError("settings.toml is malformed")
-        await serve_startup(self)
+        if not self._borrowed:  # a TUI's observer: the TUI host owns this process's upgrade part
+            await serve_startup(self.home, lambda session_id: reopen_root(self, session_id))
         if self.port is None:
             if self._prebound_socket is not None:
                 self._server = await asyncio.start_unix_server(
@@ -513,6 +521,12 @@ class ZetaServer:
                 await self.close()
                 raise
         self._idle_drain = asyncio.create_task(_drain_released_leases())
+        if not self._borrowed:
+            try:
+                self._upgrade_watch = await watch_upgrades(self)
+            except BaseException:
+                await self.close()
+                raise
         if self._foreground_event_publisher is not None:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
             self._foreground_task = asyncio.create_task(self._publish_foreground_events())
@@ -571,10 +585,11 @@ class ZetaServer:
         await attempt(self._close_foreground_events())
         if self._retention_owner is not None:
             await attempt(self._retention_owner.stop())
-        if self._idle_drain is not None:
-            self._idle_drain.cancel()
-            await asyncio.gather(self._idle_drain, return_exceptions=True)
-            self._idle_drain = None
+        for task in (self._idle_drain, self._upgrade_watch):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self._idle_drain = self._upgrade_watch = None
 
         async def drain(tasks: tuple[asyncio.Task[None], ...]) -> None:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -943,6 +958,7 @@ class _Client:
         request_id = request["id"]
         await self.connections.wait_until_settled(self)
         try:
+            await serve_request_admission(self, settles=settles_admitted_work(request["method"], self.features))
             with self._traced(request):
                 result = await self._dispatch(
                     request_id, request["method"], request["params"]

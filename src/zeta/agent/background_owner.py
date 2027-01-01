@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..context_eviction.notification_lanes import PendingQuestionSnapshot
@@ -216,18 +217,18 @@ class BackgroundAgentOwner:
         task.add_done_callback(self._cancellation_tasks.discard)
         return task
 
-    def cancel(self, instance_id: str) -> bool:
-        """Request cancellation of one child and its owned descendants."""
+    def cancel(self, instance_id: str, reason: str) -> bool:
+        """Request cancellation of one child for ``reason`` and of its owned descendants."""
         if instance_id not in self._cancellers:
             return False
-        self.cancel_subtree(instance_id)
+        self.cancel_subtree(instance_id, reason)
         return True
 
-    async def cancel_and_wait(self, instance_id: str) -> CancellationOutcome:
-        """Request cancellation and briefly await durable confirmation."""
+    async def cancel_and_wait(self, instance_id: str, reason: str) -> CancellationOutcome:
+        """Request cancellation for ``reason`` and briefly await durable confirmation."""
         if instance_id not in self._cancellers:
             return CancellationOutcome("already_finished")
-        confirmations = self.cancel_subtree(instance_id)
+        confirmations = self.cancel_subtree(instance_id, reason)
         if not confirmations:
             return CancellationOutcome("confirmed")
         done, pending = await asyncio.wait(
@@ -288,12 +289,14 @@ class BackgroundAgentOwner:
         return selected
 
     def _request_cancellation(
-        self, instance_id: str
+        self, instance_id: str, reason: str
     ) -> _CancellationConfirmation | None:
         confirmation = self._cancel_confirmations.get(instance_id)
         if instance_id not in self._cancel_requested:
             self._cancel_requested.add(instance_id)
             if confirmation is None:
+                if (run := self._runs.get(instance_id)) is not None:
+                    run.record_cancel_reason(reason)
                 result = self._cancellers[instance_id]()
                 if isinstance(result, CancellationRequest):
                     confirmation = result.confirmation
@@ -306,8 +309,9 @@ class BackgroundAgentOwner:
         return _CancellationConfirmation(instance_id, confirmation)
 
     def cancel_subtree(
-        self, instance_id: str, *, include_self: bool = True,
+        self, instance_id: str, reason: str = "parent_cancelled", *, include_self: bool = True,
     ) -> tuple[_CancellationConfirmation, ...]:
+        """Cancel ``instance_id`` for ``reason``; its descendants get ``parent_cancelled``."""
         selected = self._subtree_ids(instance_id)
         if not include_self:
             selected.discard(instance_id)
@@ -315,7 +319,9 @@ class BackgroundAgentOwner:
             confirmation
             for child in tuple(self._cancellers)
             if child in selected
-            for confirmation in (self._request_cancellation(child),)
+            for confirmation in (
+                self._request_cancellation(child, reason if child == instance_id else "parent_cancelled"),
+            )
             if confirmation is not None
         )
 
@@ -492,12 +498,13 @@ class BackgroundAgentOwner:
         )
         owner.attach_setup(self, setup_task, prepare_cancel)
         owner.run_id = instance_id
+        # Before register: a child of an ended parent is canceled there and records its reason.
+        self._runs[instance_id] = owner
         self.register(
-            instance_id, owner.request_cancel, setup_task,
+            instance_id, partial(owner.request_cancel, "parent_cancelled"), setup_task,
             parent_store=parent_store, parent_instance_id=parent_instance_id,
             active_store=store, description=description,
         )
-        self._runs[instance_id] = owner
         self.notification_lifecycle_changed()
         if self._setup_closed and owner.recoverable:
             owner.quiesce()
@@ -536,7 +543,7 @@ class BackgroundAgentOwner:
             parent_instance_id not in self._cancellers
             or parent_instance_id in self._cancel_requested
         ):
-            self._request_cancellation(instance_id)
+            self._request_cancellation(instance_id, "parent_cancelled")
 
     def running_cwds(self, excluding: str) -> tuple[str, ...]:
         """The starting directory of every other child run whose store is still active."""
@@ -654,7 +661,7 @@ class BackgroundAgentOwner:
                     except Exception as error:  # noqa: BLE001 - raised after the join
                         errors.append(error)
                 else:
-                    self._request_cancellation(child)
+                    self._request_cancellation(child, "session_shutdown")
                 if watcher is not None and watcher is not current:
                     await asyncio.gather(asyncio.shield(watcher), return_exceptions=True)
             remaining -= leaves
@@ -674,7 +681,7 @@ class BackgroundAgentOwner:
                 if not setup.done() and not setup.cancelling():
                     setup.cancel()
             for instance_id in tuple(self._cancellers):
-                self._request_cancellation(instance_id)
+                self._request_cancellation(instance_id, "session_abort")
         finally:
             self._canceling = False
 

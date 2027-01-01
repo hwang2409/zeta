@@ -664,6 +664,9 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `role_release` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `state_lanes` | `1.2` | `durable_roles_v1` | `read` | no |
 | `lane_mutate` | `1.2` | `durable_roles_v1` | `controller_write` | no |
+| `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
+| `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
+| `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -3924,7 +3927,14 @@ the same handle as in `child_run_list`; the existing `child_started`,
 for `reason`. It returns `{data: {accepted: true, run_id, state}}`, with
 `state: "cancelling"` when cancellation is admitted. A terminal run is unchanged
 and returns `"completed"`, `"failed"`, or `"canceled"`. No revision is required
-for either command.
+for either command. On a home at storage epoch 35 or later, a canceled run
+records why: its `ChildRun` row carries optional `cancel_reason` (one of
+`user_cancelled`, `superseded`, `no_longer_needed`, `blocked`, `wrong_scope`,
+`other`, `unspecified`, `parent_cancelled`, `session_abort`, `session_shutdown`,
+`caller_aborted`, `setup_failed`); the first recorded reason wins. A canceled
+run's own worktree is always kept, and its `worktree` object adds the observed
+`head` (commit SHA) and `dirty` (boolean) so its work can be recovered. Older
+rows omit these fields.
 
 Unknown fields or invalid input (including an unknown preset or invalid `cwd`)
 return `-32602` with `data.code: "invalid_params"`. Other command errors include
@@ -5187,6 +5197,40 @@ other lane action that loses one retries once while the lane still has the ticke
 lead it named. Lane digest files under `scratch/lanes/generated/` are written by the
 harness only.
 
+### local upgrade (`upgrade_v1` feature)
+
+The same coordinator as `zeta upgrade` and `/upgrade`, for this server's home and
+its editable install. `upgrade_plan` takes `{}` and returns what an upgrade would
+do now. A controller's plan fetches `origin/main` first; an observer's plan starts
+no network or Git credential use, plans against the last fetched ref, and says so
+in `notes`. The plan returns `from_sha`/`to_sha`, `from_epoch`/`to_epoch`,
+whether dependencies change, each live TUI or serve `hosts` entry with its roots
+and whether it is `idle`, the backup size against `free_bytes` and the 20 GiB
+`free_floor_bytes`, and `blockers` (non-empty means `upgrade_apply` refuses).
+`upgrade_status` takes `{}` and returns the current or last attempt with its
+`state` (`none`, `draining`, `committing`, `done`, `aborted`,
+`recovery_required`, or `interrupted`), `running`, and recovery `steps`. The
+attempt names its `backup`, the `parked` host PIDs that closed for it and the
+`reopened` ones that came back, and the detached coordinator's `log` file.
+Both replies are cut to the connection's read scope: `hosts` lists only hosts
+with a root the scope may read (and this server itself), each with only those
+roots; `parked` and `reopened` list only those hosts; and a blocker or attempt
+`error` that names any other host or root is replaced by
+`a host outside this connection's read scope`. `up_to_date` is `false` while
+any SHA or epoch is unknown (`null`).
+
+`upgrade_apply` takes `{"target": "<40-hex sha>"}`, the `to_sha` of a plan the
+user reviewed. It replies `{"state":"started"}` once a detached coordinator
+runs, or `{"state":"refused","reason":"..."}` when the target moved, the plan
+has blockers, or the install is up to date. The coordinator then drains this
+server like every other host: a request that could start work declines the
+drain at once and runs, so the attempt aborts and names this server; otherwise
+every resident root must finish its work by itself, and the server closes with
+`server_closing` and relaunches with the same command on the outcome's build,
+reopening the same roots before its listener starts. Clients reconnect
+normally. Plan and status are reads (observers may call them); apply needs a
+controller. All three run their Git, disk, and record reads off the event loop.
+
 ### idle-time compaction (`session_compact_v1` feature)
 
 A root session can compact its context between turns, with no model call.
@@ -6324,6 +6368,7 @@ The shared slash registry has this order and surface availability:
 | command | serve | description |
 | --- | --- | --- |
 | `status` | yes | show session status |
+| `upgrade` | yes | upgrade this home and install to origin/main, reopening every session; /upgrade status |
 | `keys` | no | show keyboard shortcuts |
 | `mcp` | yes | show MCP server status |
 | `model` | yes | pick a model or switch to one: `/model [name]` |
@@ -6562,6 +6607,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `fleet_send_v1` | none | none | protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless `role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature) |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 | `durable_roles_v1` | none | none | protocol 1.2: enables [durable roles](#durable-roles-durable_roles_v1-feature): `role_open`, `state_roles`, the Unix-only `role_release` takeover, and managed lanes: `state_lanes` and `lane_mutate` |
+| `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

@@ -516,12 +516,12 @@ async def test_agent_cancel_racing_child_finish_reports_already_finished(
     loop.explicit_finish = True
     original_cancel = ChildRunTransitionOwner.cancel
 
-    async def cancel_after_finish_cleanup(owner: ChildRunTransitionOwner) -> bool:
+    async def cancel_after_finish_cleanup(owner: ChildRunTransitionOwner, reason: str) -> bool:
         child_backend.release.set()
         await await_or_fail(
             loop._background_owner.wait(), what="child finish cleanup"
         )
-        return await original_cancel(owner)
+        return await original_cancel(owner, reason)
 
     # test-contract: seam park the cancel write until the finish path closed the store
     monkeypatch.setattr(ChildRunTransitionOwner, "cancel", cancel_after_finish_cleanup)

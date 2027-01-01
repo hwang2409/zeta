@@ -665,8 +665,11 @@ def flush_controls(timeout: float) -> None:
 RETIRE_REPLY_SECONDS = 1.0
 
 
-def retire_receiver(home: Path, receiver_protocol: int, producer_protocol: int) -> str:
+def retire_receiver(home: Path, receiver_protocol: int, producer_protocol: int, *, upgrade: bool = False) -> str:
     """Ask ``home``'s receiver of ``receiver_protocol`` to exit; it decides under its own lock.
+
+    ``upgrade`` asks an idle supervised receiver of the same protocol to exit for a
+    local upgrade drain; without it only a newer producer can retire one.
 
     Returns ``complete``, the receiver's refusal reason (``busy``, ``not_owned``, ``not_stale``,
     ``stopping``, ...), or ``unanswered`` when it was not reachable, closed, or did not answer in
@@ -677,7 +680,8 @@ def retire_receiver(home: Path, receiver_protocol: int, producer_protocol: int) 
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock, capture_address(target) as address:
             sock.settimeout(RETIRE_REPLY_SECONDS)
             sock.connect(address)
-            send_json_frame(sock, FrameType.RETIRE, {"capture_protocol": producer_protocol})
+            body = {"capture_protocol": producer_protocol, **({"reason": "upgrade"} if upgrade else {})}
+            send_json_frame(sock, FrameType.RETIRE, body)
             kind, payload = recv_frame(sock)
             reason = decode_json_payload(payload).get("reason") if kind is FrameType.REFUSE else None
     except (OSError, EOFError, ProtocolFrameError):

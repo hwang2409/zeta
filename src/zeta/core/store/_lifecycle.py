@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Self
 
-from ...storage_format import release_now
+from ...locking._lease_release import release_now
 from ..checkpoints import ConversationIntegrityError
 from ..checkpoints.mutation import unregister_conversation_target
 from ._history_rebuild import settle_history_rebuild

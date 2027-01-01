@@ -362,6 +362,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`state_attention` `list: "fyi"` also lists auto-acknowledged answer and decided notes (`status: "done"`), '
         'the same notes the TUI FYI panel and `/decisions fyi` list'
     ),
+    FeatureDescriptor.UPGRADE_V1: (
+        'protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see '
+        '[local upgrade](#local-upgrade-upgrade_v1-feature)'
+    ),
 }
 
 

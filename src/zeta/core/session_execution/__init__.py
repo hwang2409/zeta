@@ -16,13 +16,8 @@ from pathlib import Path
 from typing import Literal
 
 from ...locking import execution_lock
-from ...storage_format import (
-    RegistryLock,
-    StorageFormatError,
-    WriterLease,
-    drain_releases,
-    reject_unknown_keys,
-)
+from ...locking._lease_release import RegistryLock, drain_releases
+from ...storage_format import StorageFormatError, WriterLease, reject_unknown_keys
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
 from ..session_files import SessionError, SessionInUseError, open_session_file

@@ -35,6 +35,7 @@ from ..core.session_tree_budget import BudgetWindowSnapshot, ceiling_percent, fo
 from ..runtime.update_notice import process_update_monitor
 from ..watch.ledger import WATCH_STATUS_HINTS
 from ..core.session import _preview_text
+from ..storage_format import CHILD_CANCEL_REASONS
 from ..core.slash import context_window
 from ..models.catalog import OpenAIModelMetadata, provider_for_model
 from . import theme
@@ -548,6 +549,17 @@ def finder_float(
     )
 
 
+def _child_state_label(lifecycle: Any) -> str:
+    """The viewed child's state; a parked child shows its step, a canceled child its recorded reason."""
+    state = str(lifecycle.get("state") or "running")
+    if state == "parked":
+        return str(lifecycle["current_step"])
+    reason = lifecycle.get("cancel_reason")
+    if state == "canceled" and type(reason) is str and reason in CHILD_CANCEL_REASONS:
+        return f"canceled: {reason.replace('_', ' ')}"
+    return state
+
+
 def _child_worktree_label(lifecycle: Any) -> str:
     """Project one bounded worktree badge from the viewed child's own lifecycle only."""
     from ..core.child_runs import project_child_worktree
@@ -567,8 +579,12 @@ def _child_worktree_label(lifecycle: Any) -> str:
         label = f"wt {branch}@{base_sha}"
     else:
         label = f"wt {branch}"
+    if type(head := wt.get("head")) is str:
+        # A canceled child's kept tree: where its work is matters more than its base.
+        dirty = {True: " dirty", False: " clean"}.get(wt.get("dirty"), "")
+        label = f"wt {branch} @{strip_terminal_controls(head[:12])}{dirty}"
     if state := wt.get("state"):
-        label = f"{label} ({strip_terminal_controls(state)})"
+        label = f"{label} ({strip_terminal_controls(str(state))})"
     return label[:64] + "..." if len(label) > 64 else label
 
 
@@ -653,11 +669,7 @@ def viewed_session_status(app: Any) -> dict[str, Any]:
     return {
         "provider": provider,
         "model": model,
-        "loop_state": (
-            "approval" if own_approvals else
-            str(child["current_step"]) if child.get("state") == "parked" else
-            str(child.get("state") or "running")
-        ),
+        "loop_state": "approval" if own_approvals else _child_state_label(child),
         "session_id": f"{root[:8]}{colon}{child_id}",
         "spinner_active": False,
         "budget_label": budget_label,
