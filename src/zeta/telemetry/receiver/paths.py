@@ -5,6 +5,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from ...locking import open_created
+
 RAW_DAYS = 14
 ROLLUP_DAYS = 90
 MAX_BYTES = 1 << 30
@@ -45,7 +47,7 @@ class StartupProgress:
         if now >= self._next:
             self._next = now + PROGRESS_TOUCH_SECONDS
             try:
-                descriptor = os.open(self._path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                descriptor = open_created(self._path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
                 try:
                     os.utime(descriptor)
                 finally:

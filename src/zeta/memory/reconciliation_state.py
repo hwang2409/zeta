@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.fsio import write_all
+from ..locking import open_created
 from ..providers.stream_diagnostics import write_stream_diagnostic
 from ..storage_format import PatchRecords, SetValue, StorageFormatError, WriterLease
 
@@ -922,7 +923,7 @@ class ReconciliationState:
             for item in records
         )
         archive_existed = self.receipts_path.exists()
-        fd = os.open(
+        fd = open_created(
             self.receipts_path,
             os.O_WRONLY | os.O_APPEND | os.O_CREAT,
             0o600,
