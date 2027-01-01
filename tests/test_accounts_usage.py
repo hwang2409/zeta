@@ -536,6 +536,48 @@ def test_canceled_refresh_keeps_account_and_records_retry_action(
     assert read_usage(store, account, now=NOW).error == "refresh canceled; retry"
 
 
+def test_a_cancel_during_the_success_write_keeps_the_fresh_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = AccountStore(tmp_path)
+    account = AccountId("anthropic", "work")
+    _seed(store, account)
+    usage = AccountUsage(store, clock=lambda: NOW)
+
+    async def succeed(*args: object) -> httpx.Response:
+        return httpx.Response(200, json=_fixture("anthropic_oauth_usage.json"))
+
+    # test-contract: seam the provider answers at once
+    monkeypatch.setattr(usage, "_request", succeed)
+    writing, release = threading.Event(), threading.Event()
+    write = usage._write
+
+    def parked_write(*args: object, **kwargs: object) -> None:
+        if args[4] == "succeeded":
+            writing.set()
+            release.wait(hang_guard())
+        write(*args, **kwargs)
+
+    # test-contract: seam hold the success write on its thread while the refresh is canceled
+    monkeypatch.setattr(usage, "_write", parked_write)
+
+    async def cancel_during_write() -> None:
+        task = asyncio.create_task(usage.refresh_stale())
+        try:
+            assert await asyncio.to_thread(writing.wait, hang_guard()), "the success write never started"
+            task.cancel()  # cancels the shielded wait at once; the write is still parked
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(task, what="the canceled refresh")
+
+    asyncio.run(cancel_during_write())
+
+    state = read_usage(store, account, now=NOW)
+    assert state.error is None, f"a cancel after the fetch must not overwrite the fresh row: {state.error!r}"
+    assert state.snapshot is not None
+
+
 def _write_in_flight(store: AccountStore, account: AccountId, started: datetime) -> None:
     store._write_usage_bytes(
         account,

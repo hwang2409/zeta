@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from ..core.thread_call import run_must_complete_thread_call
 from ..oauth import CredentialReadError
 
 if TYPE_CHECKING:
@@ -329,8 +330,19 @@ class AccountUsage:
             ):
                 return None
             error: str | None = None
+            succeeded: UsageState | None = None
+
+            def publish_success(snapshot: UsageSnapshot) -> None:
+                nonlocal succeeded
+                self._write(account, snapshot, now, None, "succeeded", finished=now)
+                succeeded = UsageState(snapshot, "now", None, now)
+
+            # Each write runs to completion before a cancel is seen, so the cancel
+            # branch never races a write still running on its thread.
             try:
-                await asyncio.to_thread(self._write, account, state.snapshot, now, None, "in_flight")
+                await run_must_complete_thread_call(
+                    lambda: self._write(account, state.snapshot, now, None, "in_flight")
+                )
                 response = await asyncio.wait_for(
                     self._request(account, client), REQUEST_TIMEOUT_SECONDS
                 )
@@ -342,12 +354,13 @@ class AccountUsage:
                     error = "provider error; retry later"
                 else:
                     snapshot = normalize_usage(account.provider, response.json(), now)
-                    await asyncio.to_thread(self._write, account, snapshot, now, None, "succeeded", finished=now)
-                    return UsageState(snapshot, "now", None, now)
+                    await run_must_complete_thread_call(lambda: publish_success(snapshot))
+                    return succeeded
             except asyncio.CancelledError:
-                await asyncio.shield(
-                    asyncio.to_thread(self._write_failed, account, state, now, "refresh canceled; retry")
-                )
+                if succeeded is None:  # a published fresh row stays; never overwrite it with the old one
+                    await run_must_complete_thread_call(
+                        lambda: self._write_failed(account, state, now, "refresh canceled; retry")
+                    )
                 raise
             except (httpx.HTTPError, TimeoutError):
                 error = _NETWORK_ERROR
@@ -361,7 +374,7 @@ class AccountUsage:
                 error = _token_failure_label(exc)
             except (TypeError, ValueError, json.JSONDecodeError):
                 error = "invalid usage response; retry later"
-            await asyncio.to_thread(self._write_failed, account, state, now, error)
+            await run_must_complete_thread_call(lambda: self._write_failed(account, state, now, error))
             return UsageState(state.snapshot, usage_freshness(state.snapshot, now), error, now)
 
     async def _request(

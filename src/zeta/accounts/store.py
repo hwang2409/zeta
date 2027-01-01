@@ -113,11 +113,6 @@ def refresh_client_borrow(
         _refresh_client_borrow.reset(token)
 
 
-# An advisory account file (usage, model listing) waits at most this long for the
-# registry lock; registry holders never wait on the network, so this is only a stuck holder.
-ACCOUNT_FILE_WAIT_SECONDS = 5.0
-
-
 def credential_wait_timeout_seconds() -> float:
     # Leave one refresh-sized interval for durable publication and lock release.
     return OAUTH_REFRESH_TIMEOUT_SECONDS * 2
@@ -254,42 +249,9 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
             _fsync_directory(account_fd)
             return True
 
-        return self.write_account_file(account, publish)
+        from .account_files import write_account_file
 
-    def write_account_file(
-        self,
-        account: AccountId,
-        write: Callable[[int, int, dict[str, Any]], bool],
-    ) -> bool:
-        """The one owner of advisory writes into ``accounts/<provider>/<name>/``.
-
-        Login, logout, and credential publication change that directory under the
-        registry lock. Every other writer (usage, model listings) runs
-        ``write(home_fd, account_fd, registry)`` here, under the same lock and only
-        while the account is registered, so logout never sees a file appear or
-        vanish while it validates and removes the directory, and a write after
-        logout never recreates it. The data is advisory: after ``ACCOUNT_FILE_WAIT_SECONDS``
-        without the lock, or for an account that is gone, nothing is written and
-        this returns False. Off the event loop only; it never waits on a loop thread.
-        """
-
-        try:
-            with _bounded_guard(lambda: self._registry_home(wait=False), ACCOUNT_FILE_WAIT_SECONDS) as home_fd:
-                registry = self._read_registry(home_fd)
-                if str(account) not in registry["accounts"]:
-                    return False  # logged out: never recreate its directory
-                with _open_account_directory(home_fd, account) as account_fd:
-                    return write(home_fd, account_fd, registry)
-        except AccountCredentialLockTimeoutError:
-            logger.warning("skipped an account file write: the account registry stayed locked")
-            return False
-        except FileNotFoundError:
-            return False  # its directory is gone: never recreate it
-
-    @contextmanager
-    def _registry_home(self, *, wait: bool = True) -> Iterator[int]:
-        with self._home() as home_fd, self._lock_at(home_fd, ".accounts.lock", wait=wait):
-            yield home_fd
+        return write_account_file(self, account, publish)
 
     @contextmanager
     def provider_login_lock(self, provider: str) -> Iterator[None]:

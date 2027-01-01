@@ -36,6 +36,7 @@ from ..storage_format import (
     reject_unknown_keys,
     require_closed_variant,
 )
+from .account_files import write_account_file
 from .files import fsync_directory, read_optional_bytes
 from .publication import atomic_publish
 from .registry import MODEL_LISTING_FILE, MODEL_LISTING_LOCK, AccountError, AccountId
@@ -145,7 +146,7 @@ def write_cached_listing(store: AccountStore, cached: CachedListing, *, locked: 
         with ExitStack() as stack:
             if not locked:
                 stack.enter_context(listing_lock(store, account))
-            return store.write_account_file(account, publish)
+            return write_account_file(store, account, publish)
     except AccountLockBusyError:
         return False
     except (AccountError, OSError, ValueError) as exc:
@@ -276,7 +277,7 @@ def _discard_unparseable(store: AccountStore, account: AccountId) -> None:
             return True
 
     try:
-        store.write_account_file(account, discard)
+        write_account_file(store, account, discard)
     except (AccountError, OSError, ValueError) as exc:
         raise_if_out_of_files(exc, "model listing")
         if not isinstance(exc, AccountLockBusyError):

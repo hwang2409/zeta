@@ -14,7 +14,7 @@ import pytest
 
 from tests.support.credentials import named_account_credentials
 from tests.support.owned import hang_guard
-from zeta.accounts import AccountId, AccountStore, model_listings
+from zeta.accounts import AccountId, AccountStore, account_files, model_listings
 from zeta.accounts import logout as logout_files
 from zeta.accounts import store as account_store
 from zeta.accounts.model_listings import (
@@ -86,7 +86,7 @@ WRITERS = [
 ]
 
 
-@pytest.mark.parametrize("when", ["before", "during", "after"])
+@pytest.mark.parametrize("when", ["before", "during", "after", "after-directory-left"])
 @pytest.mark.parametrize(("writer", "module", "operation"), WRITERS)
 def test_logout_against_every_account_directory_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer, module, operation: str, when: str
@@ -103,20 +103,29 @@ def test_logout_against_every_account_directory_writer(
     elif when == "after":
         logout()
         write()
+    elif when == "after-directory-left":
+        logout()
+        account_dir(tmp_path).mkdir(mode=0o700)  # a strict removal that failed left it behind
+        write()
+        assert not store.is_registered(ACCOUNT)
+        assert not list(account_dir(tmp_path).iterdir()), "no writer writes into an unregistered account directory"
+        return
     else:
         parked, release = threading.Event(), threading.Event()
         # test-contract: seam hold the writer inside its file operation while logout runs
         monkeypatch.setattr(module, operation, _parked(getattr(module, operation), parked, release))
-        with ThreadPoolExecutor(2) as pool:
-            try:
-                writing = pool.submit(write)
-                assert parked.wait(hang_guard()), "the write never started"
-                logging_out = pool.submit(logout)
-                wait((logging_out,), timeout=0.5)  # a logout that does not wait fails here, mid-write
-            finally:
-                release.set()
-            writing.result(hang_guard())
-            logout_error = logging_out.exception(hang_guard())
+        pool = ThreadPoolExecutor(2)
+        try:
+            writing = pool.submit(write)
+            assert parked.wait(hang_guard()), "the write never started"
+            logging_out = pool.submit(logout)
+            wait((logging_out,), timeout=0.5)  # a logout that does not wait fails here, mid-write
+        finally:
+            release.set()
+            # a deadlocked writer or logout fails the bounded waits below instead of hanging the exit
+            pool.shutdown(wait=False, cancel_futures=True)
+        writing.result(hang_guard())
+        logout_error = logging_out.exception(hang_guard())
         assert logout_error is None, f"logout must wait for the write, not fail on it: {logout_error!r}"
 
     assert not store.is_registered(ACCOUNT)
@@ -159,7 +168,14 @@ def test_a_writer_skips_rather_than_waits_on_a_stuck_registry_holder(
 ) -> None:
     store, route = logged_in(tmp_path)
     write = writer(store, route, tmp_path)
-    monkeypatch.setattr(account_store, "ACCOUNT_FILE_WAIT_SECONDS", 0.2)
-    with store.credential_guard(ACCOUNT):  # its own lock file description: the writer cannot take it
-        write()  # returns: a writer that parked on the registry would never get here
+    monkeypatch.setattr(account_files, "ACCOUNT_FILE_WAIT_SECONDS", 0.2)
+    pool = ThreadPoolExecutor(1)
+    try:
+        with store.credential_guard(ACCOUNT):  # its own lock file description: the writer cannot take it
+            writing = pool.submit(write)
+            done, _ = wait((writing,), timeout=hang_guard())
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)  # releasing the registry unparks a parked writer
+    assert done, "the writer parked on the registry instead of skipping the advisory write"
+    writing.result(hang_guard())
     assert not (account_dir(tmp_path) / written).exists(), "an advisory write is skipped while the registry stays locked"
