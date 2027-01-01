@@ -105,6 +105,8 @@ _MODULES = {
     "zeta.core.child_spawn_operation": FILE_LOCKS,
 
     "zeta.project_locking": FILE_LOCKS,
+    # one nonblocking flock per durable role claim; contention decides the claim winner
+    "zeta.durable_roles": FILE_LOCKS,
     "zeta.core.hooks": PROCESSES,
     "zeta.core.checkpoints.workspace": PROCESSES,
     "zeta.worktrees": PROCESSES,
@@ -147,7 +149,8 @@ PRODUCT_NEUTRAL = {
             "zeta.diagnostics.tui_stalls", "zeta.mcp.management",
             "zeta.mcp.oauth_store", "zeta.mcp.stderr_log", "zeta.oauth", "zeta.relay.credential",
             "zeta.session_liveness", "zeta.session_retention._helpers",
-            "zeta.session_retention.handshake", "zeta.storage_format", "zeta.subscription_proxy.status",
+            "zeta.session_retention.handshake", "zeta.session_retention.index_prune",
+            "zeta.storage_format", "zeta.subscription_proxy.status",
             "zeta.tools._shared.background_output_archive", "zeta.tools._spill",
             "zeta.transcript_search.index",
         ),

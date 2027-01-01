@@ -40,6 +40,8 @@ from ...core.session_tree_budget import (
 )
 from ...core.store import TranscriptLoadError
 from ...core.thread_call import run_must_complete_thread_call
+from ...durable_roles import RoleError
+from ...durable_roles.host import RoleTarget
 from ...first_run import NeedsSetup, SetupRequired
 from ...first_run.presentation import data as setup_data
 from ...mcp.config import (
@@ -289,6 +291,16 @@ async def new_session(self, params: dict[str, Any], controller: SessionUse) -> d
 async def resume(self, params: dict[str, Any], controller: SessionUse) -> dict[str, object]:
     params = resident_budget_wire.canonical_create_params(self.features, params)
     return await _setup(self, _resume, params, controller)
+
+
+async def resume_role(self, target: RoleTarget, controller: SessionUse) -> dict[str, object]:
+    """Resume a role's resolved root on this connection, as `resume` does for a session id."""
+    params = {"session_id": target.root_id}
+
+    async def body(self, params, controller):
+        return await _resume_target(self, params, controller, target=_ResumeTarget(target.root_id, True, role=target))
+
+    return await _setup(self, body, params, controller)
 
 
 async def _setup(self, body: Any, params: dict[str, Any], controller: SessionUse) -> dict[str, object]:
@@ -575,6 +587,8 @@ class _ResumeTarget:
     exact: bool
     operation: OpenedOperationSession | None = None
     prepared_config: ResolvedConfig | None = None
+    # serve `role_open`: a foreground role open that may take the role over
+    role: RoleTarget | None = None
 
     @classmethod
     async def resolve(cls, client, params, controller, target: _ResumeTarget | None):
@@ -633,7 +647,13 @@ class _ResumeTarget:
             kwargs = _budget_kwargs(limits, policy, assignment_limit)
             if force:
                 kwargs["force"] = True
+            if self.role is not None:
+                kwargs["role_target"] = self.role
             await runtime.resume_session(self.session_id, **kwargs)
+        except RoleError as exc:
+            from .roles import role_protocol_error
+
+            raise role_protocol_error(exc) from None
         except OrphanedToolProcessError as exc:
             raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, str(exc), {
                 "session_id": self.session_id, "reason": "orphaned_tool_process",

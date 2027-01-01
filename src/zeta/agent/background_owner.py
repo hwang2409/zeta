@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..context_eviction.notification_lanes import PendingQuestionSnapshot
 from ..core.delivery_tool_policy import DeliveryPolicyBinding
 from ..core.delivery_tool_policy._deferred import DeferredPolicies
+from ..core.session_execution import OwnerSurface
 from ..core.session_files import SessionFileIntegrityError
 from ..core.store import ConversationEntry, ConversationStore
 from ..protocol.types import ErrorInfo, StreamEvent, StreamEventType
@@ -22,6 +23,7 @@ from .finish_gate import CausalEpisodeRegistry
 
 if TYPE_CHECKING:
     from ..tools._shared.process import BackgroundTaskRegistry
+    from ..watch.effects import WatchEffects
 
 # The confirm makes two child store writes; on a loaded host it took up to 2.4 s.
 AGENT_CANCEL_CONFIRM_TIMEOUT_SECONDS = 10.0
@@ -90,6 +92,9 @@ class BackgroundAgentOwner:
         ):
             raise ValueError("finish_gate_task_timeout must be positive")
         self.notification_store = notification_store
+        self.child_owner_surface: OwnerSurface | None = None
+        # The host's watch authority for this tree; `None` keeps external watches closed.
+        self.watch_effects: WatchEffects | None = None
         self.deferred_policies = DeferredPolicies(notification_store)
         self.provider_recovery = ProviderRecoveryCoordinator()
         self._child_recovery_enabled = notification_store.child_recovery_enabled
@@ -133,6 +138,7 @@ class BackgroundAgentOwner:
         self._parent_ids: dict[str, str | None] = {}
         self._original_parent_ids: dict[str, str | None] = {}
         self._wake_callback: Callable[[], None] | None = None
+        self._watch_change_listeners: set[Callable[[], None]] = set()
         self.first_storage_failure: SessionFileIntegrityError | None = None
         self.event_sink: Callable[[StreamEvent], None] | None = None
         self.causal_episodes = CausalEpisodeRegistry()
@@ -166,6 +172,14 @@ class BackgroundAgentOwner:
     def notify_wake(self) -> None:
         """Wake the frontend after a durable completion notification."""
         self._notify_frontend()
+
+    def register_watch_change_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+        self._watch_change_listeners.add(callback)
+        return lambda: self._watch_change_listeners.discard(callback)
+
+    def watch_changed(self) -> None:
+        for listener in tuple(self._watch_change_listeners):
+            listener()
 
     def start_child_setup[Result](
         self, setup: Callable[[], Coroutine[Any, Any, Result]],
@@ -546,6 +560,9 @@ class BackgroundAgentOwner:
     def loop_for_run(self, run_id: str) -> Any | None:
         return self._loops_by_run.get(run_id)
 
+    def store_for_run(self, run_id: str) -> ConversationStore | None:
+        return self._child_stores.get(run_id)
+
     def unregister(self, instance_id: str) -> None:
         """Release every registration of one child; synchronous and idempotent."""
         self.conversation_channel.release(instance_id)
@@ -598,13 +615,14 @@ class BackgroundAgentOwner:
     def parent_store(self, instance_id: str, default: ConversationStore) -> ConversationStore:
         return self.parent_edge(instance_id, default)[0]
 
-    async def close_children(self) -> None:
+    async def close_children(self, *, join_registrations: bool = False) -> None:
         """Stop admission and cancel and join the whole child tree.
 
         A failure does not stop the join: the caller closes the child-store
         leases next, so every watcher must end first. The first failure is
         raised after the join. A registration still stuck at the timeout is
-        not waited on; its setup is canceled and the timeout is raised.
+        not waited on unless releasing an exclusive role claim; otherwise its
+        setup is canceled and the timeout is raised.
         """
         self._setup_closed = True
         if not self._child_recovery_enabled:
@@ -619,7 +637,8 @@ class BackgroundAgentOwner:
         # asyncio.wait never propagates shutdown cancellation into a marker commit.
         if self._registrations:
             _, pending = await asyncio.wait(
-                tuple(self._registrations), timeout=_CHILD_REGISTRATION_SHUTDOWN_TIMEOUT,
+                tuple(self._registrations),
+                timeout=None if join_registrations else _CHILD_REGISTRATION_SHUTDOWN_TIMEOUT,
             )
             if pending:
                 errors.append(TimeoutError("child registration did not settle at shutdown"))
@@ -692,12 +711,16 @@ class BackgroundAgentOwner:
     def clear_stalled(self, instance_id: str) -> None:
         self._stalled.pop(instance_id, None)
 
-    def owns_wake_source(self, parent_instance_id: str) -> bool:
-        """Whether an owned child runs or can still wake; a stalled idle child cannot."""
-        return any(
-            (check := self._stalled.get(child)) is None or check()
-            for child, _description in self.owned_running(parent_instance_id)
+    def owned_wake_sources(self, parent_instance_id: str) -> tuple[tuple[str, str], ...]:
+        """Owned children that run or can still wake; a stalled idle child cannot."""
+        return tuple(
+            (child, description)
+            for child, description in self.owned_running(parent_instance_id)
+            if (check := self._stalled.get(child)) is None or check()
         )
+
+    def owns_wake_source(self, parent_instance_id: str) -> bool:
+        return bool(self.owned_wake_sources(parent_instance_id))
 
     async def wait_for_store_closes(self) -> None:
         """Wait until all scheduled child-store lease releases finish."""

@@ -84,12 +84,17 @@ async def start_prompt_during_activation(
     prompt_task: asyncio.Task[object] | None = None
     activation_task: asyncio.Task[None] | None = None
     try:
+        if getattr(app.loop, "_role_opened", None) is not None:
+            # Full-screen input can invoke commands before startup finishes.
+            activation_task = asyncio.create_task(app.loop.activate())
+            await activation_task
         if isinstance(session, FullScreenPromptSession):
             app._install_full_screen_layout(session)
             prompt_task = asyncio.create_task(prompt_runner(session, app))
             app._input_loop_active = True
             await asyncio.sleep(0)
-        activation_task = asyncio.create_task(app.loop.activate())
+        if activation_task is None:
+            activation_task = asyncio.create_task(app.loop.activate())
         if prompt_task is None:
             return activation_task, None, False
         done, _ = await asyncio.wait(

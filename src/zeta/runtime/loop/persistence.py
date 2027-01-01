@@ -239,7 +239,9 @@ class DraftPersistence:
         self._pending_text: str | None = None
         self._pending_revision: int | None = None
         self._revision = 0
-        self._persisted_revision: int | None = None
+        # Newest revision handed to the ordered writer; the file may hold it
+        # before the write reports back, so clearing it must queue an unlink.
+        self._written_revision: int | None = None
         self._scheduled: asyncio.TimerHandle | None = None
         self._state_provider: Callable[[], tuple[Mapping[str, Path], int]] | None = None
         self._buffer: Buffer | None = None
@@ -344,6 +346,7 @@ class DraftPersistence:
                 except RuntimeError:
                     pass
 
+        self._written_revision = revision
         self._submit(
             lambda directory_fd: self._persist(
                 text,
@@ -360,7 +363,6 @@ class DraftPersistence:
             self._pending_revision = None
             self._pending_attachment_tokens = ()
             self._pending_next_image_token = 1
-        self._persisted_revision = revision
 
     def _submit(
         self,
@@ -450,7 +452,7 @@ class DraftPersistence:
             self._scheduled.cancel()
             self._scheduled = None
         self._submit(self._unlink)
-        self._persisted_revision = None
+        self._written_revision = None
 
     def mark_submitted(self) -> int:
         """Return the draft revision captured by the prompt callback."""
@@ -470,11 +472,11 @@ class DraftPersistence:
                 self._scheduled.cancel()
                 self._scheduled = None
         if (
-            self._persisted_revision is not None
-            and self._persisted_revision <= submitted_revision
+            self._written_revision is not None
+            and self._written_revision <= submitted_revision
         ):
             self._submit(self._unlink)
-            self._persisted_revision = None
+            self._written_revision = None
         return True
 
     def attach(
@@ -487,7 +489,7 @@ class DraftPersistence:
         self._state_provider = state_provider
         draft = self.load_state()
         if draft.text:
-            self._persisted_revision = self._revision
+            self._written_revision = self._revision
         if draft.text and not buffer.text:
             buffer.set_document(Document(draft.text, len(draft.text)))
 

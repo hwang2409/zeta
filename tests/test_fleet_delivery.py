@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
+import subprocess
+import sys
+import time
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
@@ -59,7 +63,7 @@ from zeta.protocol.types import (
 from zeta.providers.completion import owned_completion
 from zeta.providers.payload_common import provider_messages
 from zeta.runtime.loop import AgentLoop, fleet_delivery
-from zeta.session_incarnation import current_owner
+from zeta.session_incarnation import SessionOwner, current_owner
 from zeta.skills import SkillCatalog
 from zeta.storage_format import WRITER_EPOCH, advance
 from zeta.tui.app import TUIApp
@@ -284,6 +288,113 @@ async def test_fleet_ack_on_sibling_cannot_strand_next_message(tmp_path, monkeyp
             await asyncio.to_thread(manager._storage_lease.close)
             if manager.project_registry is not None:
                 await asyncio.to_thread(manager.project_registry._storage_lease.close)
+
+
+_SEND_FROM_OTHER_PROCESS = """
+import json
+import sys
+from pathlib import Path
+from zeta.fleet.provenance import FleetIngress, FleetSendRequest
+from zeta.fleet.spool import accept_fleet_send
+request = FleetSendRequest.from_wire(json.loads(sys.argv[2]))
+print(accept_fleet_send(Path(sys.argv[1]), request, ingress=FleetIngress.FLEET_CONTROLLER).event_id)
+"""
+
+
+@pytest.mark.asyncio
+async def test_idle_receiver_skips_scans_until_the_spool_file_changes(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
+    # test-contract: seam drive polls by hand; the resident receiver stays asleep.
+    monkeypatch.setattr(fleet_delivery, "_FLEET_POLL_SECONDS", 3600)
+    session = await asyncio.to_thread(manager.create, provider="codex", model="offline", cwd=tmp_path, auto_project=False)
+    loop = AgentLoop(FakeBackend([]), session.store, skill_catalog=SkillCatalog.empty(), budget_home=home)
+    loop.session_metadata = session.metadata
+    scans = []
+    fail_next = []
+
+    def counted(*args, **kwargs):
+        scans.append(args)
+        if fail_next:
+            fail_next.pop()
+            raise FleetSpoolError("simulated spool fault")
+        return pending_fleet_sends(*args, **kwargs)
+
+    try:
+        await loop.activate()
+        owner = await asyncio.to_thread(current_owner, home, session.store.session_id)
+        receiver = fleet_delivery._FleetReceiver(home, owner, loop.step_delivery)
+        # test-contract: seam count full scans through the module the receiver calls.
+        monkeypatch.setattr(fleet_delivery, "pending_fleet_sends", counted)
+        for _ in range(5):
+            await receiver.poll()
+        assert len(scans) == 1, f"idle receiver with no spool scanned {len(scans)} times in 5 polls"
+
+        fail_next.append(True)
+        # test-contract: seam move the backstop clock instead of waiting 60 s.
+        receiver._full_at -= fleet_delivery._FLEET_FULL_POLL_SECONDS
+        await receiver.poll()
+        assert len(scans) == 2, "the backstop did not run a full scan"
+        assert receiver.failed
+        await receiver.poll()
+        assert len(scans) == 3, "a failed scan was not retried on the next poll"
+        assert not receiver.failed
+        await receiver.poll()
+        assert len(scans) == 3
+
+        request = {"target": loop.fleet_presence.address.to_wire(), "operation_id": "op-other", "text": "from another process"}
+        sent = []
+
+        def scan_then_send(*args, **kwargs):
+            # Another process commits a send after this scan read the spool.
+            page = counted(*args, **kwargs)
+            done = subprocess.run(
+                [sys.executable, "-c", _SEND_FROM_OTHER_PROCESS, str(home), json.dumps(request)],
+                capture_output=True, text=True, timeout=hang_guard(30), check=True,
+            )
+            sent.append(done.stdout.strip())
+            return page
+
+        with monkeypatch.context() as mp:
+            # test-contract: seam commit a send from another process during a scan.
+            mp.setattr(fleet_delivery, "pending_fleet_sends", scan_then_send)
+            # test-contract: seam move the backstop clock instead of waiting 60 s.
+            receiver._full_at -= fleet_delivery._FLEET_FULL_POLL_SECONDS
+            await receiver.poll()
+        assert len(scans) == 4
+        assert not session.store.agent_notifications()
+        await receiver.poll()
+        assert len(scans) == 5, "a send committed during a scan did not trigger the next scan"
+        assert [row.data["event_id"] for row in session.store.agent_notifications()] == sent
+        # The send is still pending (not yet consumed), so each poll scans again.
+        await receiver.poll()
+        assert len(scans) == 6
+    finally:
+        try:
+            await loop.close()
+        finally:
+            await asyncio.to_thread(session.store.close)
+            await asyncio.to_thread(manager._storage_lease.close)
+            if manager.project_registry is not None:
+                await asyncio.to_thread(manager.project_registry._storage_lease.close)
+
+
+def test_receiver_does_not_trust_a_spool_written_within_the_mtime_race_window(tmp_path):
+    from zeta.fleet.spool import fleet_spool_file
+
+    owner = SessionOwner("a" * 32, "b" * 32)
+    receiver = fleet_delivery._FleetReceiver(tmp_path, owner, None)
+    spool_file = fleet_spool_file(tmp_path, owner.source_session_id)
+    assert receiver._signature() is None
+    spool_file.parent.mkdir(parents=True)
+    spool_file.write_bytes(b"x")
+    # A later write in the same coarse clock tick could keep this exact mtime.
+    assert receiver._signature() is fleet_delivery._UNKNOWN
+    old = time.time_ns() - 2 * fleet_delivery._FLEET_RACY_NS
+    os.utime(spool_file, ns=(old, old))
+    info = spool_file.stat()
+    assert receiver._signature() == (info.st_ino, info.st_size, old)
 
 
 def _packed_receipts(context):
@@ -652,6 +763,14 @@ async def test_tui_pty_crash_recovers_pending_fleet_and_can_fork(tmp_path: Path)
             while not (roots := await asyncio.to_thread(list_active_fleet_roots, home)).items:
                 await asyncio.sleep(0)
         root, = roots.items
+        # The checkpoint row can print before the draft writer thread removes
+        # the submitted command's saved draft; a crash in that gap would
+        # restore the command into the resumed composer, so freeze only after
+        # the draft is gone.
+        draft = home / "sessions" / root.session_id / "draft"
+        async with asyncio.timeout(hang_guard(30)):
+            while await asyncio.to_thread(draft.exists):
+                await asyncio.sleep(0)
         owner = await asyncio.to_thread(current_owner, home, root.session_id)
         assert owner is not None
         request = _request(root.address.to_wire())

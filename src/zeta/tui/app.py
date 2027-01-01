@@ -85,6 +85,7 @@ from .slash_handlers.key_prompt import KeyPrompt
 from .slash_handlers.mcp_manager import MCPManagerMixin
 from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
+from .slash_handlers.role_panel import RolePanelMixin
 from .slash_handlers.tasks_panel import BackgroundTasksMixin
 from .theme import RICH_THEME, prompt_style_with_background
 from .todo import TodoWidget
@@ -151,6 +152,7 @@ class TUIApp(
     MCPManagerMixin,
     BackgroundTasksMixin,
     DecisionsMixin,
+    RolePanelMixin,
     ForkRuntimeMixin,
     ForkViewMixin,
     RuntimeCloseMixin,

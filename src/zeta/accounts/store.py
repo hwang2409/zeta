@@ -24,9 +24,9 @@ from contextlib import (
     contextmanager,
 )
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, NewType, Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -59,6 +59,13 @@ from ..storage_format import (
     open_writer,
 )
 from . import availability, pins, publication
+from ._credential_identity import (
+    CredentialGeneration,
+    ExistingCredentialAttempt,
+    _record_selection,
+    _selected_token,
+    credential_fingerprint,
+)
 from .catalog_login import CatalogRouteSnapshot, _CatalogLoginIds
 from .files import (
     exists as _exists,
@@ -913,15 +920,6 @@ class _CredentialDriver(Protocol):
     def auth_headers(self, token: str) -> dict[str, str]: ...
 
 
-CredentialGeneration = NewType("CredentialGeneration", bytes)
-
-
-@dataclass(frozen=True, slots=True)
-class ExistingCredentialAttempt:
-    token: str = field(repr=False)
-    generation: CredentialGeneration = field(repr=False)
-
-
 class CredentialGuardLease:
     """A stack acquired off-loop that can be transferred to publication exactly once."""
 
@@ -1006,27 +1004,27 @@ class AccountCredentials(CatalogRouteSnapshot):
         turn's retry loop pass ``credential_wait_timeout_seconds()``.
         """
         timeout = ACCOUNT_LOCK_TURN_WAIT_SECONDS if lock_timeout is None else lock_timeout
-        return (await self._token(client, timeout)).token
+        return await _selected_token(self._token(client, timeout))
 
     async def refresh_token(self, client: httpx.AsyncClient) -> str:
-        return (await self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True)).token
+        return await _selected_token(self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, refresh=True))
 
     async def access_existing_token(self, client: httpx.AsyncClient) -> str:
         """Use only the selected account; never bootstrap ambient credentials."""
-        return (await self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, existing=True)).token
+        return await _selected_token(self._token(client, ACCOUNT_LOCK_TURN_WAIT_SECONDS, existing=True))
 
     async def refresh_existing_token(self, client: httpx.AsyncClient) -> str:
         """Refresh a catalog account without registry lookup or bootstrap."""
-        return (await self._token(client, credential_wait_timeout_seconds(), refresh=True, existing=True)).token
+        return await _selected_token(self._token(client, credential_wait_timeout_seconds(), refresh=True, existing=True))
 
     async def refresh_after_401(
         self, client: httpx.AsyncClient, rejected_access: str, *, existing: bool,
     ) -> str:
         """Reuse a valid replacement for the rejected bearer, or rotate under lock."""
         timeout = credential_wait_timeout_seconds() if existing else ACCOUNT_LOCK_TURN_WAIT_SECONDS
-        return (await self._token(
+        return await _selected_token(self._token(
             client, timeout, refresh=True, existing=existing, rejected_access=rejected_access,
-        )).token
+        ))
 
     async def access_existing_attempt(
         self, client: httpx.AsyncClient, borrow: AbstractAsyncContextManager[httpx.AsyncClient],
@@ -1090,6 +1088,8 @@ class AccountCredentials(CatalogRouteSnapshot):
                         return await run_must_complete_thread_call(lambda: self._existing_attempt(lease.home_fd))
                 refresh = True  # Preserve the bootstrap path's refresh after reacquiring.
             lease = await guard.enter_async_context(self._async_guard(registry=False, timeout=timeout))
+            fingerprint = await run_must_complete_thread_call(lambda: credential_fingerprint(self))
+            _record_selection(fingerprint)
             if owner.requires_login(self.store, self.account):
                 raise self.login_required_error()
             tokens, generation = await run_must_complete_thread_call(
@@ -1103,7 +1103,7 @@ class AccountCredentials(CatalogRouteSnapshot):
                 rotated = (failed_generation is not None and failed_generation != generation
                            or observed is not None and tokens != observed)
             if tokens.is_valid() and (not refresh or rotated):
-                return ExistingCredentialAttempt(tokens.access_token, generation)
+                return ExistingCredentialAttempt(tokens.access_token, generation, fingerprint)
 
             async def refresh_and_release() -> ExistingCredentialAttempt:
                 async with AsyncExitStack() as transport, guard.pop_all():
@@ -1120,7 +1120,7 @@ class AccountCredentials(CatalogRouteSnapshot):
         tokens, generation = _read_account_credential(home_fd, self.account)
         if tokens is None:
             raise self.login_required_error()
-        return ExistingCredentialAttempt(tokens.access_token, generation)
+        return ExistingCredentialAttempt(tokens.access_token, generation, credential_fingerprint(self))
 
     def _token_snapshot(self) -> OAuthTokens | None:
         # Only the read under the credential guard is authoritative.

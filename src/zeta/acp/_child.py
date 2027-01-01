@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -30,6 +30,7 @@ from .config import ACPAgentConfig, ACPConfigError, load_acp_config
 from .quota import QuotaHold, quota_reset
 
 if TYPE_CHECKING:
+    from ..agent.source_recovery import SourceRecovery
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
     from ..telemetry.recorder import ObservationRecorder
@@ -57,7 +58,8 @@ class _ExternalChild:
 
     @classmethod
     async def select(
-        cls, loop: AgentLoop, harness: str, *, background: bool, selected_model: str | None,
+        cls, loop: AgentLoop | SourceRecovery, harness: str, *, background: bool, selected_model: str | None,
+        source: SourceRecovery | None = None,
     ) -> _ExternalChild:
         if not background or loop.plan_mode:
             raise ChildControlError(
@@ -67,9 +69,23 @@ class _ExternalChild:
             raise ChildControlError(
                 "state_unavailable", detail="agent error: external children require the current home storage format",
             )
-        scope = getattr(loop, "_live_config_scope", None)
+        from ..agent.source_recovery import recovery_source_of
+        from ..durable_roles.records import RoleError
+
+        attached = recovery_source_of(loop)
+        if source is not None and attached is not None and source is not attached:
+            raise RoleError("role source recovery unavailable")
+        effective_source = source if source is not None else attached
+
+        def read_configs() -> Mapping[str, ACPAgentConfig]:
+            if effective_source is not None:
+                effective_source.assert_authorized()
+                return load_acp_config(effective_source.source.home)
+            scope = getattr(loop, "_live_config_scope", None)
+            return load_acp_config(scope.home if scope else None)
+
         try:
-            configs = await await_joined_offload(load_acp_config, scope.home if scope else None)
+            configs = await await_joined_offload(read_configs)
         except ACPConfigError as exc:
             raise ChildControlError("state_unavailable", detail=str(exc)) from exc
         config = configs.get(harness)

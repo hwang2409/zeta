@@ -19,6 +19,7 @@ from ..accounts.remote_login import LoginBroker
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError, env_home
+from ..core.session_execution import clear_serve_control, publish_serve_control
 from ..locking._lease_release import (
     drain_releases,
     pending_releases,
@@ -75,6 +76,7 @@ from .protocol import (
     resource_error,
     settles_admitted_work,
 )
+from .role_hosting import ServeRoleHosting
 from .runtime import BackendFactory, ServerRuntime
 from .session_controllers import (
     HelloAdmission,
@@ -149,6 +151,8 @@ class ZetaServer:
         prebound_socket: socket.socket | None = None,
         telemetry: Telemetry | None = None,
     ) -> None:
+        # Unix-socket-only serve: no TCP or WebSocket port.
+        unix_only = port is None and ws_port is None and (prebound_socket is None or prebound_socket.family == socket.AF_UNIX)
         if socket_path is not None and port is not None:
             raise ValueError("choose socket_path or port, not both")
         if port is not None and not 0 <= port <= 65535:
@@ -200,6 +204,7 @@ class ZetaServer:
             cli_yolo=cli_yolo,
             max_turns=max_turns,
             backend_factory=backend_factory,
+            unix_listener_only=unix_only,
         )
         self._enforce_approvals = runtime.enforce_approvals
         self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)
@@ -278,6 +283,7 @@ class ZetaServer:
         self._close_task: CloseOnce | None = None
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
+        self._watch_notice = runtime.watch_notice
         control = ServeControl(self, runtime, self.foreground_event_publisher)
         # every pair shares this manager; sessionless reads use it with no record
         self.manager = runtime.manager
@@ -285,6 +291,7 @@ class ZetaServer:
         self.controllers = SessionControllers(
             control, owns_runtime=not self._borrowed, retention_owner=self._retention_owner, drain_events=self._drain_record_events,
         )
+        self.role_hosting = ServeRoleHosting(self, runtime)
         self.account_operations = AccountOperations(
             self.controllers.records,
             lambda: self.controllers.controller_mode == "multi",
@@ -508,6 +515,10 @@ class ZetaServer:
                     self.socket_path, self._accept
                 )
                 self._server = self._unix_listener.server
+                # Role leases this serve takes name this socket, so a takeover reaches this serve.
+                publish_serve_control(
+                    self.socket_path, home_epoch=self.manager._storage_lease.observed_epoch
+                )
         else:
             try:
                 self._server = await asyncio.start_server(
@@ -537,6 +548,7 @@ class ZetaServer:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
             self._foreground_task = asyncio.create_task(self._publish_foreground_events())
         self.controllers.bind_retention_planner()
+        self.role_hosting.start()
 
     async def serve_forever(self) -> None:
         if self._server is None:
@@ -578,6 +590,7 @@ class ZetaServer:
             registry.stop_admission()
         if self._tcp_discovery is not None:
             self._tcp_discovery.stop_admission()
+        await attempt(self.role_hosting.close())
         self.controllers.freeze()
         self.account_operations.freeze()
         if self._account_homes is not None:
@@ -631,6 +644,7 @@ class ZetaServer:
             if self._websocket is not None:
                 await attempt(self._websocket.close())
             if self._unix_listener is not None:
+                clear_serve_control(self.socket_path)
                 await attempt(self._unix_listener.close())
             elif self._server is not None:
                 self._server.close()

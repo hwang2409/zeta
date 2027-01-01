@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from ...core.store import ConversationStore, ObserverSnapshotChanged
 from ...core.store._history_index import StaleHistorySnapshot
-from ...core.store._row_history import searchable_units
+from ...core.store._row_history import project_history_entry, searchable_units
 from ...core.store._rows import MessageFacts
 from ...core.store.notification_context import STAGED_CONTEXT
 from ...protocol.types import (
@@ -176,7 +176,7 @@ class ChildLogHistorySource:
         self, store: ConversationStore, refs: tuple[Any, ...], position: int
     ) -> tuple[list[TUIHistoryUnit], int]:
         ref = refs[position]
-        entry = store.entry(ref)
+        entry = project_history_entry(store.entry(ref))
         projected: list[tuple[str, Any]] = []
         if entry.type == "message":
             raw_message = entry.data["message"]

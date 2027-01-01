@@ -155,11 +155,13 @@ class Serve:
         return events
 
 
-async def _open(tmp_path: Path, transport: Transport, backend: Any) -> Serve:
+async def _open(
+    tmp_path: Path, transport: Transport, backend: Any, *, extra: tuple[str, ...] = (),
+) -> Serve:
     server = replay_server(tmp_path, transport, lambda provider, model, home: (backend, model or "offline"))
     await server.start()
     controller = await connect_replay(server, transport)
-    await negotiate(controller, extra=FEATURES, protocol_version="1.2")
+    await negotiate(controller, extra=(*FEATURES, *extra), protocol_version="1.2")
     created = await controller.request(2, "new_session", {"provider": "codex"})
     return Serve(server, transport, controller, created["result"]["session"]["session_id"])
 
@@ -1406,6 +1408,75 @@ async def test_child_lifecycle_rows_reach_only_child_run_events_connections(
         assert [row for row in plain_history if str(row.get("event")).startswith("child_")] == []
         assert len(plain_history) == len(child_history) - 2
     finally:
+        await _close(serve)
+
+
+@pytest.mark.asyncio
+async def test_live_and_rejoined_child_projection_keeps_park_scoped(tmp_path: Path) -> None:
+    home = initialize_storage_home(tmp_path)
+    (home / "settings.toml").write_text("[agents]\nexplicit_finish = true\n")
+    profile = home / "agents" / "parker.md"
+    profile.parent.mkdir(exist_ok=True)
+    profile.write_text(
+        "---\nname: parker\ndescription: park test\naccepts_follow_ups: true\n"
+        "explicit_finish: true\n---\nPark while waiting on owned work.\n"
+    )
+    spawn_owner = ToolCall("parent-spawn", "agent", {
+        "prompt": "owner-work", "description": "owner-work", "background": True, "preset": "parker",
+    })
+    backend = Actors({
+        "delegate": [ScriptedTurn(tool_calls=[spawn_owner]), _text("root done")],
+        "owner-work": [ScriptedTurn(tool_calls=[_agent("owner-spawn", "owned-work", True)]), _text("waiting"), _text("done")],
+        "owned-work": [_text("owned result")],
+    }, gate=("owned-work",))
+    serve = await _open(home, "unix", backend, extra=("watch_v1",))
+    try:
+        run = f"{serve.session_id}:1"
+        observer = await serve.observer()
+        await serve.join(observer, None)
+        plain = await _plain_observer(serve, ())
+        await serve.join(plain, None)
+        await serve.controller.request(serve.request_id(), "send", {"text": "delegate"})
+
+        async def parked_event(count: int | None = None):
+            while True:
+                event = await observer.event()
+                if (event.get("event") == "child_progress" and event.get("run_id") == run
+                        and event["child"]["status"] == "parked"
+                        and count in (None, event["child"]["parked_count"])):
+                    return event["child"]
+
+        parked = await await_or_fail(parked_event(), what="parked child lifecycle over serve")
+        assert parked["parked_count"] == 1
+        registered = await serve.controller.request(serve.request_id(), "watch", {
+            "action": "register", "child_run_id": run,
+            "spec": {"selector": "child", "handle": f"{run}:1"},
+        })
+        [watch] = registered["result"]["watches"]
+        assert watch["state"] == "pending" and "result" not in watch
+        listed = await serve.controller.request(serve.request_id(), "watch", {
+            "action": "list", "child_run_id": run,
+        })
+        assert listed["result"]["watches"] == [watch]
+        denied = await serve.controller.request(serve.request_id(), "watch", {
+            "action": "register", "child_run_id": run,
+            "spec": {"selector": "gh_run", "repo": "octocat/hello-world", "run_id": 7, "attempt": 2},
+        })
+        assert denied["error"]["data"]["code"] == "watch_access_refused", denied
+        canceled = await serve.controller.request(serve.request_id(), "watch", {
+            "action": "cancel", "child_run_id": run, "watch_id": watch["watch_id"],
+        })
+        assert canceled["result"]["watches"][0]["state"] == "canceled"
+        # The cancel reply precedes the child's park re-commit; wait for that commit.
+        await await_or_fail(parked_event(1), what="park count back to the owned child after cancel")
+        assert not any(row.get("event") == "child_progress" for row in await serve.drain(plain))
+        rejoined = await serve.observer()
+        await serve.join(rejoined, None)
+        rows = await rejoined.request(serve.request_id(), "child_run_list", {"session_id": serve.session_id})
+        child = next(item for item in rows["result"]["runs"] if item["run_id"] == run)
+        assert (child["status"], child["parked_count"]) == ("parked", 1)
+    finally:
+        backend.release_all()
         await _close(serve)
 
 

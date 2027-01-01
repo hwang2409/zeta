@@ -43,6 +43,8 @@ from ..providers.rate_limit_hold import caller_outwaited
 from ..runtime.offload import await_joined_offload
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager
+
     from ..runtime.loop import AgentLoop
     from .background_owner import BackgroundAgentOwner
     from .child_run_owner import ChildRunTransitionOwner
@@ -184,6 +186,8 @@ class _DeliveryTarget:
     loop: asyncio.AbstractEventLoop
     flow: StepDeliveryFlow
     accepted: set[asyncio.Future[Any]] = field(default_factory=set)
+    fence: Callable[[], AbstractAsyncContextManager[None]] | None = None
+    withdrawn: bool = False
 
 
 def has_follow_up_loop(*, accepts_follow_ups: bool, background: bool) -> bool:
@@ -584,17 +588,21 @@ class ConversationChannel:
         """Take the deliveries still producing into ``store``'s released target."""
         return tuple(self._released_deliveries.pop(store, ()))
 
+    def has_delivery_flow(self, instance_id: str | None) -> bool:
+        return instance_id in self._delivery_targets
+
     def register_delivery_flow(
         self,
         instance_id: str | None,
         flow: StepDeliveryFlow,
         *,
         loop: asyncio.AbstractEventLoop | None = None,
+        fence: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ) -> None:
         if instance_id in self._delivery_targets:
             raise RuntimeError(f"delivery flow already registered: {instance_id!r}")
         self._delivery_targets[instance_id] = _DeliveryTarget(
-            loop or asyncio.get_running_loop(), flow
+            loop or asyncio.get_running_loop(), flow, fence=fence,
         )
         # cards already in the store (resume, recovery) were written before this target existed
         for entry in flow.store._delivery_fold.active_notifications.values():
@@ -609,11 +617,21 @@ class ConversationChannel:
                 if not stores:
                     self._question_stores.pop(child_id, None)
 
-    async def unregister_delivery_flow(self, instance_id: str | None) -> None:
-        target = self._delivery_targets.pop(instance_id, None)
-        if target is not None:
-            self._forget_question_store(target.flow.store)
-        if target is not None and target.accepted:
+    def _evict_delivery_flow(self, instance_id: str | None, flow: StepDeliveryFlow) -> None:
+        target = self._delivery_targets.get(instance_id)
+        if target is not None and target.flow is flow:
+            target.withdrawn = True
+            self._delivery_targets.pop(instance_id, None)
+            self._forget_question_store(flow.store)
+
+    async def unregister_delivery_flow(
+        self, instance_id: str | None, *, flow: StepDeliveryFlow | None = None,
+    ) -> None:
+        target = self._delivery_targets.get(instance_id)
+        if target is None or (flow is not None and target.flow is not flow):
+            return
+        self._evict_delivery_flow(instance_id, target.flow)
+        if target.accepted:
             await asyncio.gather(*tuple(target.accepted), return_exceptions=True)
 
     async def produce_to(
@@ -667,10 +685,25 @@ class ConversationChannel:
         return result
 
     async def _on_target_loop[T](self, target: _DeliveryTarget, work: Coroutine[Any, Any, T], /) -> T:
-        """Run ``work`` on the loop that owns ``target``'s store."""
+        """Run ``work`` on the loop that owns ``target``'s store, under its fence if it has one."""
+        fence = target.fence
+        if fence is not None:
+            async def fenced() -> T:
+                if target.withdrawn:
+                    work.close()
+                    raise LookupError("source delivery flow withdrawn")
+                async with fence():
+                    return await work
+
+            run: Coroutine[Any, Any, T] = fenced()
+        else:
+            run = work
         if target.loop is asyncio.get_running_loop():
-            return await work
-        future = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work, target.loop))
+            return await run
+        future = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(run, target.loop))
+        if fence is not None:
+            # Fenced delivery joins on the owner loop through lease release.
+            return await future
         target.accepted.add(future)
         try:
             return await future
@@ -1065,12 +1098,16 @@ class ConversationChannel:
             if not holders:
                 return
             for target in holders:
-                await self._on_target_loop(
-                    target,
-                    target.flow.store._commit_storage_command(
-                        _FinishAgentChildCommand(marker_key=marker_key)
-                    ),
-                )
+                try:
+                    await self._on_target_loop(
+                        target,
+                        target.flow.store._commit_storage_command(
+                            _FinishAgentChildCommand(marker_key=marker_key)
+                        ),
+                    )
+                except LookupError:
+                    if not target.withdrawn:
+                        raise  # a withdrawn source store left the snapshot; the next pass skips it
 
     async def publish_question(
         self,

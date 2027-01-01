@@ -341,6 +341,16 @@ _STATE = {
 
 _NS = _nullable({"type": "integer", "minimum": 0})
 _HEX_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+# A role to open: its name or its 32-hex id (`durable_roles.resolve_role`).
+_ROLE = {"type": "string", "pattern": "^([0-9a-f]{32}|[a-z][a-z0-9-]{0,63})$"}
+_ROLE_NAME = {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9-]{0,63}$"}
+_NULLABLE_STRING = {"type": ["string", "null"]}
+_LANE_ROW = _object({
+    "lane_id": _HEX_ID, "name": STRING, "role_id": _HEX_ID, "revision": INTEGER, "queue": STRINGS,
+    "omitted_tickets": INTEGER, "current_ticket": _NULLABLE_STRING,
+    "status": _enum("idle", "ready", "reserved", "confirmed", "held"), "blocker": _NULLABLE_STRING,
+    "lead_run": _NULLABLE_STRING, "attempt": INTEGER,
+}, closed=True)
 _RANGE = {"start_ns": _NS, "end_ns": _NS, "cursor": _CURSOR}
 _PROCESS_HEALTH = _object({
     "build_sha": _nullable({"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}),
@@ -784,6 +794,13 @@ _SESSION = {
         _object(_SESSION_ID, {"parent_run_id": STRING, "offset": _NONNEGATIVE, "limit": _LIMIT}),
         _object({"runs": _array(_ref("ChildRun"))}, {"next_offset": _NONNEGATIVE}),
     ),
+    "watch": (
+        _object({"action": {"enum": ["register", "list", "cancel", "retry"]}}, {
+            "session_id": STRING, "child_run_id": STRING, "spec": OBJECT,
+            "operation_id": STRING, "watch_id": STRING,
+        }),
+        _object({"watches": _array(OBJECT)}),
+    ),
     "child_run_send": (
         _object({"run_id": STRING, "text": STRING}, {"session_id": STRING}),
         _object({"accepted": BOOLEAN, "run_id": STRING}),
@@ -1104,6 +1121,38 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
                 "token_count": INTEGER, "target_tokens": INTEGER,
             }, closed=True),
         ]},
+    },
+    "role_open": {
+        "params": _params({"role_id": _ROLE}, {"new": BOOLEAN, "switch_id": _HEX_ID}),
+        "result": _object({
+            "session": _ref("SessionMetadata"), "role_id": _HEX_ID, "name": _ROLE_NAME,
+            "took_over": {"oneOf": [{"type": "null"}, _object({"surface": STRING, "pid": INTEGER}, closed=True)]},
+        }, {
+            "attached": {"const": "live_turn"}, "session_tree_budget": _ref("SessionTreeBudget"),
+            "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),
+        }),
+    },
+    "state_roles": {
+        "params": _params(),
+        "result": _object({"roles": _array(_object({
+            "role_id": _HEX_ID, "name": _ROLE_NAME, "current_root": _HEX_ID, "generation": INTEGER,
+            "brief": {"type": ["string", "null"]}, "hosted_by": {"type": ["string", "null"]},
+        }, closed=True))}, closed=True),
+    },
+    "role_release": {
+        "params": _params({"role_id": _HEX_ID, "root_id": _HEX_ID}),
+        "result": _object({"released": BOOLEAN}, closed=True),
+    },
+    "state_lanes": {
+        "params": _params(),
+        "result": _object({"lanes": _array(_LANE_ROW)}, closed=True),
+    },
+    "lane_mutate": {
+        "params": _params({"action": _enum("create", "queue", "hold", "release", "retry", "skip")}, {
+            "lane_id": _HEX_ID, "role_id": _HEX_ID, "name": STRING, "worktree": STRING,
+            "tickets": _array(STRING), "ticket": STRING, "profile": STRING, "model": STRING,
+        }),
+        "result": _object({"lane": _LANE_ROW}, closed=True),
     },
     "device_pair_complete": {
         "params": _params({"label": STRING}),

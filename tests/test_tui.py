@@ -2058,7 +2058,10 @@ def test_task_safety_kill_renders_cause() -> None:
 
 @pytest.mark.parametrize("kind", NOTIFICATION_KINDS)
 def test_durable_notification_kinds_render_only_when_expected(kind: str) -> None:
-    payload = _notification_payloads()[kind]
+    from zeta.agent.turn_limit import project_notification_data
+
+    # the loop publishes the projected row (a watch result is only its accepted receipt)
+    payload = project_notification_data(_notification_payloads()[kind])
     if kind in {"child_recovered", "child_suspended", "child_question_withdrawn"}:
         assert render_event(StreamEvent(StreamEventType.AGENT_NOTIFICATION, data=payload)) is None
     else:
@@ -2189,15 +2192,17 @@ async def test_every_session_mode_tool_renders_start_and_end(
     from zeta.agent.explicit_finish import register_handoff
     from zeta.tools.ask_parent import register_ask_parent
     from zeta.tools.finish import register as register_finish
+    from zeta.tools.lane import register as register_lane
     from zeta.tools.relay import register_relay
     from zeta.tools.resolve_attention import register_fork
+    from zeta.tools.watch import register as register_watch
 
     # Exercise config-gated tools in the same render contract as unconditional built-ins.
     monkeypatch.setenv("ZETA_HOME", str(tmp_path))
     (tmp_path / "acp.json").write_text('{"agents":{"sample":{"command":"false","args":[]}}}')
     stores = [
         ConversationStore(tmp_path, session_id=f"tool-contract-{index}")
-        for index in range(5)
+        for index in range(6)
     ]
     top_level = ToolRegistry(
         tmp_path,
@@ -2252,6 +2257,20 @@ async def test_every_session_mode_tool_renders_start_and_end(
     attention_fork.unregister("request_attention")
     register_fork(attention_fork)
     register_relay(top_level, lambda: pytest.fail("tool rendering must not access relay"))
+    # Composition registers lane only on a durable role's root session.
+    role_root = top_level.clone_for_session(stores[5])
+    register_lane(role_root, SimpleNamespace(
+        _role_opened=SimpleNamespace(
+            metadata=SimpleNamespace(project_id="project-1"), record=SimpleNamespace(role_id="role-1"),
+        ),
+    ))
+
+    async def no_watch_action(_arguments: dict[str, object]) -> list[dict[str, object]]:
+        pytest.fail("tool rendering must not run watch actions")
+
+    # The loop registers watch on every session registry it owns.
+    for registry in (top_level, foreground_child, background_child, explicit_child):
+        register_watch(registry, action=no_watch_action)
     registries = {
         "top-level": top_level,
         "serve": top_level,
@@ -2259,6 +2278,7 @@ async def test_every_session_mode_tool_renders_start_and_end(
         "background child": background_child,
         "background child with explicit finish": explicit_child,
         "attention fork": attention_fork,
+        "role root": role_root,
     }
     try:
         runtime_names = set().union(
@@ -16034,6 +16054,38 @@ async def test_draft_persistence_round_trip_and_clear(tmp_path: Path) -> None:
     persistence.clear()
     await persistence.flush_pending()
     assert not (tmp_path / "draft").exists()
+
+
+@pytest.mark.asyncio
+async def test_submission_during_a_running_draft_write_leaves_no_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A slow command can outlast the draft debounce: the idle write of the
+    # submitted text is still running when the submission clears the draft.
+    persistence = DraftPersistence(tmp_path / "draft", delay=0)
+    started = threading.Event()
+    release = threading.Event()
+    original_write = persistence_module.write_json_file
+
+    def gated_write(*args: object, **kwargs: object) -> None:
+        started.set()
+        assert release.wait(hang_guard(10))
+        original_write(*args, **kwargs)
+
+    monkeypatch.setattr(persistence_module, "write_json_file", gated_write)
+    try:
+        persistence.schedule("/checkpoint before-fleet")
+        persistence.flush()
+        assert await asyncio.to_thread(started.wait, hang_guard(10))
+        persistence.clear_submitted(persistence.mark_submitted())
+        release.set()
+        await persistence.flush_pending()
+
+        assert persistence.load() == "", "the submitted text came back as the saved draft"
+    finally:
+        release.set()
+        await persistence.shutdown_pending()
 
 
 def test_draft_persistence_restores_attachment_metadata(tmp_path: Path) -> None:

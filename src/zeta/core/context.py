@@ -317,13 +317,13 @@ class ContextAssembler(ContextMarkerMixin):
 
     async def dispatch_admitted_request(
         self, backend: CompletionBackend, request: AdmittedSessionRequest, *,
-        control: Any, purpose: BudgetPurpose = "foreground",
+        control: Any, purpose: BudgetPurpose = "foreground", commit_input: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
         """Dispatch a request previously admitted for the current session."""
 
         completion = await self._request_admission.dispatch(
             backend, request.messages, request.tool_schemas, control=control,
-            purpose=purpose, estimated_tokens=request.estimated_tokens,
+            purpose=purpose, estimated_tokens=request.estimated_tokens, commit_input=commit_input,
         )
         # only session requests set the display; a summary request does not
         self._display_tokens = request.estimated_tokens

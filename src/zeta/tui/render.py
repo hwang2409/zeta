@@ -104,6 +104,7 @@ from .cards.tool import (
     TOOL_CARD_REGISTRY,
     code_label,
     is_image_read,
+    lane_label,
     mcp_discover_label,
     read_content,
     read_header,
@@ -767,6 +768,10 @@ def _project_notification(
         suffix = f": {reason[:200]}" if isinstance(reason, str) else ""
         style = theme.RECEIPT if state == "healthy" else theme.WARNING
         return Text(f"project inbox {state}{suffix}", style=style, overflow="ellipsis", no_wrap=True)
+    if kind == "watch_result":
+        if type(result_id := event.data.get("result_id")) is not str or not result_id or event.data.get("status") != "accepted":
+            return _unavailable_notification()
+        return Text(f"watch {result_id[:32]} · accepted", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
     if kind == "task_exited":
         task_id = event.data.get("task_id", "?")
         note = event.data.get("note")
@@ -928,13 +933,9 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
         line = f"skill {_strip_terminal_controls(skill)}"
     elif name == "mcp_discover" and (label := mcp_discover_label(call, result.structured_content)) is not None:
         line = f"mcp_discover · {label}"
-    elif (
-        name == "generate_image"
-        and (label := _generated_image_label(result.structured_content))
-    ) or (
-        name == "inbox"
-        and (label := _inbox_summary(call, result.structured_content))
-    ):
+    elif (name == "generate_image" and (label := _generated_image_label(result.structured_content))) or (
+        name == "lane" and (label := lane_label(call.arguments, result.structured_content))
+    ) or (name == "inbox" and (label := _inbox_summary(call, result.structured_content))):
         line = label
     else:
         return _tool_receipt(event, scan)

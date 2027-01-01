@@ -18447,7 +18447,7 @@ async def _cancel_idle_fixture(
     "wake_source", ["task", "child", "idle_child", "question"]
 )
 @pytest.mark.asyncio
-async def test_idle_with_open_work_does_not_notify_parent(
+async def test_owned_work_parks_without_notifying_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     wake_source: str,
@@ -18521,9 +18521,14 @@ async def test_idle_with_open_work_does_not_notify_parent(
             if wake_source == "question"
             else ["work"]
         )
-        [idle] = [entry for entry in parent.agent_notifications(pending_only=False)
-                  if entry.data.get("kind") == "child_idle"]
-        assert idle.data["display_only"] is True
+        lifecycle = child.agent_lifecycle()
+        assert lifecycle["state"] == ("idle" if wake_source == "question" else "parked")
+        if wake_source != "question":
+            assert lifecycle["current_step"] == "parked on 1 item"
+        else:
+            [idle] = [entry for entry in parent.agent_notifications(pending_only=False)
+                      if entry.data.get("kind") == "child_idle"]
+            assert idle.data["display_only"] is True
         assert not parent_flow.pending_ids()
         assert not (await parent_flow.prepare_request("idle_start", [])).messages
         assert wakes == []
@@ -18531,9 +18536,6 @@ async def test_idle_with_open_work_does_not_notify_parent(
             marker = child.agent_children()["root:1:1"]
             assert marker["explicit_finish"] is True
             assert owned_child_store.agent_lifecycle()["state"] == "idle"
-        lifecycle = child.agent_lifecycle()
-        assert lifecycle["state"] == "idle"
-        assert lifecycle["current_step"] == "idle, waiting for follow-up"
     finally:
         if owned_child is not None:
             loop._background_owner.cancel_subtree("root:1:1")
@@ -18548,7 +18550,7 @@ async def test_idle_with_open_work_does_not_notify_parent(
 
 @pytest.mark.parametrize("child_instance_id", ["root:1", "root:1:1"])
 @pytest.mark.asyncio
-async def test_owned_idle_is_displayed_without_notifying_parent(
+async def test_owned_task_parks_without_a_finish_reminder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     child_instance_id: str,
@@ -18556,7 +18558,9 @@ async def test_owned_idle_is_displayed_without_notifying_parent(
     parent, child, registry, loop, _parent_flow, wakes = await _idle_notice_fixture(
         tmp_path
     )
-    # test-contract: seam give the simulated nested child's owner the same stable id as the event.
+    # Explicit finish admission can lack an owned-work callback (e.g. a legacy owner).
+    # The consumer, not nudge admission, must skip the reminder when parking.
+    loop._child_run_owner._owned_work = tuple
     loop._child_run_owner.run_id = child_instance_id
     loop._background_owner._runs[child_instance_id] = loop._child_run_owner
     monkeypatch.setattr(
@@ -18568,26 +18572,16 @@ async def test_owned_idle_is_displayed_without_notifying_parent(
             ),
         ),
     )
-    run, _idle_waiting, _prompts = await _run_until_idle_wait(
+    run, _idle_waiting, prompts = await _run_until_idle_wait(
         loop,
         child,
         monkeypatch,
         child_instance_id=child_instance_id,
     )
     try:
-        idle_events = [
-            event
-            for event in loop.background_events
-            if event.type is StreamEventType.AGENT_NOTIFICATION
-            and event.data.get("kind") == "child_idle"
-        ]
-        assert len(idle_events) == 1
-        assert idle_events[0].data["child_instance_id"] == child_instance_id
-        assert idle_events[0].data["text"] == "last child message"
-        assert idle_events[0].data["display_only"] is True
-        [row] = parent.agent_notifications(pending_only=False)
-        assert idle_events[0].data == {"notification_id": row.id, **row.data}
-        assert idle_events[0].row_seq == row.seq
+        assert prompts == ["work"]
+        assert child.agent_lifecycle()["parked_count"] == 1
+        assert not parent.agent_notifications(pending_only=False)
         assert wakes == []
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
@@ -18951,8 +18945,9 @@ async def test_last_owned_source_exit_publishes_stall_without_polling(
     )
     try:
         await asyncio.wait_for(idle_entries.get(), 10)
-        [ordinary] = parent.agent_notifications(pending_only=False)
-        assert ordinary.data["display_only"] is True
+        # While the owned task runs the child is parked: the parent sees no idle notice.
+        assert child.agent_lifecycle()["state"] == "parked"
+        assert parent.agent_notifications(pending_only=False) == []
         assert wakes == []
         task_running = False
         loop._background_owner.conversation_channel.wake("root:1")
@@ -18962,10 +18957,10 @@ async def test_last_owned_source_exit_publishes_stall_without_polling(
             for entry in parent.agent_notifications(pending_only=False)
             if entry.data.get("kind") == "child_idle"
         ]
-        assert len(notices) == 2
-        assert notices[0] == ordinary
-        assert "display_only" not in notices[1].data
-        assert notices[1].data["text"] == _stalled_text("waiting for task")
+        assert len(notices) == 1
+        assert "display_only" not in notices[0].data
+        assert notices[0].data["text"] == _stalled_text("waiting for task")
+        assert child.agent_lifecycle()["state"] == "idle"
         assert wakes == ["notification"]
     finally:
         await _cancel_idle_fixture(run, registry, parent, child)
@@ -22265,6 +22260,19 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
 
     # test-contract: seam observes the exact idle transition without a sleep
     monkeypatch.setattr(run_consumer_module, "_transition_idle", observe_idle)
+    lead_parked = asyncio.Event()
+    commit_storage_command = ConversationStore._commit_storage_command
+
+    async def observe_park(child_store: ConversationStore, command):
+        result = await commit_storage_command(child_store, command)
+        lifecycle = child_store.agent_lifecycle() or {}
+        handle = lifecycle.get("handle")
+        if lifecycle.get("state") == "parked" and isinstance(handle, str) and handle.count(":") == 1:
+            lead_parked.set()
+        return result
+
+    # test-contract: seam observes the lead's exact park commit without a sleep
+    monkeypatch.setattr(ConversationStore, "_commit_storage_command", observe_park)
     store = ConversationStore(tmp_path)
     loop = AgentLoop(
         backend,
@@ -22304,6 +22312,7 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
         )
 
         lead_idle.clear()
+        lead_parked.clear()
         sent_after_refusal = await loop.tool_registry.execute(
             ToolCall(
                 "send-after-refusal",
@@ -22318,8 +22327,9 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
         await asyncio.wait_for(backend.lead_follow_up_seen.wait(), 10)
         await asyncio.wait_for(lead_idle.wait(), 10)
         assert lead_idle_count >= 2
+        await await_or_fail(lead_parked.wait(), what="lead parks on its running worker")
 
-        # A live explicit-finish consumer stays idle, so no public action closes
+        # A live explicit-finish consumer stays parked, so no public action closes
         # its episode. Recreate the historical mid-run closed row with the
         # non-sealing finish intent (the real child-store mid-run closer): a
         # close does not seal the run, so the next agent_send must still be
@@ -22330,7 +22340,8 @@ async def test_refused_finish_keeps_idle_parent_live_for_every_delivery_path(
         status = await loop.tool_registry.execute(
             ToolCall("lead-status", "agent_status", {"handle": lead_handle})
         )
-        assert status["structuredContent"]["children"][0]["state"] == "idle"
+        # The lead still owns its running worker, so it stays parked, not ended.
+        assert status["structuredContent"]["children"][0]["state"] == "parked"
         assert any(entry.type == "pending_queue_closed" for entry in branch_entries(lead_store))
 
         backend.lead_follow_up_seen.clear()
@@ -24439,7 +24450,7 @@ async def test_real_loop_prompt_priority_survives_every_pre_evidence_outcome(
     )
     dispatch_admitted_request = assembler.dispatch_admitted_request
 
-    async def capture_dispatch(backend, request, *, control, purpose):
+    async def capture_dispatch(backend, request, *, control, purpose, commit_input=None):
         admitted_requests.append(request)
         request_texts = _user_texts(request.messages)
         steering = store.pending_client_steering()
@@ -24449,7 +24460,9 @@ async def test_real_loop_prompt_priority_survives_every_pre_evidence_outcome(
                 for text in _user_texts(steering)
                 if text.startswith("steer-") and text in request_texts
             )
-        return await dispatch_admitted_request(backend, request, control=control, purpose=purpose)
+        return await dispatch_admitted_request(
+            backend, request, control=control, purpose=purpose, commit_input=commit_input
+        )
 
     assembler.dispatch_admitted_request = capture_dispatch
 
