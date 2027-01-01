@@ -641,7 +641,7 @@ async def block(port, pids, home, home_id, recorder, owner, probe_recorder, prob
                             if status in ("uploaded", "uploaded_unknown"):
                                 status = (await asyncio.to_thread(durable_outcome, home, offer.owner, offer.attempt, 3))[0]
                             require(status == "available" and offer.lease.released
-                                    and offer.body_id == sent.body_id and offer.lease.total_bytes_read == sent.size,
+                                    and sent.carries(offer) and offer.lease.total_bytes_read == sent.size,
                                     "real send probe lost capture")
                             identity = owner_storage_key(offer.owner)
                             provider_terminals.add((*identity, offer.attempt, status))
@@ -890,7 +890,7 @@ async def provider_outage(home, recorder, workload, open_receiver):
         offer, = offers
         outcome = await asyncio.to_thread(offer.handle.wait, 5)
         require(outcome.status == "receiver_unavailable" and offer.lease.released
-                and offer.lease.total_bytes_read == 0 and offer.body_id == sends[0].body_id,
+                and offer.lease.total_bytes_read == 0 and sends[0].carries(offer),
                 "absent receiver had an untruthful terminal")
     with open_receiver():
         async with observed_offers() as recovered:
