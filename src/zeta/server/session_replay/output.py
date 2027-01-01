@@ -187,7 +187,7 @@ class ReplayOutput:
         return True
 
     def _stream_keeps_up(self, key: ChargeKey) -> bool:
-        """An active stream whose writer is not stuck in a write: its backlog is one burst."""
+        """An active stream whose writer keeps up: its backlog is one burst, not a slow peer."""
         if not isinstance(key, str):
             return False
         connection = self.replay.connection_for(key)
