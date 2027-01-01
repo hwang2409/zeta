@@ -35,9 +35,9 @@ from zeta.storage_format import advance
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 60  # main adds model_successor, fleet adds fleet_message
+    assert len(EventDescriptor) == 61  # main adds model_successor, fleet adds fleet_message, account_failover
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 56, "connection": 2, "global": 2,
+        "session": 57, "connection": 2, "global": 2,
     }
     # fleet_message: a session notification for owner, subscribers and read observers, replayed from the transcript.
     fleet = EventDescriptor.FLEET_MESSAGE
@@ -45,6 +45,7 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
     assert NOTIFICATION_WIRE_EVENTS["fleet_message"] is fleet
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
     assert EventDescriptor.MODEL_SUCCESSOR.features == {"model_successor_v1"}
+    assert EventDescriptor.ACCOUNT_FAILOVER.features == {"account_failover_v1"}
     assert EventDescriptor.ATTENTION_FORMS_CHANGED.destination == "session"
     assert EventDescriptor.ATTENTION_FORMS_CHANGED.features == {"attention_form_v1"}
     assert EventDescriptor.ATTENTION_FORMS_CHANGED.access is Access.CONTROLLER_READ

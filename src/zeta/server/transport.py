@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import errno
 import fcntl
@@ -16,6 +17,7 @@ import socket
 import stat
 import sys
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 from http import HTTPStatus
@@ -33,6 +35,7 @@ from .._unix_permissions import prepare_socket_directory
 from ..core.thread_call import run_owned_thread_call
 from ..locking import open_created, socket_lock
 from ..runtime.offload import await_joined_offload
+from ..web_devices import WebDevices, WebDevicesError
 from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 from .web import SOCKET_PATH, WebApp, WebConnection
 
@@ -184,16 +187,31 @@ def token_matches(supplied: object, expected: str | None) -> bool:
     )
 
 
+_AUTH_PREFIXES = {"zeta.bearer.": "bearer", "zeta.device.": "device", "zeta.pair.": "pair"}
+
+
 def _parse_subprotocol_auth(
     fields: Sequence[str],
 ) -> tuple[str, str | None]:
     protocols = [item.strip() for field in fields for item in field.split(",")]
-    bearers = [item[12:] for item in protocols if item.startswith("zeta.bearer.")]
-    if not bearers:
+    found = [
+        (kind, item[len(prefix):])
+        for item in protocols
+        for prefix, kind in _AUTH_PREFIXES.items()
+        if item.startswith(prefix)
+    ]
+    if not found:
         return ("none", None)
-    if len(bearers) != 1 or "zeta.v1" not in protocols or not bearers[0]:
+    if len(found) != 1 or "zeta.v1" not in protocols or not found[0][1]:
         return ("invalid", None)
-    return ("bearer", bearers[0])
+    return found[0]
+
+
+# web_devices_v1: poll the devices file this often, so a revoke closes live sockets within 2 s
+DEVICE_CHECK_SECONDS = 1.0
+DEVICE_REVOKED_CLOSE = 4401
+# this many failed pairing handshakes in the window void every pending code
+PAIRING_FAILURE_LIMIT, PAIRING_FAILURE_WINDOW = 5, 600.0
 
 
 # TCP sockets that have not sent a valid token; a new one past the cap closes the oldest.
@@ -294,6 +312,7 @@ class WebSocketServer:
         secure_parent: bool,
         accept: Callable[[object, object], Awaitable[None]],
         instance_id: str,
+        devices: WebDevices | None = None,
         web: WebApp | None = None,
     ) -> None:
         if not 0 <= port <= 65535:
@@ -311,6 +330,19 @@ class WebSocketServer:
         self.observer_token: str | None = None
         self.server: Server | None = None
         self._lock_fd: int | None = None
+        self.devices = devices
+        # live device sockets: device id and the order their authentication finished
+        self._device_connections: weakref.WeakKeyDictionary[ServerConnection, tuple[str, int]] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._device_admissions = 0
+        self._device_stamp: object = object()
+        self._device_closes: set[asyncio.Task[None]] = set()
+        self._device_watch: asyncio.Task[None] | None = None
+        self._device_watch_logged = False
+        self._pairing_failures: collections.deque[float] = collections.deque()
+        # one pairing handshake at a time, so concurrent guesses cannot all read a code before the limit voids it
+        self._pairing_lock = asyncio.Lock()
 
     async def start(self) -> None:
         self._lock_fd = await asyncio.to_thread(
@@ -354,9 +386,12 @@ class WebSocketServer:
                 "pid": os.getpid(),
                 "instance_id": self.instance_id,
                 "origins": list(self.origins),
-                "ws_auth": ["subprotocol", "query"],
+                "ws_auth": ["subprotocol", "query", *(("device", "pair") if self.devices is not None else ())],
             },
         )
+        if self.devices is not None:
+            await self.check_devices()
+            self._device_watch = asyncio.create_task(self._watch_devices())
         await asyncio.to_thread(
             print,
             f"zeta serve: websocket ready: ws://127.0.0.1:{self.port}/",
@@ -380,7 +415,7 @@ class WebSocketServer:
             return None
         return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
 
-    def _authorize_app(
+    async def _authorize_app(
         self, connection: ServerConnection, request: Request
     ) -> Response | None:
         assert self.web is not None
@@ -389,11 +424,14 @@ class WebSocketServer:
         auth_kind, bearer = _parse_subprotocol_auth(
             request.headers.get_all("Sec-WebSocket-Protocol")
         )
+        if auth_kind in {"device", "pair"}:
+            # the hosted app's origin is already checked; a paired device signs in like a bearer
+            return await self._authorize_device(connection, auth_kind, bearer)
         if auth_kind != "bearer":
             return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
         return self._authorize_bearer(connection, bearer)
 
-    def _authorize(
+    async def _authorize(
         self, connection: ServerConnection, request: Request
     ) -> Response | None:
         if self.web:
@@ -402,12 +440,17 @@ class WebSocketServer:
             if response is not None:
                 return response
         if self.web and request.path == SOCKET_PATH:
-            return self._authorize_app(connection, request)
+            return await self._authorize_app(connection, request)
         auth_kind, bearer = _parse_subprotocol_auth(
             request.headers.get_all("Sec-WebSocket-Protocol")
         )
         if auth_kind == "invalid":
             return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        if auth_kind in {"device", "pair"}:
+            # Origin first: a refused page must not spend the pairing failure budget
+            return self._refuse_origin(connection, request) or await self._authorize_device(
+                connection, auth_kind, bearer
+            )
         if auth_kind == "bearer":
             response = self._authorize_bearer(connection, bearer)
             if response is not None:
@@ -422,6 +465,9 @@ class WebSocketServer:
             ):
                 return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
             connection.max_role = "controller"
+        return self._refuse_origin(connection, request)
+
+    def _refuse_origin(self, connection: ServerConnection, request: Request) -> Response | None:
         try:
             origin = request.headers.get("Origin")
         except MultipleValuesError:
@@ -430,11 +476,89 @@ class WebSocketServer:
             return connection.respond(HTTPStatus.FORBIDDEN, "Forbidden\n")
         return None
 
+    async def _authorize_device(
+        self, connection: ServerConnection, kind: str, credential: str | None
+    ) -> Response | None:
+        devices = self.devices
+        if devices is None:
+            return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        if kind == "device":
+            device_id = await asyncio.to_thread(devices.authenticate, credential)
+            if device_id is None:
+                return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+            connection.max_role = "controller"
+            connection.device_id = device_id
+            self._device_admissions += 1
+            self._device_connections[connection] = (device_id, self._device_admissions)
+            return None
+        async with self._pairing_lock:
+            code = await asyncio.to_thread(devices.pending_code, credential)
+            if code is None:
+                now = time.monotonic()
+                failures = self._pairing_failures
+                while failures and now - failures[0] > PAIRING_FAILURE_WINDOW:
+                    failures.popleft()
+                failures.append(now)
+                if len(failures) >= PAIRING_FAILURE_LIMIT:
+                    failures.clear()
+                    with contextlib.suppress(WebDevicesError, OSError, ValueError):
+                        await asyncio.to_thread(devices.void_codes)
+                return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        connection.max_role = "pairing"
+        connection.pairing_code = code
+        return None
+
+    async def check_devices(self) -> None:
+        """Re-read the devices file when it changed, then close every live socket of a revoked device."""
+        devices = self.devices
+        if devices is None:
+            return
+        stamp = await asyncio.to_thread(devices.stamp)
+        if stamp == self._device_stamp:
+            return
+        self._device_stamp = stamp
+        # a socket admitted after this read began was checked against a file at least this new
+        admitted = self._device_admissions
+        try:
+            ids = await asyncio.to_thread(devices.device_ids)  # None: device auth is off, close them all
+        except OSError:
+            self._device_stamp = object()  # a transient read error: keep the sockets, read again on the next poll
+            return
+        for connection, (device_id, order) in list(self._device_connections.items()):
+            if ids is not None and device_id in ids:
+                continue
+            if connection.state in (State.CLOSING, State.CLOSED):
+                del self._device_connections[connection]
+                continue
+            if order > admitted or connection.state is not State.OPEN:
+                self._device_stamp = object()  # check it again on the next poll
+                continue
+            del self._device_connections[connection]
+            task = asyncio.create_task(connection.close(DEVICE_REVOKED_CLOSE, "device_revoked"))
+            self._device_closes.add(task)
+            task.add_done_callback(self._device_closes.discard)
+
+    async def _watch_devices(self) -> None:
+        while True:
+            await asyncio.sleep(DEVICE_CHECK_SECONDS)
+            try:
+                await self.check_devices()
+            except Exception:  # noqa: BLE001 - the watch must outlive a refused or replaced home
+                if not self._device_watch_logged:
+                    self._device_watch_logged = True
+                    _LOGGER.warning("web-device revoke check failed; retrying every second")
+            else:
+                self._device_watch_logged = False
+
     async def _handle(self, connection: ServerConnection) -> None:
         adapter = WebSocketConnection(connection)
         await self.accept(adapter, adapter)
 
     async def close(self) -> None:
+        if self._device_watch is not None:
+            self._device_watch.cancel()
+            await asyncio.gather(self._device_watch, return_exceptions=True)
+            self._device_watch = None
         if self.server is not None:
             self.server.close()
             await self.server.wait_closed()
@@ -462,6 +586,8 @@ class WebSocketConnection:
         self._close_task: asyncio.Task[None] | None = None
         self.transport = connection.transport
         self.max_role = getattr(connection, "max_role", "controller")
+        self.device_id = getattr(connection, "device_id", None)
+        self.pairing_code = getattr(connection, "pairing_code", None)
         # Diagnostics captured once at accept (no behavior change): the remote
         # address and the request User-Agent, so a refusal log can name the page.
         request = getattr(connection, "request", None)

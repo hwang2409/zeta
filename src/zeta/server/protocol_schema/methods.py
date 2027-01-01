@@ -247,6 +247,7 @@ DEFS: dict[str, dict[str, object]] = {
         # skills add keywords; agent profiles add their preset fields
         {
             "keywords": STRINGS, "tools": _nullable(STRINGS), "model": _nullable(STRING),
+            "model_class": _nullable(STRING),
             "allow_delegation": BOOLEAN, "accepts_follow_ups": BOOLEAN, "explicit_finish": BOOLEAN,
             "max_turns": _nullable(INTEGER),
         },
@@ -664,7 +665,6 @@ _LOGIN = _object(
     {"state": STRING},
     {"authorization_url": STRING, "warning": STRING, "error": _object({"code": STRING, "message": STRING})},
 )
-_PROVIDER = _object(optional={"provider": STRING})
 _SETTINGS = _object(
     {"model": _nullable(STRING), "approval_mode": _enum("ask", "allow", "deny")},
     {
@@ -852,11 +852,19 @@ _SESSION = {
         _object({**_SESSION_ID, "account": STRING}),
         _object({"account": STRING, "replay": BOOLEAN, "account_state": STRING}),
     ),
-    "login_start": (_object(optional={"provider": STRING, "account": STRING, "profile": STRING}), _LOGIN),
-    "login_status": (_PROVIDER, _LOGIN),
-    "login_cancel": (_PROVIDER, _LOGIN),
+    "login_start": (
+        _object(optional={"provider": STRING, "account": STRING, "profile": STRING, "remote": {"const": True}}),
+        {"anyOf": [_LOGIN, _object(
+            {"login_id": STRING, "authorize_url": STRING, "expires_at": INTEGER}, {"user_code": STRING},
+        )]},
+    ),
+    "login_status": (_object(optional={"provider": STRING, "login_id": STRING}), _LOGIN),
+    "login_cancel": (_object(optional={"provider": STRING, "login_id": STRING}), _LOGIN),
     "login_complete": (
-        _object({"provider": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+        {"oneOf": [
+            _object({"provider": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+            _object({"login_id": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+        ]},
         _object({"state": {"const": "pending"}}),
     ),
     "login_providers": (OBJECT, _object({"providers": _array(_object({"provider": STRING, "credentials_present": BOOLEAN}))})),
@@ -1063,6 +1071,23 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "owner_start_nonce": True,
         }))}),
     },
+    "account_pool_status": {
+        "params": _params(),
+        "result": _object({
+            "accounts": _array(_object({
+                "account": STRING, "label": STRING, "headroom": _nullable({"type": "number"}),
+                "picks": INTEGER, "extra_usage": BOOLEAN, "login_since": _nullable({"type": "number"}),
+                "mark": _nullable(_object({
+                    "cause": _enum("rate_limit", "usage_limit"), "until": {"type": "number"},
+                }, closed=True)),
+            }, closed=True)),
+            "alert": _nullable(_object({
+                "episode": STRING, "accounts": _array(STRING), "classes": _array(STRING),
+                "refs": OBJECT, "opened_at": {"type": "number"},
+            }, closed=True)),
+            "classes": _array(_object({"name": STRING, "models": _array(STRING)}, closed=True)),
+        }, closed=True),
+    },
     "resume_candidates": {
         "params": _params(),
         "result": _object({"sessions": _array(_object({
@@ -1079,6 +1104,18 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
                 "token_count": INTEGER, "target_tokens": INTEGER,
             }, closed=True),
         ]},
+    },
+    "device_pair_complete": {
+        "params": _params({"label": STRING}),
+        "result": _object({"device_id": STRING, "device_token": STRING}, closed=True),
+    },
+    "device_pair_start": {"params": _params(), "result": _object({"code": STRING, "expires_at": STRING}, closed=True)},
+    "device_list": {"params": _params(), "result": _object({"devices": _array(_object({
+        "device_id": STRING, "label": STRING, "created_at": STRING, "last_seen_at": STRING, "current": BOOLEAN,
+    }, closed=True))}, closed=True)},
+    "device_revoke": {
+        "params": {"oneOf": [_params({"device_id": STRING}), _params({"all": {"const": True}})]},
+        "result": _object({"revoked": INTEGER}, closed=True),
     },
     "upgrade_plan": {"params": _params(), "result": _UPGRADE_PLAN},
     "upgrade_status": {"params": _params(), "result": _UPGRADE_STATUS},

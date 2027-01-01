@@ -3,8 +3,8 @@
 Rows, each through its public seam:
 - 429/503 with a long Retry-After holds the endpoint's account, per account: a root
   notification turn ends at once and a user send still runs (serve).
-- 402 insufficient credits is the no-reset subscription limit with fixed detail and
-  ``action: "accounts"`` (serve and TUI).
+- 402 insufficient credits is the no-reset subscription limit with fixed detail
+  (serve and TUI).
 - an OpenAI child never moves account or switches provider (child failover).
 - the recovery probe owner is per account (recovery probe).
 """
@@ -209,8 +209,6 @@ async def test_402_is_a_no_reset_limit_with_fixed_detail_and_no_suggestion_on_se
         limit, error = frames["account_limit"], frames["error"]
         data = limit["data"]
         assert (data["account"], data["reset_known"]) == ("openai:work", False)
-        # another openai account exists (another endpoint): still no move suggestion
-        assert (data["action"], data["alternative"]) == ("accounts", None)
         assert data["detail"] == _credits_detail()
         assert error["error"]["code"] == "subscription_limit"
         assert error["error"]["message"].startswith("openai:work reached its subscription limit; ")
@@ -241,43 +239,37 @@ async def test_402_renders_the_limit_in_the_tui(tmp_path: Path, monkeypatch: pyt
         await await_or_fail(app._active_task, what="OpenAI TUI turn")
         visible = " ".join(Text.from_ansi(line).plain.strip() for line in app._transcript.lines(400))
     assert "account limit · openai:work · no reset time from the provider · " in visible, visible
-    assert f"account limit · openai:work · no reset time from the provider · {_credits_detail()} · opening /accounts" in visible
+    assert f"account limit · openai:work · no reset time from the provider · {_credits_detail()}" in visible
+    assert "opening /accounts" not in visible
     assert KEYS["work"] not in visible and BODY not in visible
 
 
-def _preset(model: str, fallback: str | None) -> AgentPreset:
+def _preset(model_class: str) -> AgentPreset:
     return AgentPreset(
         name="worker", tool_names=None, preamble="", selection_guidance="worker",
-        model=model, fallback_model=fallback, source="home", accepts_follow_ups=True,
+        model_class=model_class, source="home", accepts_follow_ups=True,
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alternatives", [0, 1])
-async def test_held_openai_child_never_moves_or_switches_provider(
-    monkeypatch: pytest.MonkeyPatch, alternatives: int,
-) -> None:
-    commits: list[str] = []
+async def test_held_openai_child_never_moves_or_switches_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    commits: list[object] = []
 
-    async def commit(self, target, from_model, from_account, *, move):
-        commits.append(target)
-        return SwitchOutcome({"state": "moved" if move else "switched", "to_model": target}, "")
+    async def commit(self, step, base, held):
+        commits.append(step)
+        return SwitchOutcome({"state": "switched", "to_model": step.model})
 
     # test-contract: seam S1-S5 need a live tree; the rule under test is whether they start
     monkeypatch.setattr(ChildFailover, "_commit", commit)
     parent = SimpleNamespace(tool_registry=SimpleNamespace(
-        agent_catalog=SimpleNamespace(find=lambda name: _preset(MODEL, "claude-opus-5-5")),
+        agent_catalog=SimpleNamespace(find=lambda name: _preset("frontier")),
+        model_classes={"frontier": (MODEL, "claude-opus-5-5")},
     ))
     child = SimpleNamespace(backend=SimpleNamespace(model=MODEL, provider="openai"), account_context=None)
     store = SimpleNamespace(agent_lifecycle=lambda: {"model": MODEL})
     failover = ChildFailover(parent, child, preset_name="worker", run_id="child", child_store=store)
-    status = {"account": "openai:work", "held": True, "usable_alternatives": alternatives, "cached_used_percent": None}
-    outcome = await failover.attempt(
-        {"provider": "openai", "account": "openai:work", "limit": "subscription"}, status,
-    )
-    assert outcome.record["state"] == "not_switched", outcome.record
-    assert outcome.record["reason"] == "pinned"
-    assert (outcome.record["to_model"], outcome.record["to_account"]) == (None, None)
+    # an endpoint account is bound to its endpoint profile: the child never takes part in failover
+    assert await failover.attempt("usage_limit", WORK) is None
     assert commits == []
 
 

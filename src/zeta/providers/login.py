@@ -5,7 +5,8 @@ from urllib.parse import urlsplit
 
 from ..accounts import AccountId
 from ..accounts.static import StaticCredentials
-from ..core.login_flow import LoginProvider
+from ..codex import complete_device_code, request_device_code
+from ..core.login_flow import DeviceLogin, LoginProvider
 from ..oauth import OAuthTokens, build_pkce_parameters
 from . import openrouter_login
 from .anthropic import (
@@ -85,6 +86,7 @@ def build_login_provider(
                 "codex", home=home, account=AccountId("codex", account)
             ),
             token_handle=lambda tokens: extract_account_id(tokens.access_token),
+            device_login=DeviceLogin(request_device_code, complete_device_code),
         )
     raise ValueError(f"unsupported login provider: {provider}")
 

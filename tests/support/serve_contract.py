@@ -217,6 +217,7 @@ class ServeContract:
         self._socket_path = socket_path
         self._transport = transport
         self._clients: list[ServeClient] = []
+        self.output = b""
 
     @classmethod
     async def start(
@@ -368,6 +369,7 @@ class ServeContract:
                 raise
 
         def validate_shutdown() -> None:
+            self.output = stdout + stderr  # what serve printed, for redaction checks
             assert self._process.returncode == 0, (stdout + stderr).decode(
                 errors="replace"
             )
