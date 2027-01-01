@@ -38,7 +38,7 @@ from . import (
 if TYPE_CHECKING:
     from ..session_controllers import SessionUse
 
-# a peer whose one frame write has waited this long has stopped reading
+# a peer whose pending write drains nothing for this long has stopped reading
 WRITER_STALL_SECONDS = 1.0
 
 logger = logging.getLogger(__name__)
@@ -193,7 +193,8 @@ class ReplayOutput:
         """An active stream whose ready writer keeps up: its backlog is one burst, not a slow peer.
 
         Writes start eagerly, so each writer turn drains the whole queue while the
-        peer reads. A write pending past WRITER_STALL_SECONDS means it stopped.
+        peer reads. A write that drained nothing for WRITER_STALL_SECONDS of polled
+        loop time means it stopped (see ``_watch_write_progress``).
         """
         if not isinstance(key, str):
             return False
@@ -205,7 +206,7 @@ class ReplayOutput:
         if output is None or output.phase != "ready" or output.overflowed:
             return False
         write = output.current_write
-        return write is None or write.done() or self.loop.time() - output.write_started < WRITER_STALL_SECONDS
+        return write is None or write.done() or output.stalled_write is not write
 
     def close_deferred_replay_when_done(
         self, session_id: str, task: asyncio.Task[Any]

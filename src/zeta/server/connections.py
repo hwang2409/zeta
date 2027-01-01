@@ -48,7 +48,7 @@ from .session_replay import (
     image_echo_handles,
 )
 from .session_replay.children import ChildRunProjection
-from .session_replay.output import ReplayOutput, _OutputFrame
+from .session_replay.output import WRITER_STALL_SECONDS, ReplayOutput, _OutputFrame
 from .session_replay.rows import RowFacts
 
 logger = logging.getLogger(__name__)
@@ -106,6 +106,15 @@ class Admission:
         return await self.write if self.write is not None else self.kind == "admitted"
 
 
+def _write_buffer_size(writer: Any) -> int | None:
+    """Bytes the transport still holds for the peer; None without a transport."""
+    transport = getattr(writer, "transport", None)
+    try:
+        return None if transport is None else transport.get_write_buffer_size()
+    except (AttributeError, RuntimeError):
+        return None
+
+
 @dataclass
 class _OutputState:
     # closed: the writer died; nothing may enter the queue again
@@ -117,7 +126,8 @@ class _OutputState:
     writer_task: asyncio.Task[None] | None = None
     current_frame: _OutputFrame | None = None
     current_write: asyncio.Task[tuple[bool, FrameWriteCancelled | None]] | None = None
-    write_started: float = 0.0  # loop time current_write started
+    # the current write drained nothing for WRITER_STALL_SECONDS of polled loop time
+    stalled_write: asyncio.Task[tuple[bool, FrameWriteCancelled | None]] | None = None
     ready: asyncio.Future[bool] | None = None
     callers_settled: asyncio.Event = field(default_factory=asyncio.Event)
     pending_callers: int = 0
@@ -843,13 +853,14 @@ class ConnectionRegistry(ReplayOutput):
         try:
             # eager: a write the peer accepts at once ends in this step, so one
             # writer turn drains a whole burst instead of one frame per few turns
-            output.write_started = self.loop.time()
-            output.current_write = asyncio.Task(
+            output.current_write = write = asyncio.Task(
                 self._write_physical(state.connection, item.payload),
                 loop=self.loop,  # py3.12 Task(eager_start=True) needs an explicit loop
                 eager_start=True,
             )
-            result, _ = await output.current_write
+            if not write.done():
+                self._watch_write_progress(getattr(state.connection, "writer", None), output, write)
+            result, _ = await write
         except asyncio.CancelledError:
             self._end_frame_write(output, item)
             self._fail_replay_frame(state, item)
@@ -876,6 +887,33 @@ class ConnectionRegistry(ReplayOutput):
             self._fail_replay_frame(state, item)
         if not result and output.phase == "flushing":
             self._reset_flush(output, False)
+
+    def _watch_write_progress(
+        self,
+        writer: Any,
+        output: _OutputState,
+        write: asyncio.Task[tuple[bool, FrameWriteCancelled | None]],
+        buffered: int | None = None,
+    ) -> None:
+        """Mark write stalled once one check interval passes with no bytes drained.
+
+        The check is a loop timer, so it runs only after the loop polls and handles
+        the peer's pending I/O: time the loop spent busy elsewhere (a fan-out turn,
+        a descheduled process on a loaded host) never counts as a stopped peer.
+        """
+        if buffered is None:
+            buffered = _write_buffer_size(writer)
+
+        def check() -> None:
+            if output.current_write is not write or write.done():
+                return
+            now = _write_buffer_size(writer)
+            if now is not None and buffered is not None and now < buffered:
+                self._watch_write_progress(writer, output, write, now)
+            else:
+                output.stalled_write = write
+
+        self.loop.call_later(WRITER_STALL_SECONDS, check)
 
     async def _complete_output_phase(
         self, state: _Connection, output: _OutputState
@@ -1018,7 +1056,7 @@ class ConnectionRegistry(ReplayOutput):
     ) -> None:
         """The frame left the writer: it is no longer in flight, then uncharge it."""
         output.current_frame = None
-        output.current_write = None
+        output.current_write = output.stalled_write = None
         self._finish_frame_accounting(output, item, written=written)
 
     def _finish_frame_accounting(

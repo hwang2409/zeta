@@ -7,6 +7,7 @@ owner and the observers faster than one loop turn can write them.
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
 
@@ -205,6 +206,52 @@ async def test_a_stuck_observer_is_still_evicted_within_the_record_cap(
         assert peaks[ended["stream_id"]] <= session_replay.REPLAY_BURST_STREAM_RECORDS, (
             "a stuck observer outgrew the burst cap"
         )
+    finally:
+        release.set()
+        for client in clients:
+            await client.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_busy_loop_is_not_a_stopped_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loop time spent busy (a fan-out turn, a loaded host) never makes a pending write a
+    stopped reader; a write that then drains nothing while the loop polls still is one."""
+    server = _server(tmp_path, "unix", 1)
+    await server.start()
+    clients: list[ReplayClient] = []
+    held: list[_Client] = []
+    parked = asyncio.Event()
+    release = asyncio.Event()
+    original_write = _Client._write_physical
+
+    async def hold_one_write(owner: _Client, payload: bytes) -> bool:
+        if owner.role == "observer" and not held and b"agent-" in payload:
+            held.append(owner)
+            parked.set()
+            await await_or_fail(release.wait(), what="release the held write", timeout=60)
+        return await original_write(owner, payload)
+
+    try:
+        owner = await connect_replay(server, "unix")
+        clients.append(owner)
+        await negotiate(owner, extra=FEATURES, protocol_version="1.2")
+        created = await owner.request(2, "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        assert "error" not in await owner.request(3, "session_history_and_subscribe", {"session_id": session_id})
+        clients.append(await _joined(server, "unix", session_id, observer=True))
+        # test-contract: seam the observer's first child frame write stays pending until released
+        monkeypatch.setattr(_Client, "_write_physical", hold_one_write)
+        await owner.send(4, "send", {"text": "delegate"})
+        await await_or_fail(parked.wait(), what="an observer write is pending", timeout=60)
+        connections = server.connections
+        stream = connections.replay._subscriptions[held[0]].stream_id
+        stall = session_replay.output.WRITER_STALL_SECONDS
+        assert connections._stream_keeps_up(stream), "a fresh pending write was judged stalled"
+        time.sleep(stall * 1.5)  # noqa: ASYNC251 - one long synchronous loop step: the peer could read, the loop cannot
+        assert connections._stream_keeps_up(stream), "loop time spent busy made a pending write a stopped reader"
+        await asyncio.sleep(stall * 2)
+        assert not connections._stream_keeps_up(stream), "a write that drains nothing was not judged stalled"
     finally:
         release.set()
         for client in clients:
