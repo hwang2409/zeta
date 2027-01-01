@@ -15,11 +15,11 @@ from typing import BinaryIO
 
 from ..._unix_permissions import Absent, private_dir
 from ...input_redaction import redact_oauth_callbacks
+from ...locking._lease_release import drain_releases
 from ...storage_format import (
     _LOCK,
     StorageFormatError,
     _read_manifest,
-    drain_releases,
     writer_epoch,
 )
 from ..checkpoints import ConversationEntry, load_session_json

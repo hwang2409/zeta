@@ -60,6 +60,8 @@ from ..tools._shared.process import (
     BackgroundTaskShutdownNotice,
 )
 from ..tools.code._guest import missing_runtime_notice
+from ..upgrade.hooks import tui_root_opening
+from ..upgrade.reopen import verify_opened_root
 from . import early_keys
 from . import theme as _theme
 from .key_bindings import KeybindingError, resolve_keybindings
@@ -360,11 +362,15 @@ def _create_app_with_root(
                 raise SessionError("invalid resume session selection") from exc
         if resume_id is not None:
             resume_id = manager.resolve_id(resume_id, min_prefix_length=4)
-            opened = manager.open(resume_id)
+            with tui_root_opening(runtime_home, resume_id):
+                opened = manager.open(resume_id)
+                cleanup.enter_context(opened.store)
+                # under the opened root's execution lease, before composition
+                verify_opened_root(home=runtime_home, session_id=resume_id)
         else:
             recent = manager.find_most_recent(cwd=invocation_cwd)
             opened = manager.open(recent.session_id)
-        cleanup.enter_context(opened.store)
+            cleanup.enter_context(opened.store)
         metadata = opened.metadata
         if metadata.provider == "fake":
             raise SessionError(REMOVED_PROVIDER_ERROR)

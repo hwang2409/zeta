@@ -23,11 +23,12 @@ import stat
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ...locking import open_created
 from .. import AUTHORITY, HOST, PORT, ReceiverState
 from ..health import receiver_health
 from ..spool import CAPTURE_PROTOCOL
@@ -38,9 +39,20 @@ IDLE_EXIT_SECONDS = 15 * 60  # an auto-started receiver with no ingest and no /h
 _HOME_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 
-def open_receiver_lock(directory: Path) -> int:
+def open_receiver_lock(directory: Path, *, create_directory: bool = False) -> int:
     """Open the same lock inode for receiver startup and explicit offline maintenance."""
-    fd = os.open(directory / "receiver.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    if create_directory:
+        # Only lock infrastructure may be created before EX. Never chmod an
+        # existing directory or publish the home id until admission succeeds.
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(parent)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise RuntimeError("unsafe telemetry directory")
+        fd = open_created("receiver.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
+    finally:
+        os.close(parent)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
         os.close(fd)
@@ -48,8 +60,26 @@ def open_receiver_lock(directory: Path) -> int:
     return fd
 
 
+class ReceiverBusy(RuntimeError):
+    """The receiver lock is held by another owner."""
+
+
+@contextmanager
+def receiver_lock(directory: Path, *, create_directory: bool = False):
+    """Take nonblocking EX before any durable telemetry mutation."""
+    fd = open_receiver_lock(directory, create_directory=create_directory)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ReceiverBusy from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def run_receiver(home: Path, idle_exit: bool = False, *, listener: socket.socket | None = None) -> int:
-    """Startup order: home id, lock, bind, migrate, serve. Returns the process exit code.
+    """Startup order: lock, home id, bind, migrate, serve. Returns the process exit code.
 
     With ``idle_exit`` (auto-started receivers), it exits cleanly after ``IDLE_EXIT_SECONDS``
     without an ingest or ``/health`` request; every supervisor checks health every 10 seconds.
@@ -75,49 +105,46 @@ def run_receiver(home: Path, idle_exit: bool = False, *, listener: socket.socket
         print("zeta otel receiver: OpenTelemetry support is not installed; install zeta[otel]", file=sys.stderr)
         return 1
     directory = home / "telemetry"
+    host, port = listener.getsockname() if listener is not None else (HOST, PORT)
     try:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with write_guard.open_directory(directory) as marker_dir:
+        with receiver_lock(directory, create_directory=True), write_guard.open_directory(directory) as marker_dir:
             return _run_locked(directory, marker_dir, idle_exit, listener)
+    except ReceiverBusy:
+        try:
+            home_id = _read_home_id(directory / "home-id")
+        except (OSError, RuntimeError):
+            home_id = None
+        if home_id and (payload := running_health(host, port)) is not None and payload["home_id"] == home_id:
+            print(f"already running at http://{host}:{port}")
+        else:
+            print(f"zeta otel receiver: another owner holds {directory / 'receiver.lock'}", file=sys.stderr)
     except (OSError, RuntimeError) as exc:
         print(f"zeta otel receiver: {exc}", file=sys.stderr)
-        return 1
+    return 1
 
 
 def _run_locked(directory: Path, marker_dir: int, idle_exit: bool, listener: socket.socket | None) -> int:
+    """Serve under the receiver lock the caller holds: home id, write-guard admission, bind, serve."""
     home_id = _home_id(directory)
-    lock = open_receiver_lock(directory)
+    guard = write_guard.WriteGuard(marker_dir)
+    if (blocked := guard.admission_error(auto=idle_exit)) is not None:
+        print(f"zeta otel receiver: {blocked}", file=sys.stderr)
+        return write_guard.EXIT_CODE
     try:
-        host, port = listener.getsockname() if listener is not None else (HOST, PORT)
+        server_socket = nullcontext(listener) if listener is not None else socket.create_server((HOST, PORT))
+    except OSError as exc:
+        print(f"zeta otel receiver: cannot listen on {AUTHORITY}: {exc.strerror or exc}", file=sys.stderr)
+        return 1
+    with server_socket as bound:
+        guard.start()
+        clean = False
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if (payload := running_health(host, port)) is not None and payload["home_id"] == home_id:
-                print(f"already running at http://{host}:{port}")
-            else:
-                print(f"zeta otel receiver: another receiver holds {directory / 'receiver.lock'} but is not answering", file=sys.stderr)
-            return 1
-        guard = write_guard.WriteGuard(marker_dir)
-        if (blocked := guard.admission_error(auto=idle_exit)) is not None:
-            print(f"zeta otel receiver: {blocked}", file=sys.stderr)
-            return write_guard.EXIT_CODE
-        try:
-            server_socket = nullcontext(listener) if listener is not None else socket.create_server((HOST, PORT))
-        except OSError as exc:
-            print(f"zeta otel receiver: cannot listen on {AUTHORITY}: {exc.strerror or exc}", file=sys.stderr)
-            return 1
-        with server_socket as bound:
-            guard.start()
-            clean = False
-            try:
-                code, clean, exit_signal = _serve(bound, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
-            finally:
-                guard.finish(clean=clean)
-            if exit_signal is not None:
-                signal.raise_signal(exit_signal)  # preserve the CLI signal exit status, now that the guard disarmed
-            return code
-    finally:
-        os.close(lock)  # closing the descriptor releases the lock
+            code, clean, exit_signal = _serve(bound, directory, home_id, IDLE_EXIT_SECONDS if idle_exit else math.inf)
+        finally:
+            guard.finish(clean=clean)
+        if exit_signal is not None:
+            signal.raise_signal(exit_signal)  # preserve the CLI signal exit status, now that the guard disarmed
+        return code
 
 
 def _serve(listener: socket.socket, directory: Path, home_id: str, idle_seconds: float) -> tuple[int, bool, int | None]:

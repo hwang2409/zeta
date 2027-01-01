@@ -52,8 +52,49 @@ class _CachedLevel:
     has_nonterminal: bool
 
 
+_LevelKey = tuple[int, int, str, str | None, bool]
 _level_cache_lock = threading.Lock()
-_level_cache: OrderedDict[tuple[int, int, str, str | None], _CachedLevel] = OrderedDict()
+_level_cache: OrderedDict[_LevelKey, _CachedLevel] = OrderedDict()
+
+
+def _cached_level(
+    key: _LevelKey,
+    stamp: tuple[object, ...],
+    compute: Callable[[], list[dict[str, Any]]],
+    *,
+    reuse_nonterminal: bool,
+) -> list[dict[str, Any]]:
+    """The one row snapshot of a level: reuse it while ``stamp`` is equal.
+
+    A level with a live row is read again at offset 0 (a new refresh) and reused only by
+    continuation pages (``reuse_nonterminal``), so each refresh is one snapshot and its
+    pages never mix two. Any stamp change (a child added, finished, or updated) reads the
+    level again; that read becomes the snapshot for the pages after it.
+    """
+    with _level_cache_lock:
+        cached = _level_cache.get(key)
+        if cached is not None and cached.stamp == stamp and (
+            not cached.has_nonterminal or reuse_nonterminal
+        ):
+            _level_cache.move_to_end(key)
+            return list(cached.rows)
+    rows = compute()
+    entry = _CachedLevel(
+        stamp=stamp,
+        rows=tuple(rows),
+        has_nonterminal=any(row.get("finished_at") is None for row in rows),
+    )
+    with _level_cache_lock:
+        _level_cache[key] = entry
+        _level_cache.move_to_end(key)
+        while len(_level_cache) > _LEVEL_CACHE_MAX:
+            _level_cache.popitem(last=False)
+    return rows
+
+
+def _level_key(root: ChildRoot, parent_run_id: str | None, *, resident: bool) -> _LevelKey:
+    root_stat = os.fstat(root.directory_fd)
+    return (root_stat.st_dev, root_stat.st_ino, root.session_id, parent_run_id, resident)
 
 
 @dataclass(frozen=True)
@@ -177,19 +218,15 @@ def level_rows(
             parse_child_run_id(root.session_id, parent_run_id)
         except ValueError:
             raise ProtocolError(ErrorDescriptor.INVALID_PARAMS, "invalid parent run id") from None
-    key: tuple[int, int, str, str | None] | None = None
+    key: _LevelKey | None = None
     try:
-        root_stat = os.fstat(root.directory_fd)
-        key = (root_stat.st_dev, root_stat.st_ino, root.session_id, parent_run_id)
-        stamp = _level_stamp(root, parent_run_id)
-        with _level_cache_lock:
-            cached = _level_cache.get(key)
-            if cached is not None and cached.stamp == stamp and (
-                not cached.has_nonterminal or reuse_nonterminal
-            ):
-                _level_cache.move_to_end(key)
-                return list(cached.rows)
-        rows = stored_child_run_rows(root.directory_fd, root.session_dir, root.session_id, parent_run_id)
+        key = _level_key(root, parent_run_id, resident=False)
+        return _cached_level(
+            key,
+            _level_stamp(root, parent_run_id),
+            lambda: stored_child_run_rows(root.directory_fd, root.session_dir, root.session_id, parent_run_id),
+            reuse_nonterminal=reuse_nonterminal,
+        )
     except ChildRunNotFound:
         if key is not None:
             with _level_cache_lock:
@@ -197,17 +234,32 @@ def level_rows(
         raise ProtocolError(ErrorDescriptor.CHILD_RUN_NOT_FOUND, "child run was not found") from None
     except (OSError, ValueError, LookupError, TypeError):
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
-    entry = _CachedLevel(
-        stamp=stamp,
-        rows=tuple(rows),
-        has_nonterminal=any(row.get("finished_at") is None for row in rows),
-    )
-    with _level_cache_lock:
-        _level_cache[key] = entry
-        _level_cache.move_to_end(key)
-        while len(_level_cache) > _LEVEL_CACHE_MAX:
-            _level_cache.popitem(last=False)
-    return rows
+
+
+def resident_level_rows(
+    store: Any, running_handles: frozenset[str], *, reuse_nonterminal: bool
+) -> list[dict[str, Any]]:
+    """The top level of a resident root's child tree (blocking), one snapshot per refresh.
+
+    The stamp is the stored level's file stamp plus the open store's inputs to the rows:
+    its delivery fold (replaced on every append, so receipts, updates, and report
+    statuses), its child markers, and the runs this serve drives.
+    """
+    root = ChildRoot.of(store)
+
+    def compute() -> list[dict[str, Any]]:
+        return [
+            {**row, "child_count": child_slot_count(store.directory_fd, str(row["run_id"]))}
+            for row in child_run_rows(store, running_handles=running_handles)
+        ]
+
+    try:
+        key = _level_key(root, None, resident=True)
+        # The fold is held, not its id: an id can be reused once a replaced fold is freed.
+        stamp = (_level_stamp(root, None), store.delivery_fold, store.agent_children(), running_handles)
+    except OSError:
+        return compute()  # no proven stamp: read the level fresh, uncached
+    return _cached_level(key, stamp, compute, reuse_nonterminal=reuse_nonterminal)
 
 
 def _paged(rows: list[dict[str, Any]], offset: int, limit: int) -> tuple[list[dict[str, Any]], int | None]:
@@ -271,10 +323,7 @@ async def list_runs(client: Any, params: dict[str, Any], controller) -> dict[str
     def read() -> list[dict[str, Any]]:
         if parent_run_id is not None:  # nested runs: their lifecycle files, as for a stored root
             return level_rows(ChildRoot.of(store), parent_run_id, reuse_nonterminal=offset > 0)
-        return [
-            {**row, "child_count": child_slot_count(store.directory_fd, str(row["run_id"]))}
-            for row in child_run_rows(store, running_handles=running_handles)
-        ]
+        return resident_level_rows(store, running_handles, reuse_nonterminal=offset > 0)
 
     rows = await client.connections.run_read(client, read, controller)
     if not isinstance(rows, list):

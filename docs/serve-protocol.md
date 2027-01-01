@@ -92,9 +92,11 @@ can run per `ZETA_HOME`. Use `--ws-discovery PATH` with an absolute path to run
 another WebSocket server in the same home; its discovery file is written at
 `PATH` and its lock at `PATH.lock`. The parent directory is created with mode
 `0700` when needed. The transport supports text
-messages, fragmentation, ping, pong, and the close handshake. It does not
-negotiate extensions. Binary messages close with code `1003`, and messages over
-1 MiB close with code `1009`.
+messages, fragmentation, ping, pong, and the close handshake. It negotiates
+`permessage-deflate` (RFC 7692; server window 12 bits) when the client offers
+it, and sends uncompressed frames to a client that does not. Binary messages
+close with code `1003`, and messages over 1 MiB (after decompression) close
+with code `1009`.
 
 Every serve start creates separate random controller and observer bearer
 credentials. New clients should supply the credential in
@@ -654,6 +656,9 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `fleet.brief` | `1.0` | `fleet_read_v1` | `read` | no |
 | `fleet.send` | `1.1` | `fleet_send_v1` | `fleet_write` | no |
 | `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
+| `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
+| `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
+| `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -2896,6 +2901,10 @@ Nested rows are read from the child lifecycle files, as for a root that is not
 resident, so a client loads any branch of a tree of any size one level at a time.
 A finished row read from those files includes its bounded `final_result`.
 The result is `runs` and, when more rows remain, `next_offset`.
+A request with `offset` 0 reads the level (a level whose runs all finished may come from
+the last read while it is unchanged); a continuation (`offset` > 0) gets its rows
+from that read while the level is unchanged (no child added, updated, or finished), so
+its ages are those of the first page. A change between pages reads the level again.
 Every `child_run_list` row has `child_count`, the number of child slots under that
 run (a slot whose lifecycle is not written yet counts, but is not listed).
 Each row contains `run_id`, the top-level `session_id`, nullable
@@ -3593,6 +3602,14 @@ and `text`. An optional `on_behalf_of: {label}` is an unverified claim, not a
 principal or delegation. History preserves the same envelope under
 `notification`. A fleet delivery is not a `user_message` or an approval.
 
+A notification event is live when the provider accepts the request that carries
+it. A turn that ends in `error` before that publishes the event once, before the
+`error`; a later turn that delivers the same notification does not publish it
+again. After a wake turn fails with an error that the notification retry policy
+does not retry (the TUI's "automatic retry stopped"), serve does not start a new
+wake for the same pending input when a controller attaches; new input, a
+client `send`, or a model, account, or login change still runs a turn.
+
 Completion, `child_idle`, `child_question`, `child_hold`, and `child_stall`
 notices delivered to a live ancestor after the direct lead ends include optional
 `orphaned_from` (the ended direct lead's handle, 1–512 characters) in live events
@@ -3902,7 +3919,14 @@ the same handle as in `child_run_list`; the existing `child_started`,
 for `reason`. It returns `{data: {accepted: true, run_id, state}}`, with
 `state: "cancelling"` when cancellation is admitted. A terminal run is unchanged
 and returns `"completed"`, `"failed"`, or `"canceled"`. No revision is required
-for either command.
+for either command. On a home at storage epoch 35 or later, a canceled run
+records why: its `ChildRun` row carries optional `cancel_reason` (one of
+`user_cancelled`, `superseded`, `no_longer_needed`, `blocked`, `wrong_scope`,
+`other`, `unspecified`, `parent_cancelled`, `session_abort`, `session_shutdown`,
+`caller_aborted`, `setup_failed`); the first recorded reason wins. A canceled
+run's own worktree is always kept, and its `worktree` object adds the observed
+`head` (commit SHA) and `dirty` (boolean) so its work can be recovered. Older
+rows omit these fields.
 
 Unknown fields or invalid input (including an unknown preset or invalid `cwd`)
 return `-32602` with `data.code: "invalid_params"`. Other command errors include
@@ -5060,6 +5084,40 @@ transcript:
 - A row is a hint, not a reservation: `resume` takes the execution lease, and another
   process may claim the session first.
 
+### local upgrade (`upgrade_v1` feature)
+
+The same coordinator as `zeta upgrade` and `/upgrade`, for this server's home and
+its editable install. `upgrade_plan` takes `{}` and returns what an upgrade would
+do now. A controller's plan fetches `origin/main` first; an observer's plan starts
+no network or Git credential use, plans against the last fetched ref, and says so
+in `notes`. The plan returns `from_sha`/`to_sha`, `from_epoch`/`to_epoch`,
+whether dependencies change, each live TUI or serve `hosts` entry with its roots
+and whether it is `idle`, the backup size against `free_bytes` and the 20 GiB
+`free_floor_bytes`, and `blockers` (non-empty means `upgrade_apply` refuses).
+`upgrade_status` takes `{}` and returns the current or last attempt with its
+`state` (`none`, `draining`, `committing`, `done`, `aborted`,
+`recovery_required`, or `interrupted`), `running`, and recovery `steps`. The
+attempt names its `backup`, the `parked` host PIDs that closed for it and the
+`reopened` ones that came back, and the detached coordinator's `log` file.
+Both replies are cut to the connection's read scope: `hosts` lists only hosts
+with a root the scope may read (and this server itself), each with only those
+roots; `parked` and `reopened` list only those hosts; and a blocker or attempt
+`error` that names any other host or root is replaced by
+`a host outside this connection's read scope`. `up_to_date` is `false` while
+any SHA or epoch is unknown (`null`).
+
+`upgrade_apply` takes `{"target": "<40-hex sha>"}`, the `to_sha` of a plan the
+user reviewed. It replies `{"state":"started"}` once a detached coordinator
+runs, or `{"state":"refused","reason":"..."}` when the target moved, the plan
+has blockers, or the install is up to date. The coordinator then drains this
+server like every other host: a request that could start work declines the
+drain at once and runs, so the attempt aborts and names this server; otherwise
+every resident root must finish its work by itself, and the server closes with
+`server_closing` and relaunches with the same command on the outcome's build,
+reopening the same roots before its listener starts. Clients reconnect
+normally. Plan and status are reads (observers may call them); apply needs a
+controller. All three run their Git, disk, and record reads off the event loop.
+
 ### idle-time compaction (`session_compact_v1` feature)
 
 A root session can compact its context between turns, with no model call.
@@ -6202,6 +6260,7 @@ The shared slash registry has this order and surface availability:
 | command | serve | description |
 | --- | --- | --- |
 | `status` | yes | show session status |
+| `upgrade` | yes | upgrade this home and install to origin/main, reopening every session; /upgrade status |
 | `keys` | no | show keyboard shortcuts |
 | `mcp` | yes | show MCP server status |
 | `model` | yes | pick a model or switch to one: `/model [name]` |
@@ -6435,6 +6494,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `fleet_read_v1` | none | none | enables read-only `fleet.list`, `fleet.brief`, `/fleet [list [cursor]]`, and sessionless `role: "fleet_controller"` hello over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature) |
 | `fleet_send_v1` | none | none | protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless `role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature) |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
+| `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

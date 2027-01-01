@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 
@@ -80,13 +81,34 @@ def remove_account_lock_directory(
         ):
             allowed = set(ACCOUNT_LOCK_FILES)
             if remove:
-                _remove_directory_files(account_fd, allowed)
-                os.rmdir(account.name, dir_fd=provider_fd)
-                _fsync_directory(provider_fd)
+                _remove_lock_directory(provider_fd, account_fd, account.name, allowed)
             else:
                 _validate_directory(account_fd, allowed)
     except FileNotFoundError:
         return
+
+
+_LOCK_DIRECTORY_REMOVE_ATTEMPTS = 3
+
+
+def _remove_lock_directory(
+    provider_fd: int, account_fd: int, name: str, allowed: set[str]
+) -> None:
+    """Remove the lock directory; a usage or listing refresher may open a lock file in it meanwhile.
+
+    Those holders take their lock without the registry lock, so a new empty lock file
+    can appear between the unlink and the rmdir. It holds no data: remove it too.
+    """
+    for attempt in range(_LOCK_DIRECTORY_REMOVE_ATTEMPTS):
+        _remove_directory_files(account_fd, allowed)
+        try:
+            os.rmdir(name, dir_fd=provider_fd)
+        except OSError as exc:
+            if exc.errno != errno.ENOTEMPTY or attempt == _LOCK_DIRECTORY_REMOVE_ATTEMPTS - 1:
+                raise
+        else:
+            _fsync_directory(provider_fd)
+            return
 
 
 _MAX_SWEEP_WARNING_PATH_LENGTH = 160
