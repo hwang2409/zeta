@@ -19,10 +19,12 @@ from typing import Protocol
 
 from ..bash_commands import (
     _BASH_COMMAND_SEPARATORS,
+    _SHELL_NAMES,
     BASH_WRAPPERS,
     _parse_bash_commands,
 )
 from ._path import _canonical_path
+from ._shell_words import SimpleCommand, simple_commands
 
 SESSIONS_PROTECTED = (
     "zeta session files are protected: delete a session with `zeta session delete <id>`, "
@@ -32,7 +34,9 @@ SESSIONS_PROTECTED = (
 
 _WRITE_TOOLS = frozenset({"write", "edit"})
 _FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
+# Used only when the command cannot be lexed; quote-blind, so it over-denies.
 _REDIRECT = re.compile(r"(?<![<>])[0-9&]?>>?\|?[ \t]*(?!&)([^ \t;&|<>()]+)")
+_SCRIPT_READERS = _SHELL_NAMES | {".", "source"}
 
 class _Capability(Protocol):
     tool: str
@@ -118,19 +122,24 @@ def _cd(args: list[str], cwd: str | None) -> str | None:
         return cwd
 
 
-def _simple_commands(
-    command: str, sessions: str
-) -> list[tuple[list[str], tuple[str, ...]]]:
+def _simple_commands(command: str, sessions: str) -> list[SimpleCommand]:
     parsed = _parse_bash_commands(command)
     if parsed is not None:
         return [(argv, ()) for argv in parsed]
-    # shortcut: quote-blind segments with home variables expanded; other
-    # variables, `xargs`, and interpreters stay accepted gaps.
-    home = os.path.dirname(sessions)
-    user = os.path.expanduser("~")
-    commands: list[tuple[list[str], tuple[str, ...]]] = []
+    # shortcut: only the home variables expand; other variables, `xargs`, and
+    # interpreters other than shells stay accepted gaps.
+    home = {"ZETA_HOME": os.path.dirname(sessions), "HOME": os.path.expanduser("~")}
+    try:
+        return simple_commands(command, home, _reads_script)
+    except (ValueError, RecursionError):
+        return _quote_blind_commands(command, home)
+
+
+def _quote_blind_commands(command: str, home: Mapping[str, str]) -> list[SimpleCommand]:
+    """Fail closed on text Bash may still run: any `>` counts as a redirect."""
+    commands: list[SimpleCommand] = []
     for segment in _BASH_COMMAND_SEPARATORS.split(command):
-        for name, value in (("ZETA_HOME", home), ("HOME", user)):
+        for name, value in home.items():
             segment = segment.replace("${" + name + "}", value).replace("$" + name, value)
         redirects = tuple(target.strip("'\"") for target in _REDIRECT.findall(segment))
         try:
@@ -141,7 +150,8 @@ def _simple_commands(
     return commands
 
 
-def _argv_mutates(argv: list[str], cwd: str | None, sessions: str) -> bool:
+def _command_words(argv: list[str]) -> list[str]:
+    """Drop wrappers (`sudo`, `env X=1`) and their options before the command name."""
     words = list(argv)
     while words and (
         os.path.basename(words[0]) in BASH_WRAPPERS
@@ -149,6 +159,17 @@ def _argv_mutates(argv: list[str], cwd: str | None, sessions: str) -> bool:
         or (len(words) < len(argv) and words[0].startswith("-"))
     ):
         words.pop(0)
+    return words
+
+
+def _reads_script(argv: list[str]) -> bool:
+    """A shell fed by a heredoc (`bash <<E`, `cat <<E | sh`) runs the body."""
+    words = _command_words(argv)
+    return bool(words) and os.path.basename(words[0]) in _SCRIPT_READERS
+
+
+def _argv_mutates(argv: list[str], cwd: str | None, sessions: str) -> bool:
+    words = _command_words(argv)
     if not words:
         return False
     family = _FAMILIES.get(os.path.basename(words[0]))

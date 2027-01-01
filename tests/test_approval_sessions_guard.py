@@ -12,9 +12,7 @@ from zeta.tools import ToolRegistry
 DENY, ALLOW = ApprovalDecision.DENY, ApprovalDecision.ALLOW
 
 
-async def test_agent_tool_calls_cannot_mutate_the_live_session_tree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
     monkeypatch.setenv("HOME", str(tmp_path))
     home, work, replay = tmp_path / "home", tmp_path / "work", tmp_path / "replay-home"
     sessions = home / "sessions"
@@ -22,6 +20,38 @@ async def test_agent_tool_calls_cannot_mutate_the_live_session_tree(
         directory.mkdir(parents=True)
     (sessions / "s1" / "conversation.jsonl").write_text("{}\n")
     (work / "link").symlink_to(sessions)
+    return home, work, replay
+
+
+async def _assert_guard(
+    sessions: Path, work: Path, rows: list[tuple[str, dict[str, str], ApprovalDecision]]
+) -> None:
+    registry = ToolRegistry(work, skill_catalog=SkillCatalog.empty())
+    guarded = ApprovalPolicy(default=ALLOW, sessions_dir=sessions)
+    unguarded = ApprovalPolicy(default=ALLOW)
+    try:
+        for tool, arguments, expected in rows:
+            capability = registry.resolve_call(tool, arguments)
+            assert guarded.decide(capability) is expected, (tool, arguments)
+            reason = SESSIONS_PROTECTED if expected is DENY else None
+            # Calls that skip approval reach the same guard through the deny check.
+            denied = await asyncio.wait_for(guarded.explicit_deny(capability), 10)
+            assert (denied and denied.reason) == reason, arguments
+            # Allow-mode top-level and delegated-child calls authorize here.
+            child_cwd = os.path.join(work, str(arguments.get("cwd", "")))
+            for delegated, cwd in ((False, None), (True, child_cwd)):
+                decision = guarded._evaluate_capability(capability, str(work), cwd, delegated)
+                assert (decision.decision, decision.reason) == (expected, reason), arguments
+            assert unguarded.decide(capability) is ALLOW, arguments
+    finally:
+        await registry.close()
+
+
+async def test_agent_tool_calls_cannot_mutate_the_live_session_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, work, replay = _tree(tmp_path, monkeypatch)
+    sessions = home / "sessions"
     s, scratch = sessions, home / "scratch"
     log = f"{s}/s1/conversation.jsonl"
     rows = [
@@ -64,22 +94,40 @@ async def test_agent_tool_calls_cannot_mutate_the_live_session_tree(
         ("bash", {"command": f"rm -rf {work}/build"}, ALLOW),
         ("read", {"path": log}, ALLOW),
     ]
-    registry = ToolRegistry(work, skill_catalog=SkillCatalog.empty())
-    guarded = ApprovalPolicy(default=ALLOW, sessions_dir=sessions)
-    unguarded = ApprovalPolicy(default=ALLOW)
-    try:
-        for tool, arguments, expected in rows:
-            capability = registry.resolve_call(tool, arguments)
-            assert guarded.decide(capability) is expected, (tool, arguments)
-            reason = SESSIONS_PROTECTED if expected is DENY else None
-            # Calls that skip approval reach the same guard through the deny check.
-            denied = await asyncio.wait_for(guarded.explicit_deny(capability), 10)
-            assert (denied and denied.reason) == reason, arguments
-            # Allow-mode top-level and delegated-child calls authorize here.
-            child_cwd = os.path.join(work, str(arguments.get("cwd", "")))
-            for delegated, cwd in ((False, None), (True, child_cwd)):
-                decision = guarded._evaluate_capability(capability, str(work), cwd, delegated)
-                assert (decision.decision, decision.reason) == (expected, reason), arguments
-            assert unguarded.decide(capability) is ALLOW, arguments
-    finally:
-        await registry.close()
+    await _assert_guard(sessions, work, rows)
+
+
+async def test_heredoc_bodies_and_quotes_are_data_not_redirects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, work, _ = _tree(tmp_path, monkeypatch)
+    s = home / "sessions"
+    cd, f = f"cd {s}/s1; ", f"{s}/s1/f"
+    rows = [
+        # Read-only scans from inside a session directory (field study: 88 false denials).
+        ("bash", {"command": cd + "python3 - <<'E'\nimport json\nn = 0\nif n>50: print(n)\nE"}, ALLOW),
+        ("bash", {"command": cd + "python3 - <<E\nok = n >= 3000\nE\necho done"}, ALLOW),
+        ("bash", {"command": cd + "python3 - <<-\"E\"\n\tprint('a->b', 'x 2>&1')\n\tE"}, ALLOW),
+        ("bash", {"command": cd + "grep -c 'n>50' conversation.jsonl 2>&1 | head"}, ALLOW),
+        ("bash", {"command": cd + 'echo "a -> b >= c" > /dev/null'}, ALLOW),
+        ("bash", {"command": cd + "cat <<< 'n > 50' # done"}, ALLOW),
+        # Real writes stay denied.
+        ("bash", {"command": cd + "echo x > out"}, DENY),
+        ("bash", {"command": f"echo x >> {f}"}, DENY),
+        ("bash", {"command": f"echo x >| {f}"}, DENY),
+        ("bash", {"command": f"echo x &> {f}"}, DENY),
+        ("bash", {"command": f"echo x 2>{f}"}, DENY),
+        ("bash", {"command": f"echo x 2>&1 >&{f}"}, DENY),
+        ("bash", {"command": 'echo x >"$ZETA_HOME/sessions/s1/f"'}, DENY),
+        ("bash", {"command": f"echo x | tee {f}"}, DENY),
+        ("bash", {"command": f"cat > {f} <<'E'\nn>50\nE"}, DENY),
+        ("bash", {"command": cd + "cat <<'E'\nn>50\nE\necho x > out"}, DENY),
+        ("bash", {"command": f"bash <<'E'\nrm -rf {s}/s1\nE"}, DENY),
+        ("bash", {"command": f"cat <<'E' | sh\nmv {s}/s1 {work}/s1\nE"}, DENY),
+        ("bash", {"command": f"cat <<E\n$(ln -s x {f})\nE"}, DENY),
+        ("bash", {"command": f'echo "$(cp /dev/null {f})"'}, DENY),
+        # Input the lexer cannot read falls back to the quote-blind scan.
+        ("bash", {"command": cd + "python3 - <<'E'\nif n>50: print(n)\n"}, DENY),
+        ("bash", {"command": f'echo "x > {f}'}, DENY),
+    ]
+    await _assert_guard(s, work, rows)
