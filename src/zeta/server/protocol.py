@@ -50,18 +50,14 @@ class ErrorDescriptor(Enum):
         "external harness child refused: session tree usage budget is configured",
     )
     SESSION_TREE_BUDGET_ENABLE_BUSY = (-32004, "session_tree_budget_enable_busy", "session tree is not idle")
-    SESSION_TREE_BUDGET_NOT_CONFIGURED = (
-        -32005, "session_tree_budget_not_configured", "session tree budget is not configured",
-    )
+    SESSION_TREE_BUDGET_NOT_CONFIGURED = (-32005, "session_tree_budget_not_configured", "session tree budget is not configured")
     SESSION_TREE_BUDGET_SET_OPERATION_CONFLICT = (
         -32005, "session_tree_budget_set_operation_conflict", "session tree budget operation request differs",
     )
     SESSION_TREE_BUDGET_SET_OPERATION_LIMIT = (
         -32005, "session_tree_budget_set_operation_limit", "session tree budget operation limit reached",
     )
-    SESSION_TREE_BUDGET_STORAGE_ERROR = (
-        -32603, "session_tree_budget_storage_error", "session tree budget storage failure",
-    )
+    SESSION_TREE_BUDGET_STORAGE_ERROR = (-32603, "session_tree_budget_storage_error", "session tree budget storage failure")
     WATCH_ACCESS_REFUSED = (-32012, "watch_access_refused", "watch is unavailable to this caller")
     ROLE_BUSY = (-32004, "role_busy", "another process hosts the role and cannot be taken over now")
     ROLE_CONFLICT = (-32005, "role_conflict", "the role changed; reread it and decide again")
