@@ -249,7 +249,9 @@ class AutoMemoryReconciler:
         # own_rows_only: rows before the first one this process persists wait for a long-lived owner
         self._own_rows = False
         self._own_rows_start: int | None = None
+        # token and byte position after the last row below the floor
         self._own_rows_base_tokens = 0
+        self._own_rows_base_bytes = 0
 
     @property
     def last_reconciled_seq(self) -> int:
@@ -490,19 +492,27 @@ class AutoMemoryReconciler:
 
         A one-shot run exits after one turn, so backlog extraction would only send requests
         and hold its exit; the next long-lived owner catches the backlog up with catch_up().
+        A catch-up whose backlog fits one request still runs and ends this mode.
         """
         self._own_rows = True
-        self._resume_catch_up = False
         self._pending.clear()
 
+    def _floor(self) -> int | None:
+        """Return the lowest seq this run extracts: 0 normally, None before its first own row."""
+        return self._own_rows_start if self._own_rows else 0
+
     def _not_own(self, start: int) -> bool:
-        return self._own_rows and (self._own_rows_start is None or start < self._own_rows_start)
+        floor = self._floor()
+        return floor is None or start < floor
+
+    def _backlog_fits_one_request(self) -> bool:
+        backlog = self._own_rows_base_bytes - self.state.transcript_bytes
+        return backlog <= _MAX_TRANSCRIPT_CHUNK_BYTES
 
     def catch_up(self) -> None:
         """Queue durable transcript content left behind by an earlier shutdown."""
         if (
-            self._own_rows
-            or not self.config.enabled
+            not self.config.enabled
             or self._closing
             or self.state.broken is not None
             or self._login_gate_closed()
@@ -523,7 +533,13 @@ class AutoMemoryReconciler:
         return tuple(
             work
             for work in self.state.ready_retries(self._retry_clock())
-            if self._retry_attempts_in_cycle.get(work.key, 0) < MAX_SCHEDULED_ATTEMPTS
+            if self._schedulable_retry(work)
+        )
+
+    def _schedulable_retry(self, work: ReconciliationWork) -> bool:
+        """The one rule for which failed ranges this worker retries, now or at their deadline."""
+        return (
+            self._retry_attempts_in_cycle.get(work.key, 0) < MAX_SCHEDULED_ATTEMPTS
             and not self._not_own(work.seq_start)
         )
 
@@ -537,14 +553,11 @@ class AutoMemoryReconciler:
     def _add_pending(self, start: int, end: int, *reasons: str) -> None:
         if self.state.broken is not None or self.state.scanner_failure is not None:
             return
-        if self._own_rows:
-            if self._own_rows_start is None:
-                return
-            start = max(start, self._own_rows_start)
-            if start > end:
-                return
+        floor = self._floor()
+        if floor is None:
+            return
         for uncovered_start, uncovered_end in self.state.uncovered_ranges(
-            start, end, in_flight=self._in_flight
+            max(start, floor), end, in_flight=self._in_flight
         ):
             merged = _PendingRange(uncovered_start, uncovered_end, set(reasons))
             remaining: list[_PendingRange] = []
@@ -671,7 +684,11 @@ class AutoMemoryReconciler:
             self._early_window_started_at = None
         if self._resume_catch_up:
             latest_seq, _, transcript_tokens = await self._scan_state()
-            if latest_seq > self.last_reconciled_seq:
+            if self._own_rows and self._backlog_fits_one_request():
+                # a backlog of one request is cheaper to extract now than to leave behind
+                self._own_rows = False
+                self._own_rows_base_tokens = 0
+            if not self._own_rows and latest_seq > self.last_reconciled_seq:
                 await asyncio.to_thread(self._skip_stale_backlog, transcript_tokens)
                 # queued retries and evictions must not extract rows the skip closed
                 cursor = self.last_reconciled_seq
@@ -825,12 +842,7 @@ class AutoMemoryReconciler:
             timeout = (
                 early_timeout if timeout is None else min(timeout, early_timeout)
             )
-        exhausted_retry_keys = frozenset(
-            key
-            for key, attempts in self._retry_attempts_in_cycle.items()
-            if attempts >= MAX_SCHEDULED_ATTEMPTS
-        )
-        retry_after = self.state.next_retry_after(exclude=exhausted_retry_keys)
+        retry_after = self.state.next_retry_after(self._schedulable_retry)
         if retry_after is not None:
             retry_timeout = max(0.0, retry_after - self._retry_clock())
             timeout = (
@@ -1287,6 +1299,7 @@ class AutoMemoryReconciler:
                         if self._not_own(seq):
                             # growth for an own-rows run counts from the last row before its own
                             self._own_rows_base_tokens = max(self._own_rows_base_tokens, tokens)
+                            self._own_rows_base_bytes = max(self._own_rows_base_bytes, offset)
                 identity = (stat.st_dev, stat.st_ino)
                 evidence = self._transcript_evidence(
                     handle, identity, stat.st_size, offset

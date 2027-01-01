@@ -689,9 +689,10 @@ class _HeadlessMemoryBackend(CompletionBackend):
         )
 
 
-def test_one_shot_resume_leaves_memory_backlog_to_next_long_lived_run(
+def test_one_shot_resume_leaves_a_large_memory_backlog_to_next_long_lived_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    import zeta.memory.auto as auto_module
     from zeta.cli.main import build_parser
     from zeta.core.session import env_home
     from zeta.runtime.headless import run_headless
@@ -721,7 +722,10 @@ def test_one_shot_resume_leaves_memory_backlog_to_next_long_lived_run(
     session_id = sessions[0].session_id
 
     one_shot = parser.parse_args(["--provider", "codex", "--continue", "-p", "one more"])
-    assert run_headless(one_shot, one_shot.prompt) == 0
+    with monkeypatch.context() as patch:
+        # a backlog larger than one request: a smaller one the one-shot would extract itself
+        patch.setattr(auto_module, "_MAX_TRANSCRIPT_CHUNK_BYTES", 64)
+        assert run_headless(one_shot, one_shot.prompt) == 0
     capsys.readouterr()
 
     # a one-shot leaves the backlog alone: no extraction request, so close has nothing to wait on

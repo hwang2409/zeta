@@ -2311,33 +2311,45 @@ async def test_resume_catches_up_from_durable_cursor(
     assert resumed.last_reconciled_seq == 4
     assert "Decision range 1-4 is recorded." in await asyncio.to_thread(_entry_texts, registry, project_id)
 
-@pytest.mark.asyncio
-async def test_own_rows_only_extracts_its_own_turn_and_leaves_the_backlog(
-    tmp_path: Path,
-) -> None:
-    calls: list[tuple[int, int]] = []
-
+def _range_recorder(calls: list[tuple[int, int]]):
     def invoke(prompt: str, budget=None) -> str:
         rows = json.loads(prompt.split("Completed transcript rows:", 1)[1].strip())
         calls.append((rows[0]["seq"], rows[-1]["seq"]))
         return _proposal(prompt)
 
+    return invoke
+
+
+@pytest.mark.asyncio
+async def test_own_rows_only_extracts_its_own_turn_and_leaves_a_large_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zeta.memory.auto as auto_module
+
+    calls: list[tuple[int, int]] = []
+    invoke = _range_recorder(calls)
     runner, registry, project_id, _ = await asyncio.to_thread(
         _runner, tmp_path, invoke, minimum_interval=0, shutdown_grace_seconds=0, token_threshold=1
     )
-    runner.own_rows_only()
-    runner.catch_up()
-    # activation and an eviction of backlog rows come before the run persists anything
-    runner.activity()
-    runner.before_eviction(1, 4)
-    await runner.drain()
-    assert calls == []
+    with monkeypatch.context() as patch:
+        # the four backlog rows need more than one request, and a resume would skip all but the last
+        patch.setattr(auto_module, "_MAX_TRANSCRIPT_CHUNK_BYTES", 64)
+        patch.setattr(auto_module, "_CATCH_UP_WINDOW_TOKENS", 1)
+        runner.own_rows_only()
+        # activation before the run persists anything starts no work
+        runner.activity()
+        assert runner.idle
+        runner.catch_up()
+        runner.before_eviction(1, 4)
+        await runner.drain()
+        assert calls == []
+        assert runner.last_reconciled_seq == 0
 
-    # the run persists its own row 5 after the four-row backlog
-    _write_transcript(runner.session_dir, 5)
-    runner.activity(5)
-    await runner.drain()
-    await runner.close()
+        # the run persists its own row 5 after the four-row backlog
+        _write_transcript(runner.session_dir, 5)
+        runner.activity(5)
+        await runner.drain()
+        await runner.close()
     assert calls == [(5, 5)]
     assert runner.last_reconciled_seq == 0
 
@@ -2356,6 +2368,82 @@ async def test_own_rows_only_extracts_its_own_turn_and_leaves_the_backlog(
     assert calls == [(5, 5), (1, 4)]
     assert resumed.last_reconciled_seq == 5
     assert "Decision range 1-4 is recorded." in await asyncio.to_thread(_entry_texts, registry, project_id)
+
+
+@pytest.mark.asyncio
+async def test_own_rows_only_catches_up_a_backlog_of_one_request(tmp_path: Path) -> None:
+    calls: list[tuple[int, int]] = []
+    runner, *_ = await asyncio.to_thread(
+        _runner,
+        tmp_path,
+        _range_recorder(calls),
+        minimum_interval=0,
+        shutdown_grace_seconds=0,
+        token_threshold=1,
+    )
+    try:
+        runner.own_rows_only()
+        runner.activity()
+        runner.catch_up()
+        runner.before_eviction(1, 4)
+        await runner.drain()
+        assert calls == [(1, 4)]
+        assert runner.last_reconciled_seq == 4
+
+        _write_transcript(runner.session_dir, 5)
+        runner.activity(5)
+        await runner.drain()
+    finally:
+        await runner.close()
+    assert calls == [(1, 4), (5, 5)]
+    assert runner.last_reconciled_seq == 5
+
+
+@pytest.mark.asyncio
+async def test_own_rows_idle_wait_is_not_due_for_a_retry_below_the_floor(tmp_path: Path) -> None:
+    calls: list[tuple[int, int]] = []
+    timeouts: list[float | None] = []
+    waiting = asyncio.Event()
+
+    async def idle_wait(wake: asyncio.Event, timeout: float | None) -> None:
+        timeouts.append(timeout)
+        waiting.set()
+        await wake.wait()
+
+    runner, *_ = await asyncio.to_thread(
+        _runner,
+        tmp_path,
+        _range_recorder(calls),
+        minimum_interval=0,
+        shutdown_grace_seconds=0,
+        token_threshold=1,
+        idle_wait=idle_wait,
+    )
+    # an earlier run left a retry for backlog rows 1-4 that is already due
+    runner.state.record_failure(
+        seq_start=1,
+        seq_end=4,
+        validation_summary="earlier failure",
+        reason="test",
+        usage={},
+        retry_backoff_seconds=0,
+        now=0,
+        occurred_at="2026-10-07T00:00:00+00:00",
+    )
+    try:
+        runner.own_rows_only()
+        # before the run persists a row, the floor is unknown and no retry is schedulable
+        runner.before_eviction(1, 4)
+        await await_or_fail(waiting.wait(), what="idle wait before the first own row")
+        waiting.clear()
+        _write_transcript(runner.session_dir, 5)
+        runner.activity(5)
+        await await_or_fail(waiting.wait(), what="idle wait after the own row")
+    finally:
+        await runner.close()
+    assert calls == [(5, 5)]
+    # a due retry this run cannot schedule must not make the worker wake at once, again and again
+    assert all(timeout is None or timeout > 0 for timeout in timeouts), timeouts
 
 
 @pytest.mark.parametrize("failing_retry_seq", [None, 2], ids=["all-succeed", "one-fails"])

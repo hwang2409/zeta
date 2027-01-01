@@ -13,7 +13,7 @@ import os
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -323,12 +323,13 @@ class ReconciliationState:
         )
 
     def next_retry_after(
-        self, *, exclude: frozenset[str] = frozenset()
+        self, schedulable: Callable[[ReconciliationWork], bool]
     ) -> float | None:
+        """Return the earliest retry time among the failed ranges `schedulable` accepts."""
         values = [
-            float(item["retry_after"])
-            for item in self._value["pending_failures"]
-            if item["key"] not in exclude
+            work.retry_after
+            for work in map(self._parse_work, self._value["pending_failures"])
+            if schedulable(work)
         ]
         return min(values) if values else None
 

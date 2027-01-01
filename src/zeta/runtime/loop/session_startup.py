@@ -372,6 +372,10 @@ class SessionStartupMixin:
         """Run frontend startup hooks after the frontend installs its sinks."""
         if self._activated:
             return
+        if self.one_shot and self.memory_reconciler is not None:
+            # before any recovery step can append: a one-shot exits after its turn, so it
+            # extracts only its own rows and leaves a large backlog to the next long-lived owner
+            self.memory_reconciler.own_rows_only()
         budget = await self.prepare_session_tree_budget()
         if self._activated:
             return
@@ -409,10 +413,6 @@ class SessionStartupMixin:
         if account_runtime is not None:
             account_runtime.start_refresh()
         if self.memory_reconciler is not None:
-            if self.one_shot:
-                # a one-shot exits after its turn: it extracts only its own rows, and the next
-                # long-lived owner catches up the backlog behind the unchanged cursor
-                self.memory_reconciler.own_rows_only()
             self.memory_reconciler.activity()
         await self._activate_project_inbox()
         await self._activate_relay()
