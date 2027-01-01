@@ -1410,7 +1410,15 @@ class ConversationStore(
         return False
 
     def unresolved_tool_call_ids(self) -> list[str]:
-        """Return active-branch tool call ids that have no result yet, in order."""
+        """Return active-branch tool call ids that have no result yet, in order.
+
+        The resident fold answers when it provably covers the active branch;
+        otherwise (a fold not built along this branch) decode the branch.
+        """
+        fold = self._delivery_fold
+        tip = self._resident_rows.branch_tip_id()
+        if fold.covers_branch(tip):
+            return fold.unresolved_tool_call_ids()
         return list(dict.fromkeys(
             item.tool_call.id
             for ref in self.branch_refs() if ref.type == "message"

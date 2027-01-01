@@ -649,12 +649,14 @@ async def test_agent_loop_bootstrap_checks_missing_mcp_config(
     original_mount = mount_module.mount_mcp_servers
 
     async def observe_mount(
-        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None
+        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None,
+        wait_seconds=None,
     ):
         nonlocal calls
         calls += 1
         return await original_mount(
-            registry, config, notice_sink=notice_sink, home=home, telemetry=telemetry
+            registry, config, notice_sink=notice_sink, home=home, telemetry=telemetry,
+            wait_seconds=wait_seconds,
         )
 
     monkeypatch.setattr(
@@ -4209,10 +4211,11 @@ async def test_mcp_status_waits_for_one_shared_initial_mount(
     calls = 0
 
     async def delayed_mount(
-        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None
+        registry: ToolRegistry, config=None, *, notice_sink=None, home=None, telemetry=None,
+        wait_seconds=None,
     ) -> MCPMount:
         nonlocal calls
-        del notice_sink, config, home, telemetry
+        del notice_sink, config, home, telemetry, wait_seconds
         calls += 1
         started.set()
         await asyncio.wait_for(release.wait(), 10)

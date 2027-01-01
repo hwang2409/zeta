@@ -154,6 +154,8 @@ class MCPMount:
         self._prompt_refresh: Callable[[MCPMount], None] | None = None
         self._closed = False
         self._close_task: CloseOnce | None = None
+        # Initial server starts; each settles within its setup timeout.
+        self._starts: tuple[asyncio.Future[MCPServerStatus], ...] = ()
 
     async def call_tool(
         self,
@@ -318,6 +320,11 @@ class MCPMount:
     @property
     def tool_refresh_pending(self) -> bool:
         return any(actor._tool_refresh.pending for actor in self._actors.values())
+
+    async def wait_for_starts(self) -> None:
+        """Wait until every initial server start settled (mounted or failed)."""
+        if self._starts:
+            await asyncio.wait(self._starts)
 
     async def wait_for_tool_refreshes(self) -> None:
         waits = [
@@ -652,8 +659,15 @@ async def mount_mcp_servers(
     bindings: dict[str, dict[str, str]] | None = None,
     binding_configs: dict[str, MCPServerConfig] | None = None,
     telemetry: Telemetry | None = None,
+    wait_seconds: float | None = None,
 ) -> MCPMount:
-    """Connect configured servers and register each discovered tool."""
+    """Connect configured servers and register each discovered tool.
+
+    With ``wait_seconds``, return once every server settled or the wait ended,
+    whichever is first. A server still starting stays owned by its actor (same
+    setup timeout and failure handling) and publishes its tools through the
+    mount's schema refresh when it mounts; ``MCPMount.close`` stops it.
+    """
 
     enabled_configs = {
         name: (
@@ -699,8 +713,12 @@ async def mount_mcp_servers(
         actor.start()
         actors.append(actor)
     mount._notice_skipped(tuple(skipped), notice_sink)
+    mount._starts = started = tuple(actor.request_start(notice_sink) for actor in actors)
     try:
-        await asyncio.gather(*(actor.wait_started(notice_sink) for actor in actors))
+        if started:
+            done, _ = await asyncio.wait(started, timeout=wait_seconds)
+            for future in done:
+                future.result()
     except BaseException:
         await mount.close()
         raise

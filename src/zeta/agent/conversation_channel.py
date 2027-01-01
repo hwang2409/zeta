@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -31,6 +32,7 @@ from ..core.child_notice import (
 from ..core.child_questions import reply_prefix
 from ..core.delivery_tool_policy import public_notification_fields
 from ..core.store import MAX_AGENT_NOTIFICATION_TEXT, ConversationStore
+from ..core.store._async_writes import _FinishAgentChildCommand
 from ..core.store._child_runs import child_run_segments
 from ..core.store._delivery_fold import is_ordinary_child_update
 from ..core.store._step_delivery import TerminalTargetSealedError
@@ -528,6 +530,11 @@ class ConversationChannel:
         self._released_deliveries: dict[ConversationStore, set[asyncio.Future[Any]]] = {}
         self._legacy_question_targets: dict[tuple[str, str], ConversationStore] = {}
         self._legacy_pending_questions: dict[str, set[str]] = {}
+        # child -> live target stores that may hold its open question card: the
+        # only stores close_questions writes to (every other target is a no-op)
+        self._question_stores: dict[str, set[ConversationStore]] = {}
+        # child loops on other threads add and forget entries concurrently
+        self._question_stores_lock = threading.Lock()
         self._root_wake: Callable[[], None] | None = None
 
     def set_root_wake(self, callback: Callable[[], None] | None) -> None:
@@ -544,6 +551,8 @@ class ConversationChannel:
         """
         self._wakes.pop(instance_id, None)
         target = self._delivery_targets.pop(instance_id, None)
+        if target is not None:
+            self._forget_question_store(target.flow.store)
         if target is not None and target.accepted:
             self._released_deliveries[target.flow.store] = target.accepted
 
@@ -563,9 +572,23 @@ class ConversationChannel:
         self._delivery_targets[instance_id] = _DeliveryTarget(
             loop or asyncio.get_running_loop(), flow
         )
+        # cards already in the store (resume, recovery) were written before this target existed
+        for entry in flow.store._delivery_fold.active_notifications.values():
+            if entry.data.get("kind") == "child_question" and type(child_id := entry.data.get("child_instance_id")) is str:
+                with self._question_stores_lock:
+                    self._question_stores.setdefault(child_id, set()).add(flow.store)
+
+    def _forget_question_store(self, store: ConversationStore) -> None:
+        with self._question_stores_lock:
+            for child_id, stores in tuple(self._question_stores.items()):
+                stores.discard(store)
+                if not stores:
+                    self._question_stores.pop(child_id, None)
 
     async def unregister_delivery_flow(self, instance_id: str | None) -> None:
         target = self._delivery_targets.pop(instance_id, None)
+        if target is not None:
+            self._forget_question_store(target.flow.store)
         if target is not None and target.accepted:
             await asyncio.gather(*tuple(target.accepted), return_exceptions=True)
 
@@ -608,21 +631,27 @@ class ConversationChannel:
     async def _produce_to_target(
         self, target: _DeliveryTarget, item: DeliveryInput, /
     ) -> ProducerResult:
-        if target.loop is asyncio.get_running_loop():
-            result = await target.flow.produce(item)
-        else:
-            concurrent = asyncio.run_coroutine_threadsafe(
-                target.flow.produce(item), target.loop
-            )
-            future = asyncio.wrap_future(concurrent)
-            target.accepted.add(future)
-            try:
-                result = await future
-            finally:
-                target.accepted.discard(future)
+        if getattr(item, "kind", None) == "child_question":
+            # recorded before the write, so a racing close never misses the card
+            with self._question_stores_lock:
+                self._question_stores.setdefault(
+                    str(item.data["child_instance_id"]), set()
+                ).add(target.flow.store)
+        result = await self._on_target_loop(target, target.flow.produce(item))
         if result.changed:
             self._owner.causal_episodes.associate(entry.id for entry in result.entries)
         return result
+
+    async def _on_target_loop[T](self, target: _DeliveryTarget, work: Coroutine[Any, Any, T], /) -> T:
+        """Run ``work`` on the loop that owns ``target``'s store."""
+        if target.loop is asyncio.get_running_loop():
+            return await work
+        future = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work, target.loop))
+        target.accepted.add(future)
+        try:
+            return await future
+        finally:
+            target.accepted.discard(future)
 
     async def produce_to_live_parent(
         self,
@@ -630,6 +659,7 @@ class ConversationChannel:
         build: Callable[[ConversationStore], DeliveryInput],
         *,
         show: bool = True,
+        before_reroute: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[ProducerResult, ConversationStore]:
         """Single owner for every child->parent publication.
 
@@ -640,7 +670,8 @@ class ConversationChannel:
         ``_live_parent`` steps over drained stores, so each retry moves strictly
         up, and root is never drained, so the bounded loop ends there at the
         latest. ``build`` receives the store the notice will land in, so the
-        payload can reflect the ancestor actually chosen.
+        payload can reflect the ancestor actually chosen. ``before_reroute``
+        runs after each refusal, before the next ancestor is tried.
         """
 
         from .pending_delivery import NotificationInput
@@ -658,6 +689,8 @@ class ConversationChannel:
                     item = replace(item, data={**item.data, "orphaned_from": original_parent})
                 return await self.produce_to(parent_id, item, show=show), store
             except TerminalTargetSealedError:
+                if before_reroute is not None:
+                    await before_reroute()
                 continue
         raise TerminalTargetSealedError(child_instance_id)
 
@@ -911,8 +944,15 @@ class ConversationChannel:
         data[CHILD_CATEGORY] = completion_category(data)
 
         def build(store: ConversationStore) -> NotificationInput:
+            # the marker is what restart recovery walks: it may go in the same
+            # commit only when no root mirror is still to be written after it
+            nonlocal marker_left_open
+            finish_now = root_mirror is not None or self._root_store is parent_store
+            marker_left_open = not finish_now
+
             def finish_parent_marker() -> bool:
-                store._finish_agent_child_unlocked(marker_key)
+                if finish_now:
+                    store._finish_agent_child_unlocked(marker_key)
                 return True
 
             return NotificationInput(
@@ -924,22 +964,34 @@ class ConversationChannel:
 
         # Mirror a display-only copy onto the root transcript when the effective
         # parent is not root, so a non-root recipient shows one card and the user
-        # still sees the completion. A sealed retry that lands at root upgrades
-        # this mirror to the recipient's row.
+        # still sees the completion. The parent is delivered first: the mirror
+        # waits on the root store, which every descendant completion shares. The
+        # parent's child marker closes only after the mirror is durable, so a
+        # crash in between leaves an open marker and restart recovery writes the
+        # missing mirror. A refused (sealed) parent writes the mirror before the
+        # retry, so a retry that lands at root upgrades it to the recipient's row.
         root_mirror: ConversationEntry | None = None
-        if self._root_store is not parent_store:
-            root_result = await self.produce_to(
-                None,
-                NotificationInput(
-                    "child_completion",
-                    {**data, "display_only": True},
-                    dedupe_key=child_instance_id,
-                ),
-            )
-            root_mirror = root_result.entries[0]
+
+        async def mirror() -> None:
+            nonlocal root_mirror
+            if root_mirror is None and self._root_store is not parent_store:
+                root_result = await self.produce_to(
+                    None,
+                    NotificationInput(
+                        "child_completion",
+                        {**data, "display_only": True},
+                        dedupe_key=child_instance_id,
+                    ),
+                )
+                root_mirror = root_result.entries[0]
+
+        marker_left_open = False
         result, final_store = await self.produce_to_live_parent(
-            child_instance_id, build, show=False,
+            child_instance_id, build, show=False, before_reroute=mirror,
         )
+        if marker_left_open:
+            await mirror()
+            await self._finish_marker_everywhere(marker_key)
         # child_ended fires once, for the receipt actually created in the store
         # that finally accepted the completion (the effective parent after any
         # re-resolution past a sealed store, which upgrades the root mirror),
@@ -962,6 +1014,37 @@ class ConversationChannel:
                 announce(notification)
             self._show_new_rows(result)
         return notification
+
+    async def _finish_marker_everywhere(self, marker_key: str) -> None:
+        """Close a finished child's marker in every live store that holds it.
+
+        A parent that ends during the mirror wait moves the open marker to an
+        ancestor, possibly before this child's parent edge names that ancestor,
+        so the edge cannot say where the marker is. A move registers the marker
+        in the ancestor before it leaves the source (and closes it there when
+        the source lost it meanwhile), so reading deeper stores first and
+        repeating until one pass finds none leaves no copy behind.
+        """
+        for _ in range(len(self._delivery_targets) + 1):
+            # sorted copies the items in one C call, so a concurrent register is safe
+            deepest_first = sorted(
+                self._delivery_targets.items(),
+                key=lambda item: -1 if item[0] is None else item[0].count(":"),
+                reverse=True,
+            )
+            holders = [
+                target for _target_id, target in deepest_first
+                if target.flow.store._child_markers.get(marker_key) is not None
+            ]
+            if not holders:
+                return
+            for target in holders:
+                await self._on_target_loop(
+                    target,
+                    target.flow.store._commit_storage_command(
+                        _FinishAgentChildCommand(marker_key=marker_key)
+                    ),
+                )
 
     async def publish_question(
         self,
@@ -1194,8 +1277,14 @@ class ConversationChannel:
             self._legacy_question_targets.pop((child_instance_id, question_id), None)
         self._owner.notification_lifecycle_changed()
         data = {"child_instance_id": child_instance_id, "reason": reason, CHILD_CATEGORY: "question_withdrawn"}
+        # only a store that holds this child's open card writes a row; a close
+        # into any other store is a lock, reload, and empty commit
+        with self._question_stores_lock:
+            question_stores = self._question_stores.pop(child_instance_id, set())
         targets_by_store = {
-            id(target.flow.store): (target_id, target) for target_id, target in self._delivery_targets.items()
+            id(target.flow.store): (target_id, target)
+            for target_id, target in tuple(self._delivery_targets.items())
+            if target.flow.store in question_stores
         }
         targets = tuple(
             targets_by_store[id(store)]
