@@ -409,6 +409,10 @@ class SessionStartupMixin:
         if account_runtime is not None:
             account_runtime.start_refresh()
         if self.memory_reconciler is not None:
+            if self.one_shot:
+                # a one-shot exits after its turn: it extracts only its own rows, and the next
+                # long-lived owner catches up the backlog behind the unchanged cursor
+                self.memory_reconciler.own_rows_only()
             self.memory_reconciler.activity()
         await self._activate_project_inbox()
         await self._activate_relay()

@@ -493,6 +493,7 @@ class AutoMemoryReconciler:
         """
         self._own_rows = True
         self._resume_catch_up = False
+        self._pending.clear()
 
     def _not_own(self, start: int) -> bool:
         return self._own_rows and (self._own_rows_start is None or start < self._own_rows_start)
