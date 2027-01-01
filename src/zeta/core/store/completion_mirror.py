@@ -20,7 +20,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from ...storage_format import ACCEPTED_KEY_SETS, StorageFormatError
+from ...storage_format import ACCEPTED_KEY_SETS, StorageFormatError, reject_unknown_keys
 from ..checkpoints import ConversationEntry, load_session_json
 from ..child_notice import CHILD_DISPOSITION
 from ..session_files import SessionError, child_directory, open_session_file
@@ -144,8 +144,14 @@ def _remember(key: tuple[int, int, str, str, int], line: bytes) -> None:
 
 
 def valid_receipt_pointer(pointer: object) -> bool:
+    if not isinstance(pointer, Mapping):
+        return False
+    try:
+        reject_unknown_keys(pointer, "agent_completion_mirror.mirror_of")
+    except StorageFormatError:
+        return False
     return (
-        isinstance(pointer, Mapping) and set(pointer) == MIRROR_OF_KEYS
+        pointer.keys() >= MIRROR_OF_KEYS
         and type(pointer["session"]) is str and SESSION_PATTERN.fullmatch(pointer["session"]) is not None
         and type(pointer["id"]) is str and RECEIPT_ID_PATTERN.fullmatch(pointer["id"]) is not None
         and type(pointer["seq"]) is int and pointer["seq"] >= 1
