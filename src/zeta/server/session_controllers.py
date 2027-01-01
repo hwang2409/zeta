@@ -341,6 +341,16 @@ class SessionControllers:
             self._multi_graces.get(record),
         )
 
+    def holder_of(self, session_id: str) -> object | None:
+        """The controller connection that keeps ``session_id`` from another
+        controller: its in-flight acquisition, or its live charge."""
+        reservation = self._by_session.get(session_id)
+        if isinstance(reservation, SessionAcquisition):
+            return reservation.connection
+        record = self.resident(session_id)
+        owner = None if record is None else self.owner_of(record)
+        return None if isinstance(owner, _MultiGrace) else owner
+
     def begin_controller_release(self, connection: object) -> asyncio.Task[None]:
         """Consume committed ownership before freeing the physical slot."""
         charged = self.records_charged_to(connection)

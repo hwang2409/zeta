@@ -5842,7 +5842,11 @@ fields, as with the other 1.1 extensions. No feature negotiation is required.
     controller `hello` then waits up to one handoff deadline (10 s) for that
     slot and succeeds, instead of being refused at once. A controller slot held
     by a *live* holder still refuses a second controller `hello` immediately
-    with `-32001`. Old clients are otherwise unchanged.
+    with `-32001`. In multi-controller mode, a lost controller keeps its
+    sessions the same way; a `resume` of one of them, or a controller `hello`
+    with its `session_id`, waits up to one handoff deadline for the release
+    instead of failing at once with `-32014 session_controlled`. Old clients
+    are otherwise unchanged.
 
 ## size and pagination rules
 
