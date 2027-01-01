@@ -170,19 +170,19 @@ def test_open_during_held_window_succeeds_and_sweep_yields(
     # test-contract: seam park the sweep between its dir lock and its unlink
     monkeypatch.setattr(prune_module, "_lease_file", parked_lease_file)
     requested = threading.Event()
-    real_off_loop = retention_access._off_loop
-    off_loop_calls = 0
+    real_existing_lock = retention_access._existing_lock
 
-    def observed_off_loop() -> None:
-        nonlocal off_loop_calls
-        real_off_loop()
-        off_loop_calls += 1
-        # the second check runs after the opener took user-open-request and found the sweep active
-        if off_loop_calls == 2:
+    def observed_existing_lock(lock_home: Path, domain: str) -> int | None:
+        fd = real_existing_lock(lock_home, domain)
+        if domain == "user-open-request" and fd is not None:
+            # the opener's next step, taken here so the test sees it: a second
+            # shared flock on the same fd is a no-op for the opener.
+            fcntl.flock(fd, fcntl.LOCK_SH)
             requested.set()
+        return fd
 
-    # test-contract: seam observe the opener waiting on the active sweep
-    monkeypatch.setattr(retention_access, "_off_loop", observed_off_loop)
+    # test-contract: seam observe the opener asking the active sweep to yield
+    monkeypatch.setattr(retention_access, "_existing_lock", observed_existing_lock)
     outcome: list[object] = []
 
     def sweep() -> None:
