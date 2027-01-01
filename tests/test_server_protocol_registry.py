@@ -2148,6 +2148,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.CATALOG_LOGIN_ID,
         StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT, StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
@@ -2180,6 +2181,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT,
         StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
@@ -2198,6 +2200,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT,
         StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == [
@@ -2210,6 +2213,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.MODEL_CATALOG_TERMINAL_ERROR, StorageFeature.REPLY_CAUSE,
         StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT, StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == [
@@ -2222,6 +2226,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.REPLY_CAUSE, StorageFeature.ATTENTION_DEFAULT,
         StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.INBOX_RETIREMENT,
         StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
@@ -2234,6 +2239,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.ATTENTION_DEFAULT, StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING,
         StorageFeature.INBOX_RETIREMENT, StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == [
@@ -2245,6 +2251,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY,
         StorageFeature.CATALOG_LOGIN_ID, StorageFeature.MODEL_LISTING, StorageFeature.INBOX_RETIREMENT,
         StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == [
@@ -2255,17 +2262,19 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_30 is not None and upgrade_30.features == (
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.INBOX_RETIREMENT,
         StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == [
         "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "web_devices_v1",
     ]
     # a home at 32 upgrades to fleet delivery (epoch 33), child notice disposition (epoch 34),
-    # the child cancel reason (epoch 35), and account autopilot (epoch 36).
+    # the child cancel reason (epoch 35), compact completion mirrors (epoch 36), and account autopilot (epoch 37).
     upgrade_32 = storage_upgrade(32)
     assert upgrade_32 is not None
     assert upgrade_32.features == (
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.FLEET_DELIVERY, StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_32)["unavailable_features"] == [
@@ -2276,6 +2285,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     assert upgrade_33 is not None
     assert upgrade_33.features == (
         StorageFeature.CHILD_NOTICE_DISPOSITION, StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_33)["unavailable_features"] == [
@@ -2284,17 +2294,26 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     # the cancel reason changes no negotiated feature: older rows omit cancel_reason, head, and dirty
     upgrade_34 = storage_upgrade(34)
     assert upgrade_34 is not None and upgrade_34.features == (
-        StorageFeature.CHILD_CANCEL_REASON,
+        StorageFeature.CHILD_CANCEL_REASON, StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_34)["unavailable_features"] == [
         "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "web_devices_v1",
     ]
+    # compact completion mirrors (epoch 36) change stored notification rows only, no serve method or field.
     upgrade_35 = storage_upgrade(35)
     assert upgrade_35 is not None and upgrade_35.features == (
+        StorageFeature.COMPACT_COMPLETION_MIRROR,
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_35)["unavailable_features"] == [
         "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "web_devices_v1",
     ]
-    assert storage_upgrade(36) is None
+    upgrade_36 = storage_upgrade(36)
+    assert upgrade_36 is not None and upgrade_36.features == (
+        StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
+    )
+    assert storage_upgrade_signal(upgrade_36)["unavailable_features"] == [
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "web_devices_v1",
+    ]
+    assert storage_upgrade(37) is None

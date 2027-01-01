@@ -134,6 +134,8 @@ _RAW_PUBLICATION = {
     ("telemetry/receiver/write_guard.py", "_write", "os.replace"),
     # Stable macOS executable alias under ZETA_HOME/run/process-name; not stored session or project data.
     ("cli/process_name.py", "_materialize_alias", "os.replace"),
+    # The alias build's cached interpreter digest under the same run/process-name root.
+    ("cli/process_name.py", "_source_digest", "os.replace"),
 }
 
 _RAW_DELETION = {
@@ -151,6 +153,7 @@ _RAW_DELETION = {
     # Private macOS executable alias staging temp and superseded build aliases; not stored session or project data.
     ("cli/process_name.py", "_materialize_alias", "unlink"),
     ("cli/process_name.py", "_cleanup_old_aliases", "unlink"),
+    ("cli/process_name.py", "_source_digest", "unlink"),
     ("accounts/logout.py", "_remove_directory_files", "unlink"),
     ("accounts/publication.py", "atomic_publish", "unlink"),
     # Stale unpublished credential temps only; the canonical file is untouched.

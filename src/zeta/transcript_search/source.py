@@ -14,6 +14,11 @@ from typing import Any
 
 from zeta.core.checkpoints import ConversationEntry
 from zeta.core.store import PersistedAppend, TranscriptLoadError
+from zeta.core.store.completion_mirror import (
+    is_compact_mirror,
+    mirror_payload,
+    unavailable_mirror,
+)
 from zeta.memory.safety import redact_secrets
 from zeta.protocol.types import MESSAGE_ORIGIN_METADATA
 
@@ -65,7 +70,30 @@ def _bounded_text(value: str, max_chars: int) -> str:
     return clean if len(clean) <= max_chars else clean[: max_chars - 1] + "…"
 
 
-def _project_entry(entry: ConversationEntry) -> dict[str, Any]:
+class _Mirrors:
+    """Read compact root mirrors' receipts below one transcript's session directory."""
+
+    def __init__(self, session_dir: Path) -> None:
+        self._session_dir = session_dir
+        self._fd: int | None = None
+
+    def payload(self, data: Mapping[str, Any]) -> Mapping[str, Any]:
+        if not is_compact_mirror(data):
+            return data
+        if self._fd is None:
+            try:
+                self._fd = os.open(self._session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:
+                return unavailable_mirror(data, "session unreadable")
+        return mirror_payload(self._fd, data)
+
+    def close(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+
+def _project_entry(entry: ConversationEntry, mirrors: _Mirrors) -> dict[str, Any]:
     """Retain only sanitized evidence and branch fields needed for later rendering."""
 
     data: dict[str, Any] = {}
@@ -80,14 +108,15 @@ def _project_entry(entry: ConversationEntry) -> dict[str, Any]:
             if projected is not None:
                 data["message"] = projected
     elif entry.type == "notification" and entry.data.get("kind") == "agent_completion":
+        notice = mirrors.payload(entry.data)
         data.update(
             {
                 "kind": "agent_completion",
                 "description": redact_secrets(
-                    str(entry.data.get("description") or "child agent")
+                    str(notice.get("description") or "child agent")
                 ),
-                "status": redact_secrets(str(entry.data.get("status") or "unknown")),
-                "text": redact_secrets(str(entry.data.get("text") or "")),
+                "status": redact_secrets(str(notice.get("status") or "unknown")),
+                "text": redact_secrets(str(notice.get("text") or "")),
             }
         )
     return ConversationEntry(
@@ -172,6 +201,7 @@ def _read_transcript(
 ) -> _ReadResult:
     flags = os.O_RDONLY | os.O_NOFOLLOW
     fd = os.open(path, flags)
+    mirrors = _Mirrors(path.parent)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_TRANSCRIPT_BYTES:
@@ -264,7 +294,7 @@ def _read_transcript(
                     if not full:
                         return _read_transcript(path, None, session_id=session_id)
                     raise corrupt("invalid_sequence")
-                rows.append(_project_entry(entry))
+                rows.append(_project_entry(entry, mirrors))
                 row_offsets.append(start)
                 last_line = line
                 last_seq = entry.seq
@@ -286,6 +316,7 @@ def _read_transcript(
             (row_offsets[-1], hashlib.sha256(last_line).hexdigest()) if rows else None,
         )
     finally:
+        mirrors.close()
         os.close(fd)
 
 

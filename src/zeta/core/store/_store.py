@@ -108,6 +108,7 @@ from ._validation import (
     NOTIFICATION_KINDS,
     _ValidatedAgentNotification,
 )
+from .completion_mirror import MIRROR_OF, check_mirror_write
 from .eviction_view import StoredEvictionView, remember_resolved_view
 
 
@@ -621,6 +622,10 @@ class ConversationStore(
     def child_notice_disposition_enabled(self) -> bool:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_NOTICE_DISPOSITION)
 
+    @property
+    def compact_completion_mirrors_enabled(self) -> bool:
+        return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.COMPACT_COMPLETION_MIRROR)
+
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
         if entry_type == "terminal_transition" and "reason" in data:
             self._require_cancel_reason_epoch()
@@ -643,6 +648,8 @@ class ConversationStore(
             self._storage_lease.observed_epoch, StorageFeature.FLEET_DELIVERY,
         ):
             raise StorageFormatError("fleet delivery requires an advanced storage epoch")
+        if MIRROR_OF in data:
+            check_mirror_write(data, enabled=self.compact_completion_mirrors_enabled)
         if (CHILD_CATEGORY in data or CHILD_DISPOSITION in data) and not self.child_notice_disposition_enabled:
             raise StorageFormatError("typed child notices require an advanced storage epoch")
         if DELIVERY_POLICY_BOUNDS in data and not feature_enabled(

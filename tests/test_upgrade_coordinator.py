@@ -477,6 +477,51 @@ async def test_tui_slash_upgrade_renders_status_and_refuses_an_unconfirmed_apply
     assert coordinator.status(home)["state"] == "none"
 
 
+@pytest.mark.asyncio
+async def test_tui_approval_answers_and_read_commands_pass_a_drain_but_a_prompt_declines_it(tmp_path, monkeypatch):
+    from io import StringIO
+
+    from rich.console import Console
+
+    from tests.support.fake_backend import FakeBackend, ScriptedTurn
+    from zeta.core.store import ConversationStore
+    from zeta.protocol.types import TextContent
+    from zeta.runtime.loop import AgentLoop
+    from zeta.skills import SkillCatalog
+    from zeta.tui.app import TUIApp
+    from zeta.upgrade import hooks
+
+    home = tmp_path.resolve() / "tui-home"
+    storage_format.advance(home, expected_epoch=0)
+    monkeypatch.setenv("ZETA_HOME", str(home))
+    output = StringIO()
+    backend = FakeBackend([ScriptedTurn(content=[TextContent("ok")])])
+
+    async def settle():
+        async with asyncio.timeout(hang_guard(10)):
+            while app._submissions.active:
+                await asyncio.sleep(0)
+
+    with ConversationStore(tmp_path / "sessions") as store:
+        app = TUIApp(AgentLoop(backend, store, skill_catalog=SkillCatalog.empty()), provider="codex",
+                     model="offline", console=Console(file=output, force_terminal=False, width=200))
+        try:
+            async with owned_app(app):
+                app._submissions.wake()
+                hooks.close_admission()  # as an upgrade drain does
+                # The y/n shortcut's answer, then the read form the apply reply suggests.
+                for value, internal in (("/approve 1", True), ("/upgrade status", False)):
+                    assert app._submit_input(value, internal=internal)
+                    await settle()
+                    assert hooks.drain_declined() is None and hooks.admission_closed(), value
+                assert app._submit_input("hello")
+                await settle()
+                assert hooks.drain_declined() == "new input arrived" and not hooks.admission_closed()
+        finally:
+            hooks.reopen_admission()
+    assert "no upgrade has run on this home" in output.getvalue()
+
+
 KILLED_WHILE_STAGING = '''
 import os
 from pathlib import Path
@@ -866,6 +911,13 @@ async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope
         for text in (json.dumps(plan), json.dumps(status)):
             assert other not in text and hidden not in text and f"pid {foreign}" not in text, text
         assert any(mine in step for step in status["steps"]), "an in-scope root keeps its resume step"
+        # `/upgrade` over slash_run renders the same scoped views as text.
+        session_id = (await client.request("new", "new_session", {"provider": "codex"}))["result"]["session"]["session_id"]
+        for text in ("/upgrade", "/upgrade status", "/upgrade apply"):
+            reply = await client.request(text, "slash_run", {"session_id": session_id, "text": text})
+            rendered = reply["result"]["text"]
+            assert other not in rendered and hidden not in rendered and f"pid {foreign}" not in rendered, rendered
+            assert f"pid {partial}" in rendered or mine in rendered, rendered
         # The home's owner (the CLI and TUI) still sees every host.
         assert {host.pid for host in coordinator.plan(home, fetch=False).hosts} >= {partial, foreign}
     finally:

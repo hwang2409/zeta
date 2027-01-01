@@ -152,6 +152,20 @@ class ServerSlashSession:
             pinned=True,
         )
 
+    async def slash_upgrade(self, args: str) -> str:
+        """`/upgrade` as `upgrade_plan` and `upgrade_status` show it: cut to this connection's read scope."""
+        from functools import partial
+
+        from ..core.commands.upgrade import run_upgrade
+        from .handlers.upgrade import scoped
+
+        try:
+            scope = read_scope(self._runtime)
+        except ProtocolError:
+            scope = None  # unresolved: no root is visible
+        view = partial(scoped, scope, self._runtime.manager)
+        return await self.slash_lock.offload(partial(run_upgrade, (str(self._runtime.home), args), view))
+
     async def slash_unpin(self, args: str) -> str:
         if args.strip():
             return "usage: /unpin"

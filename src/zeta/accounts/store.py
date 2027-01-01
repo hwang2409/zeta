@@ -247,16 +247,15 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         except FileNotFoundError:
             return None
 
-    def _write_usage_bytes(self, account: AccountId, data: bytes) -> None:
-        with self._home() as home_fd, ExitStack() as stack:
-            if str(account) not in self._read_registry(home_fd)["accounts"]:
-                return  # logged out: never recreate its directory
-            try:
-                account_fd = stack.enter_context(_open_account_directory(home_fd, account))
-            except FileNotFoundError:
-                return  # logged out after the registry read
+    def _write_usage_bytes(self, account: AccountId, data: bytes) -> bool:
+        def publish(_home_fd: int, account_fd: int, _registry: dict[str, Any]) -> bool:
             publish_mapping(self.home, account_fd, "usage.json", json.loads(data), atomic_publish)
             _fsync_directory(account_fd)
+            return True
+
+        from .account_files import write_account_file
+
+        return write_account_file(self, account, publish)
 
     @contextmanager
     def provider_login_lock(self, provider: str) -> Iterator[None]:

@@ -25,7 +25,7 @@ from .locking import format_lock, open_created, shape_lock
 from .locking._lease_release import RegistryLock, drain_releases
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 36
+WRITER_EPOCH: Final = 37
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -77,6 +77,7 @@ class StorageFeature(StrEnum):
     MODEL_LISTING = "model_listing"
     INBOX_RETIREMENT = "inbox_retirement"  # operator-retired inbox rows kept as a replay fence
     CHILD_CANCEL_REASON = "child_cancel_reason"  # cancel reason and retained-worktree handoff
+    COMPACT_COMPLETION_MIRROR = "compact_completion_mirror"  # root mirrors point at the receipt
     WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
     ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
     # child_hold notices for a failover child waiting on a refused login or model
@@ -125,15 +126,16 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.ATTENTION_DEFAULT: 29,  # attention_record.default: index of the default option
     StorageFeature.INBOX_RETIREMENT: 32,  # 31 is unassigned
     StorageFeature.CHILD_CANCEL_REASON: 35,  # terminal_transition cancel reason, lifecycle cancel_reason, worktree head/dirty
+    StorageFeature.COMPACT_COMPLETION_MIRROR: 36,  # root mirrors point at the receipt; 35 is CHILD_CANCEL_REASON
     StorageFeature.DELIVERY_TOOL_POLICY_CHILD: 16,  # child resume lower bound and non-replayable approvals
     StorageFeature.CHILD_QUESTION_HOLD: 13,
     StorageFeature.PROVIDER_RECOVERY: 13,
     # Every epoch is a fixed int literal (test_storage_feature_epochs forbids WRITER_EPOCH); recheck main+1 at merge.
     StorageFeature.APPROVAL_RESTART_REASON: 9,
     StorageFeature.INBOX_DURABLE_INTENT: 10,
-    StorageFeature.WEB_DEVICES: 36,  # run/web-devices.json
-    StorageFeature.ACCOUNT_POOL: 36,  # accounts/pool.json, pool.wake
-    StorageFeature.ACCOUNT_FAILOVER: 36,  # child_hold login_required and model_unavailable
+    StorageFeature.WEB_DEVICES: 37,  # run/web-devices.json
+    StorageFeature.ACCOUNT_POOL: 37,  # accounts/pool.json, pool.wake
+    StorageFeature.ACCOUNT_FAILOVER: 37,  # child_hold login_required and model_unavailable
 }
 
 
@@ -270,6 +272,12 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
         "kind", "origin", "logical_id", "child_instance_id", "child_session_path", "description", "episode", "text", "display_only", "harness",
     }),
     "fleet_notification": frozenset({"kind", "origin", "event_id", "operation_id", "fleet"}),
+    # a root display mirror that points at its receipt (COMPACT_COMPLETION_MIRROR)
+    "agent_completion_mirror": frozenset({
+        "origin", "kind", "child_instance_id", "child_session_path", "description", "status",
+        "report_status", "child_category", "child_disposition", "display_only", "mirror_of",
+    }),
+    "agent_completion_mirror.mirror_of": frozenset({"session", "id", "seq"}),
     "fleet_message_envelope": frozenset({"origin", "author", "authority", "from", "text", "on_behalf_of"}),
     "fleet_attribution_claim": frozenset({"label"}),
     "child_resume": frozenset({
