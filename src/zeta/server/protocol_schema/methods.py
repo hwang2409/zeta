@@ -49,6 +49,26 @@ from .shapes import (
 from .shapes import DEFS as SHARED_DEFS
 
 _TEXT = {"type": "string", "minLength": 1}
+_SHA = {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+_UPGRADE_HOSTS = {"type": "array", "items": _object({
+    "pid": INTEGER, "surface": _enum("tui", "serve"), "roots": STRINGS, "idle": BOOLEAN, "sha": _nullable(_SHA),
+}, closed=True)}
+_UPGRADE_PLAN = _object({
+    "home": STRING, "checkout": STRING, "from_sha": _nullable(_SHA), "to_sha": _nullable(_SHA),
+    "from_epoch": _nullable(INTEGER), "to_epoch": _nullable(INTEGER), "dependencies_changed": BOOLEAN,
+    "hosts": _UPGRADE_HOSTS, "backup_bytes": INTEGER, "free_bytes": INTEGER, "free_floor_bytes": INTEGER,
+    "blockers": STRINGS, "notes": STRINGS, "up_to_date": BOOLEAN,
+}, closed=True)
+_UPGRADE_STATUS = _object({
+    "state": _enum("none", "draining", "committing", "done", "aborted", "recovery_required", "interrupted"),
+    "running": BOOLEAN, "steps": STRINGS,
+    "attempt": _nullable(_object({
+        "attempt_id": STRING, "step": STRING, "from_sha": _SHA, "to_sha": _SHA, "from_epoch": INTEGER,
+        "to_epoch": INTEGER, "backup": _nullable(STRING), "error": _nullable(STRING), "hosts": _UPGRADE_HOSTS,
+        "reopened": {"type": "array", "items": INTEGER}, "parked": {"type": "array", "items": INTEGER},
+        "log": _nullable(STRING), "updated": {"type": "number"},
+    }, closed=True)),
+}, closed=True)
 _REVISION = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 _OFFSET = {"type": "integer", "minimum": 0}
@@ -1056,6 +1076,15 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
                 "state": _enum("started", "queued", "running", "not_needed"),
                 "token_count": INTEGER, "target_tokens": INTEGER,
             }, closed=True),
+        ]},
+    },
+    "upgrade_plan": {"params": _params(), "result": _UPGRADE_PLAN},
+    "upgrade_status": {"params": _params(), "result": _UPGRADE_STATUS},
+    "upgrade_apply": {
+        "params": _params({"target": _SHA}),
+        "result": {"oneOf": [
+            _object({"state": {"const": "started"}}, closed=True),
+            _object({"state": {"const": "refused"}, "reason": STRING}, closed=True),
         ]},
     },
     "resident_health": {

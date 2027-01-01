@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import atexit
 import copy
 import fcntl
 import hashlib
@@ -14,8 +13,6 @@ import stat
 import sys
 import threading
 import time
-import weakref
-from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,6 +22,7 @@ from typing import Any, Final, Self
 
 from ._unix_permissions import Absent, private_dir
 from .locking import format_lock, open_created, shape_lock
+from .locking._lease_release import RegistryLock, drain_releases
 from .session_incarnation import migrate_incarnations
 
 WRITER_EPOCH: Final = 34
@@ -508,6 +506,7 @@ RECOVERY_STATE_MEMORY_PAIRS: Final[frozenset[tuple[str, str]]] = frozenset(
 )
 _MANIFEST = "storage-format.json"
 _LOCK = ".storage-format.lock"
+_WRITER_RUNTIME_FILES = frozenset({_LOCK})
 _BOOTSTRAP_WAIT_SECONDS = 10.0
 _BOOTSTRAP_NOTICE_SECONDS = 1.0
 
@@ -632,100 +631,6 @@ class PatchRecords:
 
 type Mutation = SetValue | DeleteValue | ReplaceSubtree | PatchRecords
 PublishBytes = Callable[[int, str, bytes], None]
-
-
-# Lease release that is safe to start from a garbage-collector finalizer.
-# The collector can run a finalizer at any allocation on any thread, including
-# while some thread holds a lease registry lock, so a finalizer that took that
-# lock could deadlock. A finalizer only queues the release with release_later
-# and never runs it. Normal code runs the queue at safe points with
-# drain_releases: after the last registry lock in the process is released,
-# before a lease is acquired, after an explicit close, and at exit. An explicit
-# close releases its own leases with release_now, never through the queue, so
-# its locks are free when it returns even if another thread is draining.
-# Release callbacks may take only RegistryLock locks.
-
-
-class _ThreadState(threading.local):
-    held = 0
-    draining = False
-
-
-_STATE = _ThreadState()
-_PENDING: deque[tuple[Callable[..., None], tuple[Any, ...]]] = deque()
-# Only normal code touches the process-wide count; finalizers never read it.
-_HELD_LOCK = threading.Lock()
-_held = 0
-
-
-def release_later(close: Callable[..., None], *args: Any) -> None:
-    """Finalizer callback: queue ``close(*args)`` for the next safe point. Takes no lock."""
-
-    _PENDING.append((close, args))
-
-
-def pending_releases() -> bool:
-    """Whether a release is queued. Takes no lock; a later append is seen next call."""
-
-    return bool(_PENDING)
-
-
-def drain_releases() -> None:
-    """Run queued releases; a no-op on a thread that holds a registry lock or is draining."""
-
-    if _STATE.held or _STATE.draining:
-        return
-    _STATE.draining = True
-    try:
-        # A collection inside a close only appends; this loop picks it up.
-        while True:
-            try:
-                close, args = _PENDING.popleft()
-            except IndexError:
-                return
-            try:
-                close(*args)
-            except Exception:  # noqa: BLE001 - a failed release must not fail the unrelated caller
-                sys.excepthook(*sys.exc_info())
-    finally:
-        _STATE.draining = False
-
-
-def release_now(finalizer: weakref.finalize) -> None:
-    """Explicit close: run the owner's own release here, at most once, then drain the queue."""
-
-    detached = finalizer.detach()  # the finalizer can no longer queue it too
-    if detached is not None:
-        _owner, _release_later, (close, *args), _kwargs = detached
-        close(*args)
-    drain_releases()
-
-
-atexit.register(drain_releases)
-
-
-class RegistryLock:
-    """A non-reentrant lock; the last holder in the process drains releases after it lets go."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-
-    def __enter__(self) -> None:
-        global _held
-        self._lock.acquire()
-        with _HELD_LOCK:
-            _held += 1
-        _STATE.held += 1
-
-    def __exit__(self, *_exc: object) -> None:
-        global _held
-        _STATE.held -= 1
-        with _HELD_LOCK:
-            _held -= 1
-            last = not _held
-        self._lock.release()
-        if last and _PENDING:
-            drain_releases()
 
 
 @dataclass(slots=True)
@@ -1030,44 +935,64 @@ def _publish_manifest(home_fd: int, epoch: int) -> None:
             pass
 
 
+@contextmanager
+def _exclusive_home(home_fd: int) -> Iterator[None]:
+    drain_releases()  # a dropped lease must not count as an active writer
+    fd = _open_lock(home_fd)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise StorageFormatError("stored-format home has active writers") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _check_target(expected_epoch: int, target_epoch: int, *, allow_same: bool = False) -> None:
+    if target_epoch > WRITER_EPOCH or target_epoch < expected_epoch or (
+        not allow_same and target_epoch == expected_epoch
+    ):
+        raise StorageFormatError("stored-format target must be newer and supported")
+
+
+def _check_epoch(observed: int, expected: int) -> None:
+    if observed != expected:
+        raise StorageFormatError(f"stored-format epoch changed: expected {expected}, found {observed}")
+
+
+def _needs_incarnations(expected: int, target: int) -> bool:
+    return expected < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target
+
+
+def _advance_locked(home_fd: int, *, expected_epoch: int, target_epoch: int) -> None:
+    """Mutate only under the caller's EX, after its epoch/backup preconditions."""
+    if _needs_incarnations(expected_epoch, target_epoch):
+        try:
+            migrate_incarnations(home_fd)
+        except (OSError, ValueError) as exc:
+            raise StorageFormatError("cannot migrate session incarnations") from exc
+    _publish_manifest(home_fd, target_epoch)
+
+
 def advance(
     home: str | Path, *, expected_epoch: int, target_epoch: int | None = None
 ) -> None:
     """Advance an idle home to a strictly newer supported writer epoch."""
-
     if target_epoch is None:
         target_epoch = WRITER_EPOCH
-    if target_epoch > WRITER_EPOCH or target_epoch <= expected_epoch:
-        raise StorageFormatError("stored-format target must be newer and supported")
+    _check_target(expected_epoch, target_epoch)
     path = Path(home).expanduser()
-    drain_releases()  # a lease this process dropped must not count as an active writer
     directory = private_dir(path, create=True)
     assert not isinstance(directory, Absent)
-    with directory:
-        fd = _open_lock(directory.fd)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise StorageFormatError("stored-format home has active writers") from exc
-            observed = _read_manifest(path, directory.fd, absent_epoch=0)
-            migration = expected_epoch < FEATURE_EPOCHS[StorageFeature.SESSION_INCARNATION] <= target_epoch
-            if migration and observed == target_epoch:
-                # Publication may have completed before the caller observed success.
-                os.fsync(directory.fd)
-                return
-            if observed != expected_epoch:
-                raise StorageFormatError(
-                    f"stored-format epoch changed: expected {expected_epoch}, found {observed}"
-                )
-            if migration:
-                try:
-                    migrate_incarnations(directory.fd)
-                except (OSError, ValueError) as exc:
-                    raise StorageFormatError("cannot migrate session incarnations") from exc
-            _publish_manifest(directory.fd, target_epoch)
-        finally:
-            os.close(fd)
+    with directory, _exclusive_home(directory.fd):
+        observed = _read_manifest(path, directory.fd, absent_epoch=0)
+        if _needs_incarnations(expected_epoch, target_epoch) and observed == target_epoch:
+            # Publication may have completed before the caller observed success.
+            os.fsync(directory.fd)
+            return
+        _check_epoch(observed, expected_epoch)
+        _advance_locked(directory.fd, expected_epoch=expected_epoch, target_epoch=target_epoch)
 
 
 def verify(home: str | Path, *, capability: int = WRITER_EPOCH) -> VerificationReport:

@@ -69,6 +69,7 @@ from zeta.core.transcript_recovery import (
     parse_evidence_manifest,
     parse_recovery_record,
 )
+from zeta.locking import _lease_release
 from zeta.memory import entry_store
 from zeta.memory.entry_history import EntryMemoryHistoryMixin
 from zeta.memory.entry_store import _exact_dict
@@ -155,7 +156,7 @@ def test_writer_lease_reference_lifecycle(
                 name == "_closed"
                 and value is True
                 and threading.current_thread() is not caller
-                and not storage_format._STATE.held
+                and not _lease_release._STATE.held
             ):
                 barrier.wait(timeout=10)
             super().__setattr__(name, value)
