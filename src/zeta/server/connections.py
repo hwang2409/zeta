@@ -47,8 +47,9 @@ from .session_replay import (
     history_features,
     image_echo_handles,
 )
+from .session_replay import output as replay_output
 from .session_replay.children import ChildRunProjection
-from .session_replay.output import WRITER_STALL_SECONDS, ReplayOutput, _OutputFrame
+from .session_replay.output import ReplayOutput, _OutputFrame
 from .session_replay.rows import RowFacts
 
 logger = logging.getLogger(__name__)
@@ -913,7 +914,7 @@ class ConnectionRegistry(ReplayOutput):
             else:
                 output.stalled_write = write
 
-        self.loop.call_later(WRITER_STALL_SECONDS, check)
+        self.loop.call_later(replay_output.WRITER_STALL_SECONDS, check)
 
     async def _complete_output_phase(
         self, state: _Connection, output: _OutputState
