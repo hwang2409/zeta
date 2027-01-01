@@ -372,16 +372,16 @@ class SessionReplay:
         if key not in self._charges and isinstance(key, str) and self.connection_for(key) is None:
             return key
         owner = self._ledger(key)
-        stream_cap, global_cap = (
-            (REPLAY_BURST_STREAM_RECORDS, REPLAY_BURST_RECORDS) if keeps_up(key)
-            else (REPLAY_STREAM_MAX_RECORDS, REPLAY_MAX_RECORDS)
-        )
+        stream_cap = REPLAY_BURST_STREAM_RECORDS if keeps_up(key) else REPLAY_STREAM_MAX_RECORDS
         if owner.records + 1 > stream_cap or owner.bytes + size > REPLAY_STREAM_MAX_BYTES:
             return key
-        if self._bytes + size > REPLAY_MAX_BYTES or self._records + 1 > global_cap:
+        if self._bytes + size > REPLAY_MAX_BYTES or self._records + 1 > REPLAY_BURST_RECORDS:
             return self._largest() or key
-        if self._records + 1 > REPLAY_MAX_RECORDS and (stalled := self._largest_stalled(keeps_up)):
-            return stalled
+        if self._records + 1 > REPLAY_MAX_RECORDS:
+            if stalled := self._largest_stalled(keeps_up):
+                return stalled
+            if not keeps_up(key):
+                return key
         owner.records += 1
         owner.bytes += size
         owner.charges.append(size)

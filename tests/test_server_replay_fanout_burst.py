@@ -224,3 +224,22 @@ def test_burst_pressure_never_evicts_a_scope(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(session_replay, "REPLAY_MAX_RECORDS", 1)
     assert replay.reserve(burst, 1, lambda key: key == burst) is None, "the burst evicted a scope"
     assert replay.reserve(holder, 1) == holder, "a behind key over the normal cap keeps the largest-holder rule"
+
+
+def test_a_stalled_charge_never_evicts_a_fast_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under global record pressure a stalled stream or a scope ends the largest stalled stream, not a fast one."""
+    replay = session_replay.SessionReplay(session_replay._ReceiptLedger())
+    monkeypatch.setattr(replay, "connection_for", lambda key: object())
+    fast, stalled = "fast-stream", "stalled-stream"
+
+    def keeps_up(key: object) -> bool:
+        return key == fast
+
+    for _ in range(3):
+        assert replay.reserve(fast, 10, keeps_up) is None
+    assert replay.reserve(stalled, 1, keeps_up) is None
+    monkeypatch.setattr(session_replay, "REPLAY_MAX_RECORDS", 2)
+    assert replay.reserve(stalled, 1, keeps_up) == stalled, "a stalled charge evicted a fast stream"
+    scope = session_replay.ReplayScopeId.top("scope")
+    assert replay.reserve(scope, 1, keeps_up) == stalled, "a scope charge evicted a fast stream"
+    assert replay.reserve(fast, 10, keeps_up) == stalled, "a fast burst past the normal cap ends the stalled stream"
