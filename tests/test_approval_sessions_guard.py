@@ -112,6 +112,7 @@ async def test_heredoc_bodies_and_quotes_are_data_not_redirects(
         ("bash", {"command": cd + 'echo "a -> b >= c" > /dev/null'}, ALLOW),
         ("bash", {"command": cd + "cat <<< 'n > 50' # done"}, ALLOW),
         ("bash", {"command": cd + "echo $'a > b' $((n>2))"}, ALLOW),
+        ("bash", {"command": cd + "cat <<A <<'B'\nn>1\nA\nm>2\nB"}, ALLOW),
         # A CI tmp path such as `popen-gw0` is not a Python shell call.
         ("bash", {"command": cd + "python3 - <<'E'\n# /tmp/popen-gw0\nif n>50: print(n)\nE"}, ALLOW),
         # Real writes stay denied.
@@ -133,7 +134,6 @@ async def test_heredoc_bodies_and_quotes_are_data_not_redirects(
         ("bash", {"command": cd + "python3 - <<'E'\nif n>50: print(n)\n"}, DENY),
         ("bash", {"command": f'echo "x > {f}'}, DENY),
         ("bash", {"command": f"echo x >$'{f}'"}, DENY),
-        ("bash", {"command": f"python3 - <<'E'\nimport os\nos.system('echo x > {f}')\nE"}, DENY),
     ]
     await _assert_guard(s, work, rows)
 
@@ -164,5 +164,32 @@ async def test_text_a_later_command_may_run_is_not_data(
         ("bash", {"command": f"cat <<E | sort |\nrm {log}\nE\nsh"}, DENY),
         ("bash", {"command": f"cat <<E && true |\nrm {log}\nE\nsh"}, DENY),
         ("bash", {"command": f"xargs -I{{}} rm {{}} <<< {log}"}, DENY),
+        # Any command may run its input, so a shell line in a heredoc body stays code.
+        *(
+            ("bash", {"command": f"python3 - <<'E'\nimport os\ns = '''\nrm -rf {s}/s1\n'''\n{call}\nE"}, DENY)
+            for call in (
+                "vars(os)['sys'+'tem'](s)",
+                "os.__dict__['sys'+'tem'](s)",
+                "__import__('operator').methodcaller('sys'+'tem', s)(os)",
+                "__builtins__.__dict__['__imp'+'ort__']('o'+'s').__dict__['sys'+'tem'](s)",
+            )
+        ),
+        ("bash", {"command": f"sort --compress-program=sh -S 1k <<'E'\nrm -rf {s}/s1\nE"}, DENY),
+        *(
+            ("bash", {"command": f"cat <<'E' | {reader}\n{line}\nE"}, DENY)
+            for reader in ("env -u cat sh", "sudo -u cat bash", "xargs -I cat sh -c cat")
+            for line in (f"rm -rf {s}/s1", f"echo x > {f}")
+        ),
+        # A `>` in text stays a redirect when a command may run that text.
+        ("bash", {"command": f"echo 'echo x > {f}' | sh"}, DENY),
+        ("bash", {"command": f"X=sh; echo 'echo x > {f}' | $X"}, DENY),
+        ("bash", {"command": f"cat <<E |\necho x > {f}\nE\nsh"}, DENY),
+        ("bash", {"command": f"cat > /tmp/x.sh <<'E'\necho x > {f}\nE\nsh /tmp/x.sh"}, DENY),
+        ("bash", {"command": f"trap 'echo x > {f}' EXIT"}, DENY),
+        ("bash", {"command": f"awk 'BEGIN {{ print 1 > \"{f}\" }}'"}, DENY),
+        ("bash", {"command": f"declare 'a[$(echo x > {f})]=1'"}, DENY),
+        ("bash", {"command": f'declare "a[\\$(echo x > {f})]=1"'}, DENY),
+        # A wrapper option's value is not the command.
+        ("bash", {"command": f"env -u cat rm {log}"}, DENY),
     ]
     await _assert_guard(s, work, rows)

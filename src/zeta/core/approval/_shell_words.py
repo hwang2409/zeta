@@ -1,10 +1,10 @@
-"""Split a Bash command into simple commands and the files its redirects write.
+"""Split a Bash command into simple commands and find the `>` characters that are data.
 
-Quote- and heredoc-aware, so a `>` inside quotes or a heredoc body is data. It
-reads only what the sessions guard needs: argv words, write-redirect targets,
-and the commands inside substitutions. Input it cannot read reliably
-(unbalanced quotes, an unterminated heredoc or substitution) raises
-`ValueError`, and the caller fails closed.
+Quote- and heredoc-aware: it reads argv words, write-redirect targets, the
+commands inside substitutions, and the offset of every `>` that Bash reads as
+text (inside quotes, a heredoc body, a comment, or `$((...))`), not as a
+redirect. Input it cannot read reliably (unbalanced quotes, an unterminated
+heredoc or substitution) raises `ValueError`, and the caller fails closed.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import re
 from collections.abc import Callable, Mapping
 
 type SimpleCommand = tuple[list[str], tuple[str, ...]]
+type Lexed = tuple[list[SimpleCommand], frozenset[int]]
 
 _BLANKS = " \t"
 _SEPARATORS = ";&|\n()"
@@ -20,6 +21,7 @@ _WORD_END = _BLANKS + _SEPARATORS + "<>"
 # Inside `${...}` and `$((...))`, quotes, nesting, and substitutions run or hide text.
 _UNSCANNED_PARAMETER = re.compile(r"[$`'\"\\{<>]")
 _UNSCANNED_ARITHMETIC = re.compile(r"[$`'\"\\{]")
+_LITERAL_SUBSTITUTION = re.compile(r"\$[({]|`")
 _ANSI_C_ESCAPE = re.compile(
     r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c.|.)", re.DOTALL
 )
@@ -44,36 +46,56 @@ def simple_commands(
     command: str,
     variables: Mapping[str, str],
     reads_script: Callable[[list[str]], bool],
-) -> list[SimpleCommand]:
-    """Return `(argv, write targets)` per simple command, substitutions included.
+) -> Lexed:
+    """Return `(argv, write targets)` per simple command, and the offsets of data `>`.
 
     `variables` are the only expanded names; other expansions stay literal.
     A heredoc body is data unless a command on its line `reads_script`
     (`bash <<E`, `cat <<E | sh`); then it is scanned as commands too.
     """
     commands: list[SimpleCommand] = []
-    _Lexer(command, variables, reads_script, commands).commands_until(None)
-    return commands
+    data: set[int] = set()
+    _Lexer(command, 0, variables, reads_script, commands, data).commands_until(None)
+    return commands, frozenset(data)
 
 
 class _Lexer:
     def __init__(
         self,
         text: str,
+        offset: int,
         variables: Mapping[str, str],
         reads_script: Callable[[list[str]], bool],
         commands: list[SimpleCommand],
+        data: set[int],
     ) -> None:
         self.text = text
+        self.offset = offset  # where `text` starts in the whole command
         self.pos = 0
+        self.data = data
         self.variables = variables
         self.reads_script = reads_script
         self.commands = commands
         # (delimiter, strip leading tabs, body expands) in the order the line names them.
         self.heredocs: list[tuple[str, bool, bool]] = []
 
-    def child(self, text: str) -> _Lexer:
-        return _Lexer(text, self.variables, self.reads_script, self.commands)
+    def child(self, start: int, end: int) -> _Lexer:
+        """Return a lexer for `text[start:end]` that shares this one's results."""
+        return _Lexer(
+            self.text[start:end], self.offset + start, self.variables, self.reads_script,
+            self.commands, self.data,
+        )
+
+    def mark_data(self, start: int, end: int) -> None:
+        """Record each `>` in `text[start:end]` as text Bash does not redirect with.
+
+        Literal text that holds a substitution (`declare 'a[$(cmd)]'`) may run
+        later, so its `>` stay redirects.
+        """
+        if not _LITERAL_SUBSTITUTION.search(self.text, start, end):
+            self.data.update(
+                self.offset + index for index in range(start, end) if self.text[index] == ">"
+            )
 
     def peek(self, offset: int = 0) -> str:
         index = self.pos + offset
@@ -112,7 +134,9 @@ class _Lexer:
             elif char == "#":
                 # Bash (the tool runs `eval` in `bash -c`) comments to the end of the line.
                 end = self.text.find("\n", self.pos)
-                self.pos = len(self.text) if end < 0 else end
+                end = len(self.text) if end < 0 else end
+                self.mark_data(self.pos, end)
+                self.pos = end
             elif char in ";&|":
                 self.pos += 1
                 end_command()
@@ -188,6 +212,7 @@ class _Lexer:
                 if end < 0:
                     raise ValueError("unterminated single quote")
                 parts.append(self.text[self.pos + 1:end])
+                self.mark_data(self.pos + 1, end)
                 self.pos = end + 1
             elif char == '"':
                 self.pos += 1
@@ -208,15 +233,16 @@ class _Lexer:
     def expanding(self, close: str | None) -> str:
         """Read double-quoted text (or an unquoted heredoc body) up to `close`."""
         parts: list[str] = []
+        literal: list[int] = []  # offsets of `>` read as text
         while True:
             char = self.peek()
             if not char:
                 if close is not None:
                     raise ValueError("unterminated double quote")
-                return "".join(parts)
+                break
             if char == close:
                 self.pos += 1
-                return "".join(parts)
+                break
             if char == "\\":
                 following = self.peek(1)
                 parts.append(following if following in '$`"\\' else "\\" + following)
@@ -225,7 +251,13 @@ class _Lexer:
                 parts.append(self.expansion())
             else:
                 parts.append(char)
+                literal.append(self.pos)
                 self.pos += 1
+        text = "".join(parts)
+        # `"a[\$(cmd)]"` reads as text holding a substitution that may run later.
+        if not _LITERAL_SUBSTITUTION.search(text.replace("$()", "")):
+            self.data.update(self.offset + index for index in literal if self.text[index] == ">")
+        return text
 
     def ansi_c(self) -> str:
         """Read `$'...'` at the cursor and decode its escapes as Bash does."""
@@ -235,6 +267,7 @@ class _Lexer:
         if end >= len(self.text):
             raise ValueError("unterminated $'...' string")
         body = self.text[self.pos + 2:end]
+        self.mark_data(self.pos + 2, end)
         self.pos = end + 1
         return _ANSI_C_ESCAPE.sub(_ansi_c_char, body)
 
@@ -249,13 +282,15 @@ class _Lexer:
             end = self.text.find("`", self.pos + 1)
             if end < 0 or "\\" in self.text[self.pos + 1:end]:
                 raise ValueError("backquote this reader cannot scan")
-            self.child(self.text[self.pos + 1:end]).commands_until(None)
+            self.child(self.pos + 1, end).commands_until(None)
             self.pos = end + 1
             return "$()"
         self.pos += 1
         if self.text.startswith("((", self.pos):
             self.pos += 2
+            start = self.pos
             self.arithmetic()
+            self.mark_data(start, self.pos)
             return "0"
         if self.peek() == "(":
             self.pos += 1
@@ -307,11 +342,13 @@ class _Lexer:
                 end = len(self.text) if end < 0 else end
                 line = self.text[self.pos:end]
                 if (line.lstrip("\t") if strip else line) == delimiter:
-                    body = self.text[start:self.pos]
+                    body_end = self.pos
                     self.pos = min(end + 1, len(self.text))
                     break
                 self.pos = end + 1
             if script:
-                self.child(body).commands_until(None)
+                self.child(start, body_end).commands_until(None)
             elif expands:
-                self.child(body).expanding(None)
+                self.child(start, body_end).expanding(None)
+            else:
+                self.mark_data(start, body_end)
