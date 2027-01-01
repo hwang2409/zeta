@@ -44,6 +44,15 @@ WRITER_STALL_SECONDS = 1.0
 logger = logging.getLogger(__name__)
 
 
+def _write_buffer_size(writer: Any) -> int | None:
+    """Bytes the transport still holds for the peer; None without a transport."""
+    transport = getattr(writer, "transport", None)
+    try:
+        return None if transport is None else transport.get_write_buffer_size()
+    except (AttributeError, RuntimeError):
+        return None
+
+
 @dataclass
 class _OutputFrame:
     payload: _Frame
@@ -207,6 +216,27 @@ class ReplayOutput:
             return False
         write = output.current_write
         return write is None or write.done() or output.stalled_write is not write
+
+    def _watch_write_progress(self, writer: Any, output: Any, write: asyncio.Task[Any], buffered: int | None = None) -> None:
+        """Mark write stalled once one check interval passes with no bytes drained.
+
+        The check is a loop timer, so it runs only after the loop polls and handles
+        the peer's pending I/O: time the loop spent busy elsewhere (a fan-out turn,
+        a descheduled process on a loaded host) never counts as a stopped peer.
+        """
+        if buffered is None:
+            buffered = _write_buffer_size(writer)
+
+        def check() -> None:
+            if output.current_write is not write or write.done():
+                return
+            now = _write_buffer_size(writer)
+            if now is not None and buffered is not None and now < buffered:
+                self._watch_write_progress(writer, output, write, now)
+            else:
+                output.stalled_write = write
+
+        self.loop.call_later(WRITER_STALL_SECONDS, check)
 
     def close_deferred_replay_when_done(
         self, session_id: str, task: asyncio.Task[Any]

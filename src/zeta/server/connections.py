@@ -47,7 +47,6 @@ from .session_replay import (
     history_features,
     image_echo_handles,
 )
-from .session_replay import output as replay_output
 from .session_replay.children import ChildRunProjection
 from .session_replay.output import ReplayOutput, _OutputFrame
 from .session_replay.rows import RowFacts
@@ -105,15 +104,6 @@ class Admission:
 
     async def delivered(self) -> bool:
         return await self.write if self.write is not None else self.kind == "admitted"
-
-
-def _write_buffer_size(writer: Any) -> int | None:
-    """Bytes the transport still holds for the peer; None without a transport."""
-    transport = getattr(writer, "transport", None)
-    try:
-        return None if transport is None else transport.get_write_buffer_size()
-    except (AttributeError, RuntimeError):
-        return None
 
 
 @dataclass
@@ -843,7 +833,7 @@ class ConnectionRegistry(ReplayOutput):
         if output.current_frame is not None:
             # the writer failed before this frame left it: it is still charged
             self._end_frame_write(output, output.current_frame)
-        output.current_write = None
+        output.current_write = output.stalled_write = None
         # queued frames still hold their replay budget; release it with them
         self._clear_output(output)
 
@@ -888,33 +878,6 @@ class ConnectionRegistry(ReplayOutput):
             self._fail_replay_frame(state, item)
         if not result and output.phase == "flushing":
             self._reset_flush(output, False)
-
-    def _watch_write_progress(
-        self,
-        writer: Any,
-        output: _OutputState,
-        write: asyncio.Task[tuple[bool, FrameWriteCancelled | None]],
-        buffered: int | None = None,
-    ) -> None:
-        """Mark write stalled once one check interval passes with no bytes drained.
-
-        The check is a loop timer, so it runs only after the loop polls and handles
-        the peer's pending I/O: time the loop spent busy elsewhere (a fan-out turn,
-        a descheduled process on a loaded host) never counts as a stopped peer.
-        """
-        if buffered is None:
-            buffered = _write_buffer_size(writer)
-
-        def check() -> None:
-            if output.current_write is not write or write.done():
-                return
-            now = _write_buffer_size(writer)
-            if now is not None and buffered is not None and now < buffered:
-                self._watch_write_progress(writer, output, write, now)
-            else:
-                output.stalled_write = write
-
-        self.loop.call_later(replay_output.WRITER_STALL_SECONDS, check)
 
     async def _complete_output_phase(
         self, state: _Connection, output: _OutputState

@@ -7,7 +7,10 @@ owner and the observers faster than one loop turn can write them.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -213,10 +216,9 @@ async def test_a_stuck_observer_is_still_evicted_within_the_record_cap(
         await server.close()
 
 
-@pytest.mark.asyncio
-async def test_a_busy_loop_is_not_a_stopped_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Loop time spent busy (a fan-out turn, a loaded host) never makes a pending write a
-    stopped reader; a write that then drains nothing while the loop polls still is one."""
+@contextlib.asynccontextmanager
+async def _held_observer_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[Any, str]]:
+    """A serve whose observer has one child frame write pending; yields its connections and stream."""
     server = _server(tmp_path, "unix", 1)
     await server.start()
     clients: list[ReplayClient] = []
@@ -244,19 +246,44 @@ async def test_a_busy_loop_is_not_a_stopped_reader(tmp_path: Path, monkeypatch: 
         monkeypatch.setattr(_Client, "_write_physical", hold_one_write)
         await owner.send(4, "send", {"text": "delegate"})
         await await_or_fail(parked.wait(), what="an observer write is pending", timeout=60)
-        connections = server.connections
-        stream = connections.replay._subscriptions[held[0]].stream_id
+        yield server.connections, server.connections.replay._subscriptions[held[0]].stream_id
+    finally:
+        release.set()
+        for client in clients:
+            await client.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_busy_loop_is_not_a_stopped_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loop time spent busy (a fan-out turn, a loaded host) never makes a pending write a
+    stopped reader; a write that then drains nothing while the loop polls still is one."""
+    async with _held_observer_write(tmp_path, monkeypatch) as (connections, stream):
         stall = session_replay.output.WRITER_STALL_SECONDS
         assert connections._stream_keeps_up(stream), "a fresh pending write was judged stalled"
         time.sleep(stall * 1.5)  # noqa: ASYNC251 - one long synchronous loop step: the peer could read, the loop cannot
         assert connections._stream_keeps_up(stream), "loop time spent busy made a pending write a stopped reader"
         await asyncio.sleep(stall * 2)
         assert not connections._stream_keeps_up(stream), "a write that drains nothing was not judged stalled"
-    finally:
-        release.set()
-        for client in clients:
-            await client.close()
-        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_draining_write_keeps_up_until_it_stops_draining(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pending write whose transport buffer shrinks each check keeps up however long it
+    stays pending; once the buffer stops shrinking it is a stopped reader."""
+    buffered = itertools.count(10**6, -10)
+    # test-contract: seam the transport buffer drains a little between every two checks
+    monkeypatch.setattr(session_replay.output, "_write_buffer_size", lambda writer: next(buffered))
+    monkeypatch.setattr(session_replay.output, "WRITER_STALL_SECONDS", 0.2)
+    async with _held_observer_write(tmp_path, monkeypatch) as (connections, stream):
+        await asyncio.sleep(0.2 * 3)  # the loop polls: the check ran at least twice
+        assert connections._stream_keeps_up(stream), "a write that drains every interval was judged stalled"
+        # test-contract: seam the transport buffer stops draining
+        monkeypatch.setattr(session_replay.output, "_write_buffer_size", lambda writer: 10**7)
+        await asyncio.sleep(0.2 * 3)
+        assert not connections._stream_keeps_up(stream), "a write whose buffer stopped shrinking was not judged stalled"
 
 
 def test_burst_room_spares_only_a_fast_largest_holder(monkeypatch: pytest.MonkeyPatch) -> None:
