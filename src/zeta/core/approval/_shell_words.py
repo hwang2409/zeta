@@ -9,6 +9,7 @@ and the commands inside substitutions. Input it cannot read reliably
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 
 type SimpleCommand = tuple[list[str], tuple[str, ...]]
@@ -16,6 +17,27 @@ type SimpleCommand = tuple[list[str], tuple[str, ...]]
 _BLANKS = " \t"
 _SEPARATORS = ";&|\n()"
 _WORD_END = _BLANKS + _SEPARATORS + "<>"
+# Inside `${...}` and `$((...))`, quotes, nesting, and substitutions run or hide text.
+_UNSCANNED_PARAMETER = re.compile(r"[$`'\"\\{<>]")
+_UNSCANNED_ARITHMETIC = re.compile(r"[$`'\"\\{]")
+_ANSI_C_ESCAPE = re.compile(
+    r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c.|.)", re.DOTALL
+)
+_ANSI_C_SIMPLE = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+    "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+
+
+def _ansi_c_char(match: re.Match[str]) -> str:
+    escape = match.group(1)
+    if escape[0] in "xuU" and len(escape) > 1:
+        return chr(int(escape[1:], 16))
+    if escape[0] in "01234567":
+        return chr(int(escape, 8))
+    if escape[0] == "c" and len(escape) == 2:
+        return chr(ord(escape[1].upper()) ^ 0x40)
+    return _ANSI_C_SIMPLE.get(escape, "\\" + escape)
 
 
 def simple_commands(
@@ -173,6 +195,11 @@ class _Lexer:
             elif char == "\\":
                 parts.append(self.peek(1) if self.peek(1) != "\n" else "")
                 self.pos += 2
+            elif char == "$" and self.peek(1) == "'":
+                parts.append(self.ansi_c())
+            elif char == "$" and self.peek(1) == '"':
+                self.pos += 2  # `$"..."` is a translated double-quoted string
+                parts.append(self.expanding('"'))
             else:
                 parts.append(self.expansion() if char in "$`" else char)
                 self.pos += char not in "$`"
@@ -200,18 +227,36 @@ class _Lexer:
                 parts.append(char)
                 self.pos += 1
 
+    def ansi_c(self) -> str:
+        """Read `$'...'` at the cursor and decode its escapes as Bash does."""
+        end = self.pos + 2
+        while end < len(self.text) and self.text[end] != "'":
+            end += 2 if self.text[end] == "\\" else 1
+        if end >= len(self.text):
+            raise ValueError("unterminated $'...' string")
+        body = self.text[self.pos + 2:end]
+        self.pos = end + 1
+        return _ANSI_C_ESCAPE.sub(_ansi_c_char, body)
+
     def expansion(self) -> str:
-        """Read one `$...` or backquote at the cursor; scan command substitutions."""
+        """Read one `$...` or backquote at the cursor; scan command substitutions.
+
+        Text whose commands this reader cannot find for certain raises: a
+        backslash inside backquotes (nested substitutions), and any quote,
+        nesting, or substitution inside `${...}` or `$((...))`.
+        """
         if self.peek() == "`":
-            end = self.pos + 1
-            while end < len(self.text) and self.text[end] != "`":
-                end += 2 if self.text[end] == "\\" else 1
-            if end >= len(self.text):
-                raise ValueError("unterminated backquote")
+            end = self.text.find("`", self.pos + 1)
+            if end < 0 or "\\" in self.text[self.pos + 1:end]:
+                raise ValueError("backquote this reader cannot scan")
             self.child(self.text[self.pos + 1:end]).commands_until(None)
             self.pos = end + 1
             return "$()"
         self.pos += 1
+        if self.text.startswith("((", self.pos):
+            self.pos += 2
+            self.arithmetic()
+            return "0"
         if self.peek() == "(":
             self.pos += 1
             self.commands_until(")")
@@ -221,6 +266,8 @@ class _Lexer:
             if end < 0:
                 raise ValueError("unterminated parameter expansion")
             name = self.text[self.pos + 1:end]
+            if _UNSCANNED_PARAMETER.search(name):
+                raise ValueError("parameter expansion this reader cannot scan")
             self.pos = end + 1
             return self.variables.get(name, "${" + name + "}")
         start = self.pos
@@ -228,6 +275,24 @@ class _Lexer:
             self.pos += 1
         name = self.text[start:self.pos]
         return self.variables.get(name, "$" + name)
+
+    def arithmetic(self) -> None:
+        """Skip `$((...))` after its opening parentheses; only plain arithmetic reads."""
+        depth = 0
+        while char := self.peek():
+            if _UNSCANNED_ARITHMETIC.match(char):
+                raise ValueError("arithmetic this reader cannot scan")
+            self.pos += 1
+            if char == "(":
+                depth += 1
+            elif char == ")" and depth:
+                depth -= 1
+            elif char == ")":
+                if self.peek() != ")":
+                    raise ValueError("not an arithmetic expansion")
+                self.pos += 1
+                return
+        raise ValueError("unterminated arithmetic expansion")
 
     def read_heredoc_bodies(self, line_start: int) -> None:
         """Skip the bodies queued on the line that just ended, in order."""

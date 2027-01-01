@@ -37,6 +37,22 @@ _FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
 # Used only when the command cannot be lexed; quote-blind, so it over-denies.
 _REDIRECT = re.compile(r"(?<![<>])[0-9&]?>>?\|?[ \t]*(?!&)([^ \t;&|<>()]+)")
 _SCRIPT_READERS = _SHELL_NAMES | {".", "source"}
+# Commands that never run their input or arguments as code; a lexed reading of
+# text fed only to these (and no file writes) is trusted over the quote-blind scan.
+_DATA_COMMANDS = frozenset({
+    ":", "basename", "cat", "cd", "cmp", "column", "comm", "cut", "date", "diff", "dirname",
+    "du", "echo", "egrep", "fgrep", "file", "false", "grep", "head", "jq", "ls", "nl", "od",
+    "printf", "pwd", "readlink", "realpath", "rev", "seq", "sleep", "sort", "stat", "tac",
+    "tail", "tr", "true", "wc", "xxd",
+})
+# Python reads `>` as a comparison; it reaches a shell only through these names.
+_PYTHON = re.compile(r"python[0-9.]*")
+_PYTHON_RUNS_SHELL = re.compile(
+    r"system|subprocess|popen|spawn|exec|eval|compile|pty|ctypes|import_|getattr|globals"
+    r"|builtins|commands",
+    re.IGNORECASE,
+)
+_DEVICE = re.compile(r"/dev/(null|stdout|stderr|tty|fd/[0-9]+)")
 
 class _Capability(Protocol):
     tool: str
@@ -96,7 +112,13 @@ def path_in_sessions(word: str, cwd: str | None, sessions: str, *, ancestor: boo
 
 def command_mutates_sessions(command: str, cwd: str | None, sessions: str) -> bool:
     """Classify each simple command, tracking `cd` for later relative paths."""
-    for argv, redirects in _simple_commands(command, sessions):
+    return any(
+        _commands_mutate(commands, cwd, sessions) for commands in _readings(command, sessions)
+    )
+
+
+def _commands_mutate(commands: list[SimpleCommand], cwd: str | None, sessions: str) -> bool:
+    for argv, redirects in commands:
         # A redirect writes one file, so only the root or a path inside it counts.
         if any(path_in_sessions(target, cwd, sessions, ancestor=False) for target in redirects):
             return True
@@ -122,17 +144,44 @@ def _cd(args: list[str], cwd: str | None) -> str | None:
         return cwd
 
 
-def _simple_commands(command: str, sessions: str) -> list[SimpleCommand]:
+def _readings(command: str, sessions: str) -> list[list[SimpleCommand]]:
+    """Return the readings to check; the command mutates if any reading does.
+
+    The quote-blind scan treats every `>` and every heredoc line as code, so it
+    over-denies read-only commands. The lexer reading replaces it only when it
+    proves the hidden text is data: every command is a data command and no file
+    outside `/dev` is written. Otherwise both readings are checked.
+    """
     parsed = _parse_bash_commands(command)
     if parsed is not None:
-        return [(argv, ()) for argv in parsed]
-    # shortcut: only the home variables expand; other variables, `xargs`, and
-    # interpreters other than shells stay accepted gaps.
+        return [[(argv, ()) for argv in parsed]]
+    # shortcut: only the home variables expand; other variables stay literal.
     home = {"ZETA_HOME": os.path.dirname(sessions), "HOME": os.path.expanduser("~")}
+    quote_blind = _quote_blind_commands(command, home)
     try:
-        return simple_commands(command, home, _reads_script)
+        lexed = simple_commands(command, home, _reads_script)
     except (ValueError, RecursionError):
-        return _quote_blind_commands(command, home)
+        return [quote_blind]
+    if _only_data(lexed, command):
+        return [lexed]
+    return [quote_blind, lexed]
+
+
+def _only_data(commands: list[SimpleCommand], command: str) -> bool:
+    """Report whether no command can run text as code or write a file it could run later."""
+    for argv, redirects in commands:
+        if any(not _DEVICE.fullmatch(target) for target in redirects):
+            return False
+        words = _command_words(argv)
+        if not words:
+            continue
+        if words[0] not in _DATA_COMMANDS and not _PYTHON.fullmatch(words[0]):
+            return False
+        if words[0] == "printf" and "-v" in words:
+            return False  # `printf -v 'a[$(cmd)]'` runs the subscript
+        if _PYTHON.fullmatch(words[0]) and _PYTHON_RUNS_SHELL.search(command):
+            return False
+    return True
 
 
 def _quote_blind_commands(command: str, home: Mapping[str, str]) -> list[SimpleCommand]:
@@ -243,6 +292,11 @@ def _shell(command: _Command) -> bool:
     return False
 
 
+def _eval(command: _Command) -> bool:
+    # Bash joins the arguments with spaces and runs the result.
+    return command_mutates_sessions(" ".join(command.args), command.cwd, command.sessions)
+
+
 _FAMILIES: dict[str, Callable[[_Command], bool]] = {
     **dict.fromkeys((
         "rm", "rmdir", "unlink", "mv", "ln", "link", "shred", "truncate", "touch", "tee",
@@ -252,4 +306,5 @@ _FAMILIES: dict[str, Callable[[_Command], bool]] = {
     "find": _find,
     **dict.fromkeys(("cp", "rsync", "ditto"), _copier),
     **dict.fromkeys(("sh", "bash", "zsh", "dash", "ksh"), _shell),
+    "eval": _eval,
 }

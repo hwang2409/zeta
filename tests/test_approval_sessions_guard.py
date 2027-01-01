@@ -111,6 +111,7 @@ async def test_heredoc_bodies_and_quotes_are_data_not_redirects(
         ("bash", {"command": cd + "grep -c 'n>50' conversation.jsonl 2>&1 | head"}, ALLOW),
         ("bash", {"command": cd + 'echo "a -> b >= c" > /dev/null'}, ALLOW),
         ("bash", {"command": cd + "cat <<< 'n > 50' # done"}, ALLOW),
+        ("bash", {"command": cd + "echo $'a > b' $((n>2))"}, ALLOW),
         # Real writes stay denied.
         ("bash", {"command": cd + "echo x > out"}, DENY),
         ("bash", {"command": f"echo x >> {f}"}, DENY),
@@ -129,5 +130,36 @@ async def test_heredoc_bodies_and_quotes_are_data_not_redirects(
         # Input the lexer cannot read falls back to the quote-blind scan.
         ("bash", {"command": cd + "python3 - <<'E'\nif n>50: print(n)\n"}, DENY),
         ("bash", {"command": f'echo "x > {f}'}, DENY),
+        ("bash", {"command": f"echo x >$'{f}'"}, DENY),
+    ]
+    await _assert_guard(s, work, rows)
+
+
+async def test_text_a_later_command_may_run_is_not_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, work, _ = _tree(tmp_path, monkeypatch)
+    s = home / "sessions"
+    f, log = f"{s}/s1/f", f"{s}/s1/conversation.jsonl"
+    rows = [
+        # `${...}` runs the substitutions inside it.
+        ("bash", {"command": f"echo ${{x:-$(rm {log})}}"}, DENY),
+        ("bash", {"command": f'echo "${{x:-$(rm {log})}}"'}, DENY),
+        ("bash", {"command": f"echo ${{x:-`rm {log}`}}"}, DENY),
+        ("bash", {"command": f": ${{x:-$(touch {f})}}"}, DENY),
+        ("bash", {"command": f"echo ${{x:=$(echo hi > {f})}}"}, DENY),
+        # `eval` runs its joined arguments.
+        ("bash", {"command": f"eval 'echo x > {f}'"}, DENY),
+        ("bash", {"command": f'eval "echo x > {f}"'}, DENY),
+        ("bash", {"command": f"command eval 'echo x > {f}'"}, DENY),
+        ("bash", {"command": f'eval "$(cat <<E\nrm {log}\nE\n)"'}, DENY),
+        ("bash", {"command": f"eval rm {log}"}, DENY),
+        # A heredoc or here-string reaches a shell later or on another line.
+        ("bash", {"command": f"cat > /tmp/x.sh <<'E'\nrm {log}\nE\nsh /tmp/x.sh"}, DENY),
+        ("bash", {"command": f"sh <<< 'echo x > {f}'"}, DENY),
+        ("bash", {"command": f"cat <<E |\nrm {log}\nE\nsh"}, DENY),
+        ("bash", {"command": f"cat <<E | sort |\nrm {log}\nE\nsh"}, DENY),
+        ("bash", {"command": f"cat <<E && true |\nrm {log}\nE\nsh"}, DENY),
+        ("bash", {"command": f"xargs -I{{}} rm {{}} <<< {log}"}, DENY),
     ]
     await _assert_guard(s, work, rows)
