@@ -62,7 +62,7 @@ class FleetPresenceMixin:
         lease = self.store._runtime_lease
         if lease is None or not lease.is_active_owned:
             return None
-        if lease.owner_surface not in FLEET_SURFACES:
+        if lease.surface not in FLEET_SURFACES:
             return None
         return self.store.root_dir.parent, lease
 
@@ -95,7 +95,7 @@ class FleetPresenceMixin:
                     home,
                     self.store.session_id,
                     execution_epoch=lease.epoch,
-                    surface=lease.owner_surface,
+                    surface=lease.surface,
                     project_id=project_id,
                     role=role,
                     name=name,

@@ -196,7 +196,11 @@ contain an optional `notices` array of startup
 warnings. Account cleanup warnings name the affected paths and advise checking
 their mode or ownership, then deleting or fixing them; paths are bounded and the
 array never contains file contents. These notices are included in every successful
-handshake while the warning remains current.
+handshake while the warning remains current. When home settings configure
+`[watch.github_app]` but this host does not pass the watch deployment gate (an
+owner-only `0700` home, only a Unix listener, an owner-only private key file), one
+notice reads `github watches off: <reason>`; GitHub watches then stay unavailable.
+The TUI shows the same line at startup.
 
 When the home's stored-format epoch is below the epoch this server writes, and
 the older epoch keeps stored features off, the result also has
@@ -657,11 +661,17 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `telemetry_content` | `1.0` | `telemetry_content_v1` | `read` | no |
 | `resident_health` | `1.2` | `resident_health_v1` | `controller_read` | no |
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
+| `watch` | `1.2` | `watch_v1` | `controller_write` | no |
 | `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
 | `fleet.list` | `1.0` | `fleet_read_v1` | `read` | no |
 | `fleet.brief` | `1.0` | `fleet_read_v1` | `read` | no |
 | `fleet.send` | `1.1` | `fleet_send_v1` | `fleet_write` | no |
 | `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
+| `role_open` | `1.2` | `durable_roles_v1` | `controller_write` | no |
+| `state_roles` | `1.2` | `durable_roles_v1` | `read` | no |
+| `role_release` | `1.2` | `durable_roles_v1` | `controller_write` | no |
+| `state_lanes` | `1.2` | `durable_roles_v1` | `read` | no |
+| `lane_mutate` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `account_pool_status` | `1.0` | `account_pool_v1` | `controller_read` | no |
 | `device_pair_complete` | `1.1` | `web_devices_v1` | `controller_read` | no |
 | `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
@@ -3700,7 +3710,19 @@ stores one `[zeta] skill refresh: pending: ...` notice after its user message an
 sends it as one `sub_agent_receipt` with `kind: "harness_notice"`. The notice
 that `/refresh` applied a change is stored the same way at the next turn but not
 sent again, because `/refresh` already returned it and `config_changed` reported
-it. The top-level project session's `relay` tool uses the ordinary
+it. The first activation of each new execution incarnation of a top-level
+session that already has history may store one `[zeta] session: resumed on
+<sha7>, N children re-attached, M watches re-armed` notice and send it as one
+`sub_agent_receipt` with `kind: "harness_notice"`. It does so only when the
+notice carries information: the previous incarnation ended without a clean
+close, the process re-executed itself to resume this session, or N or M is
+above zero. An ordinary resume of a quiet session after a clean close stores
+none. `<sha7>` is the first seven characters of the running build's commit, or
+`unknown` when the build has no known commit. N counts the background children
+re-attached, nested and role-source children included; M counts the pending
+watches of the session and its child tree. A client reconnect or a second
+runtime on the same lease adds none. The top-level
+project session's `relay` tool uses the ordinary
 `tool_start` and `tool_end` events with no relay-specific event fields. The
 `status` tool result contains `state`, `address` (or null), and `text`, a fixed
 message for that state. Failed calls report their errors in their own results.
@@ -5130,6 +5152,111 @@ transcript:
 - A row is a hint, not a reservation: `resume` takes the execution lease, and another
   process may claim the session first.
 
+### durable roles (`durable_roles_v1` feature)
+
+A durable role (for example a project's orchestrator) names one current root session
+in the project's role document. Exactly one process hosts a role: it holds the role
+claim and the current root's execution lease. These methods need protocol 1.2 and a
+home epoch with named project locks.
+
+`role_open {role_id, new?, switch_id?}` opens the role's current root on this
+connection, as `resume` does for a session id, and returns the `resume` result plus
+`role_id`, `name` and `took_over`. `role_id` is a role name (`[a-z][a-z0-9-]`, up to
+64 characters) or a 32-hex role id; a 32-hex string is always an id. A name always
+opens the same role: its id is `sha256("zeta-role\0" + name)[:32]`, keyed in the
+project's role document. A role created by name with `new` stores its name; the reply's
+`role_id` is the resolved id and `name` is the stored name or `null`. With `new: true` it first stages a fresh root
+(`sha256(project, role, switch_id)[:32]`; `switch_id` defaults to one derived from the
+role's generation) that takes the role over and inherits its references (children,
+attention, watches). An unknown role with `new` adopts the fresh root. `new` is not
+idempotent: a replay after a lane commit returns `role_conflict`. The role is found in
+serve's launch project.
+
+`role_open` is a foreground open. When another process hosts the role, serve takes it
+over once: from another serve through that serve's Unix socket (`role_release`), or
+from a resident whose health record proves its pid (SIGTERM, then up to 30 s for the
+lease). A TUI, a `zeta -p` run, a child or a recovery opener is never signalled.
+`took_over` is then `{"surface":"serve","pid":4242}`, otherwise `null`. Any other
+holder returns `-32004` `role_busy` with `data.holder` (`"tui pid N"`,
+`"headless pid N"`, `"serve client"`, `"serve pid N"`). A root that handed its role on
+returns `-32005` `role_root_superseded` with `data.role_id` and `data.current_root`;
+its history stays readable with `zeta session export <id>` or `session_history_read`.
+`resume` of a role's current root hosts the role too, but never takes it over.
+
+`state_roles {}` lists the launch project's roles:
+
+```json
+{"roles":[{"role_id":"0123456789abcdef0123456789abcdef","name":"orchestrator","current_root":"fedcba9876543210fedcba9876543210","generation":3,"brief":"role ... · generation 3\n...","hosted_by":"this serve"}]}
+```
+
+`name` is the role's stored name, or `null` for a role created by id. `brief` is the bounded (4 KiB) role brief, or `null` when its references cannot be
+read now. `hosted_by` is `"this serve"`, `"<surface> pid N"` for another process, or
+`null` when no process hosts it.
+
+`role_release {role_id, root_id}` (Unix socket only) asks this serve to retire its
+host of that role root. A record attached to a client (or in an interaction) returns
+`role_busy` with `holder: "serve client"`. Otherwise serve retires that root only
+(other roles keep running) and waits up to 30 s for its close without cancelling it:
+the close always runs to completion, approval publishers included, and only the
+runtime close releases the lease. A finished close returns `{"released": true}`; a
+close still running returns `role_busy` with `holder: "serve pid N"` and
+`retry_after_ms`, and the requester retries its claim once after that delay. A root
+whose close is in flight here returns `{"released": true}` once that close has
+finished; a root this serve does not host returns `{"released": false}`, and the
+requester reports the role busy. A requester dials the socket the holding serve
+recorded in the root's execution lease (the default socket for an older lease) and
+sends `role_release` only when the serve on that socket has the holder's pid. After a
+release, this serve does not re-host that root for 30 s, counted from when its close
+finished.
+
+**re-host.** `zeta serve` keeps every role with live lanes hosted. At start and every
+15 s one worker reads the roles with a live or queued lead and, for each role no
+process hosts, opens its current root headless once the root's execution lease has
+been free on 2 consecutive ticks. The open takes the role claim; a role another
+process claimed first is skipped. The re-hosted root is a parked record with no
+client, kept while its role has a live or queued lead (a returning legacy controller
+does not close it); `resume` attaches to it. A pair of this serve that is opening a
+root (`resume`, `role_open`) is never raced by the tick. A root that cannot open adds `role <id> could not
+reopen: <reason>` to `hello.notices`. The upgrade fence pauses the worker; an open in
+flight when the fence closes is closed without being admitted.
+
+**lanes.** A lane is a ticket queue with one worktree, owned by a role. The host of
+the role keeps one lead child running per lane: it reserves the head ticket, starts
+a lead in the lane's worktree, starts the next ticket when the lead finishes with
+`done`, and holds the lane on `blocked`, `failed`, a lead that stopped without a
+report, or an unavailable worktree or profile. Each change adds a `lane: ...`
+harness notice to the role root's transcript.
+
+`state_lanes {}` lists the launch project's lanes:
+
+```json
+{"lanes":[{"lane_id":"0123456789abcdef0123456789abcdef","name":"durable roles","role_id":"fedcba9876543210fedcba9876543210","revision":7,"queue":["ZETA-629","ZETA-630"],"omitted_tickets":0,"current_ticket":"ZETA-629","status":"confirmed","blocker":null,"lead_run":"aaaaaaaabbbbbbbbccccccccdddddddd:3","attempt":1}]}
+```
+
+`status` is `idle` (empty queue), `ready` (queued, no lead yet), `reserved`,
+`confirmed` (a lead runs) or `held` with `blocker` (`manual`, `interrupted`,
+`ambiguous`, `worktree-unavailable`, `policy-unavailable`, `finish-blocked`,
+`finish-failed`). `queue` shows at most 24 tickets; `omitted_tickets` counts the rest.
+
+`lane_mutate {action, ...}` changes one lane and returns `{"lane": <row>}`:
+
+| `action` | params | effect |
+|---|---|---|
+| `create` | `role_id`, `name`, `worktree`, `tickets`, `profile?`, `model?` | a new lane; `worktree` is an existing `<repository>/.worktrees/<name>` with its receipt; `profile` defaults to `lead` |
+| `queue` | `lane_id`, `tickets` | replaces the queue; the occupied head stays first |
+| `hold` / `release` | `lane_id` | holds or releases the lead (never an `ambiguous` hold) |
+| `retry` | `lane_id` | a new attempt of the held head ticket |
+| `skip` | `lane_id`, `ticket?` | drops the head ticket (default: the current head) and reserves the next |
+
+`retry` and `skip` of a lead need the lead stopped (held first, then canceled or
+finished). For an unbound lead the reservation's spawn record decides: a spawn that is
+still running, or whose record proves neither a run nor none, refuses them. `release`
+of an `ambiguous` hold is refused; retry or skip it once its run has stopped. A `queue` that loses a concurrent change returns `-32005` `role_conflict`
+with `data.revision` and `data.queue` (the fresh queue) and is never retried; any
+other lane action that loses one retries once while the lane still has the ticket and
+lead it named. Lane digest files under `scratch/lanes/generated/` are written by the
+harness only.
+
 ### account pool (`account_pool_v1` feature)
 
 `account_pool_status` takes `{}` and returns the machine-wide account pool that every
@@ -5402,6 +5529,10 @@ Error descriptors are:
 | `session_tree_budget_set_operation_conflict` | `-32005` | `session_tree_budget_set_operation_conflict` | session tree budget operation request differs |
 | `session_tree_budget_set_operation_limit` | `-32005` | `session_tree_budget_set_operation_limit` | session tree budget operation limit reached |
 | `session_tree_budget_storage_error` | `-32603` | `session_tree_budget_storage_error` | session tree budget storage failure |
+| `watch_access_refused` | `-32012` | `watch_access_refused` | watch is unavailable to this caller |
+| `role_busy` | `-32004` | `role_busy` | another process hosts the role and cannot be taken over now |
+| `role_conflict` | `-32005` | `role_conflict` | the role changed; reread it and decide again |
+| `role_root_superseded` | `-32005` | `role_root_superseded` | this root handed its role to a newer root |
 | `notification_context_invalid` | `-32602` | `notification_context_invalid` | invalid notification context registration |
 | `notification_context_too_large` | `-32602` | `notification_context_too_large` | notification context is too large |
 | `notification_context_work_not_found` | `-32012` | `notification_context_work_not_found` | notification context work was not found |
@@ -5583,6 +5714,7 @@ Event routing is:
 | `child_hold` | none | `read` | session | no | none | none |
 | `child_stall` | none | `read` | session | no | none | none |
 | `task_exit_notification` | none | `read` | session | no | none | none |
+| `watch_result` | `watch_v1` | `read` | session | no | none | none |
 | `fleet_message` | none | `read` | session | no | none | none |
 | `project_inbox_notification` | none | `read` | session | no | none | none |
 | `project_inbox_health` | none | `read` | session | no | none | none |
@@ -6464,6 +6596,9 @@ The shared slash registry has this order and surface availability:
 | `theme` | no | list themes or switch the active theme |
 | `runs` | no | list live agent runs |
 | `tasks` | no | inspect background processes |
+| `watch` | no | register, list or cancel watches for this view |
+| `role` | no | list this project's roles, or take one over: /role [<name>] |
+| `lane` | no | list or steer managed lanes: /lane [hold, release, retry, skip or queue <lane> ...] |
 | `pin` | yes | pin the attached root session |
 | `unpin` | yes | unpin the attached root session |
 | `retention` | yes | show or change session retention: /retention [arm|disarm] |
@@ -6611,6 +6746,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_grants` | none | none | adds `session_grants`, controller-only `revoke_session_grants`, and live `session_grants_changed` events for inspecting and removing session approval grants |
 | `path_completion` | none | none | adds controller-only `path_complete` using the active session working directory and the TUI path-completion rules |
 | `child_runs` | none | none | adds observer-allowed `child_run_list` and controller-only `child_run_send` for inspecting the active session's child runs and sending one safe-point follow-up to a running child (see "child runs") |
+| `watch_v1` | `child_runs` | none | enables watch actions and terminal result events for active owners |
 | `child_recovery` | `child_runs` | none | exposes suspended status and the child recovery notice |
 | `delivery_session_guard` | none | none | advertises that `send`, `steer`, and `send_images` reject a `session_id` that is not the attached session (see "delivery session guard"); the guard applies whether or not the feature was negotiated, and older servers ignore `session_id` on `send` and `steer` |
 | `run_work` | none | none | adds `run_work_list` and `background_task_cancel`, plus background task and todo update events |
@@ -6666,6 +6802,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `fleet_read_v1` | none | none | enables read-only `fleet.list`, `fleet.brief`, `/fleet [list [cursor]]`, and sessionless `role: "fleet_controller"` hello over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature) |
 | `fleet_send_v1` | none | none | protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless `role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature) |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
+| `durable_roles_v1` | none | none | protocol 1.2: enables [durable roles](#durable-roles-durable_roles_v1-feature): `role_open`, `state_roles`, the Unix-only `role_release` takeover, and managed lanes: `state_lanes` and `lane_mutate` |
 | `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
 | `account_failover_v1` | none | none | adds the live `account_failover` event: a child continued on another account or model of its class; see [account failover](#account-failover-account_failover_v1-feature) |
 | `account_login_remote_v1` | `account_list_idle_v1`, `login_callback_submit_v1` | none | enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): `login_start {account, remote: true}` and `login_complete` by `login_id` |

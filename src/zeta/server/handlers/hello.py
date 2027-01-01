@@ -111,7 +111,11 @@ def hello_reply(
         default_approval_mode=snapshot.effective_default,
         persistent_approval_grants_allowed=not client.server._enforce_approvals,
     )
-    startup_notices = [*client.server._account_warnings, *filter(None, (missing_runtime_notice(),))]
+    startup_notices = [
+        *client.server._account_warnings,
+        *filter(None, (missing_runtime_notice(), client.server._watch_notice)),
+        *client.server.role_hosting.notices(),
+    ]
     upgrade = storage_upgrade(client.server.manager.observed_storage_epoch)
     if upgrade is not None:
         result["storage_upgrade"] = storage_upgrade_signal(upgrade)

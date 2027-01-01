@@ -25,7 +25,7 @@ from .locking import format_lock, open_created, shape_lock
 from .locking._lease_release import RegistryLock, drain_releases
 from .session_incarnation import migrate_incarnations
 
-WRITER_EPOCH: Final = 37
+WRITER_EPOCH: Final = 38
 P06_FEATURE_EPOCH: Final = 6
 CHILD_QUESTION_STATES: Final = frozenset({"pending", "answered", "withdrawn"})
 
@@ -46,6 +46,8 @@ class StorageFeature(StrEnum):
     TRANSCRIPT_TAIL_EVIDENCE = "transcript_tail_evidence"
     EXTERNAL_CHILD_PROCESS = "external_child_process"
     CHILD_RECOVERY = "child_recovery"
+    WATCH_INPUT = "watch_input"
+    CHILD_PARK = "child_park"
     PROVIDER_RECOVERY = "provider_recovery"
     CHILD_QUESTION_HOLD = "child_question_hold"
     SESSION_TREE_BUDGET = "session_tree_budget"
@@ -97,6 +99,8 @@ FEATURE_EPOCHS: Final[dict[StorageFeature, int]] = {
     StorageFeature.SESSION_RETENTION_ACTIVATION: 11,
     StorageFeature.TRANSCRIPT_TAIL_EVIDENCE: 12,
     StorageFeature.CHILD_RECOVERY: 13,
+    StorageFeature.CHILD_PARK: 38,
+    StorageFeature.WATCH_INPUT: 38,
     StorageFeature.GOOGLE_ACCOUNT: 14,
     StorageFeature.EXTERNAL_CHILD_PROCESS: 15,
     StorageFeature.SESSION_TREE_BUDGET: 16,
@@ -460,6 +464,20 @@ ACCEPTED_KEY_SETS: Final[dict[str, frozenset[str]]] = {
     "sent_message_ledger.from": frozenset({"project", "session"}),
     "sent_message_ledger.recipient_body_ref": frozenset({"file"}),
     "sent_message_ledger.sender_spill_ref": frozenset({"file", "length", "sha256"}),
+    "watch_result": frozenset({"kind", "origin", "result_id", "owner", "scope", "result"}),
+    "watch_result.owner": frozenset({"session_id", "incarnation_id", "run_id"}),
+    "watch_input_row": frozenset({"message", "watch_input", "watch_route"}),
+    "watch_ledger": frozenset({"version", "owner", "watches", "operations"}),
+    "watch_ledger.operation": frozenset({"watches", "fingerprint"}),
+    "watch_ledger.record": frozenset({"state", "spec", "binding", "result", "admission", "destination"}),
+    "watch_cadence": frozenset({"v", "cursor", "next_allowed", "in_flight"}),
+    "watch_references": frozenset({"version", "watches"}),
+    "watch_spec.child": frozenset({"selector", "handle"}),
+    "watch_spec.gh_run": frozenset({"selector", "repo", "run_id", "attempt"}),
+    "watch_spec.pr_checks": frozenset({"selector", "repo", "pr", "head"}),
+    # sessions/<id>/runtime.lease; `control` (a serve's Unix socket path) is optional, epoch 38;
+    # `refill` marks a transient history-index refill owner.
+    "runtime_lease_owner": frozenset({"execution_epoch", "pid", "process_start", "surface", "control", "refill"}),
 }
 
 
@@ -474,8 +492,8 @@ CLOSED_VARIANTS: Final[dict[str, frozenset[object]]] = {
     "child_question_state.state": CHILD_QUESTION_STATES,
     "notification.child_suspended": frozenset({"child_suspended"}),
     "notification.child_recovered": frozenset({"child_recovered"}),
-    "child_lifecycle.state": frozenset({"running", "idle", "finishing", "completed", "canceled", "failed", "suspended"}),
-    "child_lifecycle.resume_mode": frozenset({"idle", "active"}),
+    "child_lifecycle.state": frozenset({"running", "idle", "parked", "finishing", "completed", "canceled", "failed", "suspended"}),
+    "child_lifecycle.resume_mode": frozenset({"idle", "parked", "active"}),
     "child_lifecycle.suspension_reason": frozenset({"normal_exit", "owner_lost", "provider_unavailable"}),
     "child_lifecycle.retry_state": frozenset({"retrying", "stopped"}),
     "child_resume.account_pins": frozenset({"pending", "selected"}),

@@ -55,7 +55,6 @@ from .stream_attempt import (
 from .transport import (
     HTTPClientLease,
     cleanup_transport,
-    close_transport_resources,
     retry_after_seconds,
 )
 
@@ -331,10 +330,7 @@ class OllamaBackend(CompletionBackend):
         self._lease.retire()
 
     async def aclose(self, *, report_failure=None):
-        self._lease.start_close()
-        return await close_transport_resources(
-            self._lease.aclose(report_failure), report_failure=report_failure
-        )
+        return await self._lease.aclose_owner(report_failure=report_failure)
 
     async def _complete_once(
         self, messages: Sequence[Message], tool_schemas: Sequence[ToolSchema], *, probe: bool = False
@@ -561,6 +557,7 @@ class OllamaBackend(CompletionBackend):
                     http_error_type=OllamaError,
                     diagnostics_path=self.diagnostics_path,
                     provider="ollama",
+                    lease=self._lease,
                 )
             except BaseException as exc:
                 primary_exception = exc

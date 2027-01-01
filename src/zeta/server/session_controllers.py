@@ -1036,13 +1036,16 @@ class SessionControllers:
                     del self._by_connection[connection]
             self._refresh_controller_mode()
 
-    async def wait_closed(self, session_id: str) -> None:
-        """Wait until every closing record of ``session_id`` has closed."""
+    async def wait_closed(self, session_id: str) -> bool:
+        """Wait until every closing record of ``session_id`` has closed; say whether one was closing."""
+        waited = False
         for record in tuple(self._records.values()):
             if record.closing and record.closing_session_id == session_id:
                 assert record.close_task is not None
+                waited = True
                 # a cancelled waiter must not cancel the close
                 await asyncio.shield(record.close_task)
+        return waited
 
     async def close(
         self, records: tuple[SessionController, ...], settlement_timeout: float | None

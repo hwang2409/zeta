@@ -17,6 +17,11 @@ from typing import Any, Protocol
 
 import httpx
 
+from ..accounts._credential_identity import (
+    _CredentialSelection,
+    _observe_selection,
+    credential_fingerprint,
+)
 from ..core.abort import AbortSignal
 from ..core.checkpoints import ConversationEntry
 from ..core.http_privacy import response_from_error
@@ -55,7 +60,10 @@ from .rate_limit_hold import (
     RATE_LIMIT_CREDENTIAL_POLL_SECONDS,
     RATE_LIMIT_PROBE_SECONDS,
     HeldAttempts,
-    credential_fingerprint,
+    _attempt_selection,
+    _HoldWake,
+    _selected_account,
+    _wait_for_hold_change,
     is_rate_limit_hold,
     rate_limit_hold_text,
     retry_after_seconds,
@@ -514,7 +522,10 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._maximum_progress_gap = 0.0
         self._retry_usage: dict[str, Any] | None = None
         self._rate_limit_hold = False
-        self._rate_limit_state: object | None = None
+        self._selected_account = _selected_account(control.account_generation)
+        self._token_credential: object = None
+        self._attempt_credential = _CredentialSelection()
+        self._hold_pool: object = None  # the account pool's wake stamp when the hold began
         self._hold_notice: StreamEvent | None = None
         self._logical_call = current_logical_call()
 
@@ -662,7 +673,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                            before=self._control.budget.attempts, on_unavailable=call.open_budget_attempt())
             self._rate_limit_hold = False
             self._attempt_salvaged = False
-            with use_logical_call(self._logical_call):
+            self._attempt_credential = await _attempt_selection(self._adapter, self._token_credential)
+            with use_logical_call(self._logical_call), _observe_selection(self._attempt_credential):
                 attempt = self._adapter.create_attempt(
                     self._messages, self._tool_schemas, self._token
                 )
@@ -728,7 +740,7 @@ class CompletionRun(AsyncIterator[StreamEvent]):
             self._model_deadline,
             float("inf") if task_deadline is None else task_deadline,
         )
-        with use_logical_call(self._logical_call):
+        with use_logical_call(self._logical_call), _observe_selection(self._attempt_credential):
             if task_deadline is not None:
                 # A wire wake at model expiry can be followed by a read at
                 # turn expiry. Re-arbitrate every read in that case, preserving
@@ -852,13 +864,15 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 ):
                     return False
                 # A turn abort must not interrupt refresh after the provider rotates the token.
-                self._token = await self._await_step(
-                    self._attempt.refresh_auth(),
-                    deadline=self._control.task_deadline,
-                    deadline_error=TaskDeadlineExceeded(
-                        "finish-gate task safety bound expired"
-                    ),
-                )
+                with _observe_selection(self._attempt_credential):
+                    self._token = await self._await_step(
+                        self._attempt.refresh_auth(),
+                        deadline=self._control.task_deadline,
+                        deadline_error=TaskDeadlineExceeded(
+                            "finish-gate task safety bound expired"
+                        ),
+                    )
+                self._token_credential = self._attempt_credential.fingerprint
                 self._refreshed = True
                 self._check_auth_replay_control()
             finally:
@@ -940,7 +954,8 @@ class CompletionRun(AsyncIterator[StreamEvent]):
         self._pending_retry = plan
         self._rate_limit_hold = plan.is_rate_limit_hold
         if plan.is_rate_limit_hold:
-            self._rate_limit_state = self._hold_generation()
+            pool = self._control.pool_wake
+            self._hold_pool = pool() if pool is not None else None
             self._hold_notice = notice
         return True
 
@@ -951,14 +966,6 @@ class CompletionRun(AsyncIterator[StreamEvent]):
                 self._fact(Decision.RESET)
             self._pending.append(StreamEvent(StreamEventType.ASSISTANT_RESET))
             self._emitted = False
-
-    def _hold_generation(self) -> tuple[object, object, object]:
-        account, pool = self._control.account_generation, self._control.pool_wake
-        return (
-            credential_fingerprint(getattr(self._adapter, "token_store", None)),
-            account() if account is not None else None,
-            pool() if pool is not None else None,
-        )
 
     def _observe_retry(self, plan: RetryPlan, stage: RetryStage):
         call = self._logical_call
@@ -1000,33 +1007,27 @@ class CompletionRun(AsyncIterator[StreamEvent]):
     async def _wait_for_rate_limit_hold(self, delay: float) -> float | None:
         """Wait out a hold; a re-login wakes it, an account switch ends this run, a pool wake returns."""
 
-        initial = self._rate_limit_state
-        assert isinstance(initial, tuple)
-        remaining = delay
-        while True:
-            # check before each wait: a switch made at the hold event ends it at once
-            credential, account, pool = self._hold_generation()
-            if account != initial[1]:
-                # this adapter belongs to the old account; the caller redispatches
-                self._closed = True
-                self._fact(Decision.ACCOUNT_SWITCH)
-                raise ProviderAccountSwitched("session account changed during rate-limit hold")
-            if credential != initial[0]:
-                # a re-login replaces any token this run refreshed before the hold
-                self._token = None
-                self._refreshed = False
-                self._fact(Decision.RESUME)
-                return None
-            if pool != initial[2]:
-                # an account became usable again; this account is still held, so no retry here
-                self._rate_limit_state = (*initial[:2], pool)
-                return max(remaining, 0.0)
-            if remaining <= 0:
-                break
-            step = min(remaining, RATE_LIMIT_CREDENTIAL_POLL_SECONDS)
-            await self._wait_step(step)
-            remaining -= step
-        self._fact(Decision.HOLD_OUTWAITED)
+        wake, remaining = await _wait_for_hold_change(
+            delay, RATE_LIMIT_CREDENTIAL_POLL_SECONDS, self._wait_step,
+            getattr(self._adapter, "token_store", None), credential_fingerprint,
+            self._attempt_credential.fingerprint, self._control.account_generation, self._selected_account,
+            self._control.pool_wake, self._hold_pool,
+        )
+        if wake is _HoldWake.SWITCHED:
+            self._closed = True  # the caller redispatches on the new account
+            self._fact(Decision.ACCOUNT_SWITCH)
+            raise ProviderAccountSwitched("session account changed during rate-limit hold")
+        if wake is _HoldWake.POOL:
+            # an account became usable again; this account is still held, so no retry here
+            pool = self._control.pool_wake
+            self._hold_pool = pool() if pool is not None else None
+            return remaining
+        if wake is _HoldWake.RELOGIN:
+            self._token = self._token_credential = None
+            self._refreshed = False
+            self._fact(Decision.RESUME)
+        else:
+            self._fact(Decision.HOLD_OUTWAITED)
         return None
 
     async def _wait_step(self, delay: float) -> None:

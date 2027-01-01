@@ -14,6 +14,7 @@ from prompt_toolkit.document import Document
 from ..agent.receipt import catalog_failure_receipt_message
 from ..core.agent_progress import live_agent_lifecycle, overlay_agent_progress
 from ..core.checkpoints import ConversationIntegrityError, load_session_json
+from ..core.child_lifecycle import resolve_recorded_child_model
 from ..core.session_files import SessionError, open_session_file, session_directory
 from ..core.transcript_recovery.runtime import repair_command_for_child_path
 from ..protocol.terminal_error import read_terminal_error
@@ -55,6 +56,7 @@ class PreparedNavigation:
     entries: tuple[AgentEntry, ...]
     terminal_error_message: str | None = None
     model: str | None = None
+    child_handle: str | None = None
 
 
 def child_breadcrumb_failure(metadata: dict[str, Any]) -> str | None:
@@ -76,6 +78,7 @@ class NavigationSnapshot:
     selected_index: int
     focused: Any
     terminal_error_message: str | None
+    child_handle: str | None
 
 
 def capture_inactive_view(
@@ -521,3 +524,24 @@ def read_agent_transcript(path: Path, limit: int = MAX_AGENT_VIEW_LINES) -> list
         return result
     command = repair_command_for_child_path(path)
     return [f"transcript corrupt; run {command}" if command else "transcript unavailable"]
+
+
+async def _anchored_pages(source: Any, anchor: tuple[Any, ...] | None) -> tuple[Any, ...]:
+    """Return the tail page, or the anchor's page plus the rows after it."""
+
+    if anchor is None:
+        return (await source.page(None, direction="older"),)
+    page = await source.reveal(anchor[0])
+    if page.newer is None:
+        return (page,)
+    # Rows after the anchor let the viewport start exactly at it.
+    return (page, await source.page(page.newer, direction="newer"))
+
+
+def child_model_label(metadata: dict[str, Any]) -> str:
+    """The model a child's lifecycle record names, as the TUI shows it."""
+
+    try:
+        return resolve_recorded_child_model(metadata).model or "default"
+    except ValueError:
+        return "unavailable"

@@ -15,12 +15,18 @@ if TYPE_CHECKING:
     from .session_controllers import SessionController, SessionControllers
 
 def keeps_resident(control: ServeControl) -> bool:
-    """Parking only: work, or a notification waiting for a held account that this
-    pair can run at release."""
+    """Parking only: work, a notification waiting for a held account that this
+    pair can run at release, or a role root whose lanes it keeps running."""
     loop = control.runtime.loop
-    return control.holds_work() or (
+    return control.holds_work() or keeps_lanes(control) or (
         loop is not None and loop.notification_gated and control.wake_can_start()
     )
+
+
+def keeps_lanes(control: ServeControl) -> bool:
+    """A role root that keeps its lanes' leads running; serve hosts it with or without a client."""
+    loop = control.runtime.loop
+    return loop is not None and loop._lane_supervisor is not None and loop._lane_supervisor.live
 
 
 class ParkedPairs:
@@ -126,7 +132,7 @@ class ParkedPairs:
         self, keep: bool, *, reconnect: bool, require_host_binding: bool
     ) -> None:
         """Reclaim each parked pair for a returning controller; close the ones it
-        cannot see (no ``session_park``) or cannot claim."""
+        cannot see (no ``session_park``) or cannot claim, except a role root with live lanes."""
         pairs = tuple(record.control for record in self._controllers.parked_records(None))
         claimed = (
             await asyncio.gather(
@@ -141,5 +147,5 @@ class ParkedPairs:
             else [False] * len(pairs)
         )
         for control, kept in zip(pairs, claimed, strict=True):
-            if not kept:
+            if not kept and not keeps_lanes(control):
                 self.close(control)

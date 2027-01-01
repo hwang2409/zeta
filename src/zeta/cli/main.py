@@ -194,10 +194,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="resume a session by id, or choose one from the recent-session picker",
     )
     session_group.add_argument(
+        "--role",
+        metavar="NAME",
+        help="host a durable role by name ([a-z][a-z0-9-]*, up to 64 characters) or 32-hex id; take it over if releasable",
+    )
+    session_group.add_argument(
         "--no-session",
         dest="no_session",
         action="store_true",
         help="run one ephemeral session; nothing is written to the sessions store",
+    )
+    parser.add_argument(
+        "--new", action="store_true",
+        help="with --role: start the role on a fresh root that inherits its children, lanes and attention. "
+        "--new is not idempotent: a replay after a lane commit returns role_conflict",
     )
     parser.add_argument(
         "--force-provider",
@@ -1106,11 +1116,14 @@ def _restart_argv(entrypoint: str, argv: list[str], session_id: str) -> list[str
     index = 0
     while index < len(argv):
         token = argv[index]
-        if token in {"--continue", "-c", "--no-session"}:
+        if token in {"--continue", "-c", "--no-session", "--new"}:
             index += 1
             continue
-        if token.startswith("--resume="):
+        if token.startswith(("--resume=", "--role=")):
             index += 1
+            continue
+        if token == "--role":
+            index += 2
             continue
         if token == "--resume":
             index += 1
@@ -1121,9 +1134,12 @@ def _restart_argv(entrypoint: str, argv: list[str], session_id: str) -> list[str
         index += 1
     return [entrypoint, *rewritten, "--resume", session_id]
 def _exec_restart(entrypoint: str, argv: list[str], session_id: str) -> int:
+    from ..core.session_execution import RESTARTED_SESSION_ENV
     from ..tui.stderr_capture import restore_stderr_for_cli
     restore_stderr_for_cli()
     command = _restart_argv(entrypoint, argv, session_id)
+    # The resumed root's first lease reads this and shows the resume line.
+    os.environ[RESTARTED_SESSION_ENV] = session_id
     park_finished(command=tuple(command))
     try:
         os.execv(entrypoint, command)
@@ -1161,16 +1177,17 @@ def _run_tui_command(
     return exit_status
 
 
-def _resume_opener(args: argparse.Namespace) -> Callable[[str], object]:
-    """Open a first-screen pick through the ``--resume`` bootstrap, off the event loop."""
+def _bootstrap_opener(args: argparse.Namespace, target: str) -> Callable[[str], object]:
+    """Open a first-screen pick (``resume``) or `/role <name>` (``role``) through its CLI bootstrap, off the event loop."""
     from ..tui.bootstrap import create_app
 
-    def open_session(session_id: str) -> object:
-        resume_args = copy.copy(args)
-        resume_args.resume, resume_args.continue_session = session_id, False
-        return create_app(resume_args)
+    def open_target(value: str) -> object:
+        opened = copy.copy(args)
+        opened.resume, opened.continue_session, opened.role, opened.new = None, False, None, False
+        setattr(opened, target, value)
+        return create_app(opened)
 
-    return open_session
+    return open_target
 
 
 async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
@@ -1196,7 +1213,8 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
     async def build_fork(fork_id: str) -> object:
         return await asyncio.to_thread(_build_fork, fork_id)
 
-    app.resume_choices.opener = _resume_opener(args)
+    app.resume_choices.opener = _bootstrap_opener(args, "resume")
+    app.resume_choices.role_opener = _bootstrap_opener(args, "role")
 
     return await run_fork_stack(app, build_fork)
 
@@ -1370,29 +1388,11 @@ def _main(
     if args.command == "otel" and args.otel_action == "reclaim":
         from ..telemetry.receiver.reclaim import run_reclaim
         return run_reclaim(env_home())
-    if args.command == "session":
-        from .session import run as _run_session
+    devices = args.command == "serve" and args.serve_devices is not None
+    if devices or args.command in {"session", "usage", "project", "inbox", "fleet"}:
+        from importlib import import_module
 
-        return _run_session(args)
-    if args.command == "usage":
-        from .usage import run as _run_usage
-
-        return _run_usage(args)
-    if args.command == "project":
-        from .project import run as _run_project
-
-        return _run_project(args)
-    if args.command == "inbox":
-        from .inbox import run as _run_inbox
-
-        return _run_inbox(args)
-    if args.command == "fleet":
-        from .fleet import run as _run_fleet
-
-        return _run_fleet(args)
-    if args.command == "serve" and args.serve_devices is not None:
-        from .devices import run as _run_devices
-        return _run_devices(args)
+        return import_module(".devices" if devices else f".{args.command}", __package__).run(args)
     if args.command == "serve":
         from ..server import ServerAlreadyListeningError, ZetaServer, run_server
         from .process_name import ensure_darwin_process_name_after_admission
@@ -1460,6 +1460,8 @@ def _main(
         return 0
     if args.force_provider and args.model is None:
         parser.error("--force-provider requires --model")
+    if args.new and args.role is None:
+        parser.error("--new requires --role")
     if args.prompt is not None:
         from ..runtime.headless import run_headless
         from .process_name import ensure_darwin_process_name_after_admission

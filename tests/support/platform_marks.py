@@ -105,6 +105,8 @@ _MODULES = {
     "zeta.core.child_spawn_operation": FILE_LOCKS,
 
     "zeta.project_locking": FILE_LOCKS,
+    # one nonblocking flock per durable role claim; contention decides the claim winner
+    "zeta.durable_roles": FILE_LOCKS,
     "zeta.core.hooks": PROCESSES,
     "zeta.core.checkpoints.workspace": PROCESSES,
     "zeta.worktrees": PROCESSES,
