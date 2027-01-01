@@ -11,6 +11,7 @@ from ...cli import usage
 from ...core.child_runs import NONTERMINAL_AGENT_STATES, TERMINAL_AGENT_STATES
 from ...core.store.notification_context import DEFAULT_TTL, MAX_TTL, MIN_TTL
 from ...project_inbox import KINDS
+from ...storage_format import CHILD_CANCEL_REASONS
 from ...telemetry.health import (
     CAPTURE_NUMBERS,
     STORAGE_NUMBERS,
@@ -215,7 +216,7 @@ DEFS: dict[str, dict[str, object]] = {
     "RestartReport": _object({"serve": BOOLEAN, "sessions": STRINGS, "complete": BOOLEAN}),
     "ChildRunWorktree": _object(
         {"path": STRING, "branch": STRING},
-        {"base": STRING, "base_sha": STRING, "state": STRING},
+        {"base": STRING, "base_sha": STRING, "state": STRING, "head": STRING, "dirty": BOOLEAN},
     ),
     "ChildRun": _object(
         {
@@ -227,7 +228,8 @@ DEFS: dict[str, dict[str, object]] = {
             "current_step": STRING, "started_at": STRING, "finished_at": _nullable(STRING),
             "elapsed_seconds": {"type": "number"},
         },
-        {"account_status": OBJECT, "terminal_error": True, "final_result": STRING, "latest_update": STRING,
+        {"account_status": OBJECT, "terminal_error": True, "cancel_reason": _enum(*sorted(CHILD_CANCEL_REASONS)),
+         "final_result": STRING, "latest_update": STRING,
          "delivery_tool_policy": _ref("DeliveryToolPolicySummary"), "worktree": _ref("ChildRunWorktree"),
          "child_count": INTEGER},
     ),

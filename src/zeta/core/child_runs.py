@@ -405,6 +405,8 @@ def project_agent_status(
     )
     if state == "failed" and final_result.startswith(("lost:", "unreadable:")):
         item["reason"] = final_result
+    if state == "canceled" and type(cancel_reason := lifecycle.get("cancel_reason")) is str:
+        item["cancel_reason"] = cancel_reason
     if finished_at is not None and requested_handle is not None:
         item["final_result"] = final_result
     return item
@@ -488,7 +490,7 @@ def provider_switch_field(lifecycle: dict) -> dict[str, dict]:
     return {"provider_switch": dict(record)} if type(record) is dict else {}
 
 
-def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str] | None:
+def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str | bool] | None:
     """Project public bounded worktree fields from a child lifecycle or status mapping."""
     raw = lifecycle.get("worktree") if isinstance(lifecycle, Mapping) else None
     if type(raw) is not dict:
@@ -497,7 +499,7 @@ def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str
     branch = raw.get("branch")
     if type(path) is not str or not path or type(branch) is not str or not branch:
         return None
-    projected: dict[str, str] = {
+    projected: dict[str, str | bool] = {
         "path": _bounded_text(path, 4096),
         "branch": _bounded_text(branch, 1024),
     }
@@ -510,10 +512,15 @@ def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str
     state = raw.get("state")
     if type(state) is str and state:
         projected["state"] = _bounded_text(state, 512)
+    head = raw.get("head")
+    if type(head) is str and head:
+        projected["head"] = _bounded_text(head, 64)
+    if type(raw.get("dirty")) is bool:
+        projected["dirty"] = raw["dirty"]
     return projected
 
 
-def worktree_field(lifecycle: Mapping[str, Any] | None) -> dict[str, dict[str, str]]:
+def worktree_field(lifecycle: Mapping[str, Any] | None) -> dict[str, dict[str, str | bool]]:
     """Return ``{"worktree": ...}`` when ``lifecycle`` carries a valid worktree record."""
     projected = project_child_worktree(lifecycle)
     return {"worktree": projected} if projected is not None else {}
@@ -574,6 +581,7 @@ def project_child_run_row(
         **provider_switch_field(item),
         **worktree_field(item),
         **({"terminal_error": item["terminal_error"]} if "terminal_error" in item else {}),
+        **({"cancel_reason": item["cancel_reason"]} if "cancel_reason" in item else {}),
         **({"final_result": _bounded_text(item["final_result"], 3_998)} if "final_result" in item else {}),
         "started_at": _bounded_text(item["started_at"], 3_998),
         "finished_at": (

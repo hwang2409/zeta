@@ -584,6 +584,8 @@ class ConversationStore(
             raise ConversationIntegrityError(
                 f"invalid payload for conversation entry {entry.id}"
             ) from exc
+        if entry.type == "terminal_transition" and "reason" in entry.data:
+            self._require_cancel_reason_epoch()
         if (
             entry.type == "compaction"
             and ("view_zlib" in entry.data or "view_base" in entry.data)
@@ -611,11 +613,17 @@ class ConversationStore(
         ):
             raise StorageFormatError("window budget events require an advanced storage epoch")
 
+    def _require_cancel_reason_epoch(self) -> None:
+        if not feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_CANCEL_REASON):
+            raise StorageFormatError("a child cancel reason requires an advanced storage epoch")
+
     @property
     def child_notice_disposition_enabled(self) -> bool:
         return feature_enabled(self._storage_lease.observed_epoch, StorageFeature.CHILD_NOTICE_DISPOSITION)
 
     def _validate_row_write(self, entry_type: str, data: Mapping[str, Any]) -> None:
+        if entry_type == "terminal_transition" and "reason" in data:
+            self._require_cancel_reason_epoch()
         if entry_type == WINDOW_EVENT_ROW:
             self._require_budget_window_epoch()
             if "generation_id" in data and not feature_enabled(
