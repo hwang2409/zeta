@@ -797,7 +797,7 @@ class AgentLoop(
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
         fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
-        runtime_admission(self, notification_turn=notification_turn)
+        await runtime_admission(self, notification_turn=notification_turn)
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()

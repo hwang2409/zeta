@@ -27,9 +27,10 @@ from ..relay.address import canonical_relay_assignment_senders
 from ..skills import SkillCatalog
 from ..session_incarnation import create_incarnation
 from ..storage_format import (
-    StorageFeature, StorageFormatError, advance, feature_enabled, mapping_mutations, open_writer, release_later,
+    StorageFeature, StorageFormatError, advance, feature_enabled, mapping_mutations, open_writer,
     storage_upgrade,
 )
+from ..locking._lease_release import release_later
 from ..skills.agent_catalog import AgentCatalog
 from .checkpoints import ConversationIntegrityError, load_session_json
 from .project_context import associate_project_discovery, discover_project
