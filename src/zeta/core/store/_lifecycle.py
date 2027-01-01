@@ -46,7 +46,11 @@ class StoreLifecycleMixin:
             return
         try:
             facts = self._history_index_facts()
-            if not self._facts_describe_resident_log(facts):
+            if (
+                (facts["st_dev"], facts["st_ino"], facts["ctime_ns"]) != self._log_identity
+                or facts["byte_boundary"] != self._log_offset
+                or facts["mtime_ns"] != self._log_mtime_ns
+            ):
                 return
             self._history_index.catch_up_validated(facts, self._resident_rows.lazy_branch())
         except Exception:  # noqa: BLE001, S110 -- derived state never fails close

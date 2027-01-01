@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import fcntl
 import json
 import os
 import threading
-import time
 import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -24,10 +22,6 @@ from . import lifetime
 from .retention_access import acquire_after_retention_yield
 
 RUNTIME_LEASE_NAME = "runtime.lease"
-# An off-loop opener waits this long for a history refill to release a closed
-# session; it is sized above the largest measured refill (~2.5 s per 120 MB).
-_REFILL_WAIT = 15.0
-_REFILL_POLL = 0.02
 RUNTIME_FILES = (RUNTIME_LEASE_NAME, lifetime.RUNTIME_LIFETIME_NAME, lifetime.RUNTIME_LIFETIME_STAGE)
 OwnerSurface = Literal["tui", "headless", "serve", "child", "recovery"]
 
@@ -46,13 +40,11 @@ class SessionOwnedError(SessionInUseError):
         owner_surface: str | None = None,
         owner_pid: int | None = None,
         owner_epoch: str | None = None,
-        owner_refill: bool = False,
     ) -> None:
         self.session_id = session_id
         self.owner_surface = owner_surface
         self.owner_pid = owner_pid
         self.owner_epoch = owner_epoch
-        self.owner_refill = owner_refill
         detail = ""
         if owner_surface is not None and owner_pid is not None:
             detail = f" ({owner_surface} pid {owner_pid})"
@@ -69,9 +61,6 @@ class SessionOwnedError(SessionInUseError):
 class OwnerHint:
     surface: OwnerSurface
     pid: int = field(default_factory=os.getpid)
-    # A history-index refill of a closed session: a transient owner that
-    # off-loop openers wait out instead of reporting the session as active.
-    refill: bool = False
 
 
 @dataclass(slots=True)
@@ -89,7 +78,6 @@ class _OwnedLease:
     lifetime_fd: int | None = None
     relay_owner: object | None = None
     relay_lock: threading.Lock = field(default_factory=threading.Lock)
-    refill: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,28 +94,14 @@ _REGISTRY: dict[tuple[int, int], _OwnedLease] = {}
 _REGISTRY_LOCK = RegistryLock()
 
 
-def _read_owner_record(fd: int) -> dict | None:
+def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | None]:
     try:
         os.lseek(fd, 0, os.SEEK_SET)
         raw = os.read(fd, 4096)
         value = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    return value if type(value) is dict else None
-
-
-def _refill_epoch(fd: int) -> str | None:
-    """The record's epoch when it names a history refill, else None."""
-    value = _read_owner_record(fd)
-    if value is None or value.get("refill") is not True:
-        return None
-    epoch = value.get("execution_epoch")
-    return epoch if type(epoch) is str else None
-
-
-def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | None]:
-    value = _read_owner_record(fd)
-    if value is None:
+        return None, None, None
+    if type(value) is not dict:
         return None, None, None
     surface = value.get("surface")
     pid = value.get("pid")
@@ -200,34 +174,6 @@ def execution_owner_state(
             return "external"
         fcntl.flock(fd, fcntl.LOCK_UN)
         return None
-    finally:
-        os.close(fd)
-
-
-def live_execution_owner_state(
-    directory_fd: int,
-) -> Literal["owned", "recovery", "external"] | None:
-    """``execution_owner_state`` for liveness: a history refill is not live.
-
-    A refill holds the lease of a closed session for a few seconds; a caller
-    that decides whether the session's owner will handle work treats it as
-    closed (and its lease acquisition waits the refill out).
-    """
-
-    state = execution_owner_state(directory_fd)
-    if state is None:
-        return None
-    stat = os.fstat(directory_fd)
-    with _REGISTRY_LOCK:
-        local = _REGISTRY.get((stat.st_dev, stat.st_ino))
-        if local is not None and local.pid == os.getpid():
-            return None if local.refill else state
-    try:
-        fd = open_session_file(directory_fd, RUNTIME_LEASE_NAME, os.O_RDONLY)
-    except FileNotFoundError:
-        return state
-    try:
-        return None if _refill_epoch(fd) is not None else state
     finally:
         os.close(fd)
 
@@ -306,48 +252,19 @@ def probe_runtime_execution_lease(
 
 
 def _publish_owner(fd: int, owner: OwnerHint, epoch: str) -> None:
-    fields: dict[str, object] = {
-        "execution_epoch": epoch,
-        "pid": owner.pid,
-        "process_start": None,
-        "surface": owner.surface,
-    }
-    if owner.refill:
-        fields["refill"] = True
     record = json.dumps(
-        fields,
+        {
+            "execution_epoch": epoch,
+            "pid": owner.pid,
+            "process_start": None,
+            "surface": owner.surface,
+        },
         separators=(",", ":"),
         sort_keys=True,
     ).encode()
     os.lseek(fd, 0, os.SEEK_SET)
     os.ftruncate(fd, 0)
     write_all(fd, record)
-
-
-def _on_loop() -> bool:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
-
-
-def _wait_for_refill(directory_fd: int, epoch: str | None, deadline: float) -> None:
-    """Poll, without locking, until the refill's record is gone or the deadline."""
-
-    while True:
-        time.sleep(_REFILL_POLL)
-        if epoch is None or time.monotonic() >= deadline:
-            return
-        try:
-            fd = open_session_file(directory_fd, RUNTIME_LEASE_NAME, os.O_RDONLY)
-        except FileNotFoundError:
-            return
-        try:
-            if _refill_epoch(fd) != epoch:
-                return
-        finally:
-            os.close(fd)
 
 
 def _release_reference(owned: _OwnedLease) -> None:
@@ -390,56 +307,9 @@ class SessionExecutionLease:
     ) -> SessionExecutionLease:
         """Acquire immediately or raise a typed refusal without mutating the session.
 
-        ``require_unowned`` also prevents other local callers from sharing the
-        lease (a history refill excepted: a real owner here takes it over).
-
-        A history refill of a closed session is the one owner an off-loop
-        caller waits for (up to ``_REFILL_WAIT``): the session is closed, so a
-        refusal would be a false "active" report. On-loop callers and every
-        other owner keep the immediate refusal.
+        ``require_unowned`` also prevents other local callers from sharing the lease.
         """
 
-        deadline: float | None = None
-        refill_epoch: str | None = None
-        while True:
-            try:
-                return cls._acquire_now(
-                    directory_fd,
-                    session_id=session_id,
-                    owner=owner,
-                    recovery=recovery,
-                    require_unowned=require_unowned,
-                    home=home,
-                )
-            except SessionOwnedError as exc:
-                if owner.refill or _on_loop():
-                    raise  # a refill never waits, and the loop never blocks
-                if exc.owner_refill:
-                    refill_epoch = exc.owner_epoch
-                elif refill_epoch is not None and exc.owner_surface is None:
-                    # a refill truncates its record before it unlocks: one
-                    # empty refusal right after it is that refill ending.
-                    refill_epoch = None
-                else:
-                    raise
-                now = time.monotonic()
-                if deadline is None:
-                    deadline = now + _REFILL_WAIT
-                if now >= deadline:
-                    raise
-                _wait_for_refill(directory_fd, refill_epoch, deadline)
-
-    @classmethod
-    def _acquire_now(
-        cls,
-        directory_fd: int,
-        *,
-        session_id: str,
-        owner: OwnerHint,
-        recovery: bool,
-        require_unowned: bool,
-        home: Path | None,
-    ) -> SessionExecutionLease:
         # the loop may do non-waiting local file ops; anything that can wait or fsyncs goes off-loop
         drain_releases()  # a lease this process dropped must not refuse its next owner
         stat = os.fstat(directory_fd)
@@ -454,17 +324,7 @@ class SessionExecutionLease:
                 local = None
             if local is not None:
                 if local.state not in {"owned", "recovery"} or local.exclusive or require_unowned:
-                    raise SessionOwnedError(
-                        session_id,
-                        owner_epoch=local.epoch if local.refill else None,
-                        owner_refill=local.refill,
-                    )
-                if local.refill:
-                    # a real owner in this process takes over the refill's lock:
-                    # from now on other openers must see a normal owner.
-                    _publish_owner(local.fd, owner, local.epoch)
-                    local.refill = False
-                    local.surface = owner.surface
+                    raise SessionOwnedError(session_id)
                 local.refs += 1
                 return cls(local, local.epoch)
             fd = open_session_file(
@@ -475,36 +335,28 @@ class SessionExecutionLease:
             os.set_inheritable(fd, False)
             try:
                 with execution_lock():
-                    if owner.refill:
-                        # background work: refuse at once, never make a planner yield
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    else:
-                        acquire_after_retention_yield(
-                            home or Path("."),
-                            lambda: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB),
-                            lambda exc: SessionOwnedError(session_id),
-                        )
+                    acquire_after_retention_yield(
+                        home or Path("."),
+                        lambda: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB),
+                        lambda exc: SessionOwnedError(session_id),
+                    )
             except BlockingIOError as exc:
                 surface, pid, epoch = _read_owner_hint(fd)
-                refill = _refill_epoch(fd) is not None
                 os.close(fd)
                 raise SessionOwnedError(
                     session_id,
                     owner_surface=surface,
                     owner_pid=pid,
                     owner_epoch=epoch,
-                    owner_refill=refill,
                 ) from exc
             except SessionOwnedError:
                 surface, pid, epoch = _read_owner_hint(fd)
-                refill = _refill_epoch(fd) is not None
                 os.close(fd)
                 raise SessionOwnedError(
                     session_id,
                     owner_surface=surface,
                     owner_pid=pid,
                     owner_epoch=epoch,
-                    owner_refill=refill,
                 ) from None
             except BaseException:
                 os.close(fd)
@@ -522,10 +374,8 @@ class SessionExecutionLease:
                 pid=os.getpid(),
                 refs=1,
                 state="recovery" if recovery else "owned",
-                # a refill is never exclusive: a real owner here takes it over
-                exclusive=require_unowned and not owner.refill,
+                exclusive=require_unowned,
                 surface=owner.surface,
-                refill=owner.refill,
             )
             _REGISTRY[identity] = owned
             return cls(owned, epoch)
