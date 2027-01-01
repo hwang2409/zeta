@@ -652,12 +652,9 @@ async def test_ready_output_overflow_uses_shared_bound_and_reserved_control(
         + len(payload(EventDescriptor.ASSISTANT_DELTA, "session", delta="tail"))
         + len(control)
     )
-    monkeypatch.setattr(
-        connections_module,
-        "OUTPUT_MAX_FRAMES",
-        3 if bound == "frames" else 256,
-        raising=False,
-    )
+    for cap in ("OUTPUT_MAX_FRAMES", "OUTPUT_BURST_FRAMES"):
+        # the frame bound holds for a peer mid-burst too
+        monkeypatch.setattr(connections_module, cap, 3 if bound == "frames" else 256, raising=False)
     monkeypatch.setattr(
         connections_module,
         "OUTPUT_MAX_BYTES",
@@ -738,6 +735,7 @@ async def test_controller_overflow_does_not_cancel_active_turn(
     transport: Transport,
 ) -> None:
     monkeypatch.setattr(connections_module, "OUTPUT_MAX_FRAMES", 3, raising=False)
+    monkeypatch.setattr(connections_module, "OUTPUT_BURST_FRAMES", 3, raising=False)
     monkeypatch.setattr(connections_module, "OUTPUT_MAX_BYTES", 16_384, raising=False)
     backend = FakeBackend([ScriptedTurn([TextContent("completed")])])
     server = ZetaServer(
@@ -1047,6 +1045,7 @@ async def test_overflow_deadline_closes_without_promising_error_frame(
     transport: Transport,
 ) -> None:
     monkeypatch.setattr(connections_module, "OUTPUT_MAX_FRAMES", 2, raising=False)
+    monkeypatch.setattr(connections_module, "OUTPUT_BURST_FRAMES", 2, raising=False)
     monkeypatch.setattr(connections_module, "OUTPUT_MAX_BYTES", 16_384, raising=False)
     deadline_armed = asyncio.Event()
     release_deadline = asyncio.Event()

@@ -1385,7 +1385,8 @@ async def test_multi_overflow_settles_only_its_connection(
         monkeypatch.setattr(server.controllers, "release_connection", record_release)
         await a.send(3, "status", {})
         await await_or_fail(entered.wait(), what="overflow request started")
-        for _ in range(connection_module.OUTPUT_MAX_FRAMES + 1):
+        # one loop turn past even the burst bound of a writer that keeps up
+        for _ in range(connection_module.OUTPUT_BURST_FRAMES + 1):
             server.connections.publish_session(owner, EventDescriptor.ASSISTANT_DELTA, a_id, delta="queued")
         overflow = await a._read_wire(what="controller overflow error")
         assert overflow.get("error", {}).get("code") == -32011, overflow
