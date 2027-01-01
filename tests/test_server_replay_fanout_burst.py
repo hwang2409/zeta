@@ -14,7 +14,12 @@ import pytest
 
 from tests.support.fake_backend import PerActorFakeBackend, ScriptedTurn
 from tests.support.owned import await_or_fail
-from tests.support.replay_transport import ReplayClient, Transport, connect_replay, negotiate
+from tests.support.replay_transport import (
+    ReplayClient,
+    Transport,
+    connect_replay,
+    negotiate,
+)
 from tests.support.sockets import short_socket_path
 from zeta.protocol.types import TextContent, ToolCall
 from zeta.server import ZetaServer, session_replay
@@ -165,19 +170,25 @@ async def test_a_stuck_observer_is_still_evicted_within_the_record_cap(
 
         # test-contract: seam record each stream's peak queued records
         monkeypatch.setattr(replay, "reserve", measured)
+        evicted = asyncio.Event()
+        invalidate = server.connections.invalidate_replay_connection
+
+        def observed_eviction(connection: Any, *args: Any, reason: str | None = None, **kwargs: Any) -> Any:
+            if reason == "evicted":
+                evicted.set()
+            return invalidate(connection, *args, reason=reason, **kwargs)
+
+        # test-contract: seam release the stuck socket only after the server evicts its stream
+        monkeypatch.setattr(server.connections, "invalidate_replay_connection", observed_eviction)
         # test-contract: seam one observer's socket stops draining at its first child frame
         monkeypatch.setattr(_Client, "_write_physical", stall_one_observer)
         await owner.send(4, "send", {"text": "delegate"})
         # every subscriber reads as it arrives; the stuck one reads again once evicted
         reads = asyncio.gather(*(_until_children_end(client, width) for client in clients))
 
-        async def evicted() -> None:
-            while len(replay._subscriptions) == len(clients):
-                await asyncio.sleep(0.01)
-
         try:
             try:
-                await await_or_fail(evicted(), what="the stuck observer is evicted", timeout=60)
+                await await_or_fail(evicted.wait(), what="the stuck observer is evicted", timeout=60)
             finally:
                 release.set()
             frames, *observed = await await_or_fail(reads, what="every child ends", timeout=60)
