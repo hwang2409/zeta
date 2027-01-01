@@ -10,16 +10,19 @@ import secrets
 import shutil
 import stat
 import sys
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..locking import open_created
 from ..upgrade import hooks as upgrade_hooks
 from ..upgrade.hooks import cli_handoff, cli_startup
 
 _ORIGINAL_PYTHON = "_ZETA_ORIGINAL_PYTHON"
 _ALIAS_ROOT_NAME = "process-name"
 _LOCK_NAME = ".lock"
+_DIGEST_NAME = ".source-digest"
 _TEMP_PREFIX = ".zeta-tmp-"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _UV_CPYTHON_RE = re.compile(r"cpython-\d+\.\d+\.\d+-macos-(aarch64|x86_64)-none")
@@ -31,21 +34,42 @@ _EXEC_RESTORED = False
 class _QualifiedSource:
     source: Path
     source_stat: os.stat_result
-    source_digest: str
-    key: str
+    base: Path
+
+
+# Routes whose parser default is names_process=False. The parser stays the
+# authority: a raw argv that may reach one of them, or help, names the process
+# only after the parse, as the CLI did before the early exec.
+_UNNAMED_ROUTES = frozenset({"inbox"})
 
 
 def main() -> int:
     # Before host imports: the install fence and the build pin (an inherited
     # handoff stays in the environment and its channel stays open).
     cli_startup()
+    name_process: Callable[[], None] | None = _name_console_process
+    if sys.platform == "darwin" and _names_before_parse(sys.argv[1:]):
+        # The macOS alias exec replaces this image: run it before the CLI
+        # imports, so a start does not import zeta twice.
+        _name_console_process()
+        name_process = None
     from .main import main as run
 
-    # The CLI names the process once it has selected the route: the macOS alias
-    # writes under the home and re-executes, so a read-only route must skip it.
-    # `enter` then runs on every route, in the final image after any alias exec,
-    # and consumes an inherited upgrade handoff there.
-    return run(name_process=_name_console_process, enter=cli_handoff)
+    # Otherwise the CLI names the process once it has selected the route: the
+    # macOS alias writes under the home and re-executes, so a read-only route
+    # must skip it. `enter` then runs on every route, in the final image after
+    # any alias exec, and consumes an inherited upgrade handoff there.
+    return run(name_process=name_process, enter=cli_handoff)
+
+
+def _names_before_parse(argv: list[str]) -> bool:
+    """True only when the raw argv cannot reach an unnamed route or a help exit."""
+    for token in argv:
+        if token in _UNNAMED_ROUTES or token.startswith("--h"):
+            return False
+        if token.startswith("-") and not token.startswith("--") and "h" in token:
+            return False  # `-h`, or a short-option cluster that may hold it
+    return True
 
 
 def _name_console_process() -> None:
@@ -67,11 +91,6 @@ def _zeta_home() -> Path | None:
     if not value.strip():
         return None
     return Path(value).expanduser().absolute()
-
-
-def _file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _build_key(base: Path, source: Path, source_digest: str) -> str:
@@ -135,16 +154,56 @@ def _qualify_darwin_source() -> _QualifiedSource | None:
             return _no_rename("source.wrong_marker")
         stage = "source.stat"
         source_stat = source.stat()
-        stage = "source.digest"
-        source_digest = _file_sha256(source)
     except (OSError, ValueError) as exc:
         return _no_rename(stage, exc)
-    return _QualifiedSource(
-        source=source,
-        source_stat=source_stat,
-        source_digest=source_digest,
-        key=_build_key(base, source, source_digest),
+    return _QualifiedSource(source=source, source_stat=source_stat, base=base)
+
+
+def _stat_identity(info: os.stat_result) -> str:
+    # Any write or metadata change moves st_ctime_ns, which userspace cannot set.
+    return (
+        f"{info.st_dev} {info.st_ino} {info.st_size} {info.st_mtime_ns} {info.st_ctime_ns}"
     )
+
+
+def _source_digest(alias_root_fd: int, source: Path, source_stat: os.stat_result) -> str:
+    """Digest of ``source``, cached under the alias lock by the source's stat identity."""
+    identity = _stat_identity(source_stat)
+    with suppress(OSError, UnicodeDecodeError):
+        fd = os.open(_DIGEST_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=alias_root_fd)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.geteuid()
+                and (info.st_mode & 0o077) == 0
+                and info.st_nlink == 1
+            ):
+                cached_identity, _, digest = stream.read(512).decode().partition("\0")
+                if cached_identity == identity and re.fullmatch(r"[0-9a-f]{64}\n", digest):
+                    return digest[:-1]
+    with source.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        hashed_identity = _stat_identity(os.fstat(stream.fileno()))
+    if hashed_identity == identity:
+        # Cache only a digest of the exact file the caller stated.
+        tmp_name = f"{_TEMP_PREFIX}{os.getpid()}-{secrets.token_hex(8)}"
+        try:
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+                dir_fd=alias_root_fd,
+            )
+            with os.fdopen(tmp_fd, "wb") as dst:
+                dst.write(f"{identity}\0{digest}\n".encode())
+            os.replace(tmp_name, _DIGEST_NAME, src_dir_fd=alias_root_fd, dst_dir_fd=alias_root_fd)
+        except OSError:
+            pass  # the cache is an optimization; the next start hashes again
+        finally:
+            with suppress(OSError):
+                os.unlink(tmp_name, dir_fd=alias_root_fd)
+    return digest
 
 
 def _enter_private_subdir(stack: ExitStack, parent_fd: int, name: str) -> int:
@@ -173,13 +232,7 @@ def _enter_private_subdir(stack: ExitStack, parent_fd: int, name: str) -> int:
 
 def _acquire_alias_lock(alias_root_fd: int) -> int:
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-    try:
-        fd = os.open(_LOCK_NAME, flags | os.O_CREAT, 0o600, dir_fd=alias_root_fd)
-    except FileNotFoundError:
-        # Darwin can report ENOENT from O_CREAT when another launcher creates
-        # the lock concurrently. Open the winner's file without creating a
-        # second one; if it is absent, publication cannot proceed safely.
-        fd = os.open(_LOCK_NAME, flags, dir_fd=alias_root_fd)
+    fd = open_created(_LOCK_NAME, flags | os.O_CREAT, 0o600, dir_fd=alias_root_fd)
     try:
         info = os.fstat(fd)
         if (
@@ -324,17 +377,22 @@ def _publish_stable_alias(qualified: _QualifiedSource) -> tuple[Path, int] | Non
             alias_root_fd = _enter_private_subdir(stack, run_fd, _ALIAS_ROOT_NAME)
             stage = "alias.lock"
             lock_fd = _acquire_alias_lock(alias_root_fd)
+            stage = "source.digest"
+            source_digest = _source_digest(
+                alias_root_fd, qualified.source, qualified.source_stat
+            )
+            key = _build_key(qualified.base, qualified.source, source_digest)
             stage = "alias.build"
-            alias_dir_fd = _enter_private_subdir(stack, alias_root_fd, qualified.key)
+            alias_dir_fd = _enter_private_subdir(stack, alias_root_fd, key)
             stage = "alias.materialize"
             if not _materialize_alias(
-                alias_dir_fd, qualified.source, qualified.source_stat, qualified.source_digest
+                alias_dir_fd, qualified.source, qualified.source_stat, source_digest
             ):
                 return _no_rename("alias.materialize_mismatch")
-            _cleanup_old_aliases(alias_root_fd, keep_name=qualified.key)
+            _cleanup_old_aliases(alias_root_fd, keep_name=key)
             stage = "alias.resolve"
             alias_path = (
-                zeta_home.resolve(strict=True) / "run" / _ALIAS_ROOT_NAME / qualified.key / "zeta"
+                zeta_home.resolve(strict=True) / "run" / _ALIAS_ROOT_NAME / key / "zeta"
             )
             stage = "alias.verify"
             if not _alias_path_matches_fd(alias_path, alias_dir_fd):

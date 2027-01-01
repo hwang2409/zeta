@@ -119,9 +119,11 @@ def _keep_last_work_item(monkeypatch: pytest.MonkeyPatch) -> None:
     run = concurrent.futures.thread._WorkItem.run
     last = threading.local()
 
-    def keep(item: concurrent.futures.thread._WorkItem, ctx: object) -> None:
+    # py3.14 calls ``run(ctx)``, py3.12 calls ``run()``: a fixed signature
+    # raises in every worker on the other version and strands each future.
+    def keep(item: concurrent.futures.thread._WorkItem, *args: object) -> None:
         last.item = None
-        run(item, ctx)
+        run(item, *args)
         last.item = item
 
     # test-contract: seam widen the stdlib window between a result and the worker's drop of its item

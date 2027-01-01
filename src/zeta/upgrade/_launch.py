@@ -15,6 +15,7 @@ import os
 import sys
 from pathlib import Path
 
+from ..locking import open_created
 from .hooks import HANDOFF_ENV
 
 INSTALL_LOCK = "zeta-install.lock"
@@ -43,7 +44,7 @@ def _hold_install(*, notice: str) -> bool:
     if path is None:
         return False  # not an upgradable install: nothing moves its source
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fd = open_created(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError:
         return False  # a read-only install cannot be upgraded in place either
     waited = False

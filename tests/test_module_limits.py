@@ -29,7 +29,9 @@ MAX_FILE_LINES = 1510
 # 26 for server/handlers/resources/: one module per negotiated feature family, and
 # openai_account_import_v1 (ZETA-1) joined session_compact (ZETA-602).
 # 27 for resume_candidates_v1 (ZETA-619): the first-screen resume choice in serve.
-MAX_FILES_PER_DIRECTORY = 27
+# 28 when durable roles (ZETA-629) server/role_hosting.py met the web client server/web.py;
+# role_hosting stays in server/ so the session-controller structure test keeps guarding its retire call.
+MAX_FILES_PER_DIRECTORY = 28
 
 
 def test_module_limits() -> None:

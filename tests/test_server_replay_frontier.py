@@ -53,6 +53,7 @@ from zeta.server.event_contract import NOTIFICATION_WIRE_EVENTS
 from zeta.server.protocol import EventDescriptor
 from zeta.server.server import _Client
 from zeta.server.session_replay import DeferredFrame, rows
+from zeta.session_incarnation import current_owner
 from zeta.storage_format import advance
 
 pytest_plugins = ("tests.support.socket_fixtures",)
@@ -72,6 +73,7 @@ CONTROLLER_FEATURES = (
     "child_recovery",
 )
 WINDOW_FEATURES = ("session_tree_budget_v1", "session_tree_budget_windows_v1")
+WATCH_FEATURES = ("watch_v1",)
 Route = tuple[EventDescriptor, str]
 
 
@@ -486,6 +488,16 @@ async def _background(
     )
 
 
+def _seed_child_watch_result(store: Any) -> None:
+    owner = current_owner(store._storage_lease.home, store.session_id)
+    assert owner is not None
+    store._append_row("notification", {
+        **notification_payloads()["watch_result"],
+        "owner": {"session_id": store.session_id, "incarnation_id": owner.source_incarnation_id, "run_id": None},
+        "result": {"selector": "child", "handle": f"{store.session_id}:1", "state": "completed"},
+    })
+
+
 NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
     EventDescriptor.SUB_AGENT_RECEIPT: lambda store: seed_completion(store,
         "child-done", child_session_path="/tmp/child", description="child", status="completed", text="done"
@@ -511,6 +523,7 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
     EventDescriptor.CHILD_QUESTION: lambda store: seed_child_question(store,
         child_instance_id="child-q", question_id="question-1", question="which?"
     ),
+    EventDescriptor.WATCH_RESULT: lambda store: _seed_child_watch_result(store),
     EventDescriptor.CHILD_QUESTION_WITHDRAWN: lambda store: (
         seed_child_question(store,
             child_instance_id="child-w", question_id="question-2", question="which?"
@@ -695,6 +708,9 @@ async def _run_scenario(tmp_path: Path, transport: Transport, name: str) -> tupl
     elif name == "context_association":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
         controller_extra = join_extra = ("notification_context_terminal_association_v1",)
+    elif name == "notification_watch_result":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+        controller_extra = observer_extra = join_extra = WATCH_FEATURES
     elif name == "window_budget_warning":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
         controller_extra = observer_extra = join_extra = WINDOW_FEATURES
@@ -831,7 +847,11 @@ def test_every_serve_event_kind_has_a_route_or_is_never_published() -> None:
 async def test_every_notification_kind_reaches_every_replay_stream(
     tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    serve = await _serve(tmp_path, transport, FakeBackend([]))
+    # watch_result is gated on watch_v1, which needs the current stored epoch
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+    serve = await _serve(
+        tmp_path, transport, FakeBackend([]), controller_extra=WATCH_FEATURES, observer_extra=WATCH_FEATURES
+    )
     assert serve.server.connections is not None
     entered, release = asyncio.Event(), asyncio.Event()
     run_read = serve.server.connections.run_read
@@ -930,6 +950,8 @@ async def test_a_stalled_observer_is_evicted_alone(
         observer_stream = (await serve.join(serve.observer))["replay"]["stream_id"]
         # test-contract: seam one observer's socket stops draining after its first delta
         monkeypatch.setattr(_Client, "_write_physical", stall_observer)
+        # its pending write already counts as a stopped peer, not a burst
+        monkeypatch.setattr("zeta.server.session_replay.output.WRITER_STALL_SECONDS", 0)
         count = 72  # past one stream's record cap, checked below
         await _delta_burst(serve, count)
         assert _stream_frames(await serve.live(serve.controller)) == [("assistant_delta", controller_stream)] * count, (

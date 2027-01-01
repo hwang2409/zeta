@@ -286,7 +286,7 @@ def make_builds(tmp_path):
                  "subscription_proxy/status.py", "upgrade/__init__.py", "upgrade/_receipt.py",
                  "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py", "upgrade/hooks.py",
                  "upgrade/host.py", "upgrade/drain.py", "upgrade/reopen.py", "upgrade/_launch.py", "cli/__init__.py",
-                 "cli/process_name.py"):
+                 "cli/process_name.py", "locking/__init__.py"):
         destination = package / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, destination)
@@ -466,7 +466,8 @@ named = []
 
 def run(*, name_process, enter):
     # Stand-in for `cli.main._main`: name only on a writing route, then enter on every route.
-    if sys.argv[2] != 'readonly':
+    # On macOS the console entry names a writing route itself, before the host imports.
+    if name_process is not None and sys.argv[2] != 'readonly':
         name_process()
     enter()
     activated = []
@@ -479,7 +480,7 @@ def run(*, name_process, enter):
         asyncio.run(hooks.serve_startup(home, reopen_root))
     print(json.dumps({'pid': os.getpid(), 'armed': armed, 'activated': activated,
                       'pending': [claim.root.session_id for claim in life.pending_reopens(home=home, surface='serve')],
-                      'admitting': hooks.tui_input_admission(None), 'args': sys.argv[1:], 'named': named}))
+                      'admitting': hooks.tui_input_admission(None, settles=False), 'args': sys.argv[1:], 'named': named}))
     return 0
 
 
@@ -503,6 +504,7 @@ if hooks.HANDOFF_ENV in os.environ or 'FIXTURE_ALIASED' in os.environ:
         sys.modules['zeta.cli.main'] = types.SimpleNamespace(main=run)  # no real host imports
 
     process_name._name_console_process = name_process
+    process_name._UNNAMED_ROUTES = frozenset({'readonly'})
     process_name.cli_startup = startup_then_host
     sys.exit(process_name.main())
 

@@ -22,6 +22,7 @@ import pytest
 from tests.support.notification_fixtures import notification_payloads
 from zeta import storage_format
 from zeta.accounts import model_listings
+from zeta.accounts import pool as pool_format
 from zeta.accounts.store import _read_publication_pending
 from zeta.acp.config import load_acp_config
 from zeta.agent.receipt import encode_json
@@ -326,6 +327,17 @@ def test_strict_production_validators_are_bound_to_registry(
     }
     claim = {"version": 1, "matches": [match]}
     validate_registration = store_entry("notification_context_registered")
+    pool_row = {
+        "version": 1,
+        "picks": {"codex:first": [{"at": 1.0, "model": "gpt-5.6-luna"}]},
+        "marks": {"codex:first": {"cause": "rate_limit", "until": 2.0}},
+        "extra_usage": {"codex:first": True},
+        "login": {"codex:second": 3.0},
+        "alert": {
+            "episode": "e1", "accounts": ["codex:first"], "classes": ["default"],
+            "refs": {"codex:first": "r1"}, "session_id": None, "attention_id": None, "opened_at": 4.0,
+        },
+    }
 
     def exact(label: str, fields: set[str]) -> Validator:
         return lambda payload: _exact_dict(payload, fields, label)
@@ -991,6 +1003,23 @@ def test_strict_production_validators_are_bound_to_registry(
         ShapeCase(
             "account_model_listing.attempt", model_listings._attempt, listing["attempt"],
             frozenset(listing["attempt"]),
+        ),
+        ShapeCase(
+            "account_pool",
+            lambda row: pool_format.decode_pool(json.dumps(row).encode()),
+            pool_row, frozenset(pool_row),
+        ),
+        # test-contract: seam the pool's nested-row validators, the owners of these key sets.
+        ShapeCase("account_pool.pick", pool_format._pick, pool_row["picks"]["codex:first"][0], frozenset({"at", "model"})),
+        # test-contract: seam the pool's nested-row validators, the owners of these key sets.
+        ShapeCase("account_pool.mark", pool_format._mark, pool_row["marks"]["codex:first"], frozenset({"cause", "until"})),
+        # test-contract: seam the pool's nested-row validators, the owners of these key sets.
+        ShapeCase("account_pool.alert", pool_format._alert, pool_row["alert"], frozenset(pool_row["alert"])),
+        ShapeCase(
+            "account_pool_wake",
+            # test-contract: seam the pool.wake decoder, the owner of this key set.
+            lambda row: pool_format._decode_wake(json.dumps(row).encode()),
+            {"version": 1, "seq": 3}, frozenset({"version", "seq"}),
         ),
         ShapeCase(
             "memory_history_provenance",
@@ -2104,6 +2133,13 @@ def test_strict_production_validators_are_bound_to_registry(
             {"code": "usage_limit", "resets_at": "2026-12-31T00:00:00Z"},
             frozenset({"code"}),
         ),
+        *_watch_shape_cases(tmp_path),
+        ShapeCase(
+            "runtime_lease_owner",
+            lambda record: _lease_owner_read(tmp_path, record),
+            {"execution_epoch": "e" * 32, "pid": 1, "process_start": None, "surface": "serve", "control": "/tmp/s.sock"},
+            frozenset(),
+        ),
     ]
 
     try:
@@ -2136,6 +2172,78 @@ def test_strict_production_validators_are_bound_to_registry(
     finally:
         os.close(account_fd)
         store.close()
+
+
+def _lease_owner_read(tmp_path: Path, record: dict[str, object]) -> bool:
+    from zeta.core.session_execution import _owner_record
+
+    path = tmp_path / "runtime.lease"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return _owner_record(fd) is not None
+    finally:
+        os.close(fd)
+
+
+def _watch_shape_cases(tmp_path: Path) -> list[ShapeCase]:
+    from tests.support.notification_fixtures import notification_payloads
+    from zeta.core.checkpoints import ConversationEntry as Entry
+    from zeta.core.store._validation import validate_watch_result_data
+    from zeta.watch.effects import external_selector
+    from zeta.watch.input import result_message, validate_committed_input
+    from zeta.watch.ledger import Record, _Rows
+    from zeta.watch.polling import _Cadence
+    from zeta.watch.references import _NAME as REFS_NAME
+    from zeta.watch.references import _read as read_refs
+    from zeta.watch.service import _selector
+
+    watch_dir = tmp_path / "watch"
+    watch_dir.mkdir()
+
+    def stored(name: str, reader: Callable[[int], object]) -> Validator:
+        def validate(payload: dict[str, object]) -> object:
+            (watch_dir / name).write_text(json.dumps(payload))
+            fd = os.open(watch_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                return reader(fd)
+            finally:
+                os.close(fd)
+
+        return validate
+
+    result = dict(notification_payloads()["watch_result"])
+    watch_id = "c" * 32
+    external = {"selector": "gh_run", "repo": "owner/repo", "run_id": 1, "attempt": 1}
+    watch_input = {**result, "result_id": watch_id, "result": {**external, "conclusion": "success"}}
+    message = result_message(watch_id, watch_input["result"])
+    record = {"state": "pending", "spec": {"selector": "child", "handle": "root:1"},
+              "binding": {"principal": "owner"}, "result": None}
+    ledger = {"version": 1, "owner": "owner", "watches": {watch_id: record}, "operations": {}}
+    operation = {"watches": [watch_id], "fingerprint": "d" * 64}
+    pr_checks = {"selector": "pr_checks", "repo": "owner/repo", "pr": 1, "head": "a" * 40}
+    return [
+        ShapeCase("watch_result", validate_watch_result_data, result, frozenset(result)),
+        ShapeCase("watch_result.owner", lambda owner: validate_watch_result_data({**result, "owner": owner}),
+                  result["owner"], frozenset(result["owner"])),
+        ShapeCase("watch_input_row",
+                  lambda row: validate_committed_input(Entry(1, watch_id, None, "main", "watch_input", row), message),
+                  {"message": message.to_dict(), "watch_input": watch_input, "watch_route": ["role", "switch"]},
+                  frozenset({"message", "watch_input", "watch_route"})),
+        ShapeCase("watch_ledger", lambda raw: _Rows("owner", raw), ledger, frozenset(ledger)),
+        ShapeCase("watch_ledger.operation", lambda raw: _Rows("owner", {**ledger, "operations": {"1." + "e" * 32: raw}}),
+                  operation, frozenset(operation)),
+        ShapeCase("watch_ledger.record", lambda raw: Record.load(watch_id, raw), record, frozenset(record)),
+        ShapeCase("watch_cadence", stored("cadence.json", lambda fd: _Cadence.load(fd, "cadence.json")),
+                  {"v": 1, "cursor": "", "next_allowed": 0, "in_flight": False},
+                  frozenset({"v", "cursor", "next_allowed", "in_flight"})),
+        ShapeCase("watch_references", stored(REFS_NAME, read_refs), {"version": 1, "watches": {watch_id: [None, None]}},
+                  frozenset({"version", "watches"})),
+        ShapeCase("watch_spec.child", _selector, {"selector": "child", "handle": "root:1"},
+                  frozenset({"selector", "handle"})),
+        ShapeCase("watch_spec.gh_run", external_selector, external, frozenset(external)),
+        ShapeCase("watch_spec.pr_checks", external_selector, pr_checks, frozenset(pr_checks)),
+    ]
 
 
 def test_registry_delta_requires_epoch_and_names_the_fix() -> None:
@@ -2225,7 +2333,7 @@ def test_tool_result_meta_registry_shape_is_closed_and_epoch_gated() -> None:
         **same_epoch_predecessor,
         "writer_epoch": 20,
     }
-    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR
+    assert current["writer_epoch"] == 38  # 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR, 37 account autopilot, 38 CHILD_PARK and WATCH_INPUT
     compare_registry_dumps(prior_epoch_predecessor, current)
 
 
@@ -2273,7 +2381,7 @@ def test_epoch_21_combined_registry_shapes_require_single_epoch_bump() -> None:
         ValueError, match="bump the epoch in src/zeta/storage_format.py"
     ):
         compare_registry_dumps(same_epoch_predecessor, current)
-    assert current["writer_epoch"] == 36  # 33 FLEET_DELIVERY, 34 CHILD_NOTICE_DISPOSITION, 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR
+    assert current["writer_epoch"] == 38  # 35 CHILD_CANCEL_REASON, 36 COMPACT_COMPLETION_MIRROR, 37 account autopilot, 38 CHILD_PARK and WATCH_INPUT
     compare_registry_dumps(
         {**same_epoch_predecessor, "writer_epoch": 20},
         current,

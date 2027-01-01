@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
@@ -18,18 +19,21 @@ from rich.text import Text
 from .._unix_permissions import private_temp_parent
 from ..accounts import AccountId, AccountStore
 from ..accounts.home import AccountHome, AccountHomes
-from ..config.settings import SettingsError
+from ..config.settings import SettingsError, load_settings
 from ..core import session as session_paths
 from ..core.project_context import (
     PromptArgumentError,
     associate_project_discovery,
+    discover_project,
     load_project_context,
     project_context_projection_for_discovery,
+    resolve_project_context,
     resolve_project_context_from_projects,
     resolve_prompt_argument,
 )
 from ..core.resume_candidates import project_filter, read_projects, resume_candidates
 from ..core.session import (
+    OpenedSession,
     SessionError,
     SessionManager,
     SessionMetadata,
@@ -39,6 +43,8 @@ from ..core.session import (
     format_relative_age,
     persist_metadata_change,
 )
+from ..durable_roles import RoleError
+from ..durable_roles.host import open_root, role_target, unhosted_role_notices
 from ..first_run import LaunchInput, NeedsSetup, Ready, Resume, SetupRequired, check
 from ..models.catalog import REMOVED_PROVIDER_ERROR
 from ..project_context.projection import compose_with_stable_projection
@@ -48,6 +54,7 @@ from ..runtime import compose_runtime
 from ..runtime.backend_state import PreparedBackendState, prepare_session_budget
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
+from ..runtime.role_resume import close_opened
 from ..runtime.update_notice import subscribe_tui_update_notice
 from ..skills import (
     discover_session_skills,
@@ -62,6 +69,7 @@ from ..tools._shared.process import (
 from ..tools.code._guest import missing_runtime_notice
 from ..upgrade.hooks import tui_root_opening
 from ..upgrade.reopen import verify_opened_root
+from ..watch.host_authority import DeploymentGate, host_watch_effects, host_watch_notice
 from . import early_keys
 from . import theme as _theme
 from .key_bindings import KeybindingError, resolve_keybindings
@@ -272,7 +280,7 @@ def create_app(
     try:
         with ExitStack() as cleanup:
             app = _create_app_with_root(
-                args, launch, ready, guide, ephemeral_root, cleanup, account_warnings, account_homes
+                args, launch, ready, guide, ephemeral_root, cleanup, account_warnings, account_homes,
             )
             cleanup.pop_all()
             return app
@@ -282,6 +290,49 @@ def create_app(
 
             shutil.rmtree(ephemeral_root, ignore_errors=True)
         raise
+
+
+def _open_root(
+    manager: SessionManager, root_id: str, foreground: bool, homes: AccountHomes | None,
+) -> OpenedSession:
+    try:
+        return open_root(manager, root_id, foreground=foreground, effects=manager.watch_effects, homes=homes)
+    except RoleError as exc:
+        raise SessionError(str(exc)) from None
+
+
+def _open_role_root(
+    manager: SessionManager, args: argparse.Namespace, cwd: Path, foreground: bool, homes: AccountHomes | None,
+) -> OpenedSession:
+    """`zeta --role <name or id> [--new]`: the role's project comes from this directory."""
+    registry = manager.project_registry
+    if registry is None:
+        raise SessionError("--role needs the project registry")
+    try:
+        project = resolve_project_context(discover_project(str(cwd), user_home=manager.user_home), registry)
+        if project is None:
+            raise SessionError("--role needs a registered project in this directory")
+        target = role_target(
+            manager, project.project_id, args.role, new=bool(getattr(args, "new", False)), cwd=str(cwd),
+            launch=(getattr(args, "provider", None), getattr(args, "model", None)),
+        )
+        return open_root(
+            manager, target.root_id, foreground=foreground, effects=manager.watch_effects, homes=homes, target=target,
+        )
+    except RoleError as exc:
+        raise SessionError(str(exc)) from None
+
+
+def _role_notices(manager: SessionManager, opened: OpenedSession | None, project_id: str | None) -> tuple[str, ...]:
+    took_over = getattr(opened, "took_over", None)
+    record = getattr(opened, "record", None)
+    own = (took_over.notice(record.label),) if took_over is not None and record is not None else ()
+    root = opened.metadata.session_id if opened is not None else None
+    return own + unhosted_role_notices(manager, project_id, root)
+
+
+def _interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def _ready(launch: LaunchInput, guide: Callable[[LaunchInput, NeedsSetup], Ready] | None) -> Ready:
@@ -338,7 +389,26 @@ def _create_app_with_root(
     resume_id = getattr(args, "resume", None)
     resuming = continue_session or resume_id is not None
     explicit_resume = resume_id is not None
-    if resuming:
+    role_id = getattr(args, "role", None)
+    headless = getattr(args, "prompt", None) is not None
+    # Only an interactive TUI takes a role over; `zeta -p` reports the holder.
+    foreground = not headless
+    if resuming or role_id is not None:
+        # Watch authority is home-level; a role root's open needs it before the claim.
+        watch_gate = DeploymentGate.tui(runtime_home, interactive=not headless and _interactive())
+        try:
+            home_settings = load_settings(home=runtime_home).settings
+        except SettingsError as exc:
+            raise SessionError(str(exc)) from exc
+        manager.watch_effects = host_watch_effects(home_settings, watch_gate)
+    if role_id is not None:
+        if ephemeral:
+            raise SessionError("--role cannot run with --no-session")
+        opened = _open_role_root(manager, args, invocation_cwd, foreground, account_homes)
+        cleanup.callback(close_opened, opened)
+        resume_id = opened.metadata.session_id
+        resuming = explicit_resume = True
+    if role_id is None and resuming:
         if resume_id == "":
             if guide is None:
                 raise SessionError("--resume requires a session ID without a terminal")
@@ -363,14 +433,15 @@ def _create_app_with_root(
         if resume_id is not None:
             resume_id = manager.resolve_id(resume_id, min_prefix_length=4)
             with tui_root_opening(runtime_home, resume_id):
-                opened = manager.open(resume_id)
-                cleanup.enter_context(opened.store)
+                opened = _open_root(manager, resume_id, foreground, account_homes)
+                cleanup.callback(close_opened, opened)
                 # under the opened root's execution lease, before composition
                 verify_opened_root(home=runtime_home, session_id=resume_id)
         else:
-            recent = manager.find_most_recent(cwd=invocation_cwd)
-            opened = manager.open(recent.session_id)
-            cleanup.enter_context(opened.store)
+            resume_id = manager.find_most_recent(cwd=invocation_cwd).session_id
+            opened = _open_root(manager, resume_id, foreground, account_homes)
+            cleanup.callback(close_opened, opened)
+    if resuming:
         metadata = opened.metadata
         if metadata.provider == "fake":
             raise SessionError(REMOVED_PROVIDER_ERROR)
@@ -380,6 +451,9 @@ def _create_app_with_root(
         )), guide)
     assert ready is not None
     discovery, loaded_settings, config = ready.discovery, ready.loaded_settings, ready.config
+    watch_gate = DeploymentGate.tui(runtime_home, interactive=not headless and _interactive())
+    manager.watch_effects = host_watch_effects(loaded_settings.settings, watch_gate)
+    watch_notice = host_watch_notice(loaded_settings.settings, watch_gate)
     effective_cwd = discovery.cwd
     repo_root = discovery.primary_root or discovery.cwd
     project_dir = (invocation_cwd if explicit_resume else repo_root) / ".zeta"
@@ -476,7 +550,10 @@ def _create_app_with_root(
         )
     recency: _SessionRecency | None = None
     pending_override = None
+    # the stored model at startup: a model the session moved to since then stands over the override
+    startup_model: str | None = None
     if resuming and ready.provider_model_override:
+        startup_model = metadata.model
         pending_override = (
             provider if provider != metadata.provider else None,
             model if model != metadata.model else None,
@@ -487,26 +564,29 @@ def _create_app_with_root(
         if pending_override is not None:
             selected_provider = pending_override[0] or metadata.provider
             selected_model = pending_override[1] or metadata.model
+            # a root failover that switched model since startup stands over the override; the stored model
+            # is the proof, so a cancel inside the switch commit (metadata moved, error raised) counts too
+            if loop.account_context.metadata.model == startup_model:
 
-            def prepare(current: SessionMetadata) -> SessionMetadata:
-                return manager._apply_session_settings(
-                    current,
-                    model=selected_model,
-                    approval_mode=current.approval_mode
-                    or approval_policy.default.value,
-                    budget=loop.context_assembler.token_budget,
-                    provider=selected_provider,
-                    model_fallback=current.model_fallback,
+                def prepare(current: SessionMetadata) -> SessionMetadata:
+                    return manager._apply_session_settings(
+                        current,
+                        model=selected_model,
+                        approval_mode=current.approval_mode
+                        or approval_policy.default.value,
+                        budget=loop.context_assembler.token_budget,
+                        provider=selected_provider,
+                        model_fallback=current.model_fallback,
+                    )
+
+                authoritative = await loop.account_context.switch_model(
+                    loop, prepare=prepare, build_backend=lambda _current: None
                 )
-
-            authoritative = await loop.account_context.switch_model(
-                loop, prepare=prepare, build_backend=lambda _current: None
-            )
-            if (
-                authoritative.provider != selected_provider
-                or authoritative.model != selected_model
-            ):
-                raise OSError("session override was not persisted")
+                if (
+                    authoritative.provider != selected_provider
+                    or authoritative.model != selected_model
+                ):
+                    raise OSError("session override was not persisted")
             pending_override = None
         if recency is not None:
             recency.refresh()
@@ -517,11 +597,13 @@ def _create_app_with_root(
         openai_metadata = None
         previous_model = metadata.model
         previous_metadata = loop.openai_metadata
+        # /model stays on the session's provider, which a root failover to another provider moves
+        session_provider = context.metadata.provider
 
         def prepare(current: SessionMetadata) -> SessionMetadata:
             nonlocal openai_metadata
             budget, _, openai_metadata = prepare_session_budget(
-                home, config.openai_endpoints, provider, model_name,
+                home, config.openai_endpoints, session_provider, model_name,
                 stored_budget=current.compaction_budget, stored_pin=current.budget_pinned,
             )
             return manager._apply_session_settings(
@@ -529,7 +611,7 @@ def _create_app_with_root(
                 model=model_name,
                 approval_mode=current.approval_mode or approval_policy.default.value,
                 budget=budget,
-                provider=provider,
+                provider=session_provider,
                 model_fallback=current.model_fallback,
             )
 
@@ -555,7 +637,7 @@ def _create_app_with_root(
         authoritative = await context.switch_model(
             loop, prepare=prepare, build_backend=prepare_backend
         )
-        if authoritative.provider != provider or authoritative.model != model_name:
+        if authoritative.provider != session_provider or authoritative.model != model_name:
             raise OSError("session model was not persisted")
         pending_override = None
         return authoritative
@@ -647,7 +729,10 @@ def _create_app_with_root(
         + project_registry_notice
         + external_tools.notices
         + theme_notices
-        + tuple(filter(None, (missing_runtime_notice(),)))
+        + tuple(filter(None, (missing_runtime_notice(), watch_notice)))
+        + _role_notices(manager, opened, metadata.project_id if resuming else (
+            session_project.project_id if session_project is not None else None
+        ))
     )
     startup_warnings = (
         tuple(loaded_settings.warnings) + external_tools.warnings + account_warnings

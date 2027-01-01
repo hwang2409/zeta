@@ -13,12 +13,13 @@ import os
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..core.fsio import write_all
+from ..locking import open_created
 from ..providers.stream_diagnostics import write_stream_diagnostic
 from ..storage_format import PatchRecords, SetValue, StorageFormatError, WriterLease
 
@@ -323,12 +324,13 @@ class ReconciliationState:
         )
 
     def next_retry_after(
-        self, *, exclude: frozenset[str] = frozenset()
+        self, schedulable: Callable[[ReconciliationWork], bool]
     ) -> float | None:
+        """Return the earliest retry time among the failed ranges `schedulable` accepts."""
         values = [
-            float(item["retry_after"])
-            for item in self._value["pending_failures"]
-            if item["key"] not in exclude
+            work.retry_after
+            for work in map(self._parse_work, self._value["pending_failures"])
+            if schedulable(work)
         ]
         return min(values) if values else None
 
@@ -921,7 +923,7 @@ class ReconciliationState:
             for item in records
         )
         archive_existed = self.receipts_path.exists()
-        fd = os.open(
+        fd = open_created(
             self.receipts_path,
             os.O_WRONLY | os.O_APPEND | os.O_CREAT,
             0o600,

@@ -91,9 +91,9 @@ def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in ("test-pr.sh", "test_pr.py", "test_pr_owner.py", "test_pr_xdist.py", "test_slot.py"):
         shutil.copy2(RUNNER.with_name(name), repo / "scripts" / name)
     (repo / "src" / "zeta" / "__init__.py").touch()
-    core = Path("src/zeta/worktrees/__init__.py")
-    (repo / core).parent.mkdir()
-    shutil.copy2(ROOT / core, repo / core)
+    for core in (Path("src/zeta/worktrees/__init__.py"), Path("src/zeta/locking/__init__.py")):
+        (repo / core).parent.mkdir()
+        shutil.copy2(ROOT / core, repo / core)
     (repo / "tests" / "test_deleted.py").touch()
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "test")

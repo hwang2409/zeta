@@ -42,9 +42,27 @@ RECENT_ROW_WINDOW = 1024
 
 
 WAKE_START = "wake_start"
+WATCH_RECEIPT = "watch_receipt"  # Projected history type; never stored.
 NOTIFICATION_MARKERS = frozenset({"notification_ack", "notification_tui_presented"})
 # Read-time keys a history page adds to an entry's data; never stored.
 _DERIVED_KEYS = ("_accepted_message", "_settled", "_notification")
+
+
+def _is_committed_watch_input(entry_type: str, data: Mapping[str, object]) -> bool:
+    return entry_type == "message" and "watch_input" in data
+
+
+def project_history_entry(entry: ConversationEntry) -> ConversationEntry:
+    """Replace a validated watch singleton with its one public history card.
+
+    The commit owns the receipt. Ack/presentation markers stay delivery facts;
+    only real notification rows can move their card to a settling marker.
+    """
+    if not _is_committed_watch_input(entry.type, entry.data):
+        return entry
+    from ...agent.turn_limit import project_notification_data
+
+    return replace(entry, type=WATCH_RECEIPT, data=project_notification_data(entry.data["watch_input"]))
 
 
 def history_for_new_session(
@@ -149,6 +167,8 @@ def history_for_new_session(
 
 
 def starts_next_group(entry_type: str, data: Mapping[str, object]) -> bool:
+    if _is_committed_watch_input(entry_type, data):
+        return True
     if entry_type == "message":
         from .notification_context import STAGED_CONTEXT
 
@@ -528,6 +548,8 @@ def searchable_units(
 ) -> tuple[str, ...]:
     """Return the visible search text for each unit painted by root replay."""
 
+    if _is_committed_watch_input(entry_type, data):
+        return ()  # Do not index the private model singleton.
     if entry_type == "message":
         try:
             message = Message.from_dict(data["message"])

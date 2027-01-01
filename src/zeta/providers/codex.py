@@ -60,7 +60,6 @@ from .transport import (
     StreamProgressDiagnostics,
     build_response_error,
     cleanup_transport,
-    close_transport_resources,
     HTTP_ERROR_BODY_LIMIT,
     http_error_detail,
     is_control_exception,
@@ -252,10 +251,7 @@ class CodexBackend(CompletionBackend):
         self._lease.retire()
 
     async def aclose(self, *, report_failure=None):
-        self._lease.start_close()
-        return await close_transport_resources(
-            self._lease.aclose(report_failure), report_failure=report_failure
-        )
+        return await self._lease.aclose_owner(report_failure=report_failure)
 
     async def _refresh_token(self) -> str:
         return await self._lease.refresh(self.token_store.refresh_token)
@@ -400,6 +396,7 @@ class CodexBackend(CompletionBackend):
                     http_error_type=CodexHTTPError,
                     diagnostics_path=self.diagnostics_path,
                     provider="codex",
+                    lease=self._lease,
                 )
             except BaseException as exc:
                 primary_exception = exc

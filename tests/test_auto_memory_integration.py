@@ -656,3 +656,119 @@ async def test_attention_fork_runtime_does_not_enter_project_transcript_index(
     )
     assert index.search("normalindexcanary")
     assert index.search("forkonlyindexcanary") == ()
+
+
+class _HeadlessMemoryBackend(CompletionBackend):
+    """Answer the main turn slowly; hold every memory extraction until the process closes it."""
+
+    def __init__(self, memory_prompts: list[str]) -> None:
+        self.memory_prompts = memory_prompts
+
+    @owned_completion
+    async def complete(
+        self, messages: Sequence[Message], tools: Sequence[ToolSchema]
+    ) -> AsyncIterator[StreamEvent]:
+        del tools
+        prompt = "".join(
+            block.text
+            for message in messages
+            for block in message.content
+            if isinstance(block, TextContent)
+        )
+        if "Completed transcript rows:" in prompt:
+            self.memory_prompts.append(prompt)
+            # test-contract: latency a real extraction request outlasts the close grace
+            await asyncio.sleep(30)
+        # test-contract: latency a real main turn outlives the memory worker's first step
+        await asyncio.sleep(0.5)
+        reply = Message(MessageRole.ASSISTANT, [TextContent("done")])
+        yield StreamEvent(
+            StreamEventType.MESSAGE_END,
+            message=reply,
+            data={"usage": {"input_tokens": 1, "output_tokens": 1}},
+        )
+
+
+def test_one_shot_resume_leaves_a_large_memory_backlog_to_next_long_lived_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import zeta.memory.auto as auto_module
+    from zeta.cli.main import build_parser
+    from zeta.core.session import env_home
+    from zeta.runtime.headless import run_headless
+    from zeta.tui import app as tui_app
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    home = env_home()
+    manager = SessionManager(home)
+    project = manager.project_registry.create_project("demo", "scope", workspace)
+    manager.project_registry.initialize_memory(project.project_id)
+    manager.project_registry._create_entry_memory_for_test(project.project_id, memory_profile("zeta"))
+    memory_prompts: list[str] = []
+    monkeypatch.setattr(
+        tui_app,
+        "build_backend",
+        lambda provider, model, **_kwargs: (_HeadlessMemoryBackend(memory_prompts), model or "gpt-5.6-luna"),
+    )
+    parser = build_parser()
+    # the backlog: two turns written while automatic memory was off, so the cursor stays at 0
+    for resume, text in (([], "durable decision one"), (["--continue"], "durable decision two")):
+        args = parser.parse_args(["--provider", "codex", "--no-auto-memory", *resume, "-p", text])
+        assert run_headless(args, args.prompt) == 0
+    sessions = [item for item in manager.list_sessions() if item.cwd == str(workspace.resolve())]
+    assert len(sessions) == 1
+    session_id = sessions[0].session_id
+
+    one_shot = parser.parse_args(["--provider", "codex", "--continue", "-p", "one more"])
+    with monkeypatch.context() as patch:
+        # test-contract: seam a backlog of more than one request; a one-shot extracts a smaller one
+        patch.setattr(auto_module, "_MAX_TRANSCRIPT_CHUNK_BYTES", 64)
+        assert run_headless(one_shot, one_shot.prompt) == 0
+    capsys.readouterr()
+
+    # a one-shot leaves the backlog alone: no extraction request, so close has nothing to wait on
+    assert memory_prompts == []
+
+    # the next long-lived owner still finds the whole backlog behind the cursor and extracts it
+    asyncio.run(_long_lived_catch_up(home, workspace, session_id, project.project_id))
+
+
+async def _long_lived_catch_up(home: Path, workspace: Path, session_id: str, project_id: str) -> None:
+    config = _resolve(home)
+    manager = SessionManager(home)
+    memory_backend = _MemoryScriptBackend()
+
+    def backend_builder(provider: str, model: str | None, **kwargs: object):
+        del provider, kwargs
+        return memory_backend, model or "unused"
+
+    composition = await asyncio.to_thread(
+        compose_runtime,
+        home=home,
+        cwd=workspace,
+        manager=manager,
+        config=config,
+        provider="codex",
+        model="unused-main",
+        project_context=ProjectContext("system", ()),
+        backend_builder=backend_builder,
+        skill_catalog=SkillCatalog.empty(),
+        agent_catalog=AgentCatalog.empty(),
+        opened=await asyncio.to_thread(manager.open, session_id),
+    )
+    reconciler = composition.memory_reconciler
+    assert reconciler is not None
+    try:
+        assert reconciler.last_reconciled_seq == 0
+        await reconciler.drain()
+        assert len(memory_backend.prompts) == 1
+        extracted = json.loads(memory_backend.prompts[0].split("Completed transcript rows:", 1)[1].strip())
+        texts = json.dumps(extracted)
+        for text in ("durable decision one", "durable decision two", "one more"):
+            assert text in texts
+        assert reconciler.last_reconciled_seq == extracted[-1]["seq"]
+    finally:
+        await composition.loop.close()
+        await asyncio.to_thread(composition.opened.store.close)

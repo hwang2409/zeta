@@ -17,13 +17,12 @@ from tests.support.owned import await_or_fail
 from tests.support.replay_transport import connect_replay, negotiate, replay_server
 from tests.test_server_login import callback
 from tests.test_server_replay_table import _backend_factory
-from zeta.accounts import AccountId, AccountStore, AccountUsage
+from zeta.accounts import AccountId, AccountStore, AccountUsage, remote_login
 from zeta.accounts.session import SessionAccountContext
 from zeta.core import login_flow
 from zeta.oauth import OAuthTokens
 from zeta.providers import login as providers
 from zeta.server import accounts
-from zeta.server import login as server_login
 from zeta.server.runtime import ServerRuntime
 from zeta.server.server import _Client
 
@@ -86,9 +85,9 @@ async def start_login(client, monkeypatch):
     async def exchange(*args):
         return OAuthTokens(*("opaque-fixture",) * 2, 4_000_000_000)
 
-    build_provider = server_login.build_login_provider
+    build_provider = remote_login.build_login_provider
     monkeypatch.setattr(
-        server_login, "build_login_provider",
+        remote_login, "build_login_provider",
         lambda *args: replace(build_provider(*args), callback_port=0),
     )
     monkeypatch.setattr(providers, "build_anthropic_authorization_url", authorization_url)
@@ -187,7 +186,7 @@ async def test_account_intervals_do_not_overlap(tmp_path, monkeypatch, transport
         result = await b.response(6)
         assert order == ["first released", "second entered"], "competing account operation entered before the first released"
         if first == "publication":
-            login_task = next(c.logins.tasks["claude"] for c in server.connections.clients() if "claude" in c.logins.tasks)
+            login_task = next(c.logins.attempts["claude"].task for c in server.connections.clients() if "claude" in c.logins.attempts)
             await await_or_fail(asyncio.shield(login_task), what="settle login")
             assert (await a.request(7, "login_status", {"provider": "claude"}))["result"] == {"state": "succeeded"}
         else:

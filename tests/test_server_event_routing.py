@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
+from tests.support.notification_fixtures import notification_payloads
 from tests.support.owned import await_or_fail
 from tests.support.replay_transport import (
     Transport,
@@ -20,7 +21,7 @@ from zeta.mcp.forms import FormConnection, FormOperation
 from zeta.protocol.types import StreamEvent, StreamEventType, TextContent, ToolCall
 from zeta.server.event_contract import NOTIFICATION_WIRE_EVENTS
 from zeta.server.protocol import Access, EventDescriptor
-from zeta.storage_format import advance
+from zeta.storage_format import FEATURE_EPOCHS, StorageFeature, advance
 
 
 @pytest.mark.parametrize(("transport", "case"), [
@@ -31,13 +32,14 @@ from zeta.storage_format import advance
     ("unix", "parked"), ("unix", "replay-terminal"), ("unix", "legacy-precommit"),
     ("unix", "notification-context"), ("websocket", "notification-context"),
     ("unix", "budget-config"), ("websocket", "budget-config"),
+    ("unix", "watch-result"), ("websocket", "watch-result"),
     ("unix", "attention-forms"), ("websocket", "attention-forms"),
 ])
 @pytest.mark.asyncio
 async def test_event_routing_table(tmp_path: Path, transport: Transport, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(EventDescriptor) == 60  # main adds model_successor, fleet adds fleet_message
+    assert len(EventDescriptor) == 62  # main adds model_successor, fleet_message, account_failover; the feature adds watch_result
     assert Counter(event.destination for event in EventDescriptor) == {
-        "session": 56, "connection": 2, "global": 2,
+        "session": 58, "connection": 2, "global": 2,
     }
     # fleet_message: a session notification for owner, subscribers and read observers, replayed from the transcript.
     fleet = EventDescriptor.FLEET_MESSAGE
@@ -45,6 +47,7 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
     assert NOTIFICATION_WIRE_EVENTS["fleet_message"] is fleet
     assert EventDescriptor.SESSION_TREE_BUDGET_WINDOW_CHANGED.features == {"session_tree_budget_windows_v1"}
     assert EventDescriptor.MODEL_SUCCESSOR.features == {"model_successor_v1"}
+    assert EventDescriptor.ACCOUNT_FAILOVER.features == {"account_failover_v1"}
     assert EventDescriptor.ATTENTION_FORMS_CHANGED.destination == "session"
     assert EventDescriptor.ATTENTION_FORMS_CHANGED.features == {"attention_form_v1"}
     assert EventDescriptor.ATTENTION_FORMS_CHANGED.access is Access.CONTROLLER_READ
@@ -53,6 +56,8 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=17)
     elif case == "budget-config":
         await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=23)
+    elif case == "watch-result":
+        await asyncio.to_thread(advance, tmp_path, expected_epoch=0, target_epoch=FEATURE_EPOCHS[StorageFeature.CHILD_PARK])
     server = replay_server(tmp_path, transport, _backend_factory)
     await server.start()
     clients = [await connect_replay(server, transport) for _ in range(2)]
@@ -101,6 +106,38 @@ async def test_event_routing_table(tmp_path: Path, transport: Transport, case: s
                     if (params := frame.get("params", {})).get("event") in {claimed, associated}
                 ]
                 assert received == [(name, session_id, {"items": [expected_item]})]
+            return
+        if case == "watch-result":
+            legacy = await connect_replay(server, transport)
+            clients.append(legacy)
+            descriptor = EventDescriptor.WATCH_RESULT
+            assert descriptor.destination == "session"
+            assert descriptor.features == {"watch_v1"}
+            for client, extra in ((first, ("child_runs", "watch_v1")), (second, ("child_runs", "watch_v1")), (legacy, ("child_runs",))):
+                hello = await negotiate(client, observer=client is not first, extra=extra, protocol_version="1.2")
+                assert ("watch_v1" in hello["result"]["capabilities"]["features"]) == (client is not legacy)
+            created = await first.request(2, "new_session", {})
+            session_id = created["result"]["session"]["session_id"]
+            for client in (second, legacy):
+                joined = await client.request(2, "session_history_and_subscribe", {"session_id": session_id})
+                assert "result" in joined, joined
+            control = server.controllers.attached().control
+            [entry] = control.runtime.opened.store.append_many([("notification", notification_payloads()["watch_result"])])
+            await control._event(
+                StreamEvent(StreamEventType.AGENT_NOTIFICATION, data={**entry.data, "notification_id": entry.id}),
+                session_id=session_id,
+            )
+            receipt = {"kind": "watch_result", "origin": "notification", "result_id": entry.data["result_id"],
+                       "status": "accepted", "notification_id": entry.id}
+            for client, expected in ((first, [receipt]), (second, [receipt]), (legacy, [])):
+                await client.request(99, "status", {})
+                received = [
+                    params["data"] for frame in client.wire_received
+                    if (params := frame.get("params", {})).get("event") == descriptor.value
+                    and params["session_id"] == session_id
+                ]
+                # The receipt carries status only; owner, scope, and result evidence stay protected.
+                assert received == expected
             return
         if case == "attention-forms":
             other_controller = await connect_replay(server, transport)

@@ -36,7 +36,7 @@ pytestmark = pytest.mark.usefixtures("close_direct_test_agent_loops")
 RESETS_AT = int(time.time()) + 3 * 86400
 HOLD_TEXT = re.compile(
     r"^codex:first subscription limit until \w{3} \d\d \d\d:\d\d; "
-    r"switch account or log in to resume$"
+    r"log in to resume$"
 )
 
 
@@ -75,7 +75,7 @@ class _Held:
     def __init__(self, tmp_path: Path) -> None:
         self.context, self.opened, self.first, self.second = _account_context(tmp_path)
         now = datetime.now(UTC)
-        # exactly one fresh alternative, so recovery suggests switching to it
+        # one fresh alternative: root failover (when wired) moves to it
         AccountUsage(self.context.store)._write(
             self.second,
             UsageSnapshot(
@@ -158,14 +158,14 @@ class _Held:
 
 
 @pytest.mark.asyncio
-async def test_subscription_limit_holds_without_auto_switch_until_user_switches(
+async def test_subscription_limit_hold_without_failover_ends_at_a_user_switch(
     tmp_path: Path,
 ) -> None:
     held = await asyncio.to_thread(_Held, tmp_path)
 
     async def user_switches_after_three_polls(delay: float) -> None:
         held.waits.append(delay)
-        # one alternative account exists, yet nothing may use it before the user acts
+        # a bare loop has no root failover: one alternative exists, yet only the user's switch uses it
         assert held.tokens() == [f"Bearer {_codex_token('first')}"]
         if len(held.waits) == 3:
             await held.switch_to_second()
@@ -198,16 +198,41 @@ async def test_subscription_limit_holds_without_auto_switch_until_user_switches(
     }
     assert hold["text"] == f"codex:first {rate_limit_hold_text(hold)}"
     assert held.waits == [5, 5, 5], "the hold polls credentials and never probes before reset"
-    suggestion = next(event for event in events if event.type is StreamEventType.ACCOUNT_LIMIT)
-    assert suggestion.data["action"] == "switch"
-    assert suggestion.data["alternative"] == "codex:second"
-    assert events.index(retries[0]) < events.index(suggestion)
+    limit = next(event for event in events if event.type is StreamEventType.ACCOUNT_LIMIT)
+    assert limit.data["account"] == "codex:first"
+    assert events.index(retries[0]) < events.index(limit)
     assert held.tokens() == [
         f"Bearer {_codex_token('first')}",
         f"Bearer {_codex_token('second')}",
     ]
     assert held.loop.backend is held.backends[held.second]
     assert any(event.delta == "hello" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_one_shot_root_ends_at_a_subscription_limit_instead_of_holding(tmp_path: Path) -> None:
+    held = await asyncio.to_thread(_Held, tmp_path)
+    held.loop.one_shot = True
+
+    async def switch_at_the_first_poll(delay: float) -> None:
+        # a hold would wait here until reset; the switch only keeps a regression from hanging the test
+        held.waits.append(delay)
+        await held.switch_to_second()
+
+    held.on_wait(switch_at_the_first_poll)
+    try:
+        events = await await_or_fail(
+            _collect(held.loop.run_turn("hello", origin=MessageOrigin.USER)),
+            what="one-shot turn",
+        )
+    finally:
+        await held.close()
+
+    errors = [event.error.code for event in events if event.type is StreamEventType.ERROR]
+    assert errors == ["subscription_limit"], "headless -p has no user to log in: the limit ends the turn"
+    assert held.waits == [], "a one-shot root never waits for the reset"
+    assert held.tokens() == [f"Bearer {_codex_token('first')}"]
+    assert [event.data["account"] for event in events if event.type is StreamEventType.ACCOUNT_LIMIT] == ["codex:first"]
 
 
 @pytest.mark.asyncio

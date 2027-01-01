@@ -140,16 +140,26 @@ def eligible(*, global_enabled: bool, preset: AgentPreset, background: bool) -> 
     )
 
 
-def owned_work_descriptions(child_loop: object) -> tuple[str, ...]:
-    """Describe tasks and live children directly owned by one child."""
+def owned_work_descriptions(child_loop: object, *, wake_sources_only: bool = False) -> tuple[str, ...]:
+    """Describe tasks, live children and pending watches directly owned by one child.
 
-    children = child_loop._background_owner.owned_running(child_loop.agent_instance_id)
+    With ``wake_sources_only`` a stalled idle child is left out: it cannot wake
+    its owner, so the owner must not park on it.
+    """
+
+    owner = child_loop._background_owner
+    instance_id = child_loop.agent_instance_id
+    children = (
+        owner.owned_wake_sources(instance_id) if wake_sources_only else owner.owned_running(instance_id)
+    )
     tasks = tuple(
         (task.task_id, task.headline)
         for task in child_loop.tool_registry.background_tasks.snapshot()
         if task.running
     )
-    return tuple(description for _, description in (*children, *tasks))
+    watches = getattr(child_loop, "_runtime_watches", None)
+    pending = watches.pending_count if watches is not None else 0
+    return tuple(description for _, description in (*children, *tasks)) + ("watch",) * pending
 
 
 def register_handoff(child_loop: object) -> None:

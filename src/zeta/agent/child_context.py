@@ -21,6 +21,7 @@ from ..core.project_context import (
 from ..core.session import env_home, login_home
 from ..core.session_tree_budget import ExternalHarnessBudgetRefusal
 from ..core.slash import effective_budget_for_model
+from ..durable_roles.records import RoleError
 from ..media.image_policy import image_policy_for_provider
 from ..models.catalog import provider_for_model
 from ..path_identity import same_physical_path
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from ..core.store import ConversationStore
     from ..runtime.loop import AgentLoop
     from .child_run_owner import ChildRunTransitionOwner
+    from .source_recovery import SourceRecovery
     from .turn_limit import ChildTurnControl
 
 
@@ -95,9 +97,14 @@ async def external_spawn_refusal(loop: AgentLoop, *, controller: bool) -> dict[s
 
 
 def resolve_child_backend(
-    loop: AgentLoop, model: str, *, pinned_context: Any = None
+    loop: AgentLoop | SourceRecovery, model: str, *, pinned_context: Any = None
 ) -> tuple[CompletionBackend | None, str | ChildControlError | None]:
     """Resolve a distinct backend owner, or refuse before construction."""
+    from .source_recovery import recovery_source_of
+
+    recovery_source = recovery_source_of(loop)
+    if recovery_source is not None:
+        recovery_source.assert_authorized()
     provider = None
     if model == getattr(loop.backend, "model", None):
         if not is_owned_completion_backend(loop.backend):
@@ -109,14 +116,27 @@ def resolve_child_backend(
         except ValueError as exc:
             return None, f"agent error: {exc}"
     context = pinned_context if pinned_context is not None else getattr(loop, "account_context", None)
+    if recovery_source is not None:
+        if context is None and provider in {"claude", "codex", "openai"}:
+            return None, "agent error: original account authority required"
+        if context is not None and (
+            context.home.absolute() != recovery_source.source.home.absolute()
+            or context.metadata.session_id != recovery_source.source.root_id
+            or context.metadata.project_id != recovery_source.source.project_id
+        ):
+            raise RoleError("role source recovery unavailable")
     try:
         account_kwargs = context.backend_kwargs(provider, model) if context is not None else {}
+        if recovery_source is not None:
+            account_kwargs["home"] = recovery_source.source.home
         account = account_kwargs.get("account")
         if account is not None and (refusal := context.model_refusal(provider, model, account)) is not None:
             return None, ChildControlError("model_unavailable", detail=refusal.message(), refusal=refusal)
         store = credential_store(provider, **account_kwargs)
         if (error := child_credential_error(store, provider)) is not None:
             return None, error
+    except RoleError:
+        raise
     except AccountCredentialLockTimeoutError:
         return None, _credentials_busy()
     except (OSError, RuntimeError, ValueError) as exc:
@@ -196,8 +216,15 @@ def _load_child_project_context(
         cwd_override
         or (child_registry.cwd if child_registry is not None else loop.store.cwd)
     )
-    home_hint = loop.active_home
-    zeta_home = Path(home_hint) if home_hint else env_home()
+    from .source_recovery import recovery_source_of
+
+    recovery_source = recovery_source_of(loop)
+    if recovery_source is not None:
+        recovery_source.assert_authorized()
+        zeta_home = recovery_source.source.home
+    else:
+        home_hint = loop.active_home
+        zeta_home = Path(home_hint) if home_hint else env_home()
     discovery = discover_project(child_cwd, user_home=login_home())
     registry = loop.project_registry
     if projection is None and registry is not None:
@@ -438,7 +465,7 @@ class ChildRecoveryPolicyError(ValueError):
 
 
 async def _build_child_loop(
-    loop: AgentLoop,
+    loop: AgentLoop | SourceRecovery,
     *,
     child_backend: CompletionBackend | None,
     child_store: ConversationStore,
@@ -525,6 +552,8 @@ async def _build_child_loop(
         )
         if child_account_context is not None:
             child_registry.account_context = child_account_context
+        elif preset.harness is not None:
+            child_registry.account_context = None
         loop._background_owner.track_task_directory(child_store, child_registry.background_tasks)
         if follow_up_loop and preset.harness is None:
             register_ask_parent(
@@ -555,10 +584,13 @@ async def _build_child_loop(
                 {**usage, "_zeta_model": usage.get("_zeta_model", model or child_model)}
             )
 
+        from .source_recovery import recovery_source_of
+
+        recovery_source = recovery_source_of(loop)
         child_context = await await_joined_offload(
             _child_base_system_prompt, loop, cwd_override, child_registry
         )
-        child_scope = getattr(loop, "_live_config_scope", None)
+        child_scope = None if recovery_source is not None else getattr(loop, "_live_config_scope", None)
         child_context = _compose_child_project_context(
             child_context,
             preset,
@@ -598,6 +630,7 @@ async def _build_child_loop(
             telemetry=loop.telemetry,
             capture_recorder=loop.capture_recorder,
         )
+        child_loop._recovery_source = recovery_source
 
         if not recovering:
             child_loop.agent_profile = preset.name

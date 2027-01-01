@@ -14,6 +14,8 @@ from ...core.context_parts.code_audit import nested_approval_anchors, nested_cal
 from ...core.store._client_delivery import CLIENT_DELIVERY_METADATA
 from ...core.store._row_history import (
     NOTIFICATION_MARKERS,
+    WATCH_RECEIPT,
+    project_history_entry,
     settling_marker_ids,
     starts_next_group,
     wake_turn_start_data,
@@ -626,6 +628,7 @@ def _history_entry_rows(
 ) -> list[dict[str, object]]:
     """Project one durable entry to one atomic group of history rows."""
 
+    entry = project_history_entry(entry)
     entry_type = entry.type
     if entry_type in {"child_run_started", "child_ended"}:
         return child_run_lifecycle.history_rows(entry)
@@ -667,6 +670,8 @@ def _history_entry_rows(
         if (data := wake_turn_start_data(entry)) is not None:
             return [{"id": entry.id, "role": "system", "event": "turn_start", "data": data}]
         return [_transcript_recovery_history_row(entry)]
+    if entry_type == WATCH_RECEIPT:
+        return [_notification_row(entry.id, entry.data)]
     if entry_type == "notification":
         return [] if entry.data.get("_settled") else [_notification_row(entry.id, entry.data, mirror_payload)]
     if entry_type in NOTIFICATION_MARKERS:

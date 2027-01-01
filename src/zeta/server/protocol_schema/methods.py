@@ -247,6 +247,7 @@ DEFS: dict[str, dict[str, object]] = {
         # skills add keywords; agent profiles add their preset fields
         {
             "keywords": STRINGS, "tools": _nullable(STRINGS), "model": _nullable(STRING),
+            "model_class": _nullable(STRING),
             "allow_delegation": BOOLEAN, "accepts_follow_ups": BOOLEAN, "explicit_finish": BOOLEAN,
             "max_turns": _nullable(INTEGER),
         },
@@ -340,6 +341,16 @@ _STATE = {
 
 _NS = _nullable({"type": "integer", "minimum": 0})
 _HEX_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+# A role to open: its name or its 32-hex id (`durable_roles.resolve_role`).
+_ROLE = {"type": "string", "pattern": "^([0-9a-f]{32}|[a-z][a-z0-9-]{0,63})$"}
+_ROLE_NAME = {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9-]{0,63}$"}
+_NULLABLE_STRING = {"type": ["string", "null"]}
+_LANE_ROW = _object({
+    "lane_id": _HEX_ID, "name": STRING, "role_id": _HEX_ID, "revision": INTEGER, "queue": STRINGS,
+    "omitted_tickets": INTEGER, "current_ticket": _NULLABLE_STRING,
+    "status": _enum("idle", "ready", "reserved", "confirmed", "held"), "blocker": _NULLABLE_STRING,
+    "lead_run": _NULLABLE_STRING, "attempt": INTEGER,
+}, closed=True)
 _RANGE = {"start_ns": _NS, "end_ns": _NS, "cursor": _CURSOR}
 _PROCESS_HEALTH = _object({
     "build_sha": _nullable({"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}),
@@ -664,7 +675,6 @@ _LOGIN = _object(
     {"state": STRING},
     {"authorization_url": STRING, "warning": STRING, "error": _object({"code": STRING, "message": STRING})},
 )
-_PROVIDER = _object(optional={"provider": STRING})
 _SETTINGS = _object(
     {"model": _nullable(STRING), "approval_mode": _enum("ask", "allow", "deny")},
     {
@@ -784,6 +794,13 @@ _SESSION = {
         _object(_SESSION_ID, {"parent_run_id": STRING, "offset": _NONNEGATIVE, "limit": _LIMIT}),
         _object({"runs": _array(_ref("ChildRun"))}, {"next_offset": _NONNEGATIVE}),
     ),
+    "watch": (
+        _object({"action": {"enum": ["register", "list", "cancel", "retry"]}}, {
+            "session_id": STRING, "child_run_id": STRING, "spec": OBJECT,
+            "operation_id": STRING, "watch_id": STRING,
+        }),
+        _object({"watches": _array(OBJECT)}),
+    ),
     "child_run_send": (
         _object({"run_id": STRING, "text": STRING}, {"session_id": STRING}),
         _object({"accepted": BOOLEAN, "run_id": STRING}),
@@ -852,11 +869,19 @@ _SESSION = {
         _object({**_SESSION_ID, "account": STRING}),
         _object({"account": STRING, "replay": BOOLEAN, "account_state": STRING}),
     ),
-    "login_start": (_object(optional={"provider": STRING, "account": STRING, "profile": STRING}), _LOGIN),
-    "login_status": (_PROVIDER, _LOGIN),
-    "login_cancel": (_PROVIDER, _LOGIN),
+    "login_start": (
+        _object(optional={"provider": STRING, "account": STRING, "profile": STRING, "remote": {"const": True}}),
+        {"anyOf": [_LOGIN, _object(
+            {"login_id": STRING, "authorize_url": STRING, "expires_at": INTEGER}, {"user_code": STRING},
+        )]},
+    ),
+    "login_status": (_object(optional={"provider": STRING, "login_id": STRING}), _LOGIN),
+    "login_cancel": (_object(optional={"provider": STRING, "login_id": STRING}), _LOGIN),
     "login_complete": (
-        _object({"provider": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+        {"oneOf": [
+            _object({"provider": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+            _object({"login_id": STRING, "callback_url": {"type": "string", "maxLength": 4096}}),
+        ]},
         _object({"state": {"const": "pending"}}),
     ),
     "login_providers": (OBJECT, _object({"providers": _array(_object({"provider": STRING, "credentials_present": BOOLEAN}))})),
@@ -1063,6 +1088,23 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "owner_start_nonce": True,
         }))}),
     },
+    "account_pool_status": {
+        "params": _params(),
+        "result": _object({
+            "accounts": _array(_object({
+                "account": STRING, "label": STRING, "headroom": _nullable({"type": "number"}),
+                "picks": INTEGER, "extra_usage": BOOLEAN, "login_since": _nullable({"type": "number"}),
+                "mark": _nullable(_object({
+                    "cause": _enum("rate_limit", "usage_limit"), "until": {"type": "number"},
+                }, closed=True)),
+            }, closed=True)),
+            "alert": _nullable(_object({
+                "episode": STRING, "accounts": _array(STRING), "classes": _array(STRING),
+                "refs": OBJECT, "opened_at": {"type": "number"},
+            }, closed=True)),
+            "classes": _array(_object({"name": STRING, "models": _array(STRING)}, closed=True)),
+        }, closed=True),
+    },
     "resume_candidates": {
         "params": _params(),
         "result": _object({"sessions": _array(_object({
@@ -1079,6 +1121,50 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
                 "token_count": INTEGER, "target_tokens": INTEGER,
             }, closed=True),
         ]},
+    },
+    "role_open": {
+        "params": _params({"role_id": _ROLE}, {"new": BOOLEAN, "switch_id": _HEX_ID}),
+        "result": _object({
+            "session": _ref("SessionMetadata"), "role_id": _HEX_ID, "name": _ROLE_NAME,
+            "took_over": {"oneOf": [{"type": "null"}, _object({"surface": STRING, "pid": INTEGER}, closed=True)]},
+        }, {
+            "attached": {"const": "live_turn"}, "session_tree_budget": _ref("SessionTreeBudget"),
+            "session_tree_budget_window": _ref("SessionTreeBudgetWindow"),
+        }),
+    },
+    "state_roles": {
+        "params": _params(),
+        "result": _object({"roles": _array(_object({
+            "role_id": _HEX_ID, "name": _ROLE_NAME, "current_root": _HEX_ID, "generation": INTEGER,
+            "brief": {"type": ["string", "null"]}, "hosted_by": {"type": ["string", "null"]},
+        }, closed=True))}, closed=True),
+    },
+    "role_release": {
+        "params": _params({"role_id": _HEX_ID, "root_id": _HEX_ID}),
+        "result": _object({"released": BOOLEAN}, closed=True),
+    },
+    "state_lanes": {
+        "params": _params(),
+        "result": _object({"lanes": _array(_LANE_ROW)}, closed=True),
+    },
+    "lane_mutate": {
+        "params": _params({"action": _enum("create", "queue", "hold", "release", "retry", "skip")}, {
+            "lane_id": _HEX_ID, "role_id": _HEX_ID, "name": STRING, "worktree": STRING,
+            "tickets": _array(STRING), "ticket": STRING, "profile": STRING, "model": STRING,
+        }),
+        "result": _object({"lane": _LANE_ROW}, closed=True),
+    },
+    "device_pair_complete": {
+        "params": _params({"label": STRING}),
+        "result": _object({"device_id": STRING, "device_token": STRING}, closed=True),
+    },
+    "device_pair_start": {"params": _params(), "result": _object({"code": STRING, "expires_at": STRING}, closed=True)},
+    "device_list": {"params": _params(), "result": _object({"devices": _array(_object({
+        "device_id": STRING, "label": STRING, "created_at": STRING, "last_seen_at": STRING, "current": BOOLEAN,
+    }, closed=True))}, closed=True)},
+    "device_revoke": {
+        "params": {"oneOf": [_params({"device_id": STRING}), _params({"all": {"const": True}})]},
+        "result": _object({"revoked": INTEGER}, closed=True),
     },
     "upgrade_plan": {"params": _params(), "result": _UPGRADE_PLAN},
     "upgrade_status": {"params": _params(), "result": _UPGRADE_STATUS},

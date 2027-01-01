@@ -152,6 +152,8 @@ async def test_close_ignores_late_delivery_cancelled_by_its_turn(
         nonlocal late_task
         killed = await close_registry()
         late_task = loop._create_task(await_or_fail(asyncio.Event().wait(), what="late delivery cancelled by its turn"))
+        # let the task start so its Event.wait coroutine is awaited before the cancel
+        await asyncio.sleep(0)
         late_task.cancel()
         return killed
 

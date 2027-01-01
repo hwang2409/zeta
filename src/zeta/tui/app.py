@@ -85,6 +85,7 @@ from .slash_handlers.key_prompt import KeyPrompt
 from .slash_handlers.mcp_manager import MCPManagerMixin
 from .slash_handlers.model_picker import ModelPicker
 from .slash_handlers.remote import RemoteViewMixin
+from .slash_handlers.role_panel import RolePanelMixin
 from .slash_handlers.tasks_panel import BackgroundTasksMixin
 from .theme import RICH_THEME, prompt_style_with_background
 from .todo import TodoWidget
@@ -151,6 +152,7 @@ class TUIApp(
     MCPManagerMixin,
     BackgroundTasksMixin,
     DecisionsMixin,
+    RolePanelMixin,
     ForkRuntimeMixin,
     ForkViewMixin,
     RuntimeCloseMixin,
@@ -369,6 +371,7 @@ class TUIApp(
         self._status_notice_handle: asyncio.TimerHandle | None = None
         self._status_restore_cursor = 0
         self._agent_navigation = AgentNavigation(self.loop.store, self._root_pager)
+        self._agent_navigation.agent_catalog = lambda: app.loop.tool_registry.agent_catalog
         self._agent_navigation._main_transcript_widget = self._transcript
         self._agent_navigation.transcript_control.approval_cards = lambda path: (
             app.child_approval_cards(app._agent_navigation.child_handle(path))
@@ -1142,7 +1145,8 @@ class TUIApp(
             self._submit_input(f"/{verb} {key}", internal=True)
 
     def _submit_input(self, value: str, *, internal: bool = False, steer: bool = False) -> bool:
-        if not tui_input_admission(self):
+        settles = internal or self._slash_commands.reads_only(value.strip())
+        if not tui_input_admission(self, settles=settles):
             return False
         if not internal:  # an accepted submission retires the first-screen resume keys
             self.resume_choices.dismiss()

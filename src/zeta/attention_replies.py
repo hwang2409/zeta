@@ -26,6 +26,7 @@ from .attention_records import (
     observed_epoch_for_session,
     require_closable,
 )
+from .locking import open_created
 from .project_inbox import AGENT_ORIGIN, USER_ORIGIN, ProjectInbox
 from .project_inbox_replies import ReplyCandidate
 from .runtime.project_registry_state import (
@@ -135,7 +136,7 @@ class AttentionReplies:
     @contextmanager
     def _lock(self) -> Iterator[None]:
         self.attention_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(
+        fd = open_created(
             self.attention_dir / ".resolution.lock", os.O_RDWR | os.O_CREAT, 0o600
         )
         try:

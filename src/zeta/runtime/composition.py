@@ -11,11 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from ..accounts import SessionAccountContext
+from ..accounts._credential_identity import credential_fingerprint
 from ..accounts.home import AccountHome, AccountHomes
 from ..accounts.model_admission import SuccessorSource, configured_model
 from ..accounts.model_listings import sync_current_logins
 from ..accounts.registry import AccountError, AccountId
+from ..agent.provider_failover.root import RootFailover
 from ..agent.recovery_lease import bootstrap_agent_children
+from ..agent.source_recovery import SourceRecovery
 from ..config.settings import DEFAULT_MEMORY_MODEL, ResolvedConfig
 from ..config.tool_policy import ToolPolicy
 from ..core.approval import ApprovalDecision, ApprovalPolicy
@@ -27,15 +30,16 @@ from ..core.project_context import (
     resolve_project_context_from_projects,
 )
 from ..core.session import OpenedSession, SessionManager, account_home
+from ..durable_roles.records import RoleError
 from ..mcp.envelope import MCPCallLimits
 from ..media.image_policy import image_policy_for_provider
 from ..memory.auto import AutoMemoryConfig, AutoMemoryReconciler
+from ..memory.auto_storage import AutoMemoryStorage
 from ..memory.provider import complete_reconciliation
 from ..memory.reconciler import ReconciliationResponse
 from ..models.catalog import default_model, provider_for_model
 from ..protocol.types import CompletionBackend, StreamEvent
 from ..providers.completion import CompletionRetryBudget
-from ..providers.rate_limit_hold import credential_fingerprint
 from ..skills import SkillCatalog
 from ..skills.agent_catalog import AgentCatalog
 from ..storage_format import open_writer, writer_epoch
@@ -52,6 +56,7 @@ from .backend_state import prepare_session_budget
 from .loop import AgentLoop
 from .project_registry_state import ProjectRegistryState
 from .prompt import RuntimePrompt
+from .role_resume import RoleOpenedSession
 
 BackendBuilder = Callable[..., tuple[CompletionBackend, str]]
 BackgroundEventSink = Callable[[StreamEvent], None]
@@ -146,10 +151,23 @@ def compose_runtime(
     backend: CompletionBackend | None = None,
     account_context: SessionAccountContext | None = None,
     defer_account_context: bool = False,
+    child_recovery_sources: tuple[SourceRecovery, ...] = (),
     prepared_account: AccountId | None = None,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
+    if isinstance(opened, RoleOpenedSession) and child_recovery_sources:
+        raise RoleError("role resume owns its original child recovery sources")
+    if child_recovery_sources:
+        seen = set() if opened is None else {opened.store.session_id}
+        for ctx in child_recovery_sources:
+            source = ctx.source
+            if (
+                opened is None or source.project_id != opened.metadata.project_id
+                or source.home.absolute() != home.absolute() or source.root_id in seen
+            ):
+                raise RoleError("invalid original child recovery source")
+            seen.add(source.root_id)
     if opened is not None:
         # Before anything is built for the session: a refusal stops TUI, -p, and serve resume alike.
         tool_process_record.check_interrupted_tool_processes(opened.store)
@@ -381,6 +399,7 @@ def compose_runtime(
             ),
         )
         registry.project_registry_state = manager.project_registry_state
+        registry.model_classes = config.model_classes
         if project_registry is None:
             registry.unregister("project")
             registry.unregister("inbox")
@@ -462,8 +481,27 @@ def compose_runtime(
                 ProjectRegistryState(project_registry)
             )
         loop.manager = manager
+        loop._background_owner.watch_effects = manager.watch_effects
         loop.session_metadata = metadata
         loop.account_context = account_context
+        loop._role_opened = opened if isinstance(opened, RoleOpenedSession) else None
+        if loop._role_opened is not None:
+            from ..tools.lane import register as register_lane
+
+            register_lane(loop.tool_registry, loop)
+        loop._child_recovery_sources = tuple(sorted(child_recovery_sources, key=lambda ctx: ctx.source.root_id))
+        if account_context is not None:
+            loop.root_failover = RootFailover(
+                loop,
+                build_backend=functools.partial(
+                    backend_builder, home=home, account_runtime=account_context.account_runtime,
+                    require_credentials=True, stall_seconds=config.stream_stall_seconds,
+                    stall_retries=config.stream_stall_retries,
+                ),
+                approval_default=lambda: policy.default.value,
+                model_class=config.model_class,
+                model_classes=config.model_classes,
+            )
         if resuming:
             bootstrap_agent_children(loop, manager.observed_storage_epoch)
             opened.store._prepare_durable_writer_snapshot()
@@ -471,6 +509,7 @@ def compose_runtime(
         if memory_off is not None:
             loop.automatic_memory_off = memory_off
         if memory_enabled:
+            memory_storage = AutoMemoryStorage(open_writer(home))
             memory_backend: CompletionBackend | None = None
             memory_backend_lock = asyncio.Lock()
 
@@ -489,7 +528,8 @@ def compose_runtime(
                                 "default" if config.memory_model == DEFAULT_MEMORY_MODEL else "settings",
                             )
                             loop.show_model_notice(notice)
-                            memory_backend, _ = await asyncio.to_thread(
+                            # Credential bootstrap during construction can write locally.
+                            memory_backend, _ = await memory_storage.run(
                                 backend_builder,
                                 memory_provider,
                                 memory_model,
@@ -513,7 +553,6 @@ def compose_runtime(
                 )
 
             assert project_registry is not None
-            memory_storage_lease = open_writer(home)
             memory_reconciler = AutoMemoryReconciler(
                 registry=project_registry,
                 project_id=metadata.project_id,
@@ -527,11 +566,13 @@ def compose_runtime(
                     idle_seconds=config.memory_idle_minutes * 60,
                 ),
                 notice=memory_notice,
-                storage_lease=memory_storage_lease,
+                storage=memory_storage,
                 credential_generation=(
                     functools.partial(
                         credential_fingerprint,
-                        AccountHome(account_context.store).credentials(memory_provider, memory_account),
+                        AccountHome(account_context.store).static_credentials(memory_account)
+                        if memory_provider == "openai"
+                        else AccountHome(account_context.store).credentials(memory_provider, memory_account),
                     )
                     if memory_account is not None and account_context is not None
                     else lambda: None

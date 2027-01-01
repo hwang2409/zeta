@@ -400,7 +400,7 @@ def _write_marker(home: Path, entry: _Unsupervised, protocol: int) -> bool:
     pid = os.getpid()
     try:
         if entry.lock_fd < 0:
-            fd = os.open(f"{pid}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+            fd = open_created(f"{pid}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 # a reader that found the lock free may have unlinked it before this flock
