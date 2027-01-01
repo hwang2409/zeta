@@ -195,7 +195,7 @@ def test_cancel_of_a_parked_child_leaves_a_readable_canceled_lifecycle(tmp_path)
         )
         store.persist_child_activity(state="parked", turns=None, parked_count=2)
         assert store.agent_lifecycle()["state"] == "parked"
-        store.mark_agent_canceled("call-1")
+        store.mark_agent_canceled("call-1", reason=None)
         lifecycle = store.agent_lifecycle()
         assert lifecycle["state"] == "canceled"
         assert "parked_count" not in lifecycle, "a canceled child kept its parked work count"
