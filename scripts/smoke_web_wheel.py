@@ -28,6 +28,7 @@ def discovery(path: Path, server: subprocess.Popen) -> dict:
     raise TimeoutError("serve did not publish discovery")
 
 
+DELTA_PAINT = runpy.run_path(str(Path(__file__).with_name("smoke_web_delta_paint.py")))
 _DIFF_BIG_PAD = "pad_line_0123456789\n" * 410
 
 
@@ -325,6 +326,9 @@ def offline_model():
                         "done": True, "done_reason": "stop",
                     }
                     self.wfile.write((json.dumps(payload) + "\n").encode())
+                    return
+                if DELTA_PAINT["DELTA_BURST_PROMPT"] in utext:
+                    DELTA_PAINT["delta_burst_reply"](self.frame)
                     return
                 if "ABORT_MULTI_CHUNK" in utext:
                     self.frame({"content": "Fixture reply"}, False)
@@ -3401,6 +3405,8 @@ def check_browser(
         expect(token).to_have_value("")
         page.close()
         check_replay(browser, base, tokens, release, artifacts)
+        retire_resident_sessions(base, tokens)
+        DELTA_PAINT["check_delta_paint"](browser, base, tokens)
         retire_resident_sessions(base, tokens)
         check_ux_regressions(browser, base, tokens, release)
         retire_resident_sessions(base, tokens)
