@@ -71,7 +71,7 @@ class _Calls:
         async def wait() -> None:
             while self.count < count:
                 self._changed.clear()
-                await self._changed.wait()
+                await asyncio.wait_for(self._changed.wait(), hang_guard())
 
         await await_or_fail(wait(), what=what)
 
@@ -560,7 +560,7 @@ async def test_pace_first_period_is_fast_and_does_not_cool() -> None:
     event = asyncio.Event()
     event.set()
     assert pace.period(_Sub()) == 2
-    assert await pace.wait(event, _Sub()) is True
+    assert await await_or_fail(pace.wait(event, _Sub()), what="woken wait") is True
     assert cooled == []
 
 
@@ -581,7 +581,7 @@ async def test_pace_announced_find_starts_no_hold() -> None:
     pace = PollPace(2)
     event = asyncio.Event()
     event.set()
-    await pace.wait(event, _Sub())
+    await await_or_fail(pace.wait(event, _Sub()), what="woken wait")
     pace.passed(found=True, retry=False)
     pace.passed(found=False, retry=False)
     assert pace.hold_until == 0
@@ -602,12 +602,12 @@ async def test_pace_busy_or_not_live_stays_fast_and_failures_cool(outcome: str) 
     if outcome in {"retry", "failed"}:
         # A wake during the cooldown is kept for the next pass, never acted on early.
         event.set()
-        assert await pace.wait(event, sub) is True
+        assert await await_or_fail(pace.wait(event, sub), what="cooldown wait") is True
         assert cooled == [1]
         assert not event.is_set()
         # Without a wake the cooldown returns unwoken, still without waiting on the event.
         pace.passed(found=False, retry=outcome == "retry", failed=outcome == "failed")
-        assert await pace.wait(event, sub) is False
+        assert await await_or_fail(pace.wait(event, sub), what="cooldown wait") is False
         assert cooled == [1, 1]
     else:
         assert cooled == []

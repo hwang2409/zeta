@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_resident_execution import (
     _hex_id,
     _make_backend_builder,
@@ -153,7 +153,7 @@ async def _until_delivered(loop: Any, message_id: str, what: str) -> None:
         while message_id not in _delivered_ids(loop):
             done = loop._project_inbox_poll_done
             done.clear()
-            await done.wait()
+            await asyncio.wait_for(done.wait(), hang_guard())
 
     await await_or_fail(wait(), what=what)
 
@@ -378,14 +378,15 @@ async def test_a_failed_inbox_pass_cools_down_even_when_woken(short_parent, monk
 
 
 async def _first_of(*events: asyncio.Event) -> asyncio.Event:
-    waiters = {asyncio.ensure_future(event.wait()): event for event in events}
+    waiters = {asyncio.ensure_future(asyncio.wait_for(event.wait(), hang_guard())): event for event in events}
     try:
-        done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(waiters, timeout=hang_guard(), return_when=asyncio.FIRST_COMPLETED)
+        assert done, "no event fired"
         return waiters[next(iter(done))]
     finally:
         for waiter in waiters:
             waiter.cancel()
-        await asyncio.gather(*waiters, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(*waiters, return_exceptions=True), hang_guard())
 
 
 # -- resident ----------------------------------------------------------------------
