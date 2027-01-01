@@ -419,6 +419,10 @@ class SessionStartupMixin:
     async def _activate_session(self) -> None:
         if self._activated:
             return
+        if self.one_shot and self.memory_reconciler is not None:
+            # before any recovery step can append: a one-shot exits after its turn, so it
+            # extracts only its own rows and leaves a large backlog to the next long-lived owner
+            self.memory_reconciler.own_rows_only()
         budget = await self.prepare_session_tree_budget()
         if self._activated:
             return
@@ -442,7 +446,7 @@ class SessionStartupMixin:
             ).recover()
 
         await await_joined_offload(recover_attention)
-        await self._ensure_step_delivery()
+        flow = await self._ensure_step_delivery()
         # a session restored on a held account arms its release before any wake
         self._notification_hold.refresh(self)
         for item in self._pending_task_recovery:
@@ -453,6 +457,7 @@ class SessionStartupMixin:
         self._background_owner.notification_recovery_ready(self.store)
         if resumed:
             await announce_resume(self, reattached)
+        await self._activate_fleet_receiver(flow)
         self.session_start()
         account_runtime = getattr(getattr(self, "account_context", None), "account_runtime", None)
         if account_runtime is not None:
@@ -461,6 +466,7 @@ class SessionStartupMixin:
             self.memory_reconciler.activity()
         await self._activate_project_inbox()
         await self._activate_relay()
+        await self._activate_fleet_presence()
         # Render now; MCP-dependent operations await the background connection.
         if not self._mcp_mount_attempted and self._mcp_mount_task is None:
             self._mcp_mount_task = asyncio.create_task(self._mount_mcp_servers())

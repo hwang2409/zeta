@@ -40,6 +40,7 @@ from ...agent.plan_mode import (
     PLAN_MODE_POLICY,
     plan_mode_tool_schemas,
 )
+from ...agent.provider_failover.runtime_hook import provider_recovery
 from ...agent.recovery_lease import close_child_recovery_sources
 from ...agent.result_payload import ChildResultPayloadMixin
 from ...agent.runner import run_agent_tool
@@ -119,10 +120,10 @@ from ..prompt import CHILD_PROFILE_BODY, RuntimePrompt
 from ._completion import (
     ObservedCompletion,
     _error_info,
-    account_generation,
     account_safe_message,
     can_retry_context,
     held_attempt_failure,
+    hold_probes,
     provider_prompt_tokens,
     rate_limit_failure,
     subscription_limit_failure,
@@ -143,6 +144,7 @@ from .empty_turn import (
     read_turn_metadata,
     toolless_transition,
 )
+from .fleet_delivery import FleetDeliveryMixin
 from .idle_compaction import IdleCompaction
 from .live_config import LiveConfigMixin
 from .mcp_session import MCPSession
@@ -181,6 +183,7 @@ class AgentLoop(
     AgentNotificationMixin,
     ProjectInboxNotificationMixin,
     RelayMixin,
+    FleetDeliveryMixin,
     ProjectContextRecoveryMixin,
     MCPSession,
     SessionStartupMixin,
@@ -582,6 +585,7 @@ class AgentLoop(
         lifetime = JoinedLifetime()
         if self._runtime_watches is not None:
             await lifetime.step("runtime watches close", self._runtime_watches.close())
+        await lifetime.step("fleet close", self._close_fleet())
         await lifetime.step("idle compaction close", self.idle_compaction.close())
         if self._role_opened is not None:
             await self._close_role_producers(lifetime, background_task_cause)
@@ -672,7 +676,7 @@ class AgentLoop(
                 )
 
         try:
-            await self._ensure_mcp_servers()
+            await self.ensure_mcp_servers()
             state = await self.store.approval_state(tool_call.id)
             if state is None or state[1] is None:
                 return None
@@ -747,19 +751,6 @@ class AgentLoop(
         return self._finalize_tool_results([tool_call], [None])[0]
     def _existing_tool_result(self, tool_call_id: str) -> ToolResult | None:
         return self.store.tool_result(tool_call_id)
-    @staticmethod
-    def _can_recover_provider(owner, budget: CompletionRetryBudget | None) -> bool:
-        return (
-            owner is not None and owner.provider_recovery_enabled and budget is not None
-            and budget.exhausted and budget.first_failure_retryable and not budget.committed
-        )
-
-    @staticmethod
-    async def _suspend_for_provider(owner, budget: CompletionRetryBudget, *, reset: bool) -> AsyncIterator[StreamEvent]:
-        if reset:
-            yield StreamEvent(StreamEventType.ASSISTANT_RESET)
-        await owner.provider_suspend(budget.first_failure_code, budget.failure_elapsed)
-
     async def _run_turn_impl(
         self,
         user_text: str,
@@ -778,8 +769,9 @@ class AgentLoop(
         allow_assistant_reset: bool = True,
         task_deadline: float | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
+        fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
-        runtime_admission(self, notification_turn=notification_turn)
+        await runtime_admission(self, notification_turn=notification_turn)
         await self.prepare_session_tree_budget()
         self._reset_turn_annotations()
         step_delivery = await self._ensure_step_delivery()
@@ -862,6 +854,8 @@ class AgentLoop(
         provider_budget_prompt_id: str | None = None
         # a root wake before its first output ends on a holdable limit; the notification gate releases it
         root_wake = notification_turn and self.agent_instance_id is None
+        # a one-shot root (headless -p) never holds at a subscription limit: no user logs in to end it
+        hold_subscription = not root_wake and not (self.one_shot and self.agent_instance_id is None)
         wake_acknowledged = False
         owner = getattr(self, "_child_run_owner", None)
         delivery_published = False
@@ -926,7 +920,7 @@ class AgentLoop(
             provider_retry_usage: dict[str, Any] | None = None
             incomplete_tool_name: str | None = None
             provider_started = False
-            observed = ObservedCompletion()
+            observed = ObservedCompletion(self)
             # the one owner of this call's inference span: leaving the block ends it once
             with self._observe_inference() as inference:
                 try:
@@ -950,7 +944,7 @@ class AgentLoop(
                                 host_instruction,
                                 turn_number == 1 and not notification_turn and system_message is None
                                 and origin in {MessageOrigin.USER, MessageOrigin.SKILL_EXPANSION, MessageOrigin.SLASH_EXPANSION},
-                                retrying_context, overflow_context_tokens,
+                                retrying_context, overflow_context_tokens, fleet_only=fleet_only,
                             ), watch_scope,
                         )) as preparation:
                             async for result in preparation:
@@ -987,7 +981,7 @@ class AgentLoop(
                         provider_retry_budget is None
                         or prepared_delivery.prompt_id != provider_budget_prompt_id
                     ):
-                        provider_retry_budget = CompletionRetryBudget(hold_subscription_limit=not root_wake)
+                        provider_retry_budget = CompletionRetryBudget(hold_subscription_limit=hold_subscription)
                         provider_budget_prompt_id = prepared_delivery.prompt_id
                         self._turn_provider_retry_records = provider_retry_budget.records
                     await watchdog.close()
@@ -1037,7 +1031,7 @@ class AgentLoop(
                             ),
                             budget=provider_retry_budget,
                             task_deadline=task_deadline,
-                            account_generation=account_generation(self),
+                            **hold_probes(self),
                             account_limit=getattr(getattr(self, "account_context", None), "subscription_limit_event", None),
                         ),
                     )
@@ -1060,7 +1054,7 @@ class AgentLoop(
                             # the provider accepted the staged inputs: show their cards before its answer
                             if has_active_delivery and not delivery_announced:
                                 delivery_announced = True
-                                publications = self._delivery_publication_events(step_delivery.active_publications)
+                                publications = self._delivery_publication_events(step_delivery.accepted_publications())
                                 if prepared_delivery.watch is not None:
                                     # Start evidence retires this exact committed singleton,
                                     # even if the provider later errors or the stream is closed.
@@ -1237,16 +1231,17 @@ class AgentLoop(
                 if provider_started and has_active_delivery:
                     await self._acknowledge_step_delivery(step_delivery, inbox_delivery)
                     wake_acknowledged = True
-                if provider_error.code != "harness_error" and self._can_recover_provider(owner, provider_retry_budget):
+                if provider_error.code != "harness_error" and (recovery := await provider_recovery(
+                        self, provider_retry_budget, provider_error, source)) is not None:
                     delivery_published |= provider_started and has_active_delivery
-                    async for recovery_event in self._suspend_for_provider(
-                        owner, provider_retry_budget, reset=bool(partial_blocks or assistant_message is not None),
+                    async for recovery_event in recovery.events(
+                        reset=bool(partial_blocks or assistant_message is not None),
                     ):
                         yield recovery_event
                     partial_blocks = []
                     assistant_message = None
                     provider_retry_budget = None
-                    redispatch = "provider"
+                    redispatch = recovery.redispatch
                     continue
                 if (
                     provider_error.code != "harness_error"

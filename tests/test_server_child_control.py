@@ -8,7 +8,7 @@ import shlex
 import sys
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 
@@ -211,10 +211,10 @@ async def test_serve_spawn_lifecycle_and_cancel_race(tmp_path, monkeypatch, winn
             # test-contract: seam force finish to complete while cancellation is at the run owner
             original_cancel = ChildRunTransitionOwner.cancel
 
-            async def finish_before_cancel(owner):
+            async def finish_before_cancel(owner, reason):
                 backend.release.set()
                 await await_or_fail(loop._background_owner.wait(), what="finish wins")
-                return await original_cancel(owner)
+                return await original_cancel(owner, reason)
 
             if winner == "completed":
                 monkeypatch.setattr(ChildRunTransitionOwner, "cancel", finish_before_cancel)
@@ -881,6 +881,79 @@ async def test_external_vendor_operation_shows_as_child_tool_step(tmp_path, monk
         assert "untrusted-wire-marker" not in json.dumps(list(client.buffered))
 
 
+async def _tui_completion_history(tui, output):
+    # Serve publishes child_ended when the receipt commits. TUI completion cards
+    # appear at a turn boundary or on history load, not on that wire event.
+    start = output.tell()
+    await tui._rebuild_transcript_async()
+    return Text.from_ansi(output.getvalue()[start:]).plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_external_frame_failure_preserves_partial_work(tmp_path):
+    async with _external_session(tmp_path, "partial-frame-failure") as (
+        _server, client, scope, run_id, output, tui,
+    ):
+        child = (await client.event("child_ended", {"run_id": run_id}))["child"]
+        assert child["status"] == "failed"
+        assert child["turns_used"] == 0
+        assert child["tool_count"] == 1
+        assert "acp_limit: inbound frame" in child["final_result"]
+        assert (tmp_path / "inspection.txt").read_text() == "fixture artifact"
+        assert "Inspection reached the artifact." in child["final_result"]
+        assert str(tmp_path) in child["final_result"]
+        listed = await client.request(5, "child_run_list", scope)
+        [row] = listed["result"]["runs"]
+        assert (row["run_id"], row["status"]) == (run_id, "failed")
+        parent_history = await client.request(6, "session_history", scope)
+        receipt = _completion(parent_history, run_id)
+        assert "report_status" not in receipt
+        card = await _tui_completion_history(tui, output)
+        for projected in (child["final_result"], receipt["text"], card):
+            assert "Partial report (unconfirmed): Inspection reached the artifact." in projected
+            assert "acp_limit: inbound frame" in projected
+            assert "[secret omitted]" in projected
+            assert "fixturecredentialcanary1234" not in projected
+            assert "[OAuth callback redacted]" in projected
+            assert "oauthcallbackcanary5678" not in projected
+            assert "reply-tail-canary" not in projected
+            assert "raw-wire-canary" not in projected
+        assert len(child["final_result"].encode()) < 2_000
+        history = await client.request(7, "child_run_history", {**scope, "run_id": run_id})
+        assert "Inspection reached the artifact." not in json.dumps(history["result"]["messages"])
+        pid = next(row["pid"] for row in _journal(tmp_path) if "pid" in row)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+async def test_external_report_survives_normalized_reply_truncation(tmp_path):
+    async with _external_session(tmp_path, "long-report") as (
+        server, client, scope, run_id, output, tui,
+    ):
+        child = (await client.event("child_ended", {"run_id": run_id}))["child"]
+        assert child["status"] == "failed"
+        assert child["turns_used"] == 1
+        assert "Closing report after long output." in child["final_result"]
+        assert "Closing report after long output." in await _tui_completion_history(tui, output)
+        history = await client.request(5, "child_run_history", {**scope, "run_id": run_id})
+        messages = json.dumps(history["result"]["messages"], ensure_ascii=False)
+        assert messages.count("Retained opening.") == 1
+        assert "... [truncated: 2022 bytes]" in messages
+        assert "Closing report after long output." not in messages
+        # Serve history applies a second, smaller cap; inspect the durable reply
+        # to verify the ACP prefix and its single marker before that projection.
+        parent = server.controllers.attached().runtime.loop.store
+        child_dir = parent.session_dir / "agents" / run_id.rsplit(":", 1)[-1]
+        rows = [json.loads(line) for line in (child_dir / "conversation.jsonl").read_text().splitlines()]
+        [reply] = [msg["content"][0]["text"] for row in rows if row["type"] == "message"
+                   and (msg := row["data"]["message"])["role"] == "assistant"]
+        opening = "Retained opening.\n"
+        assert reply == opening + "é" * ((10_000 - len(opening)) // 2) + "\n[ACP reply truncated]"
+
+
 @pytest.mark.asyncio
 async def test_external_agent_text_streams_live_to_serve_and_tui(tmp_path, monkeypatch):
     async with _watched_agy_child(tmp_path, monkeypatch, "text-stream") as (server, client, scope, run_id, wait_card):
@@ -962,7 +1035,7 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             })
             assert "result" in reply, reply
         ended = await client.event("child_ended", {"run_id": run_id})
-        assert ended["child"]["status"] == ("failed" if case == "truncated" else "completed"), ended
+        assert ended["child"]["status"] == ("failed" if case == "non-final" else "completed"), ended
         history = await client.request(7, "session_history_and_subscribe", scope)
         questions = _questions(history, run_id)
         prompts = [row["frame"]["params"] for row in _journal(tmp_path)
@@ -978,11 +1051,14 @@ async def test_external_question_boundary(tmp_path, case, chunks, stop, question
             assert "ordinary follow-up" in prompts[2]["prompt"][0]["text"]
             assert prompts[0]["sessionId"] == prompts[1]["sessionId"]
             assert "pick blue" in prompts[1]["prompt"][0]["text"]
-        elif case == "truncated":
+        elif case == "non-final":
             assert not questions
             assert len(prompts) == 1
+            assert ended["child"]["turns_used"] == 0
+            assert "acp_limit: agent stopped: max_tokens" in ended["child"]["final_result"]
         else:
-            # a reply with no report block leaves the child idle; its one reminder gets the report
+            # A complete reply, including a truncated display prefix, can get
+            # a finish reminder but must not be mistaken for a question.
             assert not questions
             assert len(prompts) == 2
             assert "zeta-report" in prompts[1]["prompt"][0]["text"]
@@ -1518,13 +1594,13 @@ async def test_external_repeated_resume(tmp_path, monkeypatch, restriction):
                         StreamEventType.AGENT_NOTIFICATION, data=completion,
                     )))
                     assert rendered.getvalue().count(args['model']) == 1
-                    # the canceled child's completion is a durable notification: it wakes the parent once
-                    await await_or_fail(fake.answered.wait(), what="completion wake reaches the model")
-                    if (turn := app._active_task) is not None:
-                        await await_or_fail(turn, what="parent wake turn ends")
-                    _, (messages, _) = fake.calls
-                    assert any(completion['text'] in block.text for message in messages
-                               for block in message.content if isinstance(block, TextContent))
+                    # the canceled child's completion is a durable board-only root fact: it owes no parent wake
+                    assert completion['child_category'] == 'canceled'
+                    assert completion['child_disposition'] == 'board_only'
+                    assert not loop.store.agent_notifications(), "a board-only completion must not stay pending"
+                    (messages, _), = fake.calls
+                    assert not any(completion['text'] in block.text for message in messages
+                                   for block in message.content if isinstance(block, TextContent))
                 if attempt < 2:
                     assert log.read_bytes() == source
                 assert 0 < units <= pager.max_segment_rows and len(pager.pages) == 1
@@ -1615,3 +1691,49 @@ def _normalize_external_rows(rows, home):
         if row.get("parent_id") in ids:
             row["parent_id"] = ids[row["parent_id"]]
     return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.platform
+@pytest.mark.parametrize("held", [False, True])
+async def test_socket_delivers_decision_but_never_stages_board_note(tmp_path, monkeypatch, held):
+    from zeta.agent.pending_delivery import NotificationInput
+
+    await asyncio.to_thread(advance, tmp_path, expected_epoch=0)
+    backend = FakeBackend([ScriptedTurn([TextContent("decision read")])])
+    async with _session(tmp_path, backend) as (server, controller, session_id):
+        loop = server.controllers.attached().runtime.loop
+        flow = await loop._ensure_step_delivery()
+        channel = loop._background_owner.conversation_channel
+        common = {
+            "child_instance_id": f"{session_id}:1", "child_session_path": str(tmp_path / "child"),
+            "description": "worker", "status": "child_idle",
+        }
+        note = await channel.produce_to(None, NotificationInput(
+            "child_idle", {**common, "child_category": "note", "text": "board marker only"},
+        ))
+        assert not flow.has_pending_edge
+        assert not backend.calls
+        with monkeypatch.context() as mp:
+            if held:
+                until = datetime.now(UTC) + timedelta(hours=1)
+                # test-contract: seam hold the root account without provider credentials.
+                mp.setattr(type(loop._notification_hold), "_held_until", staticmethod(lambda _: until))
+            decision = await channel.produce_to(None, NotificationInput(
+                "child_idle", {**common, "child_category": "decision", "text": "urgent decision marker"},
+            ))
+            if held:
+                # test-contract: seam the real hold gate must defer the persisted edge.
+                assert loop.notification_gated
+                assert [row.id for row in loop.store.agent_notifications()] == [decision.entries[0].id]
+                assert not backend.calls
+        if held:
+            loop._wake_consumer()  # account release retries the existing pending wake, not publication
+        shown = await controller.event("child_idle", {"data.notification_id": decision.entries[0].id})
+        assert shown["data"]["text"] == "urgent decision marker"
+        await controller.event("agent_end", {"session_id": session_id})
+        (messages, _), = backend.calls
+        assert "urgent decision marker" in repr(messages)
+        assert "board marker only" not in repr(messages)
+        assert note.entries[0].id in {row.id for row in loop.store.agent_notifications(pending_only=False)}
+        assert not loop.store.agent_notifications()

@@ -8,7 +8,7 @@ import json
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -33,6 +33,9 @@ from .core.session_publication import (
     OwnedPublicationAttempt,
     run_owned_publication_transaction,
 )
+from .core.store import ConversationStore
+from .core.store._row_history import history_for_new_session
+from .core.store.completion_mirror import is_compact_mirror
 from .core.store.prompt_composition import clone_prompt_composition
 from .protocol.types import Message, MessageRole, TextContent, ToolUseContent
 from .runtime.project_registry_state import (
@@ -240,6 +243,14 @@ def _fork_cut(branch: list[ConversationEntry], anchor: int) -> int:
     return following if result_ids == call_ids else assistant_index
 
 
+def _full_mirror(store: ConversationStore, entry: ConversationEntry) -> ConversationEntry:
+    """The fork holds no agents/ tree, so it carries the report a full mirror held."""
+    if entry.type != "notification" or not is_compact_mirror(entry.data):
+        return entry
+    full = store.completion_mirror_source(entry.data)
+    return entry if full is None else replace(entry, data=dict(full))
+
+
 def _attention_fork_note(record: AttentionRecord) -> str:
     def bounded(value: str, limit: int) -> str:
         if len(value) <= limit:
@@ -272,8 +283,7 @@ def _create_fork_session(
     manager: SessionManager,
     source_metadata: Any,
     record: AttentionRecord,
-    branch: list[ConversationEntry],
-    cut: int,
+    history: tuple[ConversationEntry, ...],
     fork_id: str,
     attempt: OwnedPublicationAttempt,
 ) -> os.stat_result:
@@ -292,7 +302,7 @@ def _create_fork_session(
                         )
                         + "\n"
                     ).encode()
-                    for entry in branch[:cut]
+                    for entry in history
                 )
             )
             fork.store._load()
@@ -382,6 +392,17 @@ def _prepare_discussion_fork(
         if anchor_index is None:
             raise ValueError("attention anchor is not on the active branch")
         cut = _fork_cut(branch, anchor_index)
+        prefix = branch[:cut]
+        last_seq = prefix[-1].seq if prefix else 0
+        physical_prefix = tuple(source.store.stream_rows(source.store.resident_refs()[:last_seq]))
+        history = tuple(
+            _full_mirror(source.store, entry)
+            for entry in history_for_new_session(
+                physical_prefix,
+                branch_ids={entry.id for entry in prefix},
+                fleet_notification_ids=source.store.delivery_fold.fleet_notification_ids,
+            )
+        )
     finally:
         source.store.close()
     fork_id = uuid4().hex
@@ -407,7 +428,7 @@ def _prepare_discussion_fork(
                 reopened.store.close()
             claimed = _create_fork_session(
                 manager=manager, source_metadata=source_metadata, record=record,
-                branch=branch, cut=cut, fork_id=fork_id, attempt=attempt,
+                history=history, fork_id=fork_id, attempt=attempt,
             )
             try:
                 attention_store.bind_fork(record, fork_id)

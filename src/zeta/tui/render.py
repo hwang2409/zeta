@@ -38,6 +38,7 @@ from .cards.agent_message import (
     AgentIdentityIndex,
     _notification_stats,
     _unavailable_notification,
+    account_failover_row,
     agent_header,
     render_agent_message,
     render_agent_notification_message,
@@ -103,6 +104,7 @@ from .cards.tool import (
     TOOL_CARD_REGISTRY,
     code_label,
     is_image_read,
+    lane_label,
     mcp_discover_label,
     read_content,
     read_header,
@@ -166,6 +168,34 @@ def _generated_image_label(structured: object) -> str | None:
     if isinstance(source, str) and source:
         return f"edited {size} {image_format} {_strip_terminal_controls(source)} -> {path}"
     return f"generated {size} {image_format} -> {path}"
+
+
+def _inbox_summary(call: ToolCall, structured: object) -> str | None:
+    """One line for a paged inbox list/sent result from its structured payload."""
+
+    if not isinstance(structured, dict):
+        return None
+    action = call.arguments.get("action")
+    if action not in {"list", "sent"}:
+        return None
+    messages = structured.get("messages")
+    total = structured.get("total")
+    offset = structured.get("offset")
+    next_offset = structured.get("next_offset")
+    if not isinstance(messages, list) or type(total) is not int or type(offset) is not int:
+        return None
+    parts = [f"inbox {action}"]
+    status = structured.get("status")
+    if action == "list" and isinstance(status, str) and status:
+        parts.append(_strip_terminal_controls(status))
+    cursor = f"offset {offset}"
+    if type(next_offset) is int:
+        cursor += f", next {next_offset}"
+    parts.append(f"{len(messages)}/{total} ({cursor})")
+    invalid = structured.get("invalid")
+    if isinstance(invalid, list) and invalid:
+        parts.append(f"{len(invalid)} invalid")
+    return " · ".join(parts)
 
 
 def _receipt_arguments(
@@ -565,6 +595,7 @@ BACKGROUND_EVENTS_RENDERED_IMMEDIATELY = frozenset({
     StreamEventType.CONFIG_CHANGED,
     StreamEventType.CHILD_MESSAGE_DELIVERED,
     StreamEventType.MODEL_SUCCESSOR,
+    StreamEventType.ACCOUNT_FAILOVER,
 })
 STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.NOTIFICATION_CONTEXT_ASSOCIATED,
@@ -581,6 +612,7 @@ STREAM_EVENTS_RENDERED = frozenset({
     StreamEventType.ACCOUNT_LIMIT,
     StreamEventType.ACCOUNT_STATE_UNKNOWN,
     StreamEventType.MODEL_SUCCESSOR,
+    StreamEventType.ACCOUNT_FAILOVER,
     StreamEventType.TOOL_EXECUTION_START,
     StreamEventType.TOOL_EXECUTION_UPDATE,
     StreamEventType.TOOL_EXECUTION_END,
@@ -660,6 +692,7 @@ EVENT_ROWS: dict[StreamEventType, EventRow | Callable[[StreamEvent, bool], Event
     StreamEventType.ACCOUNT_LIMIT: EventRow.NOTICE,
     StreamEventType.ACCOUNT_STATE_UNKNOWN: EventRow.NOTICE,
     StreamEventType.MODEL_SUCCESSOR: EventRow.NOTICE,
+    StreamEventType.ACCOUNT_FAILOVER: EventRow.NOTICE,
     StreamEventType.SESSION_SETTINGS_CHANGED: EventRow.NOTICE,
     StreamEventType.CHILD_MESSAGE_DELIVERED: EventRow.NOTICE,
 }
@@ -706,6 +739,22 @@ def _project_notification(
         # the same startup notice a local session prints
         text = event.data.get("text")
         return Text(text, style=theme.DIM) if isinstance(text, str) else None
+    if kind == "fleet_message":
+        from ..fleet.provenance import FleetExternalMessage, InvalidFleetSend
+
+        try:
+            message = FleetExternalMessage.from_wire(event.data.get("fleet"))
+        except InvalidFleetSend:
+            return Text("fleet message unavailable", style=theme.ERROR)
+        source = f"fleet · {message.ingress.value} · external, information only"
+        if message.on_behalf_of is not None:
+            source += f" · claimed on behalf of {message.on_behalf_of.label}"
+        card = Text(source, style=theme.NOTICE)
+        body = _NOTIFICATION_SGR_RE.sub("", _strip_terminal_controls(message.text))
+        # Indent every line so the external body cannot look like a new card.
+        for line in body.split("\n"):
+            card.append(f"\n  {line}", style=theme.DIM)
+        return card
     if kind == "project_inbox":
         text = event.data.get("text")
         if not isinstance(text, str):
@@ -720,8 +769,7 @@ def _project_notification(
         style = theme.RECEIPT if state == "healthy" else theme.WARNING
         return Text(f"project inbox {state}{suffix}", style=style, overflow="ellipsis", no_wrap=True)
     if kind == "watch_result":
-        result_id = event.data.get("result_id")
-        if type(result_id) is not str or not result_id or event.data.get("status") != "accepted":
+        if type(result_id := event.data.get("result_id")) is not str or not result_id or event.data.get("status") != "accepted":
             return _unavailable_notification()
         return Text(f"watch {result_id[:32]} · accepted", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
     if kind == "task_exited":
@@ -886,24 +934,12 @@ def tool_summary(event: StreamEvent, scan: _BoundedToolOutput | None = None) -> 
     elif name == "mcp_discover" and (label := mcp_discover_label(call, result.structured_content)) is not None:
         line = f"mcp_discover · {label}"
     elif (name == "generate_image" and (label := _generated_image_label(result.structured_content))) or (
-        name == "lane" and (label := _lane_label(call.arguments, result.structured_content))
-    ):
+        name == "lane" and (label := lane_label(call.arguments, result.structured_content))
+    ) or (name == "inbox" and (label := _inbox_summary(call, result.structured_content))):
         line = label
     else:
         return _tool_receipt(event, scan)
     return Text(f"⏺ {line}", style=theme.RECEIPT, overflow="ellipsis", no_wrap=True)
-
-
-def _lane_label(arguments: dict, structured: object) -> str | None:
-    if not isinstance(structured, dict):
-        return None
-    if isinstance(lanes := structured.get("lanes"), list):
-        return f"lane list · {len(lanes)} lanes"
-    lane = structured.get("lane")
-    if not isinstance(lane, dict):
-        return None
-    name = _strip_terminal_controls(str(lane.get("name", "")))
-    return f"lane {arguments.get('action', '')} · {name} · {lane.get('status')}"
 
 
 def fold_tool_result(
@@ -1054,14 +1090,10 @@ def render_event(
             reset = "no reset time from the provider" + (f" · {detail}" if detail else "")
         else:
             reset = f"resets {event.data.get('reset_local', event.data.get('resets_at', 'unknown'))}"
-        action = event.data.get("action")
-        suffix = " · enter switches account" if action == "switch" else " · opening /accounts"
-        return Text(f"account limit · {account} · {reset}{suffix}", style=theme.WARNING)
+        return Text(f"account limit · {account} · {reset}", style=theme.WARNING)
     if event.type is StreamEventType.ACCOUNT_STATE_UNKNOWN:
-        return Text(
-            "account state unknown · rechecking before provider call · use /accounts if it fails",
-            style=theme.WARNING,
-        )
+        unknown = "account state unknown · rechecking before provider call · use /accounts if it fails"
+        return Text(unknown, style=theme.WARNING)
     if event.type is StreamEventType.MODEL_SUCCESSOR:
         data = event.data
         return Text(
@@ -1071,6 +1103,8 @@ def render_event(
             overflow="ellipsis",
             no_wrap=True,
         )
+    if event.type is StreamEventType.ACCOUNT_FAILOVER:
+        return account_failover_row(event.data, identity_index)
     if event.type is StreamEventType.TOOL_EXECUTION_START and event.tool_call:
         message_render = render_agent_tool_message(event, True, identity_index)
         if message_render is not None:

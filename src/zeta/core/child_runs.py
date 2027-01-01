@@ -6,7 +6,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,9 +26,14 @@ from .agent_state import (
 from .checkpoints import ConversationEntry, load_session_json
 from .child_lifecycle import select_legacy_child_lifecycle
 from .session_execution import execution_owner_state
-from .session_files import child_directory, read_session_file
+from .session_files import child_directory, descend_directory, read_session_file
 from .store import ConversationStore
-from .store._child_runs import child_run_segments, parse_child_run_id, run_row_identity
+from .store._child_runs import (
+    child_run_segments,
+    parse_child_run_id,
+    run_row_identity,
+    verify_child_run_directory,
+)
 
 TERMINAL_AGENT_STATES = frozenset({"completed", "failed", "canceled"})
 NONTERMINAL_AGENT_STATES = frozenset({"running", "idle", "parked", "finishing", "suspended"})
@@ -36,6 +41,10 @@ _VALID_AGENT_STATES = NONTERMINAL_AGENT_STATES | TERMINAL_AGENT_STATES
 _MISSING = object()
 _STATUS_REASON_FALLBACK = "child status unavailable"
 _STATUS_REASON_MAX_BYTES = 8192
+
+
+class ChildRunNotFound(LookupError):
+    """Raised when a requested child run does not exist under its root."""
 
 
 def _bounded_text(value: str, max_bytes: int) -> str:
@@ -398,6 +407,8 @@ def project_agent_status(
     )
     if state == "failed" and final_result.startswith(("lost:", "unreadable:")):
         item["reason"] = final_result
+    if state == "canceled" and type(cancel_reason := lifecycle.get("cancel_reason")) is str:
+        item["cancel_reason"] = cancel_reason
     if finished_at is not None and requested_handle is not None:
         item["final_result"] = final_result
     return item
@@ -481,7 +492,7 @@ def provider_switch_field(lifecycle: dict) -> dict[str, dict]:
     return {"provider_switch": dict(record)} if type(record) is dict else {}
 
 
-def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str] | None:
+def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str | bool] | None:
     """Project public bounded worktree fields from a child lifecycle or status mapping."""
     raw = lifecycle.get("worktree") if isinstance(lifecycle, Mapping) else None
     if type(raw) is not dict:
@@ -490,7 +501,7 @@ def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str
     branch = raw.get("branch")
     if type(path) is not str or not path or type(branch) is not str or not branch:
         return None
-    projected: dict[str, str] = {
+    projected: dict[str, str | bool] = {
         "path": _bounded_text(path, 4096),
         "branch": _bounded_text(branch, 1024),
     }
@@ -503,10 +514,15 @@ def project_child_worktree(lifecycle: Mapping[str, Any] | None) -> dict[str, str
     state = raw.get("state")
     if type(state) is str and state:
         projected["state"] = _bounded_text(state, 512)
+    head = raw.get("head")
+    if type(head) is str and head:
+        projected["head"] = _bounded_text(head, 64)
+    if type(raw.get("dirty")) is bool:
+        projected["dirty"] = raw["dirty"]
     return projected
 
 
-def worktree_field(lifecycle: Mapping[str, Any] | None) -> dict[str, dict[str, str]]:
+def worktree_field(lifecycle: Mapping[str, Any] | None) -> dict[str, dict[str, str | bool]]:
     """Return ``{"worktree": ...}`` when ``lifecycle`` carries a valid worktree record."""
     projected = project_child_worktree(lifecycle)
     return {"worktree": projected} if projected is not None else {}
@@ -568,6 +584,7 @@ def project_child_run_row(
         **provider_switch_field(item),
         **worktree_field(item),
         **({"terminal_error": item["terminal_error"]} if "terminal_error" in item else {}),
+        **({"cancel_reason": item["cancel_reason"]} if "cancel_reason" in item else {}),
         **({"final_result": _bounded_text(item["final_result"], 3_998)} if "final_result" in item else {}),
         "started_at": _bounded_text(item["started_at"], 3_998),
         "finished_at": (
@@ -605,6 +622,57 @@ def child_run_rows(
     return rows
 
 
+def stored_child_run_rows(
+    directory_fd: int, session_dir: Path, session_id: str, parent_run_id: str | None = None,
+) -> list[dict[str, StructuredContentValue]]:
+    """The public rows of one level of a root's child tree: the direct children of the
+    root, or of ``parent_run_id``, read from the child lifecycle files only: never a
+    transcript, so the cost does not grow with log size. A finished row has its bounded
+    ``final_result``. Each row has ``child_count``,
+    the number of child slots under that run, so a reader can load a branch on demand.
+    No row accepts follow-ups here (a resident owner adds its own write state). A slot
+    with no readable lifecycle yet (a child its owner is still creating) is skipped, as in
+    `state_agents`. A ``parent_run_id`` that is not a recorded run of this root raises
+    ChildRunNotFound; a malformed one raises ValueError."""
+    rows: list[dict[str, StructuredContentValue]] = []
+    with ExitStack() as stack:
+        parent_fd, parent_dir, parent_id = directory_fd, session_dir, session_id
+        if parent_run_id is not None:
+            parse_child_run_id(session_id, parent_run_id)
+            parent_dir = child_run_path(session_dir, parent_run_id)
+            try:
+                parent_fd = stack.enter_context(
+                    descend_directory(directory_fd, parent_dir.relative_to(session_dir.absolute()).parts)
+                )
+                verify_child_run_directory(parent_fd, parent_run_id)
+            except (OSError, ValueError) as exc:
+                raise ChildRunNotFound(parent_run_id) from exc
+            parent_id = parent_run_id
+        slots = stack.enter_context(closing(child_run_slots(parent_fd, parent_dir, parent_id, session_id)))
+        for run_id, lifecycle, _background, child_fd, _path in slots:
+            if lifecycle is None:
+                continue
+            try:  # a finished run keeps its bounded final result, so a reader can show it
+                item = project_agent_status(lifecycle, run_id, notifications=(), requested_handle=run_id)
+            except Exception as exc:  # noqa: BLE001 - every child needs a safe row
+                item = unreadable_agent_status(run_id, reason=_sanitize_status_reason(exc))
+            row_session_id, row_parent_run_id = run_row_identity(run_id)
+            rows.append({**project_child_run_row(
+                item, session_id=row_session_id, parent_run_id=row_parent_run_id, accepts_follow_ups=False,
+            ), "child_count": len(child_run_directories(child_fd))})
+    return sorted(rows, key=lambda row: str(row["started_at"]))
+
+
+def child_slot_count(directory_fd: int, run_id: str) -> int:
+    """The number of child slots under a direct child of the opened store (0 when none)."""
+    try:
+        with child_directory(directory_fd, "agents") as agents_fd, \
+                child_directory(agents_fd, run_id.rsplit(":", 1)[-1]) as child_fd:
+            return len(child_run_directories(child_fd))
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+
+
 def child_run_directories(directory_fd: int) -> list[str]:
     """List the numeric child slots without opening any child transcript."""
     try:
@@ -618,39 +686,47 @@ def child_run_directories(directory_fd: int) -> list[str]:
         return []
 
 
+def child_run_slots(parent_fd: int, parent_dir: Path, parent_id: str, session_id: str):
+    """Yield each direct child slot of one run as (run_id, lifecycle, background, child_fd,
+    path): lifecycle is None when missing, broken, or not this run's; background is the
+    nullable flag from the parent marker; child_fd stays open until the next item."""
+    children = child_run_directories(parent_fd)
+    if not children:
+        return
+    try:
+        value = load_session_json(read_session_file(parent_fd, "session_state.json"))
+        if type(value) is not dict:
+            raise ValueError(f"{parent_dir / 'session_state.json'} is not a JSON object")
+        markers = _parse_agent_state(value, parent_dir / "session_state.json")["agent_children"]
+    except FileNotFoundError:
+        markers = {}
+    background_by_id = {
+        marker.get("child_instance_id"): marker.get("background", False)
+        for marker in markers.values()
+    }
+    with child_directory(parent_fd, "agents") as agents_fd:
+        for name in children:
+            run_id = f"{parent_id}:{name}"
+            parse_child_run_id(session_id, run_id)
+            path = parent_dir / "agents" / name
+            with child_directory(agents_fd, name) as child_fd:
+                loaded = read_agent_lifecycle_state(child_fd, path / "agent_lifecycle.json")
+                lifecycle = None
+                if isinstance(loaded, LoadedAgentLifecycle) and loaded.value.get("handle") == run_id:
+                    lifecycle = select_legacy_child_lifecycle(
+                        loaded.value, live_agent_lifecycle(path / "agent_lifecycle.json")
+                    )
+                if not (isinstance(lifecycle, dict) and lifecycle.get("handle") == run_id):
+                    lifecycle = None
+                yield run_id, lifecycle, background_by_id.get(run_id), child_fd, path
+
+
 def read_child_run_metadata(directory_fd: int, session_dir: Path, session_id: str):
     """Yield every child slot with its lifecycle (None when missing, broken, or not this
     run's) and a nullable background flag from the parent marker."""
     def descend(parent_fd: int, parent_dir: Path, parent_id: str):
-        children = child_run_directories(parent_fd)
-        if not children:
-            return
-        try:
-            value = load_session_json(read_session_file(parent_fd, "session_state.json"))
-            if type(value) is not dict:
-                raise ValueError(f"{parent_dir / 'session_state.json'} is not a JSON object")
-            markers = _parse_agent_state(value, parent_dir / "session_state.json")["agent_children"]
-        except FileNotFoundError:
-            markers = {}
-        background_by_id = {
-            marker.get("child_instance_id"): marker.get("background", False)
-            for marker in markers.values()
-        }
-        with child_directory(parent_fd, "agents") as agents_fd:
-            for name in children:
-                run_id = f"{parent_id}:{name}"
-                parse_child_run_id(session_id, run_id)
-                path = parent_dir / "agents" / name
-                with child_directory(agents_fd, name) as child_fd:
-                    loaded = read_agent_lifecycle_state(child_fd, path / "agent_lifecycle.json")
-                    lifecycle = None
-                    if isinstance(loaded, LoadedAgentLifecycle) and loaded.value.get("handle") == run_id:
-                        lifecycle = select_legacy_child_lifecycle(
-                            loaded.value, live_agent_lifecycle(path / "agent_lifecycle.json")
-                        )
-                    if not (isinstance(lifecycle, dict) and lifecycle.get("handle") == run_id):
-                        lifecycle = None
-                    yield run_id, lifecycle, background_by_id.get(run_id)
-                    yield from descend(child_fd, path, run_id)
+        for run_id, lifecycle, background, child_fd, path in child_run_slots(parent_fd, parent_dir, parent_id, session_id):
+            yield run_id, lifecycle, background
+            yield from descend(child_fd, path, run_id)
 
     yield from descend(directory_fd, session_dir, session_id)

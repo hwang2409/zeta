@@ -12,9 +12,11 @@ import pwd
 import sys
 import uuid
 import weakref
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
+from itertools import islice
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,9 +27,10 @@ from ..relay.address import canonical_relay_assignment_senders
 from ..skills import SkillCatalog
 from ..session_incarnation import create_incarnation
 from ..storage_format import (
-    StorageFeature, StorageFormatError, advance, feature_enabled, mapping_mutations, open_writer, release_later,
+    StorageFeature, StorageFormatError, advance, feature_enabled, mapping_mutations, open_writer,
     storage_upgrade,
 )
+from ..locking._lease_release import release_later
 from ..skills.agent_catalog import AgentCatalog
 from .checkpoints import ConversationIntegrityError, load_session_json
 from .project_context import associate_project_discovery, discover_project
@@ -40,6 +43,7 @@ from .transcript_recovery import (
 )
 from .transcript_recovery.runtime import format_repair_transcript_command
 from .store._child_runs import child_run_segments
+from .store.completion_mirror import exported_row
 from .session_execution import (
     RUNTIME_LEASE_NAME, OwnerHint, OwnerSurface,
     SessionExecutionLease,
@@ -87,7 +91,6 @@ from ..runtime.project_registry_state import (
 )
 from .store.session_preferences import SessionPreferenceMixin
 from .thread_call import run_must_complete_thread_call
-from ..transcript_search.index import delete_indexed_session
 from ..session_display import (
     SESSION_NAME_MAX_LENGTH,
     format_relative_age,
@@ -99,9 +102,11 @@ from .session_metadata import (
     META_VERSION, OpenedSession, SessionMetadata, legacy_relay_authority_warning, prepare_metadata_publication,
     warn_legacy_relay_authority,
 )
+from .session_metadata.recency import newest_roots, sorted_newest_first
 from .session_links import (
     _PROJECT_ROLES,
     associate_project as associate_project_link,
+    forget_deleted_session,
     _persist_pending_root_link,
     project_links_lock,
     reconcile_child_links,
@@ -218,27 +223,31 @@ def read_session_metadata_locked(sessions_dir: Path, session_id: str, *, timeout
 
 
 def list_session_metadata_read_only(sessions_dir: Path) -> list[SessionMetadata]:
-    """List valid sessions from metadata without opening conversation stores."""
-    sessions: list[SessionMetadata] = []
-    with ExitStack() as root:
+    """List valid sessions from metadata without opening conversation stores.
+
+    A full list reads every root anyway, so it sorts the result outright: a root
+    whose mtime bound is broken mid-scan still lands in its place.
+    """
+    return sorted_newest_first(iter_session_metadata_read_only(sessions_dir))
+
+
+def iter_session_metadata_read_only(sessions_dir: Path) -> Iterator[SessionMetadata]:
+    """Valid sessions newest first, reading each metadata file only when it is reached."""
+    return newest_roots(sessions_dir, partial(_read_root_metadata, sessions_dir))
+
+
+def _read_root_metadata(sessions_dir: Path, root_fd: int, name: str) -> SessionMetadata | None:
+    with ExitStack() as child:
         try:
-            root_fd = root.enter_context(session_root(sessions_dir))
-        except FileNotFoundError:
-            return []
-        for name in os.listdir(root_fd):
-            if name.startswith("."):
-                continue  # private staging and coordination are not session entries
-            with ExitStack() as child:
-                try:
-                    fd = child.enter_context(child_directory(root_fd, name))
-                except (OSError, SessionError):
-                    logger.warning("Skipping unreadable session directory")
-                    continue
-                try:
-                    sessions.append(read_session_metadata(sessions_dir, name, directory_fd=fd))
-                except (SessionError, ConversationIntegrityError):
-                    logger.warning("Skipping session with unreadable metadata")
-    return sorted(sessions, key=lambda item: item.updated_at, reverse=True)
+            fd = child.enter_context(child_directory(root_fd, name))
+        except (OSError, SessionError):
+            logger.warning("Skipping unreadable session directory")
+            return None
+        try:
+            return read_session_metadata(sessions_dir, name, directory_fd=fd)
+        except (SessionError, ConversationIntegrityError):
+            logger.warning("Skipping session with unreadable metadata")
+            return None
 
 
 class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
@@ -678,9 +687,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         try:
             result = store.last_repair_result
             if result is None:
-                raise SessionError(
-                    f"session {session_id} transcript does not need repair"
-                )
+                raise SessionError(f"session {session_id} transcript does not need repair")
             if child_run_id is None:
                 return self._complete_root_recovery(
                     metadata,
@@ -907,7 +914,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
         if limit <= 0:
             return []
         if sessions is None:
-            sessions = self.list_sessions_read_only()
+            sessions = list(islice(iter_session_metadata_read_only(self.sessions_dir), limit))
         previews: list[SessionPreview] = []
         for metadata in sessions[:limit]:
             try:
@@ -940,12 +947,11 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
 
     def find_most_recent(self, *, cwd: str | Path | None = None) -> SessionMetadata:
         resolved_cwd = str(Path(cwd or Path.cwd()).expanduser().resolve())
-        matches = [
-            item for item in self.list_sessions_read_only() if item.cwd == resolved_cwd
-        ]
-        if not matches:
-            raise SessionError(f"no prior zeta session found in {resolved_cwd}")
-        return matches[0]
+        with closing(iter_session_metadata_read_only(self.sessions_dir)) as sessions:
+            for item in sessions:
+                if item.cwd == resolved_cwd:
+                    return item
+        raise SessionError(f"no prior zeta session found in {resolved_cwd}")
 
     def touch(self, metadata: SessionMetadata) -> None:
         current = self._mutate(
@@ -1256,24 +1262,7 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             raise SessionError(
                 f"session {full_id} could not be deleted: {exc}"
             ) from exc
-        if project_id is None or self.project_registry is None:
-            return None
-        warnings = []
-        try:
-            self.project_registry.remove_session_links(
-                (project_id,), (full_id,), charge=lambda: None
-            )
-        except (OSError, ProjectRegistryError) as exc:
-            warnings.append(
-                f"project {project_id} still links deleted session {full_id} "
-                f"({exc}); transcript search skips it"
-            )
-        index_repair = delete_indexed_session(
-            self.project_registry.root, project_id, full_id
-        )
-        if index_repair is not None:
-            warnings.append(index_repair)
-        return "; ".join(warnings) or None
+        return forget_deleted_session(self, full_id, project_id)
 
     @contextmanager
     def _publication_export(self, session_id: str):
@@ -1321,8 +1310,9 @@ class SessionManager(PromptCompositionMixin, SessionPreferenceMixin):
             ):
                 for line in handle:
                     if line.strip():
-                        row = load_session_json(line)
-                        sink.write(json.dumps(row, separators=(",", ":")) + "\n")
+                        row = exported_row(directory_fd, load_session_json(line))
+                        # Stored rows are sorted-key JSON (encode_json), so this keeps their bytes.
+                        sink.write(json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n")
         except (ConversationIntegrityError, OSError) as exc:
             try:
                 ConversationStore(

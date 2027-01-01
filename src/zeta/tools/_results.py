@@ -47,6 +47,9 @@ class _BoundedText:
         if len(value) > remaining:
             self.truncated = True
 
+    def add_truncated_bytes(self, byte_count: int) -> None:
+        self._full_size += byte_count
+
 
     def begin_line(self) -> None:
         if self._has_line:
@@ -131,7 +134,7 @@ _ERROR_HINTS: dict[str, str] = {
     "canceled": "the tool call was canceled; retry only if still useful",
     "sandbox_violation": "retarget to a path inside the session cwd",
     "invalid_result": "the tool handler returned a malformed result",
-    "account_limit": "the account reached its usage limit; retry after the reset or switch accounts",
+    "account_limit": "the account reached its usage limit; retry after the reset or a login",
     "refused": "the provider refused the request; change the request before retrying",
     "unavailable": "the service or account is not available; read the message before retrying",
     "error": "",

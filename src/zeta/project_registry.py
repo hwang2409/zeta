@@ -33,6 +33,7 @@ from .core.session_files import (
     write_session_file_if_absent,
 )
 from .locking import format_lock
+from .locking._lease_release import release_later
 from .memory.transaction import MemoryTransactions
 from .project_context.projection import (
     ProjectContextProjectionMixin,
@@ -62,7 +63,6 @@ from .storage_format import (
     mapping_mutations,
     open_writer,
     reject_unknown_keys,
-    release_later,
     require_closed_variant,
 )
 
@@ -354,6 +354,31 @@ class ProjectRegistry(
     def list_projects_read_only(self) -> list[Project]:
         """Validated project records, so a busy registry does not block a read."""
         return self._read_unlocked(self._list_locked)
+
+    def select_project_read_only(
+        self, reference: str | None = None, *, directory: str | Path | None = None
+    ) -> Project:
+        """Select like ``show_project`` or ``find_for_directory`` without a lease or lock.
+
+        An explicit reference matches an exact id first, then one exact name; without
+        one, the most specific project containing ``directory`` wins.
+        """
+        projects = self.list_projects_read_only()
+        if reference is None:
+            assert directory is not None
+            found = most_specific_containing(projects, Path(directory).expanduser().resolve())
+            if found is None:
+                raise ProjectNotFoundError(
+                    "current directory is not associated with a project; use --project"
+                )
+            return found
+        for candidates in (
+            [p for p in projects if p.project_id == reference],
+            [p for p in projects if p.name == reference],
+        ):
+            if len(candidates) == 1:
+                return candidates[0]
+        raise ProjectNotFoundError("project not found or ambiguous")
 
     def state_project_paths(self) -> tuple[Path, ...]:
         return tuple(path for path in sorted(self.root.glob("p_*")) if _PROJECT_ID.fullmatch(path.name))

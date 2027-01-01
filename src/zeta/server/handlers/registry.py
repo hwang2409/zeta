@@ -29,6 +29,7 @@ from ..session_controllers import SessionUse
 from ..session_replay import join_history_and_subscribe
 from . import (
     child_runs,
+    devices,
     lifecycle,
     path_completion,
     session,
@@ -214,6 +215,9 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("mcp_auth_complete_v1", "mcp_auth_complete"): _O,
     ("process_status_v1", "process_status"): _N,
     ("resident_health_v1", "resident_health"): _N,
+    ("fleet_read_v1", "fleet.list"): _N,
+    ("fleet_read_v1", "fleet.brief"): _N,
+    ("fleet_send_v1", "fleet.send"): _N,
     ("session_compact_v1", "session_compact"): _O,
     ("watch_v1", "watch"): _O,
     ("resume_candidates_v1", "resume_candidates"): _N,
@@ -223,6 +227,14 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("durable_roles_v1", "role_release"): _O,
     ("durable_roles_v1", "state_lanes"): _N,
     ("durable_roles_v1", "lane_mutate"): _O,
+    ("account_pool_v1", "account_pool_status"): _N,
+    ("web_devices_v1", "device_pair_complete"): _N,
+    ("web_devices_v1", "device_list"): _N,
+    ("web_devices_v1", "device_pair_start"): _O,
+    ("web_devices_v1", "device_revoke"): _O,
+    ("upgrade_v1", "upgrade_plan"): _N,
+    ("upgrade_v1", "upgrade_status"): _N,
+    ("upgrade_v1", "upgrade_apply"): _O,
     ("telemetry_content_v1", "telemetry_operation_evidence"): _N,
     ("telemetry_content_v1", "telemetry_content"): _N,
     # login_callback_submit_v1
@@ -254,6 +266,8 @@ def _valid_resolve_policy(descriptor: MethodDescriptor | ResourceDescriptor, pol
     if isinstance(descriptor, ResourceDescriptor) and descriptor.access is Access.SESSION_MUTATION:
         return policy is Resolve.OWNED
     access = descriptor.access
+    if access is Access.FLEET_WRITE:
+        return isinstance(descriptor, ResourceDescriptor) and policy is Resolve.NONE
     return (
         policy is not Resolve.INTERACTION_JOIN
         and (policy is Resolve.OWNED_FIRST) == (access is Access.SESSION_MUTATION)
@@ -671,12 +685,14 @@ async def login_start(client, request_id, params, controller):
 async def login_status(client, request_id, params, controller):
     return await client.logins.login_status(
         params, openai_allowed=account_list_resource.FEATURE in client.features,
+        remote=account_list_resource.REMOTE_FEATURE in client.features,
     )
 
 
 async def login_cancel(client, request_id, params, controller):
     return await client.logins.login_cancel(
         params, openai_allowed=account_list_resource.FEATURE in client.features,
+        remote=account_list_resource.REMOTE_FEATURE in client.features,
     )
 
 
@@ -748,10 +764,16 @@ async def revoke_session_grants(client, request_id, params, controller):
 
 
 async def child_run_list(client, request_id, params, controller):
-    with client.server.controllers.selected(
-        client, validation.required_string(params, "session_id")
-    ) as selected:
-        return await child_runs.list_runs(client, params, selected)
+    try:
+        with client.server.controllers.selected(
+            client, validation.required_string(params, "session_id")
+        ) as selected:
+            return await child_runs.list_runs(client, params, selected)
+    except ProtocolError as error:
+        if not child_runs.not_resident(error):
+            raise
+    # not resident here (stored, or another process owns it): read-only stored rows
+    return await child_runs.list_stored_runs(client, params)
 
 
 async def child_run_send(client, request_id, params, controller):
@@ -909,6 +931,8 @@ async def dispatch(
     handled, result = await client._route_request(request_id, method, params)  # type: ignore[attr-defined]
     if handled:
         return result
+    if getattr(client, "max_role", None) == "pairing" and method != devices.PAIR_COMPLETE:
+        raise devices.unauthorized()  # a zeta.pair. connection may only complete its pairing
     descriptor = MethodDescriptor.for_wire(method, client.features)  # type: ignore[attr-defined]
     if method == notification_context.REGISTER and descriptor is not None:
         _require_negotiated(client, descriptor)
@@ -916,6 +940,7 @@ async def dispatch(
         getattr(client, "role", None), method, descriptor.access if descriptor is not None else None,
         # home_settings_v1 shipped on main before the shared resource codes and keeps main's reply
         resource=isinstance(descriptor, ResourceDescriptor) and descriptor.feature != "home_settings_v1",
+        feature=descriptor.feature if descriptor is not None else None,
     )
     if descriptor is None:
         raise ProtocolError(

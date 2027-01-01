@@ -14,7 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ...core.agent_progress import live_agent_lifecycle, read_agent_lifecycle
+from ...core.agent_progress import (
+    live_agent_lifecycle,
+    overlay_agent_progress,
+    read_agent_lifecycle,
+)
 from ...core.agent_state import LoadedAgentLifecycle
 from ...core.checkpoints import (
     ConversationEntry,
@@ -26,7 +30,9 @@ from ...core.session_execution import execution_owner_state
 from ...core.session_files import (
     SessionError,
     SessionFileReplaced,
+    child_directory,
     open_session_file,
+    read_session_file,
     session_directory,
     session_root,
 )
@@ -34,9 +40,15 @@ from ...core.store import (
     ConversationStore,
     ObserverSnapshotChanged,
     TranscriptLoadError,
+    parse_session_state,
 )
 from ...core.transcript_recovery.runtime import repair_command_for_child_path
 from ...protocol.types import is_passive_harness_message
+from ..agent_view_state import (
+    _TERMINAL_AGENT_STATES,
+    AgentEntry,
+    _durable_agent_metadata,
+)
 from ..todo import TodoSnapshot
 from .agent_shutdown import SHUTDOWN_BUDGET_SECONDS, finish_cleanup_or_handoff
 
@@ -156,6 +168,62 @@ def agent_tree_signature(
     return path, selected_index, registration, tuple(lifecycles)
 
 
+AgentMetadataCache = dict[Path, tuple[tuple[object, ...], dict[str, Any]]]
+
+
+def agent_child_entries(
+    path: Path,
+    fallback: dict[Path, dict[str, Any]],
+    candidates: set[Path] | None,
+    cache: AgentMetadataCache,
+    root_path: Path,
+) -> tuple[list[AgentEntry], AgentMetadataCache]:
+    """Live child entries under ``path`` and the cache pruned to them."""
+
+    children = agent_child_paths(path, candidates)
+    entries: list[AgentEntry] = []
+    for child in children:
+        metadata = cached_agent_metadata(cache, child, fallback.get(child))
+        entries.append(
+            AgentEntry(
+                child,
+                str(metadata.get("description") or f"child {child.name}"),
+                str(metadata.get("agent_type") or "child"),
+                str(metadata.get("state") or "running"),
+            )
+        )
+    candidate_set = set(children)
+    cache = {
+        child: cached
+        for child, cached in cache.items()
+        if child == root_path or child in candidate_set
+    }
+    return [
+        entry for entry in entries if entry.state not in _TERMINAL_AGENT_STATES
+    ], cache
+
+
+def cached_agent_metadata(
+    cache: AgentMetadataCache, path: Path, fallback: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    lifecycle_path = path / "agent_lifecycle.json"
+    try:
+        stat = lifecycle_path.stat()
+        key: tuple[object, ...] = (1, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    except OSError:
+        # No lifecycle yet: the parent's marker, written later, supplies the label.
+        try:
+            stat = (path / "session_state.json").stat()
+            key = (0, stat.st_mtime_ns, stat.st_size, stat.st_ino, fallback)
+        except OSError:
+            key = (0, 0, 0, 0, fallback)
+    cached = cache.get(path)
+    if cached is None or cached[0] != key:
+        cached = (key, _durable_agent_metadata(path, fallback))
+        cache[path] = cached
+    return overlay_agent_progress(cached[1], live_agent_lifecycle(lifecycle_path))
+
+
 def _has_owner(path: Path) -> bool:
     # A live owner rules out crash projection, so only orphans pay for the parent store.
     with session_root(path) as directory_fd:
@@ -186,12 +254,14 @@ class TodoStateNotWritten(Exception):
 
 
 class AgentTodoSource:
-    """Own one read-only child store and publish cached todo snapshots."""
+    """Read one child's ``session_state.json`` and publish cached todo snapshots.
 
-    def __init__(self, path: Path, *, cwd: str) -> None:
+    Todos live only in that file, so the source never opens the child's
+    conversation log; the transcript source owns log validation.
+    """
+
+    def __init__(self, path: Path) -> None:
         self.path = path
-        self._cwd = cwd
-        self._store: ConversationStore | None = None
         self._signature: tuple[int, int, int, int] | None = None
         self._snapshot: TodoSnapshot | None = None
         self._closed = False
@@ -223,49 +293,33 @@ class AgentTodoSource:
             if self.path.is_dir():
                 raise TodoStateNotWritten() from None
             raise
-        if self._store is None:
-            store = ConversationStore(
-                self.path.parent,
-                session_id=self.path.name,
-                cwd=self._cwd,
-                _read_only=True,
-                _observer_snapshot=True,
-                _must_exist=True,
-            )
-            after = self._state_signature(self.path)
-            if after != before:
-                store.close()
-                raise SessionFileReplaced("session state changed while opening")
-            self._store = store
-        elif before != self._signature:
-            self._store.refresh_todo_state()
-            after = self._state_signature(self.path)
-            if after != before:
-                raise SessionFileReplaced("session state changed while refreshing")
-        snapshot = TodoSnapshot(
-            tuple(self._store.todo_items()),
-            self._store.todo_dismissed,
+        if self._snapshot is not None and before == self._signature:
+            return self._snapshot
+        with (
+            session_root(self.path.parent) as root_fd,
+            child_directory(root_fd, self.path.name) as directory_fd,
+        ):
+            raw = read_session_file(directory_fd, "session_state.json")
+        _, todo_items, todo_dismissed, _ = parse_session_state(
+            load_session_json(raw), self.path / "session_state.json"
         )
+        if self._state_signature(self.path) != before:
+            raise SessionFileReplaced("session state changed while reading")
+        snapshot = TodoSnapshot(tuple(todo_items), todo_dismissed)
         self._signature = before
         self._snapshot = snapshot
         return snapshot
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
-                return
             self._closed = True
-            if self._store is not None:
-                self._store.close()
-            self._store = None
             self._snapshot = None
 
 
 class AgentTodoControl:
     """Coalesce child todo storage refreshes and publish in-memory snapshots."""
 
-    def __init__(self, *, cwd: str) -> None:
-        self._cwd = cwd
+    def __init__(self) -> None:
         self._source: AgentTodoSource | None = None
         self._snapshot: TodoSnapshot | None = None
         self._snapshot_path: Path | None = None
@@ -298,7 +352,7 @@ class AgentTodoControl:
                 await asyncio.to_thread(previous.close)
             if self._closed:
                 return False
-            self._source = AgentTodoSource(path, cwd=self._cwd)
+            self._source = AgentTodoSource(path)
         try:
             snapshot = await asyncio.to_thread(self._source.refresh)
         except TodoStateNotWritten:

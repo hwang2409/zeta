@@ -19,7 +19,7 @@ from tests.support.owned import await_or_fail
 from tests.support.serve_close import close_serve
 from tests.support.server_client import open_serve_tcp
 from tests.test_server import _connect, _request
-from zeta.project_errors import ProjectRegistryBusyError
+from zeta import project_inbox_view
 from zeta.project_inbox import ProjectInbox, ProjectInboxScanner
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import Message, MessageRole, TextContent
@@ -27,6 +27,14 @@ from zeta.server import ZetaServer, slash_commands
 from zeta.server.handlers.projects import ProjectRequests
 from zeta.server.protocol import FrameCodec
 from zeta.server.slash_commands import run_command
+from zeta.upgrade import watch
+
+
+@pytest.fixture(autouse=True)
+def _upgrade_presence_quiet(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the upgrade presence poll from rewriting run/upgrade/hosts during filesystem snapshots:
+    # the startup announce still runs, the next poll never comes within a test.
+    monkeypatch.setattr(watch, "POLL_SECONDS", 10.0**9)
 
 
 def _server(tmp_path: Path) -> ZetaServer:
@@ -782,7 +790,7 @@ async def test_project_requests_run_registry_reads_off_event_loop(
     calls: list[tuple[str, int]] = []
     original_list = ProjectRegistry.list_projects
     original_memory_log = ProjectRegistry.memory_log
-    original_read = ProjectInbox.read
+    original_snapshot = ProjectInbox.snapshot
 
     def list_projects(self: ProjectRegistry):
         calls.append(("list", threading.get_ident()))
@@ -792,13 +800,13 @@ async def test_project_requests_run_registry_reads_off_event_loop(
         calls.append(("memory", threading.get_ident()))
         return original_memory_log(self, project_id, **kwargs)
 
-    def read(self: ProjectInbox, project_id: str):
+    def snapshot(self: ProjectInbox, project_id: str, **kwargs: object):
         calls.append(("inbox", threading.get_ident()))
-        return original_read(self, project_id)
+        return original_snapshot(self, project_id, **kwargs)
 
     monkeypatch.setattr(ProjectRegistry, "list_projects", list_projects)
     monkeypatch.setattr(ProjectRegistry, "memory_log", memory_log)
-    monkeypatch.setattr(ProjectInbox, "read", read)
+    monkeypatch.setattr(ProjectInbox, "snapshot", snapshot)
     reader, writer = await _connect(server)
     try:
         await _hello(reader, writer, ["projects"])
@@ -954,17 +962,14 @@ async def test_project_request_error_classification(
             "message": "limit is out of range",
         }
 
-        def _busy(*_args: object, **_kwargs: object):
-            raise ProjectRegistryBusyError()
-
-        # test-contract: seam force a busy registry lock during the inbox read
-        monkeypatch.setattr(ProjectRegistry, "_project_lock", _busy)
+        # test-contract: seam an inbox that changes during every lockless read
+        monkeypatch.setattr(project_inbox_view, "_stamp", lambda *_args: object())
         busy = await _request(
             reader, writer, 6, "project_inbox", {"project_id": project.project_id}
         )
         assert busy[-1]["error"] == {
             "code": -32000,
-            "message": "inbox is busy; retry",
+            "message": "inbox changed during read; retry",
             "data": {"code": "project_registry_busy", "retryable": True},
         }
     finally:

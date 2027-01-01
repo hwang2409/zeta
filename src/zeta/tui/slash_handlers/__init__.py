@@ -7,6 +7,7 @@ cap. ``TUIApp`` mixes these in, so they run against its attributes.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import inspect
 import time
@@ -29,12 +30,12 @@ from ...accounts import (
 from ...accounts.login import (
     import_openai_key,
     login_failure_message,
-    login_named_account,
     no_accounts_message,
     oauth_named_account,
     same_identity_warning,
 )
 from ...accounts.model_admission import wake_listing_refresh
+from ...accounts.remote_login import LoginBroker
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
@@ -54,10 +55,12 @@ from ...core.transcript_recovery.runtime import (
     TranscriptRepairRequiresUpgrade,
     repair_transcript_for_runtime,
 )
+from ...fleet.slash import run_fleet_slash
 from ...fleet_brief import child_run_id_for_path, read_fleet_brief, render_brief
 from ...memory.user_authorization import MemoryMutationAuthorization
 from ...model_input import ModelInputEnvelope
 from ...models.catalog import live_model_names
+from ...models.classes import model_class_rows
 from ...project_inbox import InboxError, ProjectInbox
 from ...project_memory_commands import run_memory_command
 from ...project_registry import ProjectRegistryError
@@ -78,17 +81,17 @@ from .. import theme as _theme
 from ..models import known_models, match_models, validate_model_name
 from ..render import render_event
 from .accounts_picker import AccountsPicker
+from .devices_panel import DevicesPanelMixin
 from .model_picker import ModelPicker
 from .permissions import publish_permissions
 from .telemetry_panel import version_notes
-from .usage_panel import UsagePanelMixin
 
 
 def _validate_model_name(provider: str, model: str) -> None:
     validate_model_name(provider, model)
 
 
-class SlashHandlerMixin(UsagePanelMixin):
+class SlashHandlerMixin(DevicesPanelMixin):
     """Serve the session-state slash commands the registry dispatches."""
 
     @functools.cached_property
@@ -353,6 +356,14 @@ class SlashHandlerMixin(UsagePanelMixin):
     def model_picker_active(self) -> bool:
         return self._model_picker is not None
 
+    async def _accounts_snapshot(self, context) -> AccountListSnapshot:
+        """The account list; with the pool on, also every model class and its walk."""
+        snapshot = await context.list_snapshot()
+        if snapshot.pool is None:
+            return snapshot
+        configured = getattr(self.loop.tool_registry, "model_classes", None)
+        return dataclasses.replace(snapshot, classes=await asyncio.to_thread(model_class_rows, configured))
+
     def _show_accounts_picker(self, snapshot: AccountListSnapshot) -> str:
         displays = snapshot.displays
         self._dismiss_accounts_picker()
@@ -366,6 +377,8 @@ class SlashHandlerMixin(UsagePanelMixin):
             {item.account for item in displays if not item.available},
             self._accounts_switching_unavailable(),
             background_notice=self._accounts_background_notice(),
+            pool=snapshot.pool,
+            classes=snapshot.classes,
         )
         self._accounts_picker = picker
         self._invalidate_prompt()
@@ -410,13 +423,15 @@ class SlashHandlerMixin(UsagePanelMixin):
             elif options:
                 return "usage: /accounts login <provider> <label>"
             else:
-                await asyncio.to_thread(login_named_account, context.home, provider, label)
+                if self._host_logins is None:
+                    self._host_logins = LoginBroker(context.home)
+                account = await self._host_logins.login_here(provider, label, self._open_login_browser)
         except Exception as exc:
             return login_failure_message(exc)
         warning = await asyncio.to_thread(same_identity_warning, context.home, account)
         receipt = f"logged in as {account}" + (f"\n{warning}" if warning else "")
         try:
-            snapshot = await context.list_snapshot()
+            snapshot = await self._accounts_snapshot(context)
         except (AccountError, OSError, ValueError):
             return receipt + "; run /accounts to refresh the list"
         if snapshot.displays:
@@ -489,32 +504,12 @@ class SlashHandlerMixin(UsagePanelMixin):
             return await asyncio.to_thread(rename_account_command, context.store, args)
         if context is None:
             return "accounts unavailable for this session"
-        snapshot = await context.list_snapshot()
+        snapshot = await self._accounts_snapshot(context)
         if not snapshot.displays:
             unavailable = self._accounts_switching_unavailable()
             return unavailable or no_accounts_message()
         self._show_accounts_picker(snapshot)
         return ""
-
-    def _handle_account_limit(self, event: StreamEvent) -> asyncio.Task[None]:
-        context = self.loop.account_context
-
-        async def show() -> None:
-            snapshot = await context.list_snapshot()
-            alternative = event.data.get("alternative")
-            if event.data.get("action") == "switch" and isinstance(alternative, str):
-                snapshot = AccountListSnapshot(
-                    tuple(
-                        item
-                        for item in snapshot.displays
-                        if str(item.account) == alternative
-                    ),
-                    snapshot.selected,
-                    snapshot.defaults,
-                )
-            self._show_accounts_picker(snapshot)
-
-        return asyncio.create_task(show())
 
     @property
     def accounts_picker_active(self) -> bool:
@@ -631,7 +626,7 @@ class SlashHandlerMixin(UsagePanelMixin):
                 self._repaint_accounts_picker()
                 self._print_system(f"account unchanged: {exc}")
                 return
-            snapshot = await self.loop.account_context.list_snapshot()
+            snapshot = await self._accounts_snapshot(self.loop.account_context)
             if snapshot.displays:
                 self._show_accounts_picker(snapshot)
             else:
@@ -1222,6 +1217,23 @@ class SlashHandlerMixin(UsagePanelMixin):
     async def slash_resident_health(self, args: str) -> str:
         home = self._zeta_home or env_home()
         return await asyncio.to_thread(run_resident_health_slash, home, args)
+
+    async def slash_fleet(self, args: str) -> str:
+        home = self._zeta_home or env_home()
+        current_session_id = (
+            self.loop.store.session_id
+            if self._viewed_session_path() == self.loop.store.session_dir
+            else None
+        )
+        home_epoch = self.loop.store._storage_lease.observed_epoch
+        return await asyncio.to_thread(
+            run_fleet_slash,
+            home,
+            args,
+            current_session_id=current_session_id,
+            allow_send=True,
+            home_epoch=home_epoch,
+        )
 
     def slash_theme(self, args: str) -> str:
         """Show, list, or switch the active TUI theme."""

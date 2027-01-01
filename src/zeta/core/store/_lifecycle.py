@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Self
 
-from ...storage_format import release_now
+from ...locking._lease_release import release_now
 from ..checkpoints import ConversationIntegrityError
 from ..checkpoints.mutation import unregister_conversation_target
 from ._history_rebuild import settle_history_rebuild
@@ -56,11 +56,7 @@ class StoreLifecycleMixin:
             return
         try:
             facts = self._history_index_facts()
-            if (
-                (facts["st_dev"], facts["st_ino"], facts["ctime_ns"]) != self._log_identity
-                or facts["byte_boundary"] != self._log_offset
-                or facts["mtime_ns"] != self._log_mtime_ns
-            ):
+            if not self._facts_describe_resident_log(facts):
                 return
             self._history_index.catch_up_validated(facts, self._resident_rows.lazy_branch())
         except Exception:  # noqa: BLE001, S110 -- derived state never fails close

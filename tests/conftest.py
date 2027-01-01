@@ -49,6 +49,17 @@ def reset_process_update_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def stop_sandbox_denial_monitor():
+    """Stop the process-wide sandbox denial stream after each test, so no test inherits its pipes."""
+    yield
+    from zeta.core.process import sandbox_denials
+
+    if (monitor := sandbox_denials._monitor) is not None:
+        monitor.close()
+        sandbox_denials._monitor = None
+
+
+@pytest.fixture(autouse=True)
 def quiet_resource_notice(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the clock-dependent resources line out of exact transcripts.
 
@@ -182,7 +193,7 @@ def _collect_and_release() -> None:
     A finalizer queues its lease close for the next storage call (or exit), so
     without the drain a collected owner's descriptors still count as retained.
     """
-    from zeta.storage_format import drain_releases
+    from zeta.locking._lease_release import drain_releases
 
     gc.collect()
     drain_releases()
@@ -381,7 +392,8 @@ def pytest_testnodedown(node, error) -> None:
 def bootstrap_tui_storage_format(monkeypatch: pytest.MonkeyPatch):
     from zeta.core.session import SessionManager
     from zeta.core.store import ConversationStore
-    from zeta.storage_format import advance, drain_releases, open_writer
+    from zeta.locking._lease_release import drain_releases
+    from zeta.storage_format import advance, open_writer
     from zeta.tools import ToolRegistry
 
     stores = []

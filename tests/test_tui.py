@@ -69,7 +69,6 @@ import zeta.cli.main as cli_main_module
 import zeta.providers.login as provider_login_module
 import zeta.tui.app as tui_app_module
 import zeta.tui.runtime.prompt as prompt_runtime_module
-import zeta.tui.slash_handlers as slash_handlers_module
 from tests.support.account_homes import build_account_home
 from tests.support.account_processes import hold_provider_login_lock
 from tests.support.branch_reads import (
@@ -113,6 +112,7 @@ from zeta.accounts import (
     AccountStore,
     AccountUsage,
     SessionAccountContext,
+    remote_login,
 )
 from zeta.accounts.usage import UsageSnapshot, UsageState, UsageWindow
 from zeta.agent.child_run_owner import ChildRunTransitionOwner
@@ -2527,7 +2527,6 @@ def test_scrollback_stream_events_render() -> None:
             data={
                 "account": "codex:work",
                 "resets_at": "2026-10-27T18:31:48Z",
-                "action": "accounts",
             },
         ),
         StreamEventType.ACCOUNT_STATE_UNKNOWN: StreamEvent(
@@ -2538,6 +2537,14 @@ def test_scrollback_stream_events_render() -> None:
             data={
                 "configured_model": "gpt-5.6-sol", "successor_model": "gpt-6.2-sol", "provider": "codex",
                 "source": "settings", "account": "codex:work1",
+            },
+        ),
+        StreamEventType.ACCOUNT_FAILOVER: StreamEvent(
+            StreamEventType.ACCOUNT_FAILOVER,
+            data={
+                "agent_instance_id": "root:1", "cause": "usage_limit", "class": "frontier",
+                "from_account": "anthropic:work", "to_account": "codex:work2",
+                "from_model": "claude-opus-5-5", "to_model": "gpt-6.2-sol",
             },
         ),
         StreamEventType.TOOL_EXECUTION_START: StreamEvent(
@@ -14676,7 +14683,7 @@ async def test_tui_close_hands_off_blocked_todo_source(
     control = app._agent_navigation._todo_control
     control.request(child.session_dir)
     assert control._task is not None
-    await control._task
+    await await_or_fail(control._task, what="todo source first refresh")
     source = control._source
     assert source is not None
     entered = threading.Event()
@@ -14715,7 +14722,8 @@ async def test_tui_close_hands_off_blocked_todo_source(
         source._lock.release()
 
     assert await asyncio.to_thread(closed.wait, 10)
-    assert source._store is None
+    assert source._closed
+    assert source._snapshot is None
     assert control._snapshot is None
     assert not published.is_set()
     assert _fd_count() <= baseline
@@ -17738,12 +17746,19 @@ async def test_tui_accounts_named_login_uses_supplied_label(
     app._presenter.print_unit = lambda _renderable: None
     logins: list[tuple[str, str]] = []
 
-    def login(_home: Path, provider: str, label: str) -> None:
-        with pytest.raises(RuntimeError, match="no running event loop"):
-            asyncio.get_running_loop()
-        logins.append((provider, label))
+    async def login(provider, _pkce, *, on_authorization_url, **_kwargs):
+        logins.append(("codex", provider.credential_store.account.name))
+        on_authorization_url("https://authorize.invalid/")
+        await asyncio.to_thread(
+            provider.credential_store.save, OAuthTokens("access", "refresh", 9_999_999_999)
+        )
 
-    monkeypatch.setattr(slash_handlers_module, "login_named_account", login)
+    async def opened_browser(_url: str) -> None:
+        pass
+
+    monkeypatch.setattr(remote_login, "run_login", login)
+    # test-contract: seam the browser belongs to the user; the login under test is real
+    monkeypatch.setattr(app, "_open_login_browser", opened_browser)
     try:
         assert (
             await app.slash_accounts("login codex personal")
@@ -17779,6 +17794,12 @@ async def test_tui_login_provider_failure_has_safe_cause_and_recovery(
     loop.account_context = context
     app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
     app._presenter.print_unit = lambda _renderable: None
+
+    async def opened_browser(_url: str) -> None:
+        pass
+
+    # test-contract: seam the browser belongs to the user; the login under test is real
+    monkeypatch.setattr(app, "_open_login_browser", opened_browser)
     try:
         result = await app._slash_commands.dispatch_async(
             app, f"/accounts login {provider} work"
@@ -17956,146 +17977,10 @@ def test_accounts_picker_rename_and_email_render(tmp_path: Path) -> None:
     assert "n rename" in plain
 
 
-def _limit_tui(
-    tmp_path: Path,
-) -> tuple[TUIApp, SessionAccountContext, ConversationStore]:
-    home = tmp_path / "home"
-    first = AccountId("codex", "first")
-    second = AccountId("codex", "second")
-    for account in (first, second):
-        named_account_credentials(home, account.provider, account.name).save(
-            OAuthTokens(account.name, "refresh", 9_999_999_999)
-        )
-    AccountStore(home).set_default(first)
-    manager = SessionManager(home)
-    opened = manager.create(provider="codex", model="offline", cwd=tmp_path)
-    context = SessionAccountContext.load(home, manager, opened.metadata)
-    loop = AgentLoop(FakeBackend([]), opened.store, skill_catalog=SkillCatalog.empty())
-    loop.manager = manager
-    loop.session_metadata = opened.metadata
-    loop.account_context = context
-    app = TUIApp(loop, provider="codex", model="offline", zeta_home=home)
-    app._presenter.print_unit = Mock()
-    return app, context, opened.store
-
-
 def test_tui_renders_account_state_unknown() -> None:
     rendered = render_event(StreamEvent(StreamEventType.ACCOUNT_STATE_UNKNOWN))
     assert "account state unknown" in renderable_plain(rendered)
     assert "/accounts" in renderable_plain(rendered)
-
-
-@pytest.mark.asyncio
-async def test_limit_notice_renders_and_switch_key_switches_session(
-    tmp_path: Path,
-) -> None:
-    app, context, store = await asyncio.to_thread(_limit_tui, tmp_path)
-    event = StreamEvent(
-        StreamEventType.ACCOUNT_LIMIT,
-        data={
-            "account": "codex:first",
-            "resets_at": "2026-10-27T18:31:48Z",
-            "action": "switch",
-            "alternative": "codex:second",
-        },
-    )
-    assert "codex:first" in renderable_plain(render_event(event))
-    await app._handle_account_limit(event)
-    assert app._accounts_picker is not None
-    assert app._accounts_picker.accounts == (AccountId("codex", "second"),)
-    task = app.accounts_picker_select()
-    assert task is not None
-    await task
-    assert await asyncio.to_thread(context.resolve, "codex") == AccountId(
-        "codex", "second"
-    )
-    store.close()
-
-
-@pytest.mark.asyncio
-async def test_limit_without_single_alternative_opens_accounts(
-    tmp_path: Path,
-) -> None:
-    app, _, store = await asyncio.to_thread(_limit_tui, tmp_path)
-    await app._handle_account_limit(
-        StreamEvent(
-            StreamEventType.ACCOUNT_LIMIT,
-            data={
-                "account": "codex:first",
-                "resets_at": "2026-10-27T18:31:48Z",
-                "action": "accounts",
-                "alternative": None,
-            },
-        )
-    )
-    assert app._accounts_picker is not None
-    assert len(app._accounts_picker.accounts) == 2
-    store.close()
-
-
-@pytest.mark.asyncio
-async def test_account_limit_event_lists_accounts_off_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, _, store = await asyncio.to_thread(_limit_tui, tmp_path)
-    alternative = AccountId("codex", "second")
-    locked = threading.Event()
-    release = threading.Event()
-    waiting = threading.Event()
-
-    def hold_lifecycle_lock() -> None:
-        with AccountStore(app.loop.account_context.home).lifecycle_guard(alternative):
-            locked.set()
-            assert release.wait(5)
-
-    holder = threading.Thread(target=hold_lifecycle_lock)
-    holder.start()
-    assert await asyncio.to_thread(locked.wait, 1)
-    original_list_display = AccountStore.list_display
-
-    def waiting_list_display(account_store):
-        waiting.set()
-        with account_store.lifecycle_guard(alternative):
-            return original_list_display(account_store)
-
-    monkeypatch.setattr(AccountStore, "list_display", waiting_list_display)
-    ticks = 0
-    stop = asyncio.Event()
-
-    async def ticker() -> None:
-        nonlocal ticks
-        while not stop.is_set():
-            ticks += 1
-            await asyncio.sleep(0)
-
-    ticker_task = asyncio.create_task(ticker())
-    try:
-        task = app._handle_account_limit(
-            StreamEvent(
-                StreamEventType.ACCOUNT_LIMIT,
-                data={
-                    "account": "codex:first",
-                    "resets_at": "2026-10-27T18:31:48Z",
-                    "action": "switch",
-                    "alternative": str(alternative),
-                },
-            )
-        )
-        assert task is not None
-        assert await asyncio.to_thread(waiting.wait, 1)
-        for _ in range(3):
-            await asyncio.sleep(0.01)
-        assert ticks > 1
-        release.set()
-        await asyncio.wait_for(task, 5)
-        assert app._accounts_picker is not None
-        assert app._accounts_picker.accounts == (alternative,)
-    finally:
-        release.set()
-        stop.set()
-        await ticker_task
-        holder.join(timeout=1)
-        store.close()
 
 
 @pytest.mark.asyncio
@@ -20033,6 +19918,7 @@ async def test_openai_tui_login_mask_cancel_and_oauth_receipts(tmp_path, monkeyp
         return key
 
     # test-contract: seam intercept browser launch without running a real browser
+    # test-contract: seam the browser belongs to the user; the login under test is real
     monkeypatch.setattr(app, "_open_login_browser", intercept_browser)
     monkeypatch.setattr(provider_login_module.openrouter_login, "exchange_key", exchange)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
@@ -20491,6 +20377,41 @@ def test_generic_mcp_card_and_checkpoint_replay_visible_response_receipt(
     assert "visible response delivered" not in replayed_open
     assert "auto-memory excluded: 1 span" in replayed_folded
     assert "delivered reply receipt" in replayed_open
+
+
+@pytest.mark.asyncio
+async def test_tui_wakes_for_child_decision_only(tmp_path: Path) -> None:
+    from zeta.agent.pending_delivery import NotificationInput
+
+    store = ConversationStore(tmp_path / "sessions", session_id="root")
+    backend = FakeBackend([ScriptedTurn([TextContent("decision read")])])
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty(), skip_mcp_mount=True)
+    output = StringIO()
+    app = TUIApp(loop, provider="codex", model="offline", console=Console(file=output, width=160))
+    try:
+        flow = await loop._ensure_step_delivery()
+        channel = loop._background_owner.conversation_channel
+        common = {
+            "child_instance_id": "root:1", "child_session_path": str(tmp_path / "child"),
+            "description": "worker", "status": "child_idle",
+        }
+        await channel.produce_to(None, NotificationInput(
+            "child_idle", {**common, "child_category": "note", "text": "board marker only"},
+        ))
+        assert not flow.has_pending_edge
+        assert not backend.calls
+        await channel.produce_to(None, NotificationInput(
+            "child_idle", {**common, "child_category": "decision", "text": "urgent decision marker"},
+        ))
+        await wait_until(lambda: bool(backend.calls) and not app._submissions.active)
+        (messages, _), = backend.calls
+        assert "urgent decision marker" in repr(messages)
+        assert "urgent decision marker" in output.getvalue()
+        assert "board marker only" not in repr(messages)
+        # The board-only note never reaches the model, but its card shows once.
+        assert output.getvalue().count("board marker only") == 1
+    finally:
+        await close_owned_app(app)
 
 
 @pytest.mark.asyncio

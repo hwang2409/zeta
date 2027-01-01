@@ -8,6 +8,8 @@ import json
 import os
 import re
 import stat
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 
 from zeta.core.session_files import atomic_publish_file
@@ -236,6 +238,42 @@ class _MigrationPayloadAdapter:
         )
 
 
+class _BlobStateMemo:
+    """Process-local memo of decoded format-2 state blobs, keyed by blob digest.
+
+    The key is the SHA-256 of the exact bytes just read and verified, so a changed
+    blob is a new key and nothing is invalidated by time or file metadata. Every
+    caller gets its own entries dict; the rest of a state is frozen.
+    """
+
+    _LIMIT = 8
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, list[EntryMemoryState | None]] = OrderedDict()
+
+    def state(self, digest: str, payload: bytes, *, redacted: bool) -> EntryMemoryState:
+        with self._lock:
+            item = self._items.get(digest)
+            if item is not None:
+                self._items.move_to_end(digest)
+        if item is None:
+            item = [state_from_bytes(payload), None]
+        if redacted and item[1] is None:
+            item[1] = redact_entry_state(item[0])
+        with self._lock:
+            self._items[digest] = item
+            self._items.move_to_end(digest)
+            while len(self._items) > self._LIMIT:
+                self._items.popitem(last=False)
+        value = item[1] if redacted else item[0]
+        assert value is not None
+        return dataclasses.replace(value, entries=dict(value.entries))
+
+
+_BLOB_STATES = _BlobStateMemo()
+
+
 class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
     """Adapt the format-2 domain module to the existing version protocol."""
 
@@ -245,6 +283,11 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
 
     @staticmethod
     def _entry_blob(blobs_fd: int, digest: object) -> tuple[EntryMemoryState, str]:
+        payload, digest = EntryMemoryHistoryMixin._entry_blob_bytes(blobs_fd, digest)
+        return state_from_bytes(payload), digest
+
+    @staticmethod
+    def _entry_blob_bytes(blobs_fd: int, digest: object) -> tuple[bytes, str]:
         if isinstance(digest, dict):
             try:
                 reject_unknown_keys(digest, "entry_memory_snapshot_reference")
@@ -267,7 +310,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
             payload = os.read(fd, info.st_size + 1)
             if hashlib.sha256(payload).hexdigest() != digest:
                 raise ProjectRegistryError("format-2 memory snapshot is corrupt")
-            return state_from_bytes(payload), digest
+            return payload, digest
         except OSError as exc:
             raise ProjectRegistryError(
                 "format-2 memory snapshot is unreadable"
@@ -292,6 +335,7 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
         *,
         pointer: dict[str, object] | None = None,
         known_manifests: dict[str, dict[str, object]] | None = None,
+        redacted: bool = False,
     ) -> EntryMemorySnapshot:
         if pointer is None:
             pointer = self._pointer(directory_fd)
@@ -309,7 +353,8 @@ class EntryMemoryHistoryMixin(EntryMemoryViewMixin):
                 if known_manifests is not None:
                     known_manifests[version] = manifest
             require_manifest_format(manifest, 2)
-            state, digest = self._entry_blob(blobs_fd, manifest.get("snapshot"))
+            payload, digest = self._entry_blob_bytes(blobs_fd, manifest.get("snapshot"))
+            state = _BLOB_STATES.state(digest, payload, redacted=redacted)
             return EntryMemorySnapshot(state, digest, version)
         finally:
             os.close(versions_fd)

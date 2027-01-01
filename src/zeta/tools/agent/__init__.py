@@ -284,12 +284,14 @@ def _agent_output_page(
     offset: int,
     limit: int | None,
     max_bytes: int,
+    full_size: int | None = None,
 ) -> dict[str, object] | None:
     total = len(output)
+    full_bytes = len(output.encode("utf-8")) if full_size is None else full_size
     requested_end = total if limit is None else min(total, offset + limit)
 
     def build(candidate: str, candidate_end: int) -> dict[str, object]:
-        block = text_block(candidate, full_size=len(output.encode("utf-8")))
+        block = text_block(candidate, full_size=full_bytes)
         block["full_size_chars"] = total
         block["truncated"] = candidate_end < total
         if candidate_end < total:
@@ -307,7 +309,7 @@ def _agent_output_page(
         }
 
     low = offset
-    high = requested_end
+    high = min(requested_end, offset + max_bytes)
     while low < high:
         middle = (low + high + 1) // 2
         result = build(output[offset:middle], middle)
@@ -510,7 +512,9 @@ def _project_agent_status(
     if state == "failed" and (error := read_terminal_error(lifecycle.get("terminal_error"))) is not None:
         item["terminal_error"] = dict(error)
     if (worktree := read_worktree_record(lifecycle)) is not None:
-        item["worktree"] = f"{worktree['path']}: {worktree.get('state', 'in use')}"
+        item["worktree"] = f"{worktree['path']}: {worktree.get('state', 'in use')}" + _worktree_snapshot_text(worktree)
+    if state == "canceled" and type(reason := lifecycle.get("cancel_reason")) is str:
+        item["cancel_reason"] = reason
     if state == "idle":
         idle_since = lifecycle.get("idle_since")
         if type(idle_since) is str:
@@ -629,7 +633,8 @@ def _sandbox_text(record: object) -> str:
     if type(record) is not dict:
         return ""
     reason = record.get("reason")
-    return f"; sandbox: {describe_sandbox(str(record.get('state')), reason if isinstance(reason, str) else None)}"
+    state = describe_sandbox(str(record.get("state")), reason if isinstance(reason, str) else None, record.get("denials"))
+    return f"; sandbox: {state}"
 
 
 def _follow_ups_text(record: object) -> str:
@@ -676,6 +681,8 @@ def _status_response(
                 ),
                 "reason_field": (
                     f"; reason: {child['reason']}" if child.get("reason") else ""
+                ) + (
+                    f"; cancel_reason: {child['cancel_reason']}" if child.get("cancel_reason") else ""
                 ),
             }
         )
@@ -937,7 +944,7 @@ async def _agent_status(
     owner = registry._agent_owner
     running_handles = owner.active_instance_ids if owner is not None else None
     sandbox_states = {
-        handle: scope.wire()
+        handle: scope.status_wire()
         for handle in running_handles or ()
         if (child := owner.loop_for_run(handle)) is not None
         and (scope := child.tool_registry.write_scope) is not None
@@ -984,7 +991,7 @@ async def _agent_output(
     try:
         from .subtree import read_output_result
 
-        child_path, identity, output, cacheable, result = await asyncio.to_thread(
+        child_path, identity, output, full_bytes, cacheable, result = await asyncio.to_thread(
             read_output_result,
             registry.session_store,
             requested_handle=handle,
@@ -997,7 +1004,7 @@ async def _agent_output(
         if previous is not None:
             registry._agent_output_cache_chars -= len(previous[1])
         if cacheable and len(output) <= _AGENT_OUTPUT_CACHE_MAX_CHARS:
-            registry._agent_output_cache[child_path] = (identity, output)
+            registry._agent_output_cache[child_path] = (identity, output, full_bytes)
             registry._agent_output_cache_chars += len(output)
             registry._agent_output_cache.move_to_end(child_path)
             while (
@@ -1030,7 +1037,7 @@ def agent_result(
     notice_items: Sequence[str] | None = None,
     terminal_error: TerminalError | None = None,
     max_bytes: int = MAX_AGENT_RESULT_BYTES,
-    sandbox: dict[str, str | None] | None = None,
+    sandbox: dict[str, object] | None = None,
 ) -> dict[str, object]:
     structured_content: dict[str, object] = {
         "turns_used": turns_used,
@@ -1141,11 +1148,6 @@ class AgentModelPolicy:
         if selected is None:
             names = ", ".join(entry.preset.name for entry in self.presets)
             return AgentModelAdmission(None, error=f"unknown agent_type/preset; expected one of: {names}")
-        pin_provider = arguments.get("pin_provider", False)
-        if type(pin_provider) is not bool:
-            return AgentModelAdmission(selected.preset, error="pin_provider must be a boolean")
-        if pin_provider and selected.preset.harness is not None:
-            return AgentModelAdmission(selected.preset, error="pin_provider applies only to native children")
         model = arguments.get("model")
         if "model" not in arguments:
             if selected.implicit_allowed:
@@ -1288,7 +1290,8 @@ def agent_model_policy(
                     "in the repository of your bash session cwd, and start the child there. "
                     "Pass cwd or worktree, not both; unavailable in plan mode. When the child ends, "
                     "the worktree is removed if it is clean and its HEAD is base or pushed; otherwise "
-                    "it stays, and the completion or agent_status says why. The branch always stays. "
+                    "it stays, and the completion or agent_status says why. A canceled child's "
+                    "worktree always stays, with its HEAD and dirty state. The branch always stays. "
                     "Gitignored files in the worktree are removed with it."
                 ),
             },
@@ -1300,13 +1303,6 @@ def agent_model_policy(
                 "type": "integer",
                 "minimum": 1,
                 "description": "Maximum model completions across the child's lifetime.",
-            },
-            "pin_provider": {
-                "type": "boolean",
-                "description": (
-                    "true keeps this child on its model even when its provider is held "
-                    "(for fixed-model experiments). Native children only."
-                ),
             },
         },
         "required": ["prompt", "description"],
@@ -1346,8 +1342,8 @@ def register(registry: ToolRegistry) -> None:
             "results. "
             "Without a handle, shows session account selections and cached usage before "
             "fan-out. Child account status is a snapshot from spawn or hold; a held "
-            "child moves to another account of its provider with cached headroom; "
-            "otherwise it may switch provider once, and model and provider_switch show it. A zero "
+            "child moves to another account with headroom, or to the next model of its class, "
+            "as often as it is held; model and provider_switch show the last move. A zero "
             "count means no alternative with confirmed cached headroom, not provider "
             "exhaustion. Parent switches apply to new children only. "
             "Rows include the latest durable child update when available. "
@@ -1433,3 +1429,12 @@ def register(registry: ToolRegistry) -> None:
         requires_approval=False,
         parallel_safe=True,
     )
+
+
+def _worktree_snapshot_text(worktree: dict) -> str:
+    """The observed HEAD and dirty state a canceled child's kept worktree recorded."""
+    head = worktree.get("head")
+    dirty = worktree.get("dirty")
+    if type(head) is not str:
+        return ""
+    return f" (HEAD {head[:12]}" + (", dirty)" if dirty is True else ", clean)" if dirty is False else ")")

@@ -18,6 +18,7 @@ from ..protocol import (
     storage_gated_off,
     storage_upgrade_signal,
 )
+from .devices import PAIR_COMPLETE
 from .registry import state_read_available
 
 if TYPE_CHECKING:
@@ -70,7 +71,7 @@ def negotiate_hello(client: _Client, params: dict[str, Any]) -> HelloNegotiation
         offered.discard(FeatureDescriptor.RESIDENT_BUDGET_CEILING_V1)
     accepted = negotiated_features(offered)
     role = params.get("role", "controller")
-    if role == "controller" and client.max_role == "observer":
+    if role in ("controller", "fleet_controller") and client.max_role == "observer":
         raise ProtocolError(
             ErrorDescriptor.INVALID_PARAMS, "credential permits observer role only"
         )
@@ -89,6 +90,8 @@ def hello_reply(
     requests = MethodDescriptor.advertised(
         hello.protocol_version, client.features, role
     )
+    if role != "pairing":  # only a zeta.pair. connection may complete a pairing
+        requests = [method for method in requests if method != PAIR_COMPLETE]
     capabilities: dict[str, object] = {
         "requests": requests,
         "notifications": ["event"],

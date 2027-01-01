@@ -56,7 +56,8 @@ class Agent:
         tools: list[str] = []
         try:
             await self.start(commit, **kwargs)
-            return await self.session.prompt("world", tools.append, lambda _text: None), tools
+            reply = await self.session.prompt("world", tools.append, lambda _text: None)
+            return reply.text, tools
         finally:
             await self.session.close()
 
@@ -115,7 +116,8 @@ async def test_exec_waits_for_commit_and_sends_no_mcp(agent, monkeypatch):
         release.set()
         await asyncio.wait_for(task, 10)
         tools, text = [], []
-        assert await fake.session.prompt("world", tools.append, text.append) == "hello world"
+        reply = await fake.session.prompt("world", tools.append, text.append)
+        assert reply.text == "hello world"
         assert tools == ["inspect"]
         assert "".join(text) == "hello world"
         assert fake.methods() == ["initialize", "session/new", "session/prompt"]
@@ -199,6 +201,24 @@ async def test_agent_error_keeps_a_bounded_printable_reason(agent):
     assert reason.startswith("code -32603: Internal error RESOURCE_EXHAUSTED:[31m quota xxx"), reason
     assert len(reason) == 300 and reason.endswith("..."), "the kept reason is bounded"
     assert reason.isprintable(), "the kept reason is one line without control characters"
+
+
+async def test_failed_prompt_never_keeps_a_cut_secret_fragment(agent):
+    fake = agent("partial-cut-failure")
+    with pytest.raises(ACPError) as failure:
+        await fake.run()
+    assert (failure.value.kind, failure.value.reason) == ("acp_limit", "inbound frame")
+    assert failure.value.partial_report == "Checked the workspace."
+    assert "cutfragcanary" not in failure.value.partial_report, "a cut chunk's last line reached the receipt"
+
+
+async def test_agent_error_reason_redacts_oauth_callbacks(agent):
+    fake = agent("agent-error-callback")
+    with pytest.raises(ACPError) as failure:
+        await fake.run()
+    assert failure.value.kind == "acp_agent_error"
+    assert "oauthcodecanary9876" not in failure.value.reason, failure.value.reason
+    assert "[OAuth callback redacted]" in failure.value.reason
 
 
 def _usage(gemini=(0.5, 0.5), other=(1, 1), reset=True):
@@ -378,6 +398,31 @@ async def test_close_kills_an_agent_that_ignores_eof(agent, monkeypatch):
     assert not (fake.cwd / "external-process.lock").exists()
 
 
+async def test_acp_close_keeps_record_when_group_stop_is_unconfirmed(agent, monkeypatch):
+    fake = agent("oversize")
+    process = await _started_past_eof(fake)
+    original_stop = process.stop
+    record = fake.cwd / "external-process.lock"
+    before = record.read_bytes()
+
+    async def reap_but_lose_group_evidence(grace):
+        await original_stop(grace)
+        return False
+
+    # test-contract: seam the leader is reaped, but ownership cannot exclude a live writer.
+    monkeypatch.setattr(process, "stop", reap_but_lose_group_evidence)
+    try:
+        outcomes = await await_or_fail(
+            asyncio.gather(fake.session.close(), fake.session.close(), return_exceptions=True),
+            what="join external close",
+        )
+        assert record.exists(), "a close without stop proof must preserve the launch record"
+        assert record.read_bytes() == before
+        assert all(isinstance(error, processes.ExternalTreeUnproven) for error in outcomes)
+    finally:
+        await await_or_fail(original_stop(0), what="reap external leader")
+
+
 async def test_cancelled_close_still_kills_the_agent(agent, monkeypatch):
     fake = agent("oversize")
     process = await _started_past_eof(fake)
@@ -402,9 +447,27 @@ async def test_cancelled_close_still_kills_the_agent(agent, monkeypatch):
         os.killpg(process.pid, 0)
 
 
+@pytest.mark.parametrize(("scenario", "outer", "reason"), [
+    ("active-prompt", 3, None),
+    ("active-prompt", 0.65, "prompt deadline"),
+    ("idle-prompt", 3, "prompt inactivity"),
+])
+async def test_prompt_activity_never_extends_outer_deadline(agent, monkeypatch, scenario, outer, reason):
+    monkeypatch.setattr(client, "PROMPT_SECONDS", outer)
+    monkeypatch.setattr(client, "PROMPT_IDLE_SECONDS", 0.4)
+    fake = agent(scenario)
+    if reason is None:
+        reply, _ = await fake.run()
+        assert reply.endswith("done")
+    else:
+        with pytest.raises(ACPError, match=f"^acp_timeout: {reason}$"):
+            await fake.run()
+    assert not (fake.cwd / "external-process.lock").exists()
+
+
 @pytest.mark.parametrize(("scenario", "reason"), [
     ("stderr-0", None), ("stderr-1", "aggregate stderr"),
-    ("output-0", None), ("output-1", "normalized output"),
+    ("output-0", None), ("output-1", None),
     ("recover-load", None), ("recover-count", "replay frames"), ("recover-bytes", "replay bytes"),
 ])
 async def test_child_buffer_limits(agent, scenario, reason):
@@ -414,10 +477,12 @@ async def test_child_buffer_limits(agent, scenario, reason):
     if reason is not None:
         with pytest.raises(ACPError, match=f"^acp_limit: {reason}$"):
             await fake.run(**params)
-        assert not fake.session.text
     else:
         result, _ = await fake.run(**params)
-        expected = {"output-0": "é" * 5000, "recover-load": "first live answer"}
+        expected = {
+            "output-0": "é" * 5000, "output-1": "é" * 5000 + "\n[ACP reply truncated]",
+            "recover-load": "first live answer",
+        }
         assert result == expected.get(scenario, "hello world")
     assert not (fake.cwd / "external-process.lock").exists()
     assert not (fake.cwd / "external-process.lock").exists()

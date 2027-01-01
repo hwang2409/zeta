@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Sessions · zeta</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <link rel="stylesheet" href="/web/children.css">
+  <script type="module" src="/web/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#catalog" id="skip">Skip to sessions</a>
+  <header class="masthead">
+    <div class="bar"><span class="brand">zeta<span class="mark">/</span><span class="workspace">web client</span></span>
+      <span class="masthead-connection">
+        <span class="masthead-meta" id="masthead-meta" hidden>
+          <span class="masthead-endpoint" id="masthead-endpoint"></span>
+          <span class="masthead-sep" aria-hidden="true">·</span>
+          <span class="masthead-role" id="masthead-role"></span>
+        </span>
+        <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
+        <span class="alerts-control" id="alerts-control" hidden>
+          <button type="button" id="enable-alerts" class="masthead-alerts">Enable alerts</button>
+        </span>
+        <button type="button" id="masthead-disconnect" class="masthead-disconnect" hidden>Disconnect</button>
+      </span>
+    </div>
+    <p id="alerts-status" class="help masthead-alerts-status" role="status" hidden></p>
+  </header>
+  <main class="layout">
+    <section class="rail" aria-labelledby="connection-title">
+      <h2 id="connection-title">Connection</h2>
+      <dl class="identity">
+        <div><dt>Endpoint</dt><dd id="endpoint">This server</dd></div>
+        <div><dt>Role</dt><dd id="role">Not connected</dd></div>
+      </dl>
+      <form id="connect-form" method="post" autocomplete="off">
+        <fieldset id="credentials" disabled>
+          <label for="token">Serve token</label>
+          <input id="token" type="password" autocomplete="off" spellcheck="false"
+                 autocapitalize="off" maxlength="128" aria-describedby="token-help" required>
+          <p class="help" id="token-help">Paste <code>controller_token</code>, or <code>observer_token</code> for read-only, from the credentials file printed by <code>zeta serve --web</code>. It is not saved.</p>
+          <label for="requested-role">Connect as</label>
+          <select id="requested-role"><option value="controller">Controller</option><option value="observer">Observer (read-only)</option></select>
+          <button class="primary" type="submit">Connect</button>
+        </fieldset>
+      </form>
+      <button type="button" id="disconnect" hidden>Disconnect</button>
+      <p role="alert" class="error" id="connection-error"></p>
+      <noscript>Enable JavaScript to connect and list sessions.</noscript>
+    </section>
+    <section class="catalog" id="catalog" tabindex="-1" aria-labelledby="catalog-title">
+      <div class="catalog-heading">
+        <h1 id="catalog-title" tabindex="-1">Sessions</h1>
+        <div class="actions"><button type="button" id="refresh" disabled>Refresh</button>
+          <button type="button" id="new-session" hidden>New session</button></div>
+      </div>
+      <p class="help catalog-note">Select a session to read it. Opening it for work is a separate action.</p>
+      <section id="setup-card" class="setup-card" aria-labelledby="setup-title" hidden></section>
+      <div class="catalog-filters" id="catalog-filters" hidden>
+        <div class="project-filter" id="projects" hidden>
+          <label for="project">Project</label>
+          <select id="project"><option value="">All projects</option></select>
+          <button type="button" id="more-projects" hidden>More projects</button>
+        </div>
+        <div class="session-filter">
+          <label for="session-filter">Filter</label>
+          <input id="session-filter" type="search" placeholder="Title, preview, or path…" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <p role="status" id="project-status" class="help"></p>
+      <section id="live-notices" class="live-notices" aria-label="Live notices" hidden>
+        <div class="live-notices-head">
+          <h3>Recent notices</h3>
+          <button type="button" id="clear-notices">Clear</button>
+        </div>
+        <ul id="live-notices-rows" aria-label="Recent session notices"></ul>
+      </section>
+      <details id="project-inbox" hidden>
+        <summary>Project attention and inbox</summary>
+        <div class="panel-head" id="inbox-panel-head">
+          <button type="button" id="close-inbox">← Transcript</button>
+          <h2 id="inbox-panel-title" tabindex="-1">Project inbox</h2>
+        </div>
+        <div class="inbox-controls">
+          <label for="inbox-project">Inbox project</label>
+          <select id="inbox-project"><option value="">Choose project</option></select>
+          <button type="button" id="inbox-project-more" hidden>More inbox projects</button>
+          <label for="inbox-filter">View</label>
+          <select id="inbox-filter">
+            <option value="action">Action</option><option value="fyi">FYI</option>
+            <option value="done">Done</option><option value="inbox">Inbox messages</option>
+          </select>
+          <div class="actions">
+            <button type="button" id="inbox-refresh">Refresh inbox</button>
+            <button type="button" id="inbox-compose-toggle" disabled>New project message</button>
+          </div>
+        </div>
+        <p id="inbox-status" class="help" role="status"></p>
+        <p id="inbox-feedback" class="help" role="status"></p>
+        <form id="inbox-compose" hidden aria-labelledby="inbox-compose-title" novalidate>
+          <h3 id="inbox-compose-title">Send project message</h3>
+          <p id="inbox-compose-meta" class="meta" hidden></p>
+          <div id="inbox-question" class="inbox-question" hidden></div>
+          <p id="inbox-write-sender" class="meta"></p>
+          <div id="inbox-message-fields">
+            <label for="inbox-kind">Message kind</label>
+            <select id="inbox-kind">
+              <option value="info">Info</option><option value="question">Question</option>
+              <option value="bug_report">Bug report</option><option value="change_request">Change request</option>
+              <option value="reply">Reply</option>
+            </select>
+            <label for="inbox-title">Message title</label>
+            <input id="inbox-title" maxlength="4096" required>
+          </div>
+          <label for="inbox-body">Message body</label>
+          <textarea id="inbox-body" rows="3" maxlength="16000"></textarea>
+          <p id="inbox-correlation" class="help" hidden>Reply and close records your decision and closes this item (needs an idle session with no running background work). Send correlated message sends a project message and closes this item when delivered, even while busy.</p>
+          <p id="inbox-write-help" class="help"></p>
+          <div class="actions">
+            <button type="submit" id="inbox-message">Send message</button>
+            <button type="button" id="inbox-reply">Reply and close</button>
+            <button type="button" id="inbox-dismiss">Dismiss</button>
+            <button type="button" id="inbox-cancel">Cancel</button>
+          </div>
+          <p id="inbox-write-status" class="help" role="status"></p>
+        </form>
+        <div id="inbox-detail" hidden></div>
+        <ul id="inbox-rows" aria-label="Project items"></ul>
+        <button type="button" id="inbox-more" hidden>More items</button>
+      </details>
+      <section id="resume-panel" class="resume-panel" aria-labelledby="resume-title" hidden></section>
+      <div class="list-status-bar">
+        <p role="status" id="list-status" class="list-status">Connect to load sessions.</p>
+        <button type="button" id="list-retry" hidden>Retry</button>
+      </div>
+      <p id="scope-legend" class="help scope-legend" hidden>Outside scope: this server cannot open sessions from other projects.</p>
+      <ol id="rows" class="rows" aria-label="Sessions on this page" hidden></ol>
+      <nav aria-label="Session pages" id="pagination" class="pagination" hidden>
+        <button type="button" id="previous">Previous</button>
+        <button type="button" id="next">Next</button>
+      </nav>
+    </section>
+    <section class="transcript" id="transcript" aria-label="Selected session">
+      <div class="transcript-head" id="session-head" hidden>
+        <div class="session-bar">
+          <button type="button" class="back" id="back-sessions">← Sessions</button>
+          <div class="session-heading">
+            <h2 id="session-title" tabindex="-1">Transcript</h2>
+            <span class="tag" id="access"></span>
+          </div>
+          <button type="button" class="head-toggle" id="head-toggle" aria-expanded="false" aria-controls="session-head-details">More</button>
+        </div>
+        <div class="session-head-details" id="session-head-details">
+          <p id="session-meta" class="meta"></p>
+        </div>
+        <div class="actions session-actions">
+          <button type="button" id="acquire" hidden></button>
+          <button type="button" id="reload-history" hidden>Reload transcript</button>
+          <button type="button" class="panel-trigger" id="open-approvals" aria-expanded="false" aria-controls="approval-panel">Approvals</button>
+          <button type="button" class="panel-trigger" id="open-inbox" aria-expanded="false" aria-controls="project-inbox" hidden>Inbox</button>
+          <button type="button" id="open-children">Child agents</button>
+        </div>
+      </div>
+      <section id="approval-panel" aria-labelledby="approval-title" tabindex="-1" hidden>
+        <div class="approval-head" id="approval-panel-head">
+          <button type="button" class="panel-close" id="close-approvals">← Transcript</button>
+          <h3 id="approval-title">Pending approvals</h3>
+        </div>
+        <p id="approval-help" class="help"></p>
+        <p id="approval-empty" class="help" hidden>No pending approvals.</p>
+        <ul id="approval-cards" aria-label="Pending requests"></ul>
+      </section>
+      <div class="transcript-scroll" id="transcript-scroll" role="region" aria-label="Transcript history" tabindex="0">
+        <button type="button" class="load-earlier" id="load-earlier" hidden>Earlier messages</button>
+        <p id="transcript-empty">Select a session to open its transcript.</p>
+        <ol class="entries" id="entries" aria-label="Transcript entries"></ol>
+      </div>
+      <div class="transcript-nav" id="transcript-nav" hidden>
+        <button type="button" id="older">Older</button>
+        <button type="button" id="newer">Newer</button>
+        <button type="button" id="latest">Latest</button>
+        <p id="history-position"></p>
+      </div>
+      <div class="work-status">
+        <p id="session-status" role="status"></p>
+        <p id="approval-status" role="status"></p>
+        <p id="delivery-status" role="status"></p>
+        <a href="#approval-panel" id="approval-jump" class="approval-jump" hidden>Jump to pending approval</a>
+      </div>
+      <form id="composer" hidden>
+        <label for="draft">Message</label>
+        <textarea id="draft" rows="3" maxlength="32000" placeholder="Write a message…" aria-describedby="composer-help"></textarea>
+        <div class="composer-actions">
+          <p class="help" id="composer-help">Ctrl/⌘ + Enter to send or steer · Enter for a new line</p>
+          <button type="button" id="stop">Stop turn</button>
+          <button type="button" id="steer">Steer</button>
+          <button class="primary" type="submit" id="send">Send</button>
+        </div>
+        <button type="button" id="check-delivery" hidden>Check delivery</button>
+      </form>
+    </section>
+    <section id="children" aria-labelledby="children-title" hidden>
+      <header class="children-head">
+        <button type="button" id="child-back-root">Parent transcript</button>
+        <h2 id="children-title" tabindex="-1">Child agents</h2>
+        <p class="meta" id="children-root"></p>
+      </header>
+      <div class="children-layout">
+        <section class="child-tree-pane" aria-label="Child agent tree">
+          <button type="button" id="child-refresh">Refresh child agents</button>
+          <div class="child-filters">
+            <label for="child-filter">Filter runs</label>
+            <input id="child-filter" type="search" placeholder="Name or run id…" autocomplete="off" spellcheck="false"
+                   aria-describedby="child-filter-help">
+            <label for="child-state-filter">State</label>
+            <select id="child-state-filter">
+              <option value="">All</option><option value="running">Running</option>
+              <option value="failed">Failed</option><option value="done">Done</option>
+            </select>
+            <label for="child-sort">Sort</label>
+            <select id="child-sort">
+              <option value="order">Run order</option><option value="running">Running first</option>
+            </select>
+            <p class="help" id="child-filter-help">Filters the branches read so far.</p>
+          </div>
+          <p id="child-list-status" class="help" role="status"></p>
+          <ul id="child-tree" aria-label="Child runs"></ul>
+        </section>
+        <section class="child-detail-empty" id="child-detail-empty" aria-labelledby="child-detail-empty-title">
+          <h3 id="child-detail-empty-title" tabindex="0">Child details</h3>
+          <p class="help" id="child-detail-empty-help">Select a child run to read its transcript.</p>
+        </section>
+        <section class="child-detail" id="child-detail" aria-labelledby="child-title" hidden>
+          <header>
+            <button type="button" id="child-back-tree">Child tree</button>
+            <h3 id="child-title" tabindex="-1"></h3>
+            <p class="meta" id="child-meta"></p>
+            <p class="help" id="child-state"></p>
+            <p class="error" id="child-error" hidden></p>
+            <p class="help child-result" id="child-result" hidden></p>
+          </header>
+          <div id="child-scroll" class="transcript-scroll" role="region" aria-label="Child transcript history" tabindex="0">
+            <p id="child-empty" class="help"></p>
+            <ol id="child-entries" class="entries" aria-label="Child transcript entries"></ol>
+          </div>
+          <div class="transcript-nav">
+            <button type="button" id="child-older">Older child history</button>
+            <button type="button" id="child-latest">Latest</button>
+            <p id="child-position"></p>
+          </div>
+          <p id="child-replay-status" class="help" role="status"></p>
+          <form id="child-compose" aria-describedby="child-send-scope">
+            <label for="child-draft">Follow-up to this child</label>
+            <textarea id="child-draft" rows="2" maxlength="16000"></textarea>
+            <button type="submit" id="child-send" class="primary">Send follow-up</button>
+            <button type="button" id="child-clear-uncertain" hidden>Unlock draft</button>
+          </form>
+          <p id="child-send-scope" class="help"></p>
+          <p id="child-send-status" class="help" role="status"></p>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

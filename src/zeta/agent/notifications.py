@@ -14,6 +14,7 @@ from typing import Any, Literal
 from ..core.abort import AbortSignal as ToolAbortSignal
 from ..core.store import ConversationStore
 from ..core.store._child_runs import run_row_identity
+from ..core.store._delivery_fold import is_waking_notification
 from ..protocol.types import (
     Message,
     MessageOrigin,
@@ -320,11 +321,16 @@ class AgentNotificationMixin:
 
         flow = self.step_delivery
         if flow is not None:
-            flow.wake("notification")
-        elif self.agent_depth > 0 and self.agent_instance_id is not None:
-            self._background_owner.conversation_channel.wake(self.agent_instance_id)
-        else:
-            self._background_owner.notify_wake()
+            if flow.has_waking_notifications:
+                flow.wake("notification")
+        elif any(
+            is_waking_notification(entry.data)
+            for entry in self.store.delivery_fold.active_notifications.values()
+        ):
+            if self.agent_depth > 0 and self.agent_instance_id is not None:
+                self._background_owner.conversation_channel.wake(self.agent_instance_id)
+            else:
+                self._background_owner.notify_wake()
         self._schedule_transcript_index()
 
     def run_harness_notice_turn(
@@ -387,6 +393,7 @@ class AgentNotificationMixin:
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
+        fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         self._notification_turn_scheduled = False
         self._turn_active = True
@@ -460,6 +467,7 @@ class AgentNotificationMixin:
                 delivery_scope=delivery_scope,
                 watch_scope=watch_scope,
                 before_dispatch=before_dispatch,
+                fleet_only=fleet_only,
             )
             try:
                 try:
@@ -487,6 +495,12 @@ class AgentNotificationMixin:
                         elif event.type is StreamEventType.ERROR:
                             failure = event.error
                             outcome = "turn_limit" if getattr(failure, "code", None) == "max_turns" else "failed"
+                            # input the turn claimed but no provider accepted still shows its card once
+                            if (flow := self.step_delivery) is not None:
+                                for card in self._delivery_publication_events(
+                                    flow.unaccepted_publications(woken=notification_turn)
+                                ):
+                                    yield card
                         elif event.type is StreamEventType.AGENT_END:
                             event = await self._complete_inbox_delivery(
                                 event, turn_id, outcome, receipt, defer_turn_end=inbox_delivery is not None,
@@ -636,7 +650,7 @@ class AgentNotificationMixin:
 
     def rearm_notification_history_retry(self) -> None:
         flow = self.step_delivery
-        if flow is not None:
+        if flow is not None and flow.has_waking_notifications:
             flow.wake("notification")
 
     @property
@@ -680,6 +694,7 @@ class AgentNotificationMixin:
         task_deadline: float | None = None,
         inbox_delivery: set[str] | None = None,
         before_dispatch: Callable[[PreparedRequest, StepDeliveryFlow], Awaitable[bool]] | None = None,
+        fleet_only: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         if (
             not self._notification_turn_scheduled
@@ -698,4 +713,5 @@ class AgentNotificationMixin:
             host_instruction=host_instruction,
             task_deadline=task_deadline,
             before_dispatch=before_dispatch,
+            fleet_only=fleet_only,
         )

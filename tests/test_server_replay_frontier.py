@@ -514,6 +514,9 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
     EventDescriptor.TASK_EXIT_NOTIFICATION: lambda store: store.append_task_notification(
         task_id="task-1", command="true", exit_code=0
     ),
+    EventDescriptor.FLEET_MESSAGE: lambda store: store._append_row(
+        "notification", notification_payloads()["fleet_message"],
+    ),
     EventDescriptor.PROJECT_INBOX_NOTIFICATION: lambda store: store.append_inbox_notification_if_absent(
         "project-1", ["message-1"]
     ),
@@ -525,7 +528,7 @@ NOTIFICATIONS: dict[EventDescriptor, Callable[[Any], None]] = {
         seed_child_question(store,
             child_instance_id="child-w", question_id="question-2", question="which?"
         ),
-        store.close_child_questions("child-w", reason="finished"),
+        store.close_child_questions("child-w", reason="finished", root=False),
     ),
 }
 
@@ -947,6 +950,8 @@ async def test_a_stalled_observer_is_evicted_alone(
         observer_stream = (await serve.join(serve.observer))["replay"]["stream_id"]
         # test-contract: seam one observer's socket stops draining after its first delta
         monkeypatch.setattr(_Client, "_write_physical", stall_observer)
+        # its pending write already counts as a stopped peer, not a burst
+        monkeypatch.setattr("zeta.server.session_replay.output.WRITER_STALL_SECONDS", 0)
         count = 72  # past one stream's record cap, checked below
         await _delta_burst(serve, count)
         assert _stream_frames(await serve.live(serve.controller)) == [("assistant_delta", controller_stream)] * count, (

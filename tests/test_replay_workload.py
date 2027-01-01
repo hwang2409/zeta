@@ -1045,7 +1045,8 @@ def test_production_eviction_parity_on_independent_synthetic_sessions(modules, t
     for index, mode in enumerate(("preflight", "off", "on", "changed"), 1):
         home = tmp_path / mode
         manager = SessionManager(home)
-        opened = manager.create(provider="ollama", model="bench-stub", cwd=home, auto_project=False, _session_id=sid,
+        # one cwd for every mode: the request carries it, so the fixture measures it
+        opened = manager.create(provider="ollama", model="bench-stub", cwd=tmp_path, auto_project=False, _session_id=sid,
                                 system_prompt="synthetic floor " * (prompt_words + (mode == "changed")))
         opened.store.append_message(Message(MessageRole.ASSISTANT, [TextContent("private synthetic turn")],
                                             metadata={"context_calibration_ratio": 1.5}))

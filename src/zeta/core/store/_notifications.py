@@ -11,16 +11,15 @@ from ...project_inbox_sent.notifications import NEUTRAL_INBOX_TEXT
 from ...protocol.terminal_error import TerminalError
 from ...protocol.types import MessageOrigin
 from ..checkpoints import ConversationEntry
-from ..delivery_tool_policy import DELIVERY_POLICY_BOUNDS
 from ._async_writes import (
     _AppendAgentNotificationIfAbsentCommand,
     _PresentNotificationsCommand,
     _RecordNotificationDeliveryCommand,
 )
+from ._delivery_fold import is_waking_notification
 from ._validation import (
     AGENT_COMPLETION_NOTIFICATION_KIND,
-    CHILD_QUESTION_NOTIFICATION_KIND,
-    CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND,
+    FLEET_NOTIFICATION_KIND,
     MAX_AGENT_NOTIFICATION_TEXT,
     PROJECT_INBOX_NOTIFICATION_KIND,
     TASK_EXITED_NOTIFICATION_KIND,
@@ -28,6 +27,7 @@ from ._validation import (
     valid_agent_stats,
     validate_agent_notification_data,
 )
+from .completion_mirror import mirror_payload, mirror_source
 
 if TYPE_CHECKING:
     from ._store import ConversationStore
@@ -210,43 +210,23 @@ class NotificationStateMixin:
             return self._snapshot_entry(appended), True
 
     def close_child_questions(
-        self: ConversationStore, child_instance_id: str, *, reason: str
-    ) -> int:
-        """Close pending questions and append one terminal notice for each."""
+        self: ConversationStore, child_instance_id: str, *, reason: str, root: bool,
+    ) -> tuple[ConversationEntry, ...]:
+        """Close pending questions; return the one withdrawal notice appended for each."""
+
+        from ..child_notice import CHILD_CATEGORY, admit_child_notice
+        from ._step_delivery import child_question_mutation_rows
 
         if not child_instance_id or reason not in {"finished", "canceled"}:
             raise ValueError("invalid child question closure")
+        data = admit_child_notice(
+            {"child_instance_id": child_instance_id, "reason": reason, CHILD_CATEGORY: "question_withdrawn"},
+            enabled=self.child_notice_disposition_enabled, root=root,
+        )
         with self._append_lock():
-            questions = [
-                entry
-                for entry in self._delivery_fold.active_notifications.values()
-                if entry.data.get("kind") == CHILD_QUESTION_NOTIFICATION_KIND
-                and entry.data.get("child_instance_id") == child_instance_id
-            ]
-            if not questions:
-                return 0
-            rows: list[tuple[str, dict[str, Any]]] = []
-            for question in questions:
-                rows.extend(
-                    [
-                        ("notification_ack", {"notification_id": question.id}),
-                        (
-                            "notification",
-                            {
-                                "origin": MessageOrigin.NOTIFICATION.value,
-                                "kind": CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND,
-                                "child_instance_id": child_instance_id,
-                                "question_id": question.data["question_id"],
-                                "description": "child question withdrawn",
-                                **{key: question.data[key] for key in ("agent_description", "harness", DELIVERY_POLICY_BOUNDS) if key in question.data},
-                                "status": "withdrawn",
-                                "text": f"question withdrawn: child {reason}",
-                            },
-                        ),
-                    ]
-                )
-            self._append_many_unlocked(rows)
-            return len(questions)
+            _entries, rows = child_question_mutation_rows(self, "child_question_close", data)
+            appended = self._append_many_unlocked(rows) if rows else []
+            return tuple(self._snapshot_entry(entry) for entry in appended if entry.type == "notification")
 
     def append_child_recovered(self: ConversationStore, data: dict[str, Any]) -> tuple[ConversationEntry, bool]:
         from ._validation import validate_notification_data
@@ -313,6 +293,14 @@ class NotificationStateMixin:
         """Snapshot the last durable child_idle text per child on the active branch."""
         return MappingProxyType(self._delivery_fold.latest_update_by_child)
 
+    def completion_mirror_payload(self: ConversationStore, data: Mapping[str, Any]) -> Mapping[str, Any]:
+        """The payload a full root mirror holds; reads a compact mirror's receipt off-loop."""
+        return mirror_payload(self.directory_fd, data)
+
+    def completion_mirror_source(self: ConversationStore, data: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        """A full mirror payload, or None when a compact mirror's receipt cannot be read."""
+        return mirror_source(self.directory_fd, data)
+
     def sync_agent_completion_notification(
         self: ConversationStore, child_instance_id: str
     ) -> ConversationEntry | None:
@@ -340,7 +328,7 @@ class NotificationStateMixin:
         return [
             self._snapshot_entry(entry)
             for entry in entries
-            if not pending_only or entry.data.get("display_only") is not True
+            if not pending_only or is_waking_notification(entry.data)
         ]
 
     def is_agent_notification_active(
@@ -381,7 +369,9 @@ class NotificationStateMixin:
                 rows.append(
                     ("notification_tui_presented", {"notification_id": notification_id})
                 )
-            if acknowledged and notification_id in fold.active_notifications:
+            if acknowledged and (pending := fold.active_notifications.get(notification_id)) is not None:
+                if pending.data.get("kind") == FLEET_NOTIFICATION_KIND:
+                    raise ValueError("fleet notifications require step delivery acknowledgement")
                 rows.append(("notification_ack", {"notification_id": notification_id}))
             if rows:
                 self._append_many_unlocked(rows)

@@ -556,6 +556,7 @@ async def _run_child(
         background = arguments.get(
             "background",
             preset.harness is not None or admission.requested_model is not None or preset.model is not None
+            or preset.model_class is not None
             or (preset.source == "packaged" and preset.name == RUN_PRESET.name),
         )
         if type(background) is not bool:
@@ -590,10 +591,9 @@ async def _run_child(
             backend_error = None
             if account_context is not None:
                 # Pin before the build, so the backend runs on the account the pins name.
-                # A shared backend keeps its account; pin_provider keeps the parent's.
+                # A shared backend keeps its account.
                 child_account_pins, backend_error = await await_joined_offload(
-                    snapshot_child_accounts, loop, effective_model,
-                    spread=not reuses_backend and arguments.get("pin_provider") is not True,
+                    snapshot_child_accounts, loop, effective_model, spread=not reuses_backend,
                 )
             if backend_error is None:
                 if reuses_backend and account_context is None:
@@ -613,7 +613,7 @@ async def _run_child(
             if (hold_error := await refuse_held_child_backend(loop, child_backend, child_account_pins)) is not None:
                 return failure(hold_error, code="state_unavailable", public_detail=True, refusal="held_backend")
             try:
-                await loop._ensure_mcp_servers()
+                await loop.ensure_mcp_servers()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - setup failures become receipts
@@ -706,7 +706,6 @@ async def _run_child(
             await run_shielded(idempotent_op.mark_failed("setup_failed", directory))
             raise ChildControlError("state_unavailable") from None
         raise
-    loop._background_owner.leases(child_store).enter_context(child_store)
     loop._background_owner.track_store(child_store)
     child_path = str(child_store.session_dir)
     explicit_finish = explicit_finish_eligible(
@@ -724,7 +723,6 @@ async def _run_child(
             description=description,
             child_cwd=child_cwd,
             model=effective_model,
-            provider_switch={"state": "pinned"} if arguments.get("pin_provider") is True else None,
             worktree=directory.record,
         )()
 
@@ -749,7 +747,7 @@ async def _run_child(
                 await run_owner.persist_suspension("normal_exit")
                 return
             if failure is None:
-                await run_owner.cancel()
+                await run_owner.cancel(run_owner.cancel_reason)
             elif not store_bound:  # a bound store recorded its failure already
                 await prepare_setup_cancel()
                 await run_owner.complete_foreground("failed", failure, 0)
@@ -1018,6 +1016,7 @@ async def _run_installed_child(
                     child_session_path=child_path,
                     description=description,
                     text=error,
+                    category="scheduler_stall",
                 )
             except LookupError:
                 # The progress update is still visible if the parent closed.
@@ -1217,6 +1216,7 @@ async def _run_installed_child(
             else ChildFailover(loop, child_loop, preset.name, child_instance_id, child_store),
             model=getattr(child_loop.backend, "model", None),
         )
+        run_owner.hold_wake = hold_wake
         await hold_wake.start()
         # Joined before this task returns, so no save lands after the suspend or finish write.
         progress_saver = loop._create_task(save_progress_while_running()) if run_owner.recoverable else None
@@ -1251,6 +1251,8 @@ async def _run_installed_child(
                     error_message=error_message,
                 )
         finally:
+            # the owner outlives the run; the failover must not keep the finished child reachable
+            run_owner.hold_wake = None
             for watcher in filter(None, (progress_saver, stall_wake)):
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
@@ -1348,7 +1350,7 @@ async def _run_installed_child(
 
         watcher = loop._create_task(finish_background())
         loop._background_child_watchers[tool_call.id] = watcher
-        loop._background_child_cancellers[tool_call.id] = run_owner.request_cancel
+        loop._background_child_cancellers[tool_call.id] = partial(run_owner.request_cancel, "parent_cancelled")
         loop._background_owner.attach_run_watcher(child_instance_id, watcher)
         # The tree owner now keeps this task pair alive after this loop closes.
         loop._tracked_tasks.discard(child_task)
@@ -1418,7 +1420,10 @@ async def _run_installed_child(
                 # Foreground: the receipt is already committed, so agent_status carries the worktree result.
                 if not run_owner.suspending and await _complete_despite_cancellation(
                     asyncio.create_task(
-                        child_worktree.release_finished_worktree(loop._background_owner, child_store, child_instance_id)
+                        child_worktree.release_finished_worktree(
+                            loop._background_owner, child_store, child_instance_id,
+                            canceled=(child_store.agent_lifecycle() or {}).get("state") == "canceled",
+                        )
                     )
                 ):
                     raise asyncio.CancelledError()

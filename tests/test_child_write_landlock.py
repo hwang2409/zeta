@@ -19,7 +19,7 @@ from tests.support.child_sandbox import Layout, git, make_checkout, make_layout
 from tests.test_child_write_sandbox import EPERM, LINUX, code, enforced, run, stderr
 from zeta.config.settings import Settings
 from zeta.core.process.os_sandbox import landlock_abi, landlock_unavailable
-from zeta.tools._shared.sandbox import child_write_scope, production_temp_roots
+from zeta.tools._shared.write_scope import child_write_scope, production_temp_roots
 
 pytestmark = [
     pytest.mark.platform,
@@ -152,7 +152,14 @@ def test_a_zeta_home_in_tmp_is_a_named_residual(tmp_path: Path) -> None:
 def test_merge_gate_and_worktree_prepare_run_in_a_fresh_repository(layout: Layout) -> None:
     """S2-k (m1): no merge-gate, receipts, or .worktrees yet; a linked-worktree child makes them."""
     repo = make_checkout(layout.t / "fake" / "repo")
-    for relative in ("scripts/merge_gate.py", "scripts/worktree.py", "src/zeta/worktrees/__init__.py"):
+    for relative in (
+        "scripts/merge_gate.py",
+        "src/zeta/fleet_board/_ci_facts.py",
+        "scripts/worktree.py",
+        "src/zeta/__init__.py",
+        "src/zeta/locking/__init__.py",
+        "src/zeta/worktrees/__init__.py",
+    ):
         (repo / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / relative, repo / relative)
     (repo / "uv.lock").write_text("")

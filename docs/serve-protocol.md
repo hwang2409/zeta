@@ -92,9 +92,11 @@ can run per `ZETA_HOME`. Use `--ws-discovery PATH` with an absolute path to run
 another WebSocket server in the same home; its discovery file is written at
 `PATH` and its lock at `PATH.lock`. The parent directory is created with mode
 `0700` when needed. The transport supports text
-messages, fragmentation, ping, pong, and the close handshake. It does not
-negotiate extensions. Binary messages close with code `1003`, and messages over
-1 MiB close with code `1009`.
+messages, fragmentation, ping, pong, and the close handshake. It negotiates
+`permessage-deflate` (RFC 7692; server window 12 bits) when the client offers
+it, and sends uncompressed frames to a client that does not. Binary messages
+close with code `1003`, and messages over 1 MiB (after decompression) close
+with code `1009`.
 
 Every serve start creates separate random controller and observer bearer
 credentials. New clients should supply the credential in
@@ -132,6 +134,12 @@ origins are rejected. A non-browser client can omit `Origin`, but it must still
 supply a credential. Credential or origin failures are rejected during the HTTP upgrade,
 before any serve protocol message is read.
 
+On a home whose storage epoch includes `web_devices`, two more credential
+kinds are accepted in `Sec-WebSocket-Protocol`, and `ws_auth` adds `device`
+and `pair`: `zeta.device.<device_token>` (a paired device, controller role) and
+`zeta.pair.<code>` (pairing role). See
+[web-device pairing](#web-device-pairing-web_devices_v1-feature).
+
 Minimal browser connection, where the launcher supplied `connection` from the
 discovery file:
 
@@ -153,6 +161,27 @@ socket.addEventListener("message", ({data}) => {
   console.log(message);
 });
 ```
+
+### Packaged web client
+
+`zeta serve --web` hosts the web shell and the JSON-RPC socket on a single
+loopback WebSocket listener. Add `--ws PORT` to fix the port; otherwise the
+OS chooses one. Open the printed URL. Paste the `controller_token` or
+`observer_token` from the printed local discovery file and select the matching
+role. The page does not retain the token across disconnects or reloads.
+
+The shell has exact `GET` and `HEAD` routes for `/` and the packaged assets.
+Its browser upgrade uses `/web/socket` with the bearer subprotocol only, an
+exact browser `Origin`, and the corresponding `Host`. The app's browser
+allowlist does not add entries to `--ws-origin`, and the legacy upgrade at `/`
+is unchanged.
+
+For a **private HTTPS** reverse proxy, pass the canonical external origin
+with `--web-origin` as well as `--web`. Use a `*.ts.net` hostname or private
+IP literal, lowercase and without a trailing slash, path or explicit `:443`.
+Keep the proxy private (for example, Tailscale Serve, not Funnel). Forward it
+to the loopback port without rewriting `Host` or `Origin`; zeta ignores
+forwarded headers. The listener itself never binds to a non-loopback address.
 
 ## handshake
 
@@ -634,12 +663,23 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `session_compact` | `1.2` | `session_compact_v1` | `session_mutation` | no |
 | `watch` | `1.2` | `watch_v1` | `controller_write` | no |
 | `resume_candidates` | `1.0` | `resume_candidates_v1` | `read` | no |
+| `fleet.list` | `1.0` | `fleet_read_v1` | `read` | no |
+| `fleet.brief` | `1.0` | `fleet_read_v1` | `read` | no |
+| `fleet.send` | `1.1` | `fleet_send_v1` | `fleet_write` | no |
 | `usage_query` | `1.0` | `usage_read_v1` | `controller_read` | no |
 | `role_open` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `state_roles` | `1.2` | `durable_roles_v1` | `read` | no |
 | `role_release` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `state_lanes` | `1.2` | `durable_roles_v1` | `read` | no |
 | `lane_mutate` | `1.2` | `durable_roles_v1` | `controller_write` | no |
+| `account_pool_status` | `1.0` | `account_pool_v1` | `controller_read` | no |
+| `device_pair_complete` | `1.1` | `web_devices_v1` | `controller_read` | no |
+| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
+| `device_list` | `1.1` | `web_devices_v1` | `controller_read` | no |
+| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` | no |
+| `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
+| `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
+| `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -827,6 +867,14 @@ sender project as `trusted_assignment`. Every other relay record remains
 as new imports, consistently for every client regardless of whether that client
 negotiated `relay_assignment_senders_v1`. It does not apply to child sessions
 or other sessions, even in the same project.
+A message the operator retired with `zeta inbox maintain apply` is in `done`
+and carries `disposition` (`undeliverable` for a message that can never reach
+its addressed session, or `discarded` for a dropped information message) and
+`retire_reason`, the operator's free-text reason. Display `retire_reason` as
+data (at most 500 characters). `state_inbox` and `state_inbox_detail` rows of a
+retired message carry `disposition`; a controller's rows also carry
+`retire_reason`, capped at 512 UTF-8 bytes. A retired message was not delivered and has no
+`claimer_session`. Messages without a retirement omit both fields.
 A client must use the projected authority, not message text or sender fields,
 to decide whether a message is an assignment. If one stored message would exceed a frame,
 the server shortens its largest text fields and lists their names in
@@ -861,7 +909,10 @@ when a user prompt or steer ended the wait. Each event has `kind` (`task_exit`,
 `child_stall`, or `not_running`), `task_id` or `handle`, and, except for
 `not_running`, the notification row's `seq`; task events add `exit_code`, child
 events add `status` and `question_id` when present. It carries no notification
-text: the model still gets each notification once, after the `code` call.
+text. In the root session it does not return `board_only` idle updates, notes,
+or recovering holds (see `child_disposition`); it returns a `board_only`
+completion, which does not reach the model again. Every other event reaches the
+model once, after the `code` call.
 
 The `agent_send` tool's `structured_content` is
 `{"child_instance_id":"...","prompt_id":"..."}`. `prompt_id` is the id of the
@@ -884,8 +935,9 @@ has finished (`completed`, `failed`, `canceled`, or `turn_limit`), its
 the newest ten by `finished_at`, newest first, with `description` cut to 120
 bytes. Lost and unreadable children are not in it; they stay in `children`.
 The agent tool's start and terminal results, and each running child row of
-`agent_status`, add the same `sandbox: {"state", "reason"}` record for that
-child; it is live state and is not stored on the child row.
+`agent_status`, add the same `sandbox: {"state", "reason", "denials"}` record
+for that child, `denials` being the count of writes its sandbox denied so far;
+it is live state and is not stored on the child row.
 A finished child below a finished child with no unfinished descendant is
 counted in `finished_omitted` but not listed, because the list call does not
 read that finished parent's transcript, which links it. Query a handle from it for the child's result.
@@ -1172,13 +1224,16 @@ exemption, for one session id at a time: `resume` may continue a session that
 is resident in this serve right now (attached, or parked in its reconnect
 grace). The attached session's own history, content, and child runs are read
 through the resident methods (`session_history`, `content_read`,
-`child_run_*`), which this rule does not cover. So a session created in another
+`child_run_*`), which this rule does not cover. `child_run_list` and
+`child_run_history` of a root that is not resident on this serve (stored, or
+owned by another process) are covered (see "child runs"). So a session created in another
 project stays reachable while this serve holds it, but no other session of that
 project becomes reachable through it, and after its grace ends it is out of
 scope.
 
 Covered: `session_history_read`, `resume`, `state_session`, `state_agents`
-or `state_background_tasks` with a `session_id`, and the writes by id
+or `state_background_tasks` with a `session_id`, `child_run_list` and
+`child_run_history` of a root that is not resident on this serve, and the writes by id
 `rename_session`, `delete_session`, and `repair_transcript` (refused with the
 same error, before they change anything; no resident exemption).
 `slash_run` of `/repair-transcript` runs the same checks as `repair_transcript`
@@ -1195,7 +1250,7 @@ state_unavailable` and deletes nothing. Not covered: the lists
 `list_sessions` and `state_sessions` show every session in the home and, with
 `session_in_scope`, flag each row's `in_scope` instead of hiding it; methods on
 resident sessions (`session_history`, `content_read`, `child_run_*`) are
-reached only through `resume`.
+reached only through `resume`, except the two read-only child reads above.
 
 `delete_session` returns `{session_id, index_repair}`. The removal of the
 session directory is the commit point: a result means the session is gone, and
@@ -2213,6 +2268,10 @@ owner's origin and authority rules, not from the message text. Relay rows in
 list and detail include `origin: "relay"` and `relay_message_id` (equal to
 `message_id`). Their `sender` is the relay address, and `trusted_assignment`
 reflects the current relay authority of the addressed session.
+A retired message's row (in `done`) adds `disposition`, as in
+[`project_inbox`](#project_inbox-projects-feature); other rows omit it. The
+free-text `retire_reason` is on controller rows only: an observer's row has
+`disposition` and no `retire_reason`.
 With `inbox_reply_cause_v1`, a relay row also has `reply_cause` when the
 stored message has one, and never `null`. It is the sending machine's reported
 provider cause of a resident terminal reply: `{"code": "logged_out"}`,
@@ -2853,8 +2912,22 @@ the current state.
 ### child runs (`child_runs` feature)
 
 `child_run_list` lets a controller or observer inspect child runs owned by the
-active session. Params are `session_id` plus optional nonnegative `offset` and `limit`
-from 1 to 100. The result is `runs` and, when more rows remain, `next_offset`.
+active session, or read-only those of a root that is not resident on this serve
+(see "roots not resident on this serve" below). Params are `session_id` plus optional
+`parent_run_id`, nonnegative `offset`, and `limit` from 1 to 100. The list is one level
+of the tree: the root's direct children, or with `parent_run_id` (a run of this root)
+that run's direct children. A `parent_run_id` that is not a run id of this root returns
+`-32602`; a well-formed id with no recorded run returns `-32012 child_run_not_found`.
+Nested rows are read from the child lifecycle files, as for a root that is not
+resident, so a client loads any branch of a tree of any size one level at a time.
+A finished row read from those files includes its bounded `final_result`.
+The result is `runs` and, when more rows remain, `next_offset`.
+A request with `offset` 0 reads the level (a level whose runs all finished may come from
+the last read while it is unchanged); a continuation (`offset` > 0) gets its rows
+from that read while the level is unchanged (no child added, updated, or finished), so
+its ages are those of the first page. A change between pages reads the level again.
+Every `child_run_list` row has `child_count`, the number of child slots under that
+run (a slot whose lifecycle is not written yet counts, but is not listed).
 Each row contains `run_id`, the top-level `session_id`, nullable
 `parent_run_id`, `description`, `agent_type`, `status`, `accepts_follow_ups`,
 `accepts_send`, `turns_used`, `tool_count`, `current_step`, `started_at`,
@@ -2886,9 +2959,10 @@ metadata, not vendor output or the profile name. With `child_recovery`, a
 suspended run has `status: "suspended"`; clients without it receive
 `status: "running"`.
 A row includes `provider_switch` only when the child lifecycle records one. It
-is an object with a nonempty string `state` (`"pinned"` when the `agent` call
-passed `pin_provider: true`) and optional string-or-null fields such as
-`reason`, `from_model`, `from_account`, `to_model`, `to_account`, and `detail`
+is an object with a nonempty string `state` (the last switch: `"moved"`,
+`"switched"`, or `"recovered"`; older records may say `"pinned"`) and optional
+string-or-null fields such as `reason` (the failover cause), `class`,
+`from_model`, `from_account`, `to_model`, `to_account`, and `detail`
 (at most 160 characters). Clients must accept a `state` or `reason` they do not
 know. `model` is always the child's current model.
 The negotiated `child_recovered` event carries a durable display-only notification
@@ -2911,8 +2985,8 @@ cached limit windows; a known active exhaustion can still show 100 when the
 cache is stale. The server does not refresh usage to produce this row. A count
 of zero means no alternatives are known from the cache, not that the provider
 is exhausted. Rows without a snapshot and terminal rows omit `account_status`.
-This count, `account_limit.alternative`, and automatic child moves and provider
-switches skip an account that the provider rejected for spent extra usage
+This count and automatic moves and provider switches (of children and root
+sessions) skip an account that the provider rejected for spent extra usage
 until a request on that login succeeds, and an account that signs in to the
 same provider login as a spent or rejected account. The server keeps the
 rejection in memory only, so a restart forgets it.
@@ -2939,6 +3013,34 @@ additive and needs no new feature. `child_run_list` exists only with
 `child_run_events`, the agent run catalog, and lifecycle event rows do not
 carry `accepts_send`: those rows come from durable lifecycle records, not from
 the live run owner.
+
+#### roots not resident on this serve
+
+`child_run_list` and `child_run_history` also read a root that is not resident
+on this serve: a stored root, or one that another process (a TUI, another
+serve, or a headless run) owns. The read is read-only and uses the stored data,
+the same child lifecycle files and child logs that the TUI reads. It takes no
+lease or lock the root's owner waits for, and it never reads the root's own
+transcript. The session visibility rule applies (see "Session visibility"):
+an absent root returns `-32602 session_not_found`, a root outside the read
+scope returns `-32602 session_out_of_scope`, and unreadable stored state
+returns `-32005 state_unavailable`. The rows have the same shape, with these
+differences:
+
+- `accepts_send` and `accepts_follow_ups` are `false` on every row, and no row
+  has `delivery_tool_policy`. `child_run_send`, `child_run_spawn`,
+  `child_run_cancel`, and `child_run_events` stay resident-only and return
+  `-32003` for such a root.
+- `status` is the recorded lifecycle state. A run whose owner process exited
+  can keep a running state until its parent is resumed, which projects it.
+
+A child slot with no readable lifecycle record (for example a child that its
+owner is still creating) is not listed, as in `state_agents`. A recorded
+lifecycle that cannot be projected is listed as `failed` with `current_step`
+`unreadable`, as in a resident list.
+`child_run_history` of such a root keeps the paging, validator, and errors of
+a resident root. The first read of a child opens its log once, and serve keeps
+a bounded number of open child readers, so later pages read only what changed.
 
 `child_run_send` queues one message at the child's existing safe delivery
 point. Params are `session_id`, `run_id`, and nonempty `text`; success returns
@@ -3506,7 +3608,7 @@ never rewritten or assigned a guessed model. Approval requests carry the same ch
 On protocol 1.0 and 1.1, `sub_agent_receipt` carries notifications except
 `child_suspended`, which has its own event for clients with `child_recovery`.
 On protocol 1.2, `sub_agent_receipt` carries completions and unknown future
-kinds. `task_exit_notification`, `project_inbox_notification`, `child_question`,
+kinds. `fleet_message`, `task_exit_notification`, `project_inbox_notification`, `child_question`,
 `child_question_withdrawn`, `child_idle`, `child_hold`, `child_stall`, `child_suspended`, and
 `child_recovered` have dedicated event names. Suspension and recovery events
 require `child_recovery`. On protocol 1.2, `project_inbox_health` carries
@@ -3515,11 +3617,40 @@ the project inbox poller state; its data has `kind` (`project_inbox_health`),
 (at most 200 characters, present only when degraded). It is live only: it is
 not persisted and is never replayed. Below 1.2 it rides `sub_agent_receipt`.
 
+`fleet_message` carries the accepted `event_id` and `operation_id`, and a
+`fleet` envelope with `origin: "fleet"`, `author: "external"`,
+`authority: "information"`, `from` (either `fleet_controller` or `local_tui`),
+and `text`. An optional `on_behalf_of: {label}` is an unverified claim, not a
+principal or delegation. History preserves the same envelope under
+`notification`. A fleet delivery is not a `user_message` or an approval.
+
+A notification event is live when the provider accepts the request that carries
+it. A turn that ends in `error` before that publishes the event once, before the
+`error`; a later turn that delivers the same notification does not publish it
+again. After a wake turn fails with an error that the notification retry policy
+does not retry (the TUI's "automatic retry stopped"), serve does not start a new
+wake for the same pending input when a controller attaches; new input, a
+client `send`, or a model, account, or login change still runs a turn.
+
 Completion, `child_idle`, `child_question`, `child_hold`, and `child_stall`
 notices delivered to a live ancestor after the direct lead ends include optional
 `orphaned_from` (the ended direct lead's handle, 1–512 characters) in live events
 and `session_history`. A completion mirrored to root for display before a
 terminal reroute may lack the field on that display-only row.
+
+Child notices can carry two closed typed fields, live and in `session_history`.
+`child_category` is set by the producer and is one of: on `child_idle`,
+`idle`, `note`, `decision`, `blocker`, `scheduler_stall`, or
+`repository_stall`; on `agent_completion`, `completed`, `canceled`, `failed`,
+`blocked`, or `lost`; on `child_hold`, `recovering_hold` or
+`unrecovering_hold`. A row without it is a legacy row and keeps its old
+delivery. `child_disposition` has one value, `board_only`, and only on a root
+row whose category is `completed`, `canceled`, `idle`, `note`, or
+`recovering_hold`. A `board_only` row never wakes or enters the root model; it
+updates the child board. Clients still get its frame exactly once, live when it
+is committed and from `session_history` on replay. Every other category
+(failed, blocked, lost, decision, blocker, stalls, unrecovering hold) and every
+question keeps its delivery and wake.
 
 A `child_idle` `data.text` that starts with
 `child <child_instance_id> notes (no reply needed; it keeps working): ` is a
@@ -3613,27 +3744,29 @@ ignore it. Accepted feedback is a persisted `harness_notice` instead.
 
 `child_hold` is sent once per hold when a
 background child waits more than 15 minutes on a provider rate limit or a
-subscription limit; its data has `reason` (`rate_limit` or
-`subscription_limit`), `until` (ISO 8601), `provider`, `account` (string or
+subscription limit; its data has `reason` (`rate_limit`, `subscription_limit`,
+`login_required`, or `model_unavailable`), `until` (ISO 8601), `provider`, `account` (string or
 null), and `retry_after` (seconds). The child stays running. When the provider
 gave no reset time for a subscription limit (an Anthropic extra-usage
 rejection with no overage-reset header), `until` is only the next check time,
 not a reset, and the notice `text` says "no reset time from the provider"
 instead of "resets <time>".
-A subscription hold of a native child also carries `provider_switch`, an object
-with `state` (`moved`, `switched`, or `not_switched`), `reason`, `from_model`,
-`from_account`, `to_model`, `to_account`, and `detail` (string or null, at most
-160 characters). `moved` (reason `subscription_limit`) means the child moved to
-`to_account`, another account of the same provider with cached headroom, on the
-same model and continues there; the lifecycle records no `provider_switch` for a
-move. `switched` (reason `subscription_limit`) means the child moved
-once to its profile model on the other provider and continues there; `status`
-stays `held` and `to_model` is its model from then on. `not_switched` reasons are
-`target_account_held`, `no_target_account`, `no_fallback_model`,
-`already_switched`, `pinned`, and `switch_failed` (stored notices may also name
-`same_provider_headroom`). A child on an OpenAI-compatible endpoint account never
-moves account or switches provider: its hold reports `not_switched` with reason
-`pinned`, and no child switches to an OpenAI-compatible model;
+A native child held at a subscription limit first asks the account pool for the
+next account, then the next model of its class, as often as it is held. A move
+or switch that continues the child sends no `child_hold`; it sends an
+`account_failover` event instead. A native child that refuses for a login
+(`reason` `login_required`) or an unavailable model (`model_unavailable`) and
+has no target left also sends one `child_hold` at once and waits for the pool;
+its row shows `held` until an account is usable again. Such a `child_hold`
+carries `provider_switch`, an object with `state` (`not_switched`), `reason`,
+`class`, `from_model`, `from_account`, `to_model` and `to_account` (both null),
+and `detail` (string or null, at most 160 characters). Reasons are `exhausted`
+(no account has room for any model of the class) and `switch_failed` (each
+target refused its commit); stored notices may also name `target_account_held`,
+`no_target_account`, `no_target_model`, `already_switched`, `pinned`,
+`same_provider_headroom`, or `no_fallback_model`. A child on an
+OpenAI-compatible endpoint account never fails over: its hold has no
+`provider_switch`, and no child switches to an OpenAI-compatible model;
 clients must accept a `state` or `reason` they do not know.
 
 `child_stall` is sent once per stall when a background child is `running`, is
@@ -3822,7 +3955,14 @@ the same handle as in `child_run_list`; the existing `child_started`,
 for `reason`. It returns `{data: {accepted: true, run_id, state}}`, with
 `state: "cancelling"` when cancellation is admitted. A terminal run is unchanged
 and returns `"completed"`, `"failed"`, or `"canceled"`. No revision is required
-for either command.
+for either command. On a home at storage epoch 35 or later, a canceled run
+records why: its `ChildRun` row carries optional `cancel_reason` (one of
+`user_cancelled`, `superseded`, `no_longer_needed`, `blocked`, `wrong_scope`,
+`other`, `unspecified`, `parent_cancelled`, `session_abort`, `session_shutdown`,
+`caller_aborted`, `setup_failed`); the first recorded reason wins. A canceled
+run's own worktree is always kept, and its `worktree` object adds the observed
+`head` (commit SHA) and `dirty` (boolean) so its work can be recovered. Older
+rows omit these fields.
 
 Unknown fields or invalid input (including an unknown preset or invalid `cwd`)
 return `-32602` with `data.code: "invalid_params"`. Other command errors include
@@ -3971,7 +4111,7 @@ retryable.
 
 ### model successor (`model_successor_v1` feature)
 
-A configured default model is a profile `model` or `fallback_model`, the
+A configured default model is a profile `model`, a `[model_classes]` entry, the
 settings `model` or `memory_model`, or the built-in default for a provider.
 When no account can serve it, it runs on a successor instead of being
 refused. "No account can serve it" means every fresh, complete model list of
@@ -3995,6 +4135,38 @@ serve process sends one `model_successor` event, to clients that negotiated
 
 `source` is `profile`, `settings`, or `default`; `account` is an account
 whose list holds the successor. The event is live only and is not stored.
+
+### account failover (`account_failover_v1` feature)
+
+A native child held at a usage limit, refused for an account limit or login, or
+refused a model continues on another account of its model, or on the next model
+of its model class, with the same conversation and worktree. A root session
+does the same on its own account context: the model class is the home
+`settings.toml` top-level `model_class` (absent: account moves on the session's
+own model only), the account change goes through the same commit as
+`account_switch`, and the model change through the same commit as a model change
+in `set_settings`. The account a user chose with `account_switch` (or `/accounts`)
+is a preference: failover tries it first while it has room, and it never stops a
+move. Each switch sends
+one live `account_failover` event to clients that negotiated
+`account_failover_v1` (offered only on a home with the account pool):
+
+```json
+{"agent_instance_id":"s1:1","cause":"usage_limit","class":"frontier","from_account":"anthropic:work","to_account":"codex:work2","from_model":"claude-opus-5-5","to_model":"gpt-6.2-sol"}
+```
+
+`agent_instance_id` names the child; a root session's own switch omits it.
+`cause` is `usage_limit`, `account_limit`, `login_required`, or
+`model_unavailable`; `class` is the class name, or `null` for a profile (or a
+root) with one model; `from_account` is `null` when unknown. Accounts are `provider:name`
+labels, never identities or tokens. A switch wakes no agent; the child's row
+`provider_switch` shows the last one. Only a child with no target left wakes its
+parent, with `child_hold`. A root session with no target keeps its subscription
+hold; a user turn refused for a login sends a `retry` event with
+`data.kind` `account_wait`, `reason` (the cause), `until` (seconds since the
+epoch, the next check), and `text`, and waits until the pool has an account for
+it. An unacknowledged notification turn does not wait, and any other refusal
+with no target ends with its error as before.
 
 ### home settings (`home_settings_v1` feature)
 
@@ -4530,8 +4702,8 @@ SHA-256 of the canonical JSON of the returned page data, not a document
 revision. Catalog pages are live and may change between requests.
 
 - Skill items: `{name,description,keywords,source,scope,filename,editable,diagnostics}`.
-- Agent profile items: `{name,description,tools,model,allow_delegation,accepts_follow_ups,explicit_finish,max_turns,source,scope,filename,editable,diagnostics}`.
-  `tools`, `model`, and `max_turns` can be null.
+- Agent profile items: `{name,description,tools,model,model_class,allow_delegation,accepts_follow_ups,explicit_finish,max_turns,source,scope,filename,editable,diagnostics}`.
+  `tools`, `model`, `model_class`, and `max_turns` can be null.
 
 `source` is `packaged`, `home`, or `project`. The item `scope` is the selector
 for a detail request: `effective` for packaged items, otherwise its source.
@@ -4848,6 +5020,12 @@ resend it (a resend with the same `delivery_id` is still one message).
 If a reply was delivered but its inbox auto-close did not finish, the result
 has `pending: false` and `close_status: "pending"` (automatic retry) or
 `close_status: "failed"` (no automatic retry). Do not resend the reply.
+If the local operator retired the message (`zeta inbox maintain apply`), a
+retry with the same `delivery_id` and payload returns `-32602` with
+`data.reason` `delivery_retired` and `data.detail` `not delivered: inbox
+delivery was retired` (or `discarded`). The message is not delivered, nobody
+is woken, and a retired message is never pruned, so the same `delivery_id`
+never delivers it later.
 
 With the `inbox_reply_to_v1` feature (it requires `project_writes_v1`),
 `mutation` also accepts `in_reply_to`: the 32-hex id of the attention item or
@@ -5079,6 +5257,103 @@ other lane action that loses one retries once while the lane still has the ticke
 lead it named. Lane digest files under `scratch/lanes/generated/` are written by the
 harness only.
 
+### account pool (`account_pool_v1` feature)
+
+`account_pool_status` takes `{}` and returns the machine-wide account pool that every
+zeta process on this host shares (`accounts/pool.json`). It is offered only on a home
+at the storage epoch that has the pool. One row per subscription account
+(`anthropic`, `codex`):
+
+```json
+{"accounts":[{"account":"anthropic:work","label":"work","headroom":62.0,"picks":1,"extra_usage":false,"login_since":null,"mark":{"cause":"rate_limit","until":1767200000.0}}],"alert":null,"classes":[{"name":"frontier","models":["gpt-6.2-sol","claude-opus-5-5"]}]}
+```
+
+- `headroom` is 100 less the highest live cached usage window, or `null` without
+  fresh usage. `picks` counts automatic account choices in the last 120 seconds;
+  each costs 10 points of headroom when the next child picks, so concurrent spawns
+  spread.
+- `mark` is a provider refusal another process saw (`rate_limit` or `usage_limit`)
+  until a POSIX time; `extra_usage` is a refused extra-usage top-up; `login_since`
+  is when a login was required. A marked or flagged account is skipped by automatic
+  choices until the mark ends or a request on it succeeds.
+- `alert` is the one class-exhausted episode, or `null`; `refs` maps an account to a
+  non-secret login ref.
+- `classes` lists each configured model class and the packaged default with its
+  resolved models in failover order (the `/accounts` class rows). A child held on
+  one model tries the next model of its class.
+- No row carries a login identity, token, session id, or attention id. The read runs
+  off the event loop. A busy pool lock never blocks it.
+
+### remote login (`account_login_remote_v1` feature)
+
+A controller on another device (a paired phone) finishes a subscription login
+that runs on the serve host. The feature needs `account_list_idle_v1` and
+`login_callback_submit_v1`, and is offered only on a home at the account-pool
+storage epoch. Every login this serve starts, remote or not, runs in one host
+broker; `zeta login`, `/accounts login`, and first-run login publish through the
+same step, which clears the account's pool `login_since` flag.
+
+`login_start {account, remote: true}` (`account` is `anthropic:<name>` or
+`codex:<name>`, an existing account; an optional `provider` must match) returns:
+
+```json
+{"login_id":"Xc2...","authorize_url":"https://...","expires_at":1767200600,"user_code":"ABCD-1234"}
+```
+
+- `authorize_url` is the provider page to open on the other device. For Codex it
+  is the device page and `user_code` is the code to type there; zeta then needs
+  no callback. For Anthropic there is no `user_code`: after sign-in the browser
+  lands on `http://localhost:<port>/...`, which does not load on that device;
+  the client sends that address with `login_complete {login_id, callback_url}`.
+  Validation and errors are those of `login_complete {provider, callback_url}`.
+- `user_code` is only in this reply; it is never in an event, attention item,
+  log, or transcript. The callback URL travels only in the `login_complete` frame.
+- an attempt is single use and ends at `expires_at` (10 minutes); it is started
+  only by this request. Logins serialize per provider: a new start cancels this
+  host's pending attempt for that provider, and a login another process holds
+  (for example `zeta login`) returns `-32005` / `login_in_progress`.
+- the attempt outlives the connection that started it: any controller
+  connection can send `login_complete`, `login_status`, or `login_cancel` with
+  `{login_id}`. An unknown or pruned id returns `login_not_pending` (complete)
+  or `{"state":"idle"}` (status, cancel). A finished id keeps its final state
+  (`succeeded`, `failed`, or `cancelled`) for status and cancel until its TTL,
+  and `login_complete` on it returns `login_not_pending`.
+- after success the account pool shows `login_since: null` for the account.
+
+### local upgrade (`upgrade_v1` feature)
+
+The same coordinator as `zeta upgrade` and `/upgrade`, for this server's home and
+its editable install. `upgrade_plan` takes `{}` and returns what an upgrade would
+do now. A controller's plan fetches `origin/main` first; an observer's plan starts
+no network or Git credential use, plans against the last fetched ref, and says so
+in `notes`. The plan returns `from_sha`/`to_sha`, `from_epoch`/`to_epoch`,
+whether dependencies change, each live TUI or serve `hosts` entry with its roots
+and whether it is `idle`, the backup size against `free_bytes` and the 20 GiB
+`free_floor_bytes`, and `blockers` (non-empty means `upgrade_apply` refuses).
+`upgrade_status` takes `{}` and returns the current or last attempt with its
+`state` (`none`, `draining`, `committing`, `done`, `aborted`,
+`recovery_required`, or `interrupted`), `running`, and recovery `steps`. The
+attempt names its `backup`, the `parked` host PIDs that closed for it and the
+`reopened` ones that came back, and the detached coordinator's `log` file.
+Both replies are cut to the connection's read scope: `hosts` lists only hosts
+with a root the scope may read (and this server itself), each with only those
+roots; `parked` and `reopened` list only those hosts; and a blocker or attempt
+`error` that names any other host or root is replaced by
+`a host outside this connection's read scope`. `up_to_date` is `false` while
+any SHA or epoch is unknown (`null`).
+
+`upgrade_apply` takes `{"target": "<40-hex sha>"}`, the `to_sha` of a plan the
+user reviewed. It replies `{"state":"started"}` once a detached coordinator
+runs, or `{"state":"refused","reason":"..."}` when the target moved, the plan
+has blockers, or the install is up to date. The coordinator then drains this
+server like every other host: a request that could start work declines the
+drain at once and runs, so the attempt aborts and names this server; otherwise
+every resident root must finish its work by itself, and the server closes with
+`server_closing` and relaunches with the same command on the outcome's build,
+reopening the same roots before its listener starts. Clients reconnect
+normally. Plan and status are reads (observers may call them); apply needs a
+controller. All three run their Git, disk, and record reads off the event loop.
+
 ### idle-time compaction (`session_compact_v1` feature)
 
 A root session can compact its context between turns, with no model call.
@@ -5175,6 +5450,58 @@ A client that negotiates `operator_notification_v1` gets one
   feature. The stock `/remote` view does not negotiate it.
 - The same moment runs the `notification` hook (`hooks.toml`,
   `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
+
+### web-device pairing (`web_devices_v1` feature)
+
+| method | since | feature | access |
+| --- | --- | --- | --- |
+| `device_pair_complete` | `1.1` | `web_devices_v1` | pairing connection only |
+| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write`, not device-authenticated |
+| `device_list` | `1.1` | `web_devices_v1` | `controller_read` |
+| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` |
+
+A phone pairs once and then reconnects with no pasted credential, also after a
+serve restart. The host mints a one-time pairing code (`device_pair_start`,
+`zeta serve devices pair`, or TUI `/devices pair`): 8 characters from
+`ABCDEFGHJKMNPQRSTUVWXYZ23456789`, shown as `XXXX-XXXX`, accepted with or
+without the dash in any case, valid for 10 minutes, single use, at most 4
+pending. The client connects with subprotocols `["zeta.v1", "zeta.pair.<code>"]`;
+that connection may send only `hello` and `device_pair_complete {label}`
+(any other method returns `-32001` `unauthorized`). `device_pair_complete`
+consumes the code and returns `{device_id, device_token}`, the only time the
+token is sent. Later connections use `["zeta.v1", "zeta.device.<device_token>"]`
+and get the controller role. Five failed pairing handshakes within 10 minutes
+void every pending code.
+
+| subprotocols | result |
+| --- | --- |
+| `zeta.v1`, `zeta.bearer.<token>` | unchanged |
+| `zeta.v1`, `zeta.device.<device_token>` | controller, bound to that device |
+| `zeta.v1`, `zeta.pair.<code>` | pairing role |
+| more than one credential kind, or an empty value | HTTP 401 |
+| unknown token, expired or used code, home below the epoch | HTTP 401 `Unauthorized` |
+
+The `Origin` check applies to all of them; for `zeta.device.` and `zeta.pair.`
+it runs before the credential check. The `token` query parameter stays
+controller-credential only. `hello` offers `web_devices_v1` only on a home
+whose storage epoch includes `web_devices`.
+
+- `label`: 1–64 UTF-8 bytes of printable text; otherwise `-32602` `invalid_params`.
+- `device_list` returns `{devices: [{device_id, label, created_at, last_seen_at, current}]}`;
+  `current` marks the calling device. `last_seen_at` updates at most once per 10 minutes.
+- `device_revoke {device_id}` or `{all: true}` returns `{revoked}`. Live connections of
+  a revoked device close with WebSocket code `4401` reason `device_revoked`, also when the
+  revoke comes from the CLI or TUI (serve polls the devices file).
+- a device-authenticated connection gets `-32001` `device_cannot_pair` from `device_pair_start`.
+
+Errors: `-32005` `pairing_code_consumed` (the code was used or expired since the
+handshake), `-32005` `device_limit` (32 devices), `-32004` `device_not_found`,
+`-32005` `web_devices_unavailable` (home below the epoch, or the devices file is
+refused). The devices file `$ZETA_HOME/run/web-devices.json` (mode `0600`)
+holds only sha256 hashes of tokens and codes. A malformed, oversized, or unsafe
+file is refused with one warning that names no content; device auth stays off
+until `zeta serve devices revoke --all` resets it. Tokens and codes never appear
+in URLs, events, logs, telemetry, or transcripts.
 
 ## errors
 
@@ -5284,7 +5611,17 @@ Error descriptors are:
 | `home_instruction_not_applicable` | `-32005` | `home_instruction_not_applicable` | session prompt recipe is not eligible for home instruction refresh |
 | `telemetry_unavailable` | `-32602` | `telemetry_unavailable` | telemetry cannot start in this zeta install or environment |
 | `secret_detected` | `-32602` | `secret_detected` | document looks like it contains a secret |
+| `fleet_target_offline` | `-32005` | `fleet_target_offline` | exact fleet activation is offline or unavailable |
+| `fleet_operation_conflict` | `-32005` | `fleet_operation_conflict` | fleet send operation already has a different target or payload |
+| `fleet_spool_full` | `-32005` | `fleet_spool_full` | fleet send spool capacity reached |
+| `fleet_remote_root` | `-32602` | `fleet_remote_root` | the fleet root is on another machine; read it through that machine's serve |
 | `model_unavailable` | `-32005` | `model_unavailable` | the serving account's current model list does not include the requested model |
+| `unauthorized` | `-32001` | `unauthorized` | the method is not allowed for this connection's role |
+| `device_cannot_pair` | `-32001` | `device_cannot_pair` | a device-authenticated connection cannot mint pairing codes |
+| `pairing_code_consumed` | `-32005` | `pairing_code_consumed` | the pairing code was already used or expired |
+| `device_limit` | `-32005` | `device_limit` | 32 devices are already paired |
+| `device_not_found` | `-32004` | `device_not_found` | no paired device has this id |
+| `web_devices_unavailable` | `-32005` | `web_devices_unavailable` | the home is below the web-devices storage epoch, or its devices file is refused |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -5378,6 +5715,7 @@ Event routing is:
 | `child_stall` | none | `read` | session | no | none | none |
 | `task_exit_notification` | none | `read` | session | no | none | none |
 | `watch_result` | `watch_v1` | `read` | session | no | none | none |
+| `fleet_message` | none | `read` | session | no | none | none |
 | `project_inbox_notification` | none | `read` | session | no | none | none |
 | `project_inbox_health` | none | `read` | session | no | none | none |
 | `child_question` | none | `read` | session | no | none | none |
@@ -5386,6 +5724,7 @@ Event routing is:
 | `account_limit` | none | `read` | session | no | none | none |
 | `account_state_unknown` | none | `read` | session | no | none | none |
 | `model_successor` | `model_successor_v1` | `read` | session | no | none | none |
+| `account_failover` | `account_failover_v1` | `read` | session | no | none | none |
 | `turn_end` | none | `read` | session | no | none | none |
 | `served_turn_end` | none | `read` | session | no | none | none |
 | `agent_end` | none | `read` | session | no | none | none |
@@ -5482,20 +5821,22 @@ credential/account changes. This kind can include these fields:
 A subscription limit (Codex HTTP 429 with `error.type: "usage_limit_reached"`)
 uses the same kind with `limit: "subscription"`. The turn holds until the
 reset time instead of ending, and `text` reads `<account> subscription limit
-until <local reset>; switch account or log in to resume`. An Anthropic
+until <local reset>; log in to resume`. An Anthropic
 extra-usage rejection (HTTP 400) with no overage-reset header has no known
 reset: the hold probes again after five minutes, `reset_known` is false, and
 `text` reads `<account> subscription limit with no reset time from the
-provider; checking again at <local time>; switch account or log in to resume
+provider; checking again at <local time>; log in to resume
 (<provider hint>)`. `reset_known` is additive. A re-login or a user account
-switch wakes the hold at once and probes again. The runtime never switches
-accounts by itself: an `account_limit` event with the recovery suggestion
-follows the `retry` event, and only the client or user acts on it.
+switch wakes the hold at once and probes again. An `account_limit` event naming
+the spent account follows the `retry` event; on a home with the account pool the
+session then fails over by itself to another account or model with room (see
+[account failover](#account-failover-account_failover_v1-feature)) and the hold
+ends.
 
 An OpenAI-compatible endpoint account that answers HTTP 402 (insufficient
 credits) does not hold in place, even with `Retry-After`: a user turn ends at
-once with `account_limit` (`reset_known: false`, `action: "accounts"`,
-`alternative: null`, and fixed Zeta `detail`, never the endpoint's own text)
+once with `account_limit` (`reset_known: false` and fixed Zeta `detail`, never
+the endpoint's own text)
 and `error` `subscription_limit`. Its five-minute next check only gates
 notification turns.
 
@@ -5767,12 +6108,23 @@ error code and message. Provider status and origin remain internal.
   The server retains at most 64 records/1 MiB of unwritten frames per stream
   and 256 records/4 MiB globally. A stream over its own limit ends alone with
   `evicted`; global pressure ends the largest holder first, so one slow
-  connection does not end the other streams of its session. A scope holds at
+  connection does not end the other streams of its session. A burst from one
+  loop turn (for example a parallel agent fan-out) is not a slow connection:
+  while a stream's connection is ready and its pending write is younger than
+  1.0 second, its record limits are 256 per stream and 1,024 globally. Past
+  256 global records the largest holder is still ended, unless it is such a
+  fast stream; then the charge ends the largest stalled stream (one whose
+  connection is not ready or whose pending write is older than 1.0 second) or
+  frees an ended stream's records; with none, a stream
+  that does not keep up ends itself and any other charge is admitted up to
+  the 1,024 limit. Byte
+  limits are the same
+  for every stream. A scope holds at
   most two waiting events (one `assistant_message`, one echo). They count in
   these limits as one holder per scope until pressure eviction, then remain
   bounded at two without being charged. Older pages continue to use
   `session_history` and do not change the live stream.
-- `child_run_history`: takes `session_id` for the active top-level session and a durable child `run_id`. It returns the same backward history projection as `session_history`: `messages`, `next_before`, and `history_validator`. Omit `before` or set it to null for the newest page; continuations supply `before` and the returned validator. The method requires the negotiated `child_run_history` feature, is available to observers, and returns `-32012` with `child_run_not_found` for a valid but absent child, and `-32602` for malformed ids or parameters. Only a continuation that supplies `before` with its `history_validator` returns `-32009` with `stale_history_snapshot`; a newest-page read (`before` omitted or null) retries a child transcript that moves during reader acquisition and serves a consistent snapshot instead.
+- `child_run_history`: takes `session_id` for the active top-level session, or for a root that is not resident on this serve (read-only; see "roots not resident on this serve"), and a durable child `run_id`. It returns the same backward history projection as `session_history`: `messages`, `next_before`, and `history_validator`. Omit `before` or set it to null for the newest page; continuations supply `before` and the returned validator. The method requires the negotiated `child_run_history` feature, is available to observers, and returns `-32012` with `child_run_not_found` for a valid but absent child, and `-32602` for malformed ids or parameters. Only a continuation that supplies `before` with its `history_validator` returns `-32009` with `stale_history_snapshot`; a newest-page read (`before` omitted or null) retries a child transcript that moves during reader acquisition and serves a consistent snapshot instead.
 - joining during a reply (`in_flight_replay` feature, requires
   `session_replay_seq`): history has no row for an assistant reply until its
   `assistant_message`, and a running tool's streamed output has no row at all.
@@ -5864,7 +6216,12 @@ error code and message. Provider status and origin remain internal.
   `stdout`, `stderr`, `stdout_truncated`, `stderr_truncated`, and `cwd_after`.
   A child agent's bash result adds `sandbox: {"state", "reason"}`: its OS write
   sandbox, `state` one of `on`, `inherited`, `unavailable`, or `off`, and
-  `reason` a short string or `null`. Root sessions never send it.
+  `reason` a short string or `null`. Root sessions never send it. A command
+  that ran sandboxed (`on`) also has `source` (`kernel`: the OS reports;
+  `stderr`: probable denials read from its error output), `denials` (at most 20
+  `{"op", "path", "process", "count"}` items, paths at most 512 bytes,
+  `process` may be `null`), `dropped` (denials past the 20), and `complete`
+  (`false` when the kernel report could not be confirmed in time).
   Edit structured content includes `path`, `bytes_before`, `bytes_after`, and
   `sha256_after`; a single `old_string` edit also includes `start_line`, the
   1-based file line where `new_string` starts. These fields describe retained output; spill paths and spill bytes are never
@@ -6023,19 +6380,20 @@ error code and message. Provider status and origin remain internal.
 - `account_switch`: takes `session_id` and `account` (`provider:name`), requires
   an idle session, and switches only that session through the native-context
   boundary. Its response contains the selected `account` and `replay: false`.
-  The client uses this after an `account_limit` event; Zeta never retries the
+  The selected account is a preference: account failover tries it first while
+  it has room and moves away from it when it is spent. Zeta never retries the
   failed request. `account_limit.data` contains `account`, UTC `resets_at`,
-  absolute local `reset_local`, `window_minutes`, `reset_known` (boolean),
-  `action` (`switch`, `accounts`, or `none`), an optional single
-  `alternative`, and `detail` (string) only when the provider gave a recovery
-  hint: its own text on one printable line, at most 300 characters. For an
-  OpenAI-compatible endpoint account (HTTP 402, insufficient credits) `detail`
-  is fixed Zeta text, `action` is `accounts` (or `none` in a child), and there is
-  never an `alternative`: an endpoint names at most one account. When
+  absolute local `reset_local`, `window_minutes`, `reset_known` (boolean), and
+  `detail` (string) only when the provider gave a recovery hint: its own text on
+  one printable line, at most 300 characters. For an OpenAI-compatible endpoint
+  account (HTTP 402, insufficient credits) `detail` is fixed Zeta text; endpoint
+  accounts never fail over. When
   `reset_known` is false the provider gave no reset time, and `resets_at` and
   `reset_local` carry the next check time instead; clients must not present
   them as a reset then. `reset_known` and `detail` are additive: older clients
-  still receive both reset strings and can ignore the new fields.
+  still receive both reset strings and can ignore the new fields. It has no
+  `action` or `alternative` member: the session fails over by itself instead
+  of offering a switch.
 - `set_settings`: takes either `{session_id, model, approval_mode}` (`model`
   a bounded name that routes to a provider, which need not be in that catalog,
   and `approval_mode` of `ask`, `allow`, or `deny`), or —
@@ -6206,6 +6564,7 @@ The shared slash registry has this order and surface availability:
 | command | serve | description |
 | --- | --- | --- |
 | `status` | yes | show session status |
+| `upgrade` | yes | upgrade this home and install to origin/main, reopening every session; /upgrade status |
 | `keys` | no | show keyboard shortcuts |
 | `mcp` | yes | show MCP server status |
 | `model` | yes | pick a model or switch to one: `/model [name]` |
@@ -6230,6 +6589,7 @@ The shared slash registry has this order and surface availability:
 | `relay-authority` | yes | show, set, or clear trusted relay assignment senders: `/relay-authority [set <address>...|clear]` |
 | `resident-budget` | yes | show or enable the resident assignment budget: `/resident-budget [enable [no-assignment-ceiling] [no-token-ceiling]]` |
 | `resident-health` | yes | inspect resident session health: `/resident-health <full-session-id>` |
+| `fleet` | yes | list active fleet roots: /fleet [list [cursor]]; send in TUI: /fleet send <session-id>[@<activation-id>] <text> |
 | `memory` | yes | show, retry, or undo automatic memory updates |
 | `repair-transcript` | yes | repair one corrupt transcript: `/repair-transcript <session> confirm` |
 | `brief` | yes | show this session's children, their progress, and open attention; no model call |
@@ -6271,7 +6631,12 @@ child with no owner process whose recovery is still possible shows
 last update. Arguments are refused with `usage: /brief`.
 
 `state_attention` accepts `list: "action"` for open decisions and deferred
-items, or `list: "fyi"` for open answers and decided notes. With
+items, or `list: "fyi"` for open answers and decided notes. A connection
+that negotiated `attention_fyi_noted_v1` also gets auto-acknowledged answer
+and decided notes (stored resolved at creation, with no reply and no
+decision) in the `list: "fyi"` rows, the same notes the TUI FYI panel and
+`/decisions fyi` list. Such a row has `status: "done"`; it is already
+acknowledged, so a client offers no dismiss or reply for it. With
 `status: "open"` or a `list` selector, it uses the same project queue as
 `list_attention`, including open items from dead top-level predecessors.
 Supply `project_id` to scope to one project. The rows expose `requires_action`
@@ -6432,9 +6797,17 @@ negotiate a feature sees the behavior from before the feature existed.
 | `model_successor_v1` | none | none | adds the `model_successor` event: a configured default model no account can serve runs on its successor; see [model successor](#model-successor-model_successor_v1-feature) |
 | `operator_notification_v1` | none | none | adds the live-only, unsequenced `operator_notification` sideband event: a root turn finished or failed, or an approval waits; see [operator notifications](#operator-notifications-operator_notification_v1-feature) |
 | `attention_card_v1` | `state_read_v1` | none | `state_attention` and `state_session` `collection: "attention"` rows read by a controller add `options`, `default` (option index or `null`), `recommendation` (advice or `null`), and `why`, so a client can show a decision card: the one-line `title` ask, options, and default before the context |
+| `attention_fyi_noted_v1` | `state_read_v1` | none | `state_attention` `list: "fyi"` also lists auto-acknowledged answer and decided notes (`status: "done"`), the same notes the TUI FYI panel and `/decisions fyi` list |
 | `resume_candidates_v1` | none | none | enables [`resume_candidates`](#resume-candidates-resume_candidates_v1-feature): the sessions the TUI first screen offers to resume |
+| `fleet_read_v1` | none | none | enables read-only `fleet.list`, `fleet.brief`, `/fleet [list [cursor]]`, and sessionless `role: "fleet_controller"` hello over controller-privileged local transports; see [fleet presence](#fleet-presence-fleet_read_v1-feature) |
+| `fleet_send_v1` | none | none | protocol 1.1+ (needs an advanced storage epoch): enables exact-root `fleet.send` on sessionless `role: "fleet_controller"` connections; see [fleet send](#fleet-send-fleet_send_v1-feature) |
 | `usage_read_v1` | none | none | enables the controller-only `usage_query` method and serve `/usage`: retained token usage for one visible session or for the stored roots in the connection's read scope (never the whole home); no account attribution |
 | `durable_roles_v1` | none | none | protocol 1.2: enables [durable roles](#durable-roles-durable_roles_v1-feature): `role_open`, `state_roles`, the Unix-only `role_release` takeover, and managed lanes: `state_lanes` and `lane_mutate` |
+| `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
+| `account_failover_v1` | none | none | adds the live `account_failover` event: a child continued on another account or model of its class; see [account failover](#account-failover-account_failover_v1-feature) |
+| `account_login_remote_v1` | `account_list_idle_v1`, `login_callback_submit_v1` | none | enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): `login_start {account, remote: true}` and `login_complete` by `login_id` |
+| `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
+| `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
@@ -6904,6 +7277,50 @@ controllers may call `resident_health` without attaching to the resident session
   terminal `outcome_unknown` reconciliation is deferred until the next resident
   start, which reconciles once before admitting new assignments and publishes a
   fresh snapshot with the new process PID.
+
+## fleet presence (`fleet_read_v1` feature)
+
+Writable top-level root sessions automatically join fleet presence from shared startup and resume once their runtime and `SessionExecutionLease` are active, regardless of frontend (`tui`, `serve`, `headless`) or project enrollment. Child runs, replay/observer stores, read-only stores, and recovery leases never join.
+
+- **Method:** `fleet.list` (capability `fleet_read_v1`, `Resolve.NONE`, `Access.READ`). Only implemented fleet methods are advertised in `capabilities.requests`.
+- **Params:** optional `limit` (`1..200`, default `50`), `cursor` (keyset cursor or `null`), `project_id` (exact filter or `null`), and `role` (exact filter or `null`).
+- **Result:** `{ "machine_id", "hostname", "items", "next_cursor" }`. `machine_id` is the stable per-home private random ID (`$ZETA_HOME/.machine-id`); `hostname` is display-only. Items are ordered by `(machine_id, session_id)` and include `project_id`, `role` (`"root"` when unset), `surface`, `name`, `cwd`, `activation_id`, `execution_epoch`, `activated_at`, and exact `address` (`{machine_id, session_id, activation_id, execution_epoch}`). Every listed root is verified against `.session-incarnation` and a read-only kernel lifetime proof for its exact execution epoch. Presence probes never acquire the writer lock. A page examines at most `max(limit, 50)` index entries; stale or filtered entries can yield a short or empty page with a non-null cursor. Continue until `next_cursor` is null.
+- **Sessionless `fleet_controller` handshake:** Protocol 1.1+ clients over a controller-privileged local transport (private Unix socket or loopback TCP with the controller bearer token; observer credentials fail with `-32602` `"credential permits observer role only"`) may send `hello` with `role: "fleet_controller"` and `features: ["fleet_read_v1"]` (plus optionally `"ping"`). The connection takes no controller slot, acquires or attaches no session (passing `session_id` or `mcp_bindings` fails with `-32602`), and is limited to negotiated fleet methods plus `ping`; all other methods fail with `-32601`. An existing client can hold this separate connection alongside its unchanged resident controller.
+- **Shared slash command:** `/fleet [list [cursor]]` renders one bounded page of the same verified active-root list in both TUI and serve, including a copyable next command when more candidates remain (even on an empty page) (`slash_run` requires `fleet_read_v1`; runs while busy).
+- **Method:** `fleet.brief` (capability `fleet_read_v1`, `Resolve.NONE`, `Access.READ`): one root's status as data, read from the root's child board and each run's lifecycle record, with no model call, no transcript read, and no child store open.
+  - **Params (closed):** `root` (required): the exact `address` from `fleet.list` (`{machine_id, session_id, activation_id, execution_epoch}`); optional `limit` (`1..32`, default `32`) and `cursor` (the previous page's `next_cursor`, or `null`). The brief reads the root's stored state for any address of that root; `stale_address` in the result says whether the address is still the live activation.
+  - **Admission:** sessionless `role: "fleet_controller"` connections read any root of this home. Every other connection that negotiated `fleet_read_v1` (controllers, multi-controller and `shared_session_interaction` participants, and observers) reads only roots that serve's session visibility rule shows it: an out-of-scope root fails with `-32602` `session_out_of_scope`, the same as other reads by id. A missing root fails with `session_not_found`.
+  - **Other machine:** a `root.machine_id` that is not this home's `machine_id` fails with `-32602` `fleet_remote_root`; serve never reads another machine. Ask that machine's serve.
+  - **Result:** `{ "machine_id", "root", "current_address", "stale_address", "board_status", "incomplete", "watermark", "attention", "children", "next_cursor" }`. `root` echoes the requested address. `current_address` is the root's live activation address as `fleet.list` verifies it (same presence record and lease probe; read only), or `null` when no process runs the root. `stale_address` is true when `current_address` is `null` or its `activation_id` or `execution_epoch` differs from `root`: take `current_address` (or a new `fleet.list`) before a `fleet.send`. A `fleet.brief` page waits at most 0.1 s for another reader of the same board and advances the board a short step; on contention it returns `board_status: "partial"` at once, so read again. `board_status` is `current`, `partial`, or `unavailable`; only `current` lists every run with complete board facts, and `incomplete` is true whenever the page is not current or any run carries an `incomplete` field. A `partial` or `unavailable` page has no children: read again from the first page. `watermark` (`{sequence, row_id}` or `null`) is the root history position the board reached. `attention` holds the root's open project attention counts (`action`, `fyi`, `broken`, `elsewhere`).
+  - **Children** (ordered by `child_instance_id`, every depth): `child_instance_id`, `depth` (1 = direct child of the root), `state`, `live`, `report_status`, `recovery_unknown` (a live run whose execution lease no process holds), `agent_type`, `description`, `last_progress_at`, `finished_at`, `detail_kind` (`update`, `reason`, `result`, `step`, or `null`) and one-line `detail`, `questions` (`[{question_id, pending}]`; `pending` `null` means unconfirmed) and `questions_truncated`, `hold` (`{kind, active, until, automatic_recovery}` or `null`), `issue` (`blocked`, `blocker`, `decision`, `stall`, `scheduler_stall`, `repository_stall`, or `null`), `ci` (newest PR observation `{repository, pr_number, expected_head, observed_head, state, checks}` or `null` for no evidence yet; `state` is `superseded`, `unknown`, `failed`, `pending`, or `passed`; `checks` counts checks by state), and `incomplete` (subset of `lifecycle`, `questions`, `hold`, `ci`). Text fields are one line, at most 160 characters.
+  - **Paging:** `next_cursor` is bound to the root and to one board snapshot. When the board moves between pages, the next page returns `board_status: "partial"` with no children; restart from the first page.
+- **Shared slash command:** `/brief` (TUI and serve `slash_run`) renders the same merge as text: every run under the viewed session including nested runs under leads, with question, hold, issue, CI, and per-run incomplete lines, and a `board · partial (incomplete)` or `board · unavailable (incomplete)` line whenever the board is not current.
+
+## fleet send (`fleet_send_v1` feature)
+
+Addressed external sends enqueue into a target root's private durable spool (`$ZETA_HOME/fleet-spool-v1/<session_id>/spool.sqlite3`) without acquiring a serve controller slot or writing directly into another process's transcript. The target root's resident receiver drains its own spool and delivers each message as an external, information-only `fleet_message` notification.
+
+- **Capability & storage gate:** `fleet_send_v1` (protocol 1.1+, gated on storage feature `fleet_delivery`). On a home below that epoch, `hello` omits `fleet_send_v1` from `capabilities.features` and lists `"fleet_send_v1"` in `storage_upgrade.unavailable_features`.
+- **Neenmachine / front-door socket mode:** Over the local private Unix socket (`$ZETA_HOME/run/serve.sock`, mode `0600`) — or over loopback TCP (`127.0.0.1:<port>`) / WebSocket using the controller bearer token (with cross-host front doors forwarding loopback TCP over authenticated SSH) — the client opens a **separate** sessionless connection alongside its unchanged resident `controller` connection on the same socket:
+  ```json
+  {"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol_version":"1.2","role":"fleet_controller","features":["fleet_read_v1","fleet_send_v1","ping"]}}
+  ```
+  The `fleet_controller` connection takes no controller slot (coexists with a legacy controller or 16 multi-controllers), acquires or attaches no session (`session_id` and `mcp_bindings` in `hello` fail with `-32602`), and runs with `Resolve.NONE` (never `owned()`, `send`, or `steer`).
+- **Allowed access:** `fleet.send` uses `Access.FLEET_WRITE` (`fleet_write`) and `Resolve.NONE`.
+  - Allowed: `role: "fleet_controller"` connections admitted on a controller-privileged transport that negotiated `fleet_send_v1`.
+  - Rejected: observer credentials requesting `role: "fleet_controller"` fail at `hello` with `-32602` (`"credential permits observer role only"`); `role: "observer"` connections never advertise `fleet.send` and receive `-32008` (`data: {"code": "observer_read_only", "method": "fleet.send", "reason": "observer_read_only"}`); `role: "controller"` connections (legacy controllers, multi-controllers, `shared_session_interaction` participants, and relay-scoped sessions) never advertise `fleet.send` and receive `-32601` (`"method requires role 'fleet_controller': fleet.send"`); `role: "fleet_controller"` without negotiated `fleet_send_v1` receives `-32601`.
+- **Request shape (`fleet.send`, closed params object):**
+  - `target` (required, closed object): exact `address` from `fleet.list` — `{"machine_id": "<32-hex>", "session_id": "<full-session-id>", "activation_id": "<32-hex>", "execution_epoch": "<32-hex>"}`.
+  - `operation_id` (required): caller idempotency key matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, scoped to `(home, target.session_id)`.
+  - `text` (required): non-whitespace UTF-8 string, at most `8192` UTF-8 bytes, no NUL byte.
+  - `on_behalf_of` (optional or `null`, closed object): `{"label": "<printable non-whitespace UTF-8, <= 192 bytes>"}` — self-reported attribution only; grants neither identity nor delegation.
+  - Asserted sender/authority keys (`from`, `author`, `authority`, `origin`, etc.) or extra keys in `target`/`on_behalf_of` are rejected with `-32602` (`data: {"code": "invalid_params"}`).
+- **Provenance & response shape:** The server unconditionally stamps `origin: "fleet"`, `author: "external"`, `authority: "information"`, and `from: "fleet_controller"` (local TUI `/fleet send` stamps `from: "local_tui"`). On acceptance, `fleet.send` returns a durable acceptance receipt (not a delivery or read receipt):
+  ```json
+  {"state":"accepted","target":{"machine_id":"...","session_id":"...","activation_id":"...","execution_epoch":"..."},"operation_id":"...","event_id":"fleet:..."}
+  ```
+- **Idempotency & errors:** Exact retries of an already-accepted `(operation_id, target, text, on_behalf_of, ingress)` return the stored acceptance receipt even after the target goes offline or restarts. Reusing `operation_id` with a different target/activation/text/attribution/ingress returns `-32005` (`data: {"code": "fleet_operation_conflict"}`). A new `operation_id` targeting an offline root, dropped lease, mismatched incarnation, or wrong `machine_id`/`activation_id`/`execution_epoch` returns `-32005` (`data: {"code": "fleet_target_offline"}`). Spool capacity exhaustion returns `-32005` (`data: {"code": "fleet_spool_full"}`). Malformed params return `-32602`; unexpected storage failures return `-32000`.
+- **Local TUI `/fleet send`:** In the local TUI, `/fleet send <session-id>[@<activation-id>] <text>` resolves the exact verified active local root and calls the same domain `accept_fleet_send(..., ingress="local_tui")` API (gated on `fleet_delivery`). Serve `slash_run` keeps `/fleet [list [cursor]]` read-only and refuses `/fleet send`.
 
 ## read-only observers
 

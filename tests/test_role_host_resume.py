@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+import zeta.core.session_execution as execution
 from tests.support.account_homes import build_account_home
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail, hang_guard, owned_app
@@ -28,7 +29,11 @@ from zeta.core.session import SessionManager
 from zeta.core.session_execution import (
     OwnerHint,
     SessionExecutionLease,
+    _control_address,
+    clear_serve_control,
     execution_owner_state,
+    publish_serve_control,
+    session_owner_address,
 )
 from zeta.core.session_files import SessionError, session_directory
 from zeta.durable_roles import claim_role, host
@@ -229,31 +234,36 @@ async def test_takeover_refuses_when_control_socket_peer_pid_differs(role_home):
 
 
 @pytest.mark.parametrize(("control", "epoch", "recorded"), [
-    ("/s/serve.sock", 31, "/s/serve.sock"),
-    ("/s/serve.sock", 30, None),
-    ("relative/serve.sock", 31, None),
-    ("/" + "s" * 1024, 31, None),
-    (None, 31, None),
+    ("/s/serve.sock", 38, "/s/serve.sock"),
+    ("/s/serve.sock", 37, None),
+    ("relative/serve.sock", 38, None),
+    ("/" + "s" * 1024, 38, None),
 ])
 async def test_serve_lease_records_only_a_bounded_absolute_socket(tmp_path, control, epoch, recorded):
-    from zeta.core.session_execution import publish_serve_control, session_owner_address
-
-    initialize_storage_home(tmp_path)
-    if epoch != 31:
-        (tmp_path / "storage-format.json").write_text(f'{{"writer_epoch":{epoch}}}\n')
     directory = tmp_path / "session"
     directory.mkdir()
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    publish_serve_control(None if control is None else Path(control))
+    publish_serve_control(Path(control), home_epoch=epoch)
     try:
-        lease = SessionExecutionLease.acquire(fd, session_id="c" * 32, owner=OwnerHint("serve"), home=tmp_path)
+        lease = SessionExecutionLease.acquire(fd, session_id="c" * 32, owner=OwnerHint("serve"))
         try:
             assert session_owner_address(fd) == ("serve", os.getpid(), recorded)
         finally:
             lease.close()
     finally:
-        publish_serve_control(None)
+        clear_serve_control(Path(control))
         os.close(fd)
+
+
+def test_serve_control_clear_keeps_a_later_serves_socket():
+    publish_serve_control(Path("/s/first.sock"), home_epoch=38)
+    publish_serve_control(Path("/s/second.sock"), home_epoch=38)
+    try:
+        clear_serve_control(Path("/s/first.sock"))
+        assert execution._SERVE_CONTROL == _control_address("/s/second.sock")
+    finally:
+        clear_serve_control(Path("/s/second.sock"))
+    assert execution._SERVE_CONTROL is None
 
 
 @pytest.mark.parametrize("multi", [False, True])
@@ -276,10 +286,11 @@ import os, signal, sys
 from pathlib import Path
 from zeta.core.session_execution import OwnerHint, SessionExecutionLease, publish_serve_control
 from zeta.core.session_files import session_directory
+from zeta.storage_format import WRITER_EPOCH
 
 home, root, surface, control = sys.argv[1:]
 if control:
-    publish_serve_control(Path(control))
+    publish_serve_control(Path(control), home_epoch=WRITER_EPOCH)
 with session_directory(Path(home) / 'sessions', root, lifetime=True) as (_, fd):
     lease = SessionExecutionLease.acquire(fd, session_id=root, owner=OwnerHint(surface), home=Path(home))
     os.write(int(os.environ['ZETA_TEST_READY_FD']), b'ZETA_TEST_READY\\n')
@@ -470,7 +481,7 @@ async def test_drained_root_and_restart_marker_set_resume_pending(tmp_path, monk
 
 
 async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, monkeypatch):
-    from zeta.cli.main import _role_opener
+    from zeta.cli.main import _bootstrap_opener
 
     _, _, _, root, _, create, _ = role_home
     other = await create()
@@ -486,7 +497,7 @@ async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, mon
         assert await app.slash_role("Orchestrator") == (
             "role unchanged: invalid role: expected a name ([a-z][a-z0-9-]*, up to 64 characters) or a 32-hex role id"
         )
-        app.resume_choices.role_opener = _role_opener(args)
+        app.resume_choices.role_opener = _bootstrap_opener(args, "role")
         exits = []
         # test-contract: seam the window swap; the role opens through the real --role bootstrap.
         monkeypatch.setattr(app, "request_exit", lambda: exits.append(True))
@@ -499,7 +510,7 @@ async def test_tui_role_panel_lists_roles_and_opens_one(role_home, tmp_path, mon
 
 
 async def test_role_opens_by_name_from_the_command_line_the_role_panel_and_serve(role_home, tmp_path, monkeypatch):
-    from zeta.cli.main import _role_opener
+    from zeta.cli.main import _bootstrap_opener
 
     home, _, _, _, _, create, _ = role_home
     named = role_name_id("orchestrator")
@@ -518,7 +529,7 @@ async def test_role_opens_by_name_from_the_command_line_the_role_panel_and_serve
         await stack.enter_async_context(owned_app(app))
         listing = (await app.slash_role("")).splitlines()
         assert f"role orchestrator · generation 1 · root {root[:8]} · 0 live lanes · no host" in listing
-        app.resume_choices.role_opener = _role_opener(args)
+        app.resume_choices.role_opener = _bootstrap_opener(args, "role")
         # test-contract: seam the window swap; the role opens through the real --role bootstrap.
         monkeypatch.setattr(app, "request_exit", lambda: None)
         assert await app.slash_role("orchestrator") == "opening role orchestrator..."

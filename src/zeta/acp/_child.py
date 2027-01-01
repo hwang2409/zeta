@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from ..telemetry.recorder import ObservationRecorder
     from ..tools._shared.tool_process_record import ExternalProcessRecord
     from ..tools.agent.approval import ChildApprovalPolicy
+    from .output import PromptReply
     from .session import ACPSession
 
 type _IdleWake = Callable[[Callable[[], Awaitable[None]], float | None], Awaitable[bool]]
@@ -150,7 +151,7 @@ class _ExternalChild:
                 await checkpoint(session_id=session.transport.session_id)
             sequence = self.prompt_seq
 
-            async def prompt(text: str, on_tool: Callable[[str], None], on_text: Callable[[str], None]) -> str:
+            async def prompt(text: str, on_tool: Callable[[str], None], on_text: Callable[[str], None]) -> PromptReply:
                 nonlocal sequence
                 sequence += 1
                 await checkpoint(prompt_seq=sequence, prompt_state="pending")
@@ -164,6 +165,15 @@ class _ExternalChild:
                         )
                         if until is not None:
                             raise QuotaHold(self.harness, until, exc.reason) from exc
+                    if isinstance(exc, ACPError):
+                        # Route the incomplete handoff through the owner's ordinary failed receipt.
+                        # Do not submit a finish report or persist an assistant reply for this turn.
+                        detail = (
+                            f"{exc.reason}\n" if exc.reason else ""
+                        ) + f"Prompt incomplete. Inspect work in {child_store.cwd} before retrying."
+                        if exc.partial_report:
+                            detail += f"\nPartial report (unconfirmed): {exc.partial_report}"
+                        raise ACPError(exc.kind, detail) from None
                     raise
 
             if self.ready is not None and not self.ready.done():
@@ -177,7 +187,7 @@ class _ExternalChild:
 
 async def _turn(
     session: ACPSession, owner: ChildRunTransitionOwner,
-    send_prompt: Callable[[str, Callable[[str], None], Callable[[str], None]], Awaitable[str]],
+    send_prompt: Callable[[str, Callable[[str], None], Callable[[str], None]], Awaitable[PromptReply]],
     checkpoint: Callable[..., Awaitable[None]],
     child: AgentLoop, prompt: str, origin: MessageOrigin,
     tool_step: Callable[[str, str], None], observe: Callable[[StreamEvent], None],
@@ -198,8 +208,10 @@ async def _turn(
     if control is not None:
         control.begin_completion()
     yield StreamEvent(StreamEventType.TURN_START)
+    # Cards follow the native rule: a card a failed turn already showed does not show again.
+    publications = flow.accepted_publications()
     # Delivery already admitted to the vendor must never re-enter the request queue after a crash.
-    publications = await child._acknowledge_step_delivery(flow, set())
+    await child._acknowledge_step_delivery(flow, set())
     for event in child._delivery_publication_events(publications):
         child._publish_background_event(event)
     # Vendor text reaches the live child stream as it arrives; the stored reply is the whole message once.
@@ -221,7 +233,7 @@ async def _turn(
             "text": f"{hold.harness} quota exhausted ({hold.reason}); retrying this turn after the reset",
         })
         await asyncio.sleep(wait)
-    reply = Message(MessageRole.ASSISTANT, [TextContent(result)])
+    reply = Message(MessageRole.ASSISTANT, [TextContent(result.text)])
     await child.store.append_message_async(reply)
     await checkpoint(prompt_state="complete")
     if control is not None:
@@ -231,7 +243,7 @@ async def _turn(
         await owner._ask_external_parent(session.question)
     yield StreamEvent(StreamEventType.MESSAGE_END, message=reply)
     note = None
-    report = final_report(result) if session.question is None else None
+    report = final_report(result.report_text) if session.question is None else None
     if isinstance(report, str):
         note = f"zeta-report block invalid: {report}"
     elif report is not None and not child.explicit_finish:
@@ -240,7 +252,7 @@ async def _turn(
     elif report is not None and (refusal := await submit_report(child, report)) is not None:
         note = f"zeta-report refused: {refusal}"
     # The parent sees why a block did not end the run; the stored reply stays the vendor's text.
-    shown = reply if note is None else Message(MessageRole.ASSISTANT, [TextContent(f"{result}\n\n[{note}]")])
+    shown = reply if note is None else Message(MessageRole.ASSISTANT, [TextContent(f"{result.text}\n\n[{note}]")])
     yield StreamEvent(StreamEventType.TURN_END, message=shown, data={"tool_calls": 0})
 
 

@@ -20,6 +20,7 @@ from urllib.parse import unquote, urlparse
 from .. import memory_migration_plan, project_schema, storage_format
 from ..core import session_operation, session_publication, session_tree_budget
 from ..core.process_env import subprocess_env
+from ..core.session_execution import RUNTIME_FILES
 from ..core.session_files import (
     GENERATION_DOMAIN,
     REFERENCES_DOMAIN,
@@ -28,6 +29,7 @@ from ..core.session_files import (
     quarantine_path,
     reservation_path,
 )
+from ..fleet import machine_identity
 from ..locking import (
     _CREATE_RACE_RETRIES,
     RETENTION_HOME_ID,
@@ -218,7 +220,9 @@ class ProjectRegistry:
 '''
 
 
-_PROJECT_FETCH_SCRIPT = _PROJECT_AUTHORITY + r'''
+_RUNTIME_FILES_SOURCE = f"\nRUNTIME_FILES = set({RUNTIME_FILES!r})\n"
+
+_PROJECT_FETCH_SCRIPT = _PROJECT_AUTHORITY + _RUNTIME_FILES_SOURCE + r'''
 import tarfile
 home = pathlib.Path(sys.argv[1]).expanduser().resolve()
 ident = sys.argv[2]
@@ -229,45 +233,21 @@ with _project_authority(home, ident, identity=False, exclusive=False, nonblockin
         for path in [root, *sorted(root.rglob("*"))]:
             relative = path.relative_to(root)
             if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in project")
-            if path.name in {".lock", ".memory.lock", ".sessions.lock", ".spill.lock", "runtime.lease"}: continue
+            if path.name in {".lock", ".memory.lock", ".sessions.lock", ".spill.lock"} | RUNTIME_FILES: continue
             if path.is_dir() or path.is_file():
                 archive.add(path, arcname=str(pathlib.Path("payload") / relative), recursive=False)
             else: _reject(f"{path.relative_to(home)}: not a file or directory")
 '''
 
-_IDENTITY_SCRIPT = r'''
-import fcntl, os, pathlib, secrets, sys, tempfile
-path = pathlib.Path(os.path.expanduser(sys.argv[1])) / ".machine-id"
-path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-lock_path = path.with_name(path.name + ".lock")
-lock_path.touch(mode=0o600, exist_ok=True)
-lock_path.chmod(0o600)
-with lock_path.open("a+") as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    try:
-        value = path.read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        value = ""
-    if len(value) != 32 or any(character not in "0123456789abcdef" for character in value):
-        value = secrets.token_hex(16)
-        fd, temporary_name = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
-        temporary = pathlib.Path(temporary_name)
-        try:
-            with os.fdopen(fd, "w", encoding="ascii") as output:
-                output.write(value + "\n")
-            temporary.chmod(0o600)
-            current = path.read_text(encoding="ascii").strip() if path.exists() else ""
-            if len(current) == 32 and all(character in "0123456789abcdef" for character in current):
-                value = current
-            else:
-                os.replace(temporary, path)
-                value = path.read_text(encoding="ascii").strip()
-        finally:
-            temporary.unlink(missing_ok=True)
-    elif path.stat().st_mode & 0o777 != 0o600:
-        path.chmod(0o600)
-print(value, end="")
-'''
+# The stdlib-only peer runs the fleet owner itself, with the shared create
+# helper shipped in place of its zeta import.
+_IDENTITY_IMPORT = "from ..locking import open_created\n"
+_IDENTITY_SOURCE = inspect.getsource(machine_identity)
+if _IDENTITY_SOURCE.count(_IDENTITY_IMPORT) != 1:
+    raise RuntimeError("fleet.machine_identity must import open_created exactly once")
+_IDENTITY_SCRIPT = _IDENTITY_SOURCE.replace(_IDENTITY_IMPORT, _REMOTE_OPEN_CREATED) + "\nimport sys\n" + (
+    'print(ensure_machine_id(Path(sys.argv[1])), end="")\n'
+)
 
 # The remote session install shares the local SessionReferenceGate semantics:
 # only at the SESSION_RETENTION feature epoch it takes the shared "references"
@@ -385,7 +365,8 @@ def _reference_gate(home, ids, *, nonblocking=False):
 
 _REMOTE_PUBLICATION = (
     f"\nSESSION_PUBLICATION_ROOT = {session_publication.SESSION_PUBLICATION_ROOT!r}\n"
-    f"SESSION_PUBLICATION_STRIPES = {session_publication.SESSION_PUBLICATION_STRIPES}\n"
+    + _RUNTIME_FILES_SOURCE
+    + f"SESSION_PUBLICATION_STRIPES = {session_publication.SESSION_PUBLICATION_STRIPES}\n"
     "import hashlib, re\nfrom contextlib import ExitStack\n"
     + "\n".join(inspect.getsource(fn) for fn in (
         session_publication.stripe_index, session_publication._check_entry, session_publication.lock_stripes,
@@ -507,7 +488,7 @@ with _publication(home, ident, exporting=True), ExitStack() as held:
             relative = path.relative_to(root)
             if path.name in _LOCAL_NAMES or path == root / _RETENTION_PIN_FILENAME: continue
             if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in session")
-            if path.name in {".lock", ".spill.lock", "runtime.lease"}: continue
+            if path.name in {".lock", ".spill.lock"} | RUNTIME_FILES: continue
             if path.is_dir() or path.is_file():
                 archive.add(path, arcname=str(pathlib.Path("payload") / relative), recursive=False)
             else: _reject(f"{path.relative_to(home)}: not a file or directory")
@@ -536,7 +517,7 @@ def digest(root):
         if path.name in LOCAL_NAMES or path == root / _RETENTION_PIN_FILENAME:
             continue
         if path.is_symlink(): _reject(f"{path.relative_to(home)}: symlink in session")
-        if path.is_file() and path.name not in {".lock", ".memory.lock", ".sessions.lock", ".spill.lock", "runtime.lease"}:
+        if path.is_file() and path.name not in {".lock", ".memory.lock", ".sessions.lock", ".spill.lock"} | RUNTIME_FILES:
             value.update(path.relative_to(root).as_posix().encode() + b"\0")
             with path.open("rb") as stream:
                 while chunk := stream.read(1024 * 1024): value.update(chunk)
@@ -557,7 +538,7 @@ with tempfile.TemporaryDirectory(prefix=f".{ident}.incoming-", dir=parent) as te
             if not parts or parts[0] != "payload" or any(p in {"", ".", ".."} for p in parts) or member.issym() or member.islnk(): _reject(f"archive member {member.name}: unsafe path or link")
             target = staging.joinpath(*parts[1:])
             if target.name in LOCAL_NAMES: _reject("archive includes local session identity")
-            if target.name == "runtime.lease" or SESSION_PUBLICATION_ROOT in parts: _reject(f"archive member {member.name}: runtime lease")
+            if target.name in RUNTIME_FILES or SESSION_PUBLICATION_ROOT in parts: _reject(f"archive member {member.name}: runtime lease")
             if member.isdir(): target.mkdir(parents=True, exist_ok=True, mode=0o700)
             elif member.isfile():
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

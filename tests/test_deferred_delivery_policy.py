@@ -50,6 +50,11 @@ def test_notification_policy_is_private_and_validated(tmp_path, kind) -> None:
         request = PolicyRequest.from_wire({"tools": ["private-only"]})
         bound = PolicyRevision("0" * 32, store.session_id, 1, 0, request.admit_send(), request.digest())
         payload = {**notification_payloads()[kind], "delivery_policy_bounds": [bound.to_stored()]}
+        if kind == "fleet_message":
+            # A fleet message is not a delegated tool-policy input.
+            with pytest.raises(ConversationIntegrityError):
+                store._append_row("notification", payload)
+            return
         # test-contract: durability exercise each physical notification variant.
         entry = store._append_row("notification", payload)
         assert entry.data["delivery_policy_bounds"] == [bound.to_stored()]
@@ -385,7 +390,7 @@ def test_closing_a_child_question_keeps_its_cause(tmp_path) -> None:
             **notification_payloads()["child_question"], "child_instance_id": "child-q",
             "delivery_policy_bounds": [bound.to_stored()],
         })
-        assert store.close_child_questions("child-q", reason="finished") == 1
+        assert len(store.close_child_questions("child-q", reason="finished", root=False)) == 1
         (withdrawn,) = store.agent_notifications()
         assert withdrawn.data["kind"] == "child_question_withdrawn"
         assert read_policy_bounds(withdrawn.data) == (bound,), "a withdrawal must keep the question's cause"

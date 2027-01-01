@@ -236,7 +236,7 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
         "agent": (
             (
                 "agent_type=string background=boolean cwd=string description=string "
-                "max_turns=integer model=string pin_provider=boolean preset=string prompt=string worktree=object "
+                "max_turns=integer model=string preset=string prompt=string worktree=object "
                 "worktree.base=string worktree.branch=string worktree.name=string"
             ),
             "description prompt worktree.base worktree.name",
@@ -249,7 +249,14 @@ _EXPECTED_PROVIDER_TOOL_CONTRACTS = {
                 "model.maxLength": 256,
             },
         ),
-        "agent_cancel": ("handle=string", "handle", {"handle.minLength": 1}),
+        "agent_cancel": (
+            "handle=string reason=string",
+            "handle",
+            {
+                "handle.minLength": 1,
+                "reason.enum": ["blocked", "no_longer_needed", "other", "superseded", "unspecified", "wrong_scope"],
+            },
+        ),
         "agent_output": (
             "handle=string limit=integer offset=integer",
             "handle",

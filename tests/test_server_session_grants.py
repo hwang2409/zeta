@@ -1475,7 +1475,18 @@ async def test_parent_grant_and_revoke_control_future_delegated_child_calls(
                 {"request_id": child_one_approval["request_id"]},
             )
             assert child_one_deny[-1].get("error") is None, child_one_deny
-            await _frames_until_event(reader, "agent_end")
+            # A root child's success is board-only: its tool end and receipt card
+            # reach clients, and the root takes no wake turn for it.
+            ended = await _frames_until_event(reader, "sub_agent_receipt")
+            events = [frame.get("params", {}).get("event") for frame in ended]
+            assert "agent_end" not in events
+            assert events.count("sub_agent_receipt") == 1
+            assert any(
+                frame.get("params", {}).get("event") == "tool_end"
+                and frame["params"].get("tool_call", {}).get("id") == "agent-1"
+                for frame in ended
+            )
+            await _wait_idle(reader, writer, 40)
             second_send = await _request(
                 reader, writer, 7, "send", {"text": "second delegate"}
             )
@@ -1529,7 +1540,10 @@ async def test_parent_grant_and_revoke_control_future_delegated_child_calls(
             await _request(
                 reader, writer, 8, "deny", {"request_id": approval["request_id"]}
             )
-            await _frames_until_event(reader, "turn_end")
+            # Child 2's success is board-only too: one receipt card, no root wake.
+            ended = await _frames_until_event(reader, "sub_agent_receipt")
+            assert "agent_end" not in [frame.get("params", {}).get("event") for frame in ended]
+            await _wait_idle(reader, writer, 50)
 
         await await_or_fail(
             second_delegate_journey(),

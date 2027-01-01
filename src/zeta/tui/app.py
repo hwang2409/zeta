@@ -43,6 +43,7 @@ from ..runtime.loop.persistence import DraftPersistence
 from ..submission.pipeline import SubmissionPipeline
 from ..telemetry import Telemetry
 from ..tools._shared.user_discovery import ExternalToolDiscovery
+from ..upgrade.hooks import tui_input_admission
 from . import overlay, render, theme
 from .agent_card import (
     AgentNavigation,
@@ -370,6 +371,7 @@ class TUIApp(
         self._status_notice_handle: asyncio.TimerHandle | None = None
         self._status_restore_cursor = 0
         self._agent_navigation = AgentNavigation(self.loop.store, self._root_pager)
+        self._agent_navigation.agent_catalog = lambda: app.loop.tool_registry.agent_catalog
         self._agent_navigation._main_transcript_widget = self._transcript
         self._agent_navigation.transcript_control.approval_cards = lambda path: (
             app.child_approval_cards(app._agent_navigation.child_handle(path))
@@ -529,6 +531,7 @@ class TUIApp(
             on_telemetry_key=lambda key: app._telemetry_key(key),
             on_page_up=lambda: app._page_history_up(),
             on_page_down=lambda: app._page_history_down(),
+            on_history_top=lambda: app._history_top(),
             on_history_bottom=lambda: app._history_bottom(),
             on_finder_open=lambda: app._finder_open(),
             on_history_finder_open=lambda buffer: app._history_finder_open(buffer),
@@ -736,6 +739,38 @@ class TUIApp(
 
     def _scroll_history_down(self) -> None:
         self._move_history("newer", lambda: self._viewed_transcript().scroll_down())
+
+    def _history_top(self) -> None:
+        navigation = self._agent_navigation
+        if navigation.child_view_active:
+            navigation.child_top()
+            return
+        navigation.transcript_control.cancel_finder_return()
+        transcript = self._viewed_transcript()
+        pager = navigation.transcript_control.history_pager
+        if transcript is self._transcript and pager.can_load_older:
+            asyncio.create_task(self._reveal_history_top())
+            return
+        transcript.scroll_to_top()
+        self._invalidate_prompt()
+
+    async def _reveal_history_top(self) -> None:
+        owner = self._agent_navigation.transcript_control
+        pager = owner.history_pager
+        path = self._viewed_session_path()
+        transcript = self._viewed_transcript()
+        target = await pager.reveal_first()
+        if (
+            target is None
+            or self._exit_requested
+            or path != self._viewed_session_path()
+            or pager is not owner.history_pager
+        ):
+            return
+        self._render_active_resident_history()
+        if not transcript.restore_durable_scroll_anchor((target, 0, 0)):
+            transcript.scroll_to_top()
+        self._invalidate_prompt()
 
     def _history_bottom(self) -> None:
         navigation = self._agent_navigation
@@ -1110,6 +1145,9 @@ class TUIApp(
             self._submit_input(f"/{verb} {key}", internal=True)
 
     def _submit_input(self, value: str, *, internal: bool = False, steer: bool = False) -> bool:
+        settles = internal or self._slash_commands.reads_only(value.strip())
+        if not tui_input_admission(self, settles=settles):
+            return False
         if not internal:  # an accepted submission retires the first-screen resume keys
             self.resume_choices.dismiss()
         if not internal and self._open_panel_command(value):
@@ -1343,6 +1381,8 @@ class TUIApp(
         if front is not None and pager.descriptors[0].key != front:
             # The pager evicted its oldest segment: the widget drops what it showed.
             self._transcript.drop_older_than(pager.descriptors[0].page.units)
+        # A row printed outside a turn (a notice, a command result) has no stream paint to ride.
+        self._invalidate_background_prompt()
 
     def _settle_pending_answer(self, *, end: bool = False) -> None:
         """Settle the printed answer; repaint when that changed the pager's printed rows."""

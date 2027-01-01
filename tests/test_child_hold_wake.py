@@ -1,4 +1,4 @@
-"""A background child that enters a long provider hold wakes its parent once."""
+"""A background child that enters a long provider hold is shown once; only an unrecovering hold wakes."""
 
 from __future__ import annotations
 
@@ -154,25 +154,36 @@ class HeldTree:
         self.loop.account_context = self.context
         self.loop.tool_registry.account_context = self.context
         self.wakes = 0
-        self.wake_published = asyncio.Event()
         self.loop._background_owner.set_wake_callback(self._woke)
+        # The root's background sink: every client (TUI, serve) gets child frames from it.
+        self.frames: list[StreamEvent] = []
+        self.hold_shown = asyncio.Event()
+        self.loop.set_background_event_sink(self._frame)
         self.child_ended: asyncio.Future[object] | None = None
 
     def _woke(self) -> None:
         self.wakes += 1
-        self.wake_published.set()
 
-    async def start_and_hold(self, *, wait_for_wake: bool = False) -> None:
+    def _frame(self, event: StreamEvent) -> None:
+        self.frames.append(event)
+        if self.hold_frames():
+            self.hold_shown.set()
+
+    def hold_frames(self) -> list[StreamEvent]:
+        return [
+            event for event in self.frames
+            if event.type is StreamEventType.AGENT_NOTIFICATION and event.data.get("kind") == "child_hold"
+        ]
+
+    async def start_and_hold(self, *, wait_for_frame: bool = False) -> None:
         await _collect(self.loop.run_turn("start", origin=MessageOrigin.USER))
         self.backend.parent_idle.set()
         self.child_ended = asyncio.ensure_future(
             asyncio.wait_for(self.loop._background_owner.wait(), 10)
         )
         await await_or_fail(self.backend.held.wait(), what="child hold")
-        if wait_for_wake:
-            await await_or_fail(
-                self.wake_published.wait(), what="hold wake publication"
-            )
+        if wait_for_frame:
+            await await_or_fail(self.hold_shown.wait(), what="hold frame publication")
         assert not self.child_ended.done(), "the child must hold, not fail"
 
     def holds(self, *, pending_only: bool = True) -> list[dict[str, object]]:
@@ -217,7 +228,7 @@ async def _serve_frames(event: StreamEvent) -> list[tuple[str, dict[str, object]
 
 
 @pytest.mark.asyncio
-async def test_long_rate_limit_hold_wakes_parent_once_across_reprobes(
+async def test_long_rate_limit_hold_is_shown_once_without_a_root_wake_across_reprobes(
     tmp_path: Path,
 ) -> None:
     # two 429s: the second probe re-enters the same hold
@@ -247,11 +258,13 @@ async def test_long_rate_limit_hold_wakes_parent_once_across_reprobes(
             "account": "codex:first", "held": False, "usable_alternatives": 1,
             "cached_used_percent": 85.0,
         }], "status must show cached headroom before any child starts"
-        await tree.start_and_hold(wait_for_wake=True)
-        holds = tree.holds()
-        assert len(holds) == 1, "a long hold must wake the parent once"
+        await tree.start_and_hold(wait_for_frame=True)
+        assert tree.holds() == [], "a recovering hold is board-only at root: nothing is pending"
+        holds = tree.holds(pending_only=False)
+        assert len(holds) == 1, "a long hold is recorded once"
         hold = holds[0]
-        assert tree.wakes >= 1, "the hold notice must wake the parent"
+        assert hold["child_category"] == "recovering_hold" and hold["child_disposition"] == "board_only"
+        assert tree.wakes == 0, "a board-only hold must not wake the root model"
         assert hold["reason"] == "rate_limit"
         assert hold["provider"] == "codex"
         assert hold["account"] == "codex:first"
@@ -282,17 +295,14 @@ async def test_long_rate_limit_hold_wakes_parent_once_across_reprobes(
             if entry.data.get("kind") == "child_idle"
         ]
 
-        # the parent's next step receives the wake as a delivered notification
-        events = await await_or_fail(
-            _collect(tree.loop.run_notification_turn()), what="parent wake turn"
-        )
-        delivered = [
-            event
-            for event in events
-            if event.type is StreamEventType.AGENT_NOTIFICATION
-            and event.data.get("kind") == "child_hold"
-        ]
+        # clients get the hold card once, from the channel, with no root turn
+        delivered = tree.hold_frames()
         assert len(delivered) == 1
+        [hold_row] = [
+            entry for entry in tree.opened.store.agent_notifications(pending_only=False)
+            if entry.data.get("kind") == "child_hold"
+        ]
+        assert delivered[0].data["notification_id"] == hold_row.id and delivered[0].row_seq == hold_row.seq
         rendered = _plain(render_event(delivered[0]))
         assert "hold ←" in rendered and "worker" in rendered
         assert f"rate limit until {hold['until']}" in rendered
@@ -312,10 +322,12 @@ async def test_long_rate_limit_hold_wakes_parent_once_across_reprobes(
 
     assert len(backend.waits) > 1, "the second probe must re-enter the hold"
     assert len(tree.holds(pending_only=False)) == 1, "a re-probe is the same hold"
+    assert len(tree.hold_frames()) == 1, "a re-probe shows no second card"
+    assert tree.wakes == 0
 
 
 @pytest.mark.asyncio
-async def test_hold_that_lands_in_the_root_turn_is_delivered_there_once(
+async def test_hold_that_lands_in_the_root_turn_is_shown_once_and_not_delivered(
     tmp_path: Path, monkeypatch
 ) -> None:
     from zeta.tools.registry import ToolRegistry
@@ -344,10 +356,12 @@ async def test_hold_that_lands_in_the_root_turn_is_delivered_there_once(
             if event.type is StreamEventType.AGENT_NOTIFICATION
             and event.data.get("kind") == "child_hold"
         ]
-        assert len(delivered) == 1, "the turn delivers the hold at its next step"
-        assert tree.holds() == [], "the in-turn delivery acks the hold"
-        assert len(tree.holds(pending_only=False)) == 1
-        assert tree.wakes == 0, "an acked in-turn hold owes no frontend wake"
+        assert delivered == [], "the turn never stages a board-only hold"
+        assert tree.holds() == [], "a board-only hold is never pending"
+        [hold] = tree.holds(pending_only=False)
+        assert hold["child_disposition"] == "board_only"
+        assert len(tree.hold_frames()) == 1, "clients still get the hold card once"
+        assert tree.wakes == 0, "a board-only hold owes no frontend wake"
     finally:
         backend.release.set()
         await tree.close()
@@ -435,23 +449,26 @@ async def test_foreground_child_abandons_long_hold_at_once(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_subscription_limit_days_away_wakes_parent_once(tmp_path: Path) -> None:
+async def test_subscription_limit_days_away_with_known_reset_is_board_only(tmp_path: Path) -> None:
     resets_at = int(time.time()) + 3 * 86400
     backend = HeldChildBackend([_usage_limit_reached(resets_at)], parent_turns=1)
     tree = await asyncio.to_thread(HeldTree, tmp_path, backend)
     try:
-        await tree.start_and_hold()
-        holds = tree.holds()
-        assert len(holds) == 1, "a subscription hold days away must wake the parent"
+        await tree.start_and_hold(wait_for_frame=True)
+        # A known reset recovers by itself: the board shows it, the root model is not woken.
+        assert tree.holds() == []
+        holds = tree.holds(pending_only=False)
+        assert len(holds) == 1, "a subscription hold days away is recorded once"
         hold = holds[0]
+        assert hold["child_category"] == "recovering_hold" and hold["child_disposition"] == "board_only"
+        assert len(tree.hold_frames()) == 1 and tree.wakes == 0
         assert hold["reason"] == "subscription_limit"
         assert hold["account"] == "codex:first"
         assert hold["until"] == datetime.fromtimestamp(resets_at, UTC).isoformat()
         assert "subscription limit" in str(hold["text"])
         assert "as of " in str(hold["text"])
-        # a built-in preset names no profile model, so it stays held and says why
-        assert hold["provider_switch"]["reason"] == "no_fallback_model"
-        assert "No provider switch: the general profile names no model" in str(hold["text"])
+        # the fake child model is outside the subscription providers: it never fails over
+        assert "provider_switch" not in hold
         assert "0 other codex accounts with headroom" in str(hold["text"])
         child = await tree.child_state()
         assert child["state"] == "running"
@@ -599,7 +616,7 @@ async def test_child_hold_and_terminal_at_receiver(tmp_path: Path, monkeypatch, 
             assert recorder is not None
             tree.loop.capture_recorder = recorder
             if background:
-                await tree.start_and_hold(wait_for_wake=True)
+                await tree.start_and_hold(wait_for_frame=True)
                 state = await tree.child_state()
                 assert state['state'] == 'running'
                 if cancel:

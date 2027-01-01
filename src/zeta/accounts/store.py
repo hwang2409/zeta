@@ -37,6 +37,7 @@ from ..core.session_files import (
     require_off_loop_lock,
 )
 from ..core.thread_call import run_must_complete_thread_call, run_owned_thread_call
+from ..locking.poll import LockPollBackoff
 from ..models.catalog import forget_account_listings
 from ..oauth import (
     ACCOUNT_LOCK_TURN_WAIT_SECONDS,
@@ -160,6 +161,10 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         # set by the root that owns this store: wake its listing refresher for an account,
         # fetching unless the stored listing is younger than the given age in seconds
         self.wake_listing: Callable[[AccountId, float], None] | None = None
+        from .pool import AccountPool  # pool imports this module
+
+        # the machine-wide pool; its write-behind queue is shared like the store
+        self.pool = AccountPool(self)
 
     @contextmanager
     def _home(self) -> Iterator[int]:
@@ -249,16 +254,15 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         except FileNotFoundError:
             return None
 
-    def _write_usage_bytes(self, account: AccountId, data: bytes) -> None:
-        with self._home() as home_fd, ExitStack() as stack:
-            if str(account) not in self._read_registry(home_fd)["accounts"]:
-                return  # logged out: never recreate its directory
-            try:
-                account_fd = stack.enter_context(_open_account_directory(home_fd, account))
-            except FileNotFoundError:
-                return  # logged out after the registry read
+    def _write_usage_bytes(self, account: AccountId, data: bytes) -> bool:
+        def publish(_home_fd: int, account_fd: int, _registry: dict[str, Any]) -> bool:
             publish_mapping(self.home, account_fd, "usage.json", json.loads(data), atomic_publish)
             _fsync_directory(account_fd)
+            return True
+
+        from .account_files import write_account_file
+
+        return write_account_file(self, account, publish)
 
     @contextmanager
     def provider_login_lock(self, provider: str) -> Iterator[None]:
@@ -1206,18 +1210,17 @@ class AccountCredentials(CatalogRouteSnapshot):
             stack = ExitStack()
             return stack, stack.enter_context(guard(self.account, wait=False))
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
+        poll = LockPollBackoff(timeout, clock=asyncio.get_running_loop().time)
         while True:
             try:
                 stack, home_fd = await run_owned_thread_call(
                     acquire, lambda result: result[0].close(), close_is_thread_safe=True,
                 )
             except AccountLockBusyError as exc:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
+                delay = poll.next_delay()
+                if delay is None:
                     raise AccountCredentialLockTimeoutError(self.account) from exc
-                await asyncio.sleep(min(0.05, remaining))
+                await asyncio.sleep(delay)
             else:
                 break
         lease = CredentialGuardLease(stack, home_fd)
@@ -1232,17 +1235,17 @@ def _bounded_guard(
     guard: Callable[[], AbstractContextManager[int]], timeout: float
 ) -> Iterator[int]:
     require_off_loop_lock("bounded account", AccountLoopThreadLockError)
-    deadline = time.monotonic() + timeout
+    poll = LockPollBackoff(timeout, clock=time.monotonic)
     while True:
         stack = ExitStack()
         try:
             home_fd = stack.enter_context(guard())
         except AccountLockBusyError as exc:
             stack.close()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            delay = poll.next_delay()
+            if delay is None:
                 raise AccountCredentialLockTimeoutError() from exc
-            time.sleep(min(0.05, remaining))
+            time.sleep(delay)
         except BaseException:
             stack.close()
             raise
