@@ -37,6 +37,8 @@ class PromptRuntimeMixin:
         return snapshot.display(now) if snapshot is not None and snapshot.deadline_ns > now else None
 
     async def _watch_proxy_status(self) -> None:
+        if not self._codex_proxy_configured:
+            return  # only a configured `zeta subscription-proxy codex` writes this status
         home = self._zeta_home or env_home()
         previous = None
         while True:
