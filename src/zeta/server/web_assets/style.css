@@ -63,8 +63,8 @@ h1, h2, p, dl, dd { margin: 0; }
 }
 code { font-family: var(--mono); }
 .skip {
-  position: fixed; z-index: 1; inset: .5rem auto auto .5rem;
-  padding: .6rem; background: var(--surface); color: var(--accent);
+  position: fixed; z-index: 6; inset: .5rem auto auto .5rem; display: inline-flex; align-items: center;
+  min-height: var(--touch-target); padding: .6rem; background: var(--surface); color: var(--accent);
 }
 .skip:not(:focus) { clip-path: inset(50%); }
 body[data-refused="true"] .skip { display: none; }
