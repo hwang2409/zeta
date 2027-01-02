@@ -11,7 +11,7 @@ from .core.store._rows import ContextCalibrationRecord
 from .protocol.usage import PERSISTED_USAGE_KEYS
 
 _ALPHA = 0.5
-_MIN_RATIO = 1.0
+_MIN_RATIO = 0.3
 _MAX_RATIO = 2.0
 
 
@@ -43,12 +43,17 @@ class ContextCalibration:
         self.ratio = 1.0
         self.has_measurement = False
         self.provider_token_total: int | None = None
+        # the provider the ratio was measured on; None until bound or when the
+        # newest record predates stored providers
+        self.provider: str | None = None
         for record in records:
             if record.ratio is not None:
                 self.ratio = min(_MAX_RATIO, max(_MIN_RATIO, record.ratio))
                 self.has_measurement = True
+                self.provider = record.provider
             elif record.estimate is not None and record.actual is not None:
                 self._observe(record.estimate, record.actual)
+                self.provider = record.provider
 
     def calibrate(
         self,
@@ -59,6 +64,27 @@ class ContextCalibration:
 
         self._observe(estimated_prompt_tokens, provider_prompt_tokens)
         self.provider_token_total = provider_prompt_tokens
+        return self.provider_budgets
+
+    def calibrate_overflow(
+        self,
+        estimated_prompt_tokens: int,
+        provider_prompt_tokens: int | None,
+    ) -> ProviderContextBudgets:
+        """Tighten calibration immediately after a provider context overflow."""
+
+        if provider_prompt_tokens and provider_prompt_tokens > 0:
+            if estimated_prompt_tokens > 0:
+                observed = min(
+                    _MAX_RATIO,
+                    max(_MIN_RATIO, provider_prompt_tokens / estimated_prompt_tokens),
+                )
+                self.ratio = max(self.ratio, observed)
+                self.has_measurement = True
+            self.provider_token_total = provider_prompt_tokens
+        elif self.ratio < 1.0:
+            self.ratio = 1.0
+            self.has_measurement = True
         return self.provider_budgets
 
     @property
@@ -103,6 +129,24 @@ class ContextCalibration:
         self._provider_limit = provider_limit
         self.provider_token_total = None
 
+    def bind_provider(self, provider: object) -> None:
+        """Bind the calibration to the provider that will serve the next request.
+
+        A ratio measured on another provider (or on an unknown one, when below
+        1.0) does not transfer: it is lifted to at least 1.0 and marked
+        unmeasured, so the first observation on this provider replaces it.
+        """
+
+        if not isinstance(provider, str) or not provider:
+            return
+        if provider != self.provider and (
+            self.provider is not None or self.ratio < 1.0
+        ):
+            self.ratio = max(self.ratio, 1.0)
+            self.has_measurement = False
+            self.provider_token_total = None
+        self.provider = provider
+
     def reset_provider_total(self) -> None:
         self.provider_token_total = None
 
@@ -115,6 +159,8 @@ class ContextCalibration:
             if type(value := usage.get(key)) is int and value >= 0
         }
         metadata: dict[str, Any] = {"context_calibration_ratio": self.ratio}
+        if self.provider is not None:
+            metadata["context_calibration_provider"] = self.provider
         if persisted_usage:
             metadata["provider_usage"] = persisted_usage
         if estimated is not None:
