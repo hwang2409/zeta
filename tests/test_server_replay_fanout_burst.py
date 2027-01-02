@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from tests.support.fake_backend import PerActorFakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.replay_transport import (
     ReplayClient,
     Transport,
@@ -248,15 +248,16 @@ async def test_a_write_older_than_the_stall_time_keeps_up_while_its_peer_reads(
         def pending() -> bool:
             return output.current_write is not None and not output.current_write.done()
 
-        # small kernel buffers on both ends: the kernel can hold only a few KB of the backlog, so
-        # the server transport's own buffer passes its high mark on any kernel (Linux TCP loopback
-        # autotunes these to MBs, which hid every write from the peer)
-        peer_socket.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        transport_buffer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        # fixed kernel buffers on both ends: the kernel holds at most a few hundred KB of the
+        # backlog, so the server transport's own buffer passes its high mark on any kernel (Linux
+        # TCP loopback autotunes them to MBs, which hid every write from the peer). 64 KB stays
+        # above the loopback MSS, so a read always reopens the receive window.
+        peer_socket.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
+        transport_buffer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65_536)
         # the observer's socket reads nothing while frames arrive, so one write waits on its peer
         peer_socket.pause_reading()
         # publish until a write waits, at most 8 MB: far past the 512 KB high mark plus the
-        # few KB the shrunken kernel buffers hold
+        # kernel buffers
         for published in range(48_000, 8_000_000, 48_000):
             connections.publish_connection(
                 state.connection, EventDescriptor.ASSISTANT_DELTA, session_id, delta="x" * 48_000,
@@ -274,10 +275,13 @@ async def test_a_write_older_than_the_stall_time_keeps_up_while_its_peer_reads(
         unread = transport_buffer.get_write_buffer_size()
         # the peer reads again, and stops once the server's backlog moved
         peer_socket.resume_reading()
-        for _ in range(100):
-            await asyncio.sleep(0)
-            if transport_buffer.get_write_buffer_size() < unread:
-                break
+        try:
+            # the kernel's window update can take real time, so wait on the bytes, not loop turns
+            async with asyncio.timeout(hang_guard(10)):
+                while transport_buffer.get_write_buffer_size() >= unread:
+                    await asyncio.sleep(0)
+        except TimeoutError:
+            pass
         peer_socket.pause_reading()
         assert transport_buffer.get_write_buffer_size() < unread, "the peer's read moved no bytes"
         assert pending(), "the write finished: the peer read its whole backlog"
