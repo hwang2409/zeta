@@ -723,9 +723,73 @@
             },
             "effective_default": {
               "type": "string"
+            },
+            "rules": {
+              "properties": {
+                "allow": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "ask": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "deny": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "allow",
+                "ask",
+                "deny"
+              ],
+              "type": "object"
             }
           },
           "required": [
+            "default"
+          ],
+          "type": "object"
+        },
+        "model": {
+          "properties": {
+            "class": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "classes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "default": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "class",
+            "classes",
             "default"
           ],
           "type": "object"
@@ -1654,6 +1718,9 @@
         "model": {
           "type": "string"
         },
+        "model_class": {
+          "type": "string"
+        },
         "name": {
           "type": "string"
         },
@@ -1681,6 +1748,9 @@
         },
         "plan_mode": {
           "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
         },
         "project_id": {
           "anyOf": [
@@ -6613,6 +6683,26 @@
       "data_code": null,
       "meaning": "params have the wrong shape, value, or negotiated capability"
     },
+    "invalid_profile": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "invalid_profile"
+          },
+          "reason": {
+            "const": "invalid_profile"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "invalid_profile",
+      "meaning": "the requested agent profile cannot be used for a root session"
+    },
     "invalid_request": {
       "code": -32600,
       "data": {
@@ -6815,6 +6905,26 @@
       },
       "data_code": null,
       "meaning": "method or negotiated feature is not supported"
+    },
+    "model_class_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "model_class_not_found"
+          },
+          "reason": {
+            "const": "model_class_not_found"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "model_class_not_found",
+      "meaning": "the requested model class does not exist"
     },
     "model_unavailable": {
       "code": -32005,
@@ -7176,6 +7286,26 @@
       },
       "data_code": null,
       "meaning": "invalid JSON or invalid UTF-8 frame"
+    },
+    "profile_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "profile_not_found"
+          },
+          "reason": {
+            "const": "profile_not_found"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "profile_not_found",
+      "meaning": "the requested agent profile does not exist"
     },
     "project_not_found": {
       "code": -32602,
@@ -12257,6 +12387,16 @@
       "implies": [],
       "requires": []
     },
+    "account_add_v1": {
+      "implies": [],
+      "requires": [
+        "account_list_idle_v1"
+      ]
+    },
+    "account_default_v1": {
+      "implies": [],
+      "requires": []
+    },
     "account_failover_v1": {
       "implies": [],
       "requires": []
@@ -12382,6 +12522,18 @@
       "implies": [],
       "requires": []
     },
+    "home_settings_model_v1": {
+      "implies": [],
+      "requires": [
+        "home_settings_v1"
+      ]
+    },
+    "home_settings_rules_v1": {
+      "implies": [],
+      "requires": [
+        "home_settings_v1"
+      ]
+    },
     "home_settings_v1": {
       "implies": [],
       "requires": []
@@ -12475,6 +12627,10 @@
       "requires": []
     },
     "multi_controller": {
+      "implies": [],
+      "requires": []
+    },
+    "new_session_profile_v1": {
       "implies": [],
       "requires": []
     },
@@ -13709,6 +13865,39 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "account_set_default": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "account_default_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
     },
     "account_switch": {
       "access": "controller_write",
@@ -16159,6 +16348,77 @@
                     "value"
                   ],
                   "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "const": "model.default"
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "const": "model.class"
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "enum": [
+                        "approval.rules.allow",
+                        "approval.rules.ask",
+                        "approval.rules.deny"
+                      ]
+                    },
+                    "value": {
+                      "items": {
+                        "maxLength": 512,
+                        "type": "string"
+                      },
+                      "maxItems": 200,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
                 }
               ]
             },
@@ -16524,6 +16784,9 @@
                     "model": {
                       "type": "string"
                     },
+                    "model_class": {
+                      "type": "string"
+                    },
                     "name": {
                       "type": "string"
                     },
@@ -16551,6 +16814,9 @@
                     },
                     "plan_mode": {
                       "type": "boolean"
+                    },
+                    "profile": {
+                      "type": "string"
                     },
                     "project_id": {
                       "anyOf": [
@@ -16885,6 +17151,9 @@
         "properties": {
           "account": {
             "type": "string"
+          },
+          "new": {
+            "const": true
           },
           "profile": {
             "type": "string"
@@ -17801,11 +18070,33 @@
               }
             ]
           },
+          "model_class": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "operation_id": {
             "description": "At most 128 strict UTF-8 bytes.",
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "provider": {
             "anyOf": [

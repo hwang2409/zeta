@@ -25,10 +25,10 @@ def restart_argv(entrypoint: str, argv: list[str], session_id: str) -> list[str]
         if token in {"--continue", "-c", "--no-session", "--new"}:
             index += 1
             continue
-        if token.startswith(("--resume=", "--role=")):
+        if token.startswith(("--resume=", "--role=", "--profile=", "--model-class=")):
             index += 1
             continue
-        if token == "--role":
+        if token in {"--role", "--profile", "--model-class"}:
             index += 2
             continue
         if token == "--resume":

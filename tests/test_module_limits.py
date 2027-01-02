@@ -14,7 +14,8 @@ ROOT = Path(__file__).parents[1] / "src" / "zeta"
 # Bumped to 1508 for the bounded-payload row index and derived history sidecar.
 # 1510 for the peer-lost signal in server/connections.py (ZETA-619 resume_candidates).
 # 1512 for home_read_scope_v1 and state_sessions_query_v1 in server/protocol.py (ZETA-659).
-MAX_FILE_LINES = 1512
+# 1516 for account_add_v1, account_default_v1, home_settings_model_v1, home_settings_rules_v1 in server/protocol.py (ZETA-659).
+MAX_FILE_LINES = 1516
 # Built-in todo state and tool modules keep their layer-specific boundaries.
 # Bumped on 2026-08-27 for the dedicated TUI agent-card seam and again on
 # 2026-09-06 for the ZETA-77 external tool discovery seam.

@@ -47,9 +47,12 @@ class HomeApproval:
                     effective_default=resolve_approval_default(home_yolo, self._cli_yolo, self._enforce_approvals),
                 )
                 self.snapshot = snapshot
-                result["settings"]["approval"] = {
+                approval: dict[str, Any] = {
                     "default": snapshot.default, "effective_default": snapshot.effective_default,
                 }
+                if "rules" in result["settings"]["approval"]:
+                    approval["rules"] = result["settings"]["approval"]["rules"]
+                result["settings"]["approval"] = approval
                 return result
 
             work = asyncio.create_task(commit())

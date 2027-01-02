@@ -228,6 +228,7 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("durable_roles_v1", "state_lanes"): _N,
     ("durable_roles_v1", "lane_mutate"): _O,
     ("account_pool_v1", "account_pool_status"): _N,
+    ("account_default_v1", "account_set_default"): _O,
     ("web_devices_v1", "device_pair_complete"): _N,
     ("web_devices_v1", "device_list"): _N,
     ("web_devices_v1", "device_pair_start"): _O,

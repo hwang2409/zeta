@@ -77,6 +77,7 @@ FAMILIES = (
     usage,
     roles,
     account_list.pool,
+    account_list.default,
     devices,
     upgrade,
 )

@@ -15,6 +15,8 @@ from ...resource_protocol import (
 )
 
 FEATURE = "home_settings_v1"
+MODEL_FEATURE = "home_settings_model_v1"
+RULES_FEATURE = "home_settings_rules_v1"
 
 
 def home_settings_error(exc) -> Exception:
@@ -22,7 +24,7 @@ def home_settings_error(exc) -> Exception:
 
     match exc.code:
         case "invalid_params":
-            return invalid_resource_params()
+            return invalid_resource_params(**exc.data)
         case "custom_home_setting":
             descriptor = ErrorDescriptor.CUSTOM_HOME_SETTING
         case "stale_revision":
@@ -43,8 +45,16 @@ async def home_settings_get(client, request_id, params, controller):
     from ....config.home_settings import HomeSettingsError
 
     require_params(params)
+    features = getattr(client, "features", ())
+    include_model = MODEL_FEATURE in features
+    include_rules = RULES_FEATURE in features
     try:
-        result = await client.server.refresh_home_settings()
+        if include_model or include_rules:
+            result = await client.server.refresh_home_settings(
+                include_model=include_model, include_rules=include_rules,
+            )
+        else:
+            result = await client.server.refresh_home_settings()
     except HomeSettingsError as exc:
         raise home_settings_error(exc) from None
     result.pop("home_yolo", None)
@@ -58,9 +68,20 @@ async def home_settings_update(client, request_id, params, controller):
     require_revision(params["expected_revision"], prefix="sha256:")
     revision, changes = params["expected_revision"], params["changes"]
     home = client.server.home
+    features = getattr(client, "features", ())
+    include_model = MODEL_FEATURE in features
+    include_rules = RULES_FEATURE in features
     try:
-        home_settings.parse_changes(revision, changes)
-        result = await client.server.commit_home_settings(lambda: home_settings.update(home, revision, changes))
+        home_settings.parse_changes(
+            revision, changes, allow_model=include_model, allow_rules=include_rules,
+        )
+        result = await client.server.commit_home_settings(
+            lambda: home_settings.update(
+                home, revision, changes,
+                allow_model=include_model, allow_rules=include_rules,
+                include_model=include_model, include_rules=include_rules,
+            )
+        )
     except home_settings.HomeSettingsError as exc:
         raise home_settings_error(exc) from None
     # Keep v1's telemetry restart reporting, including a telemetry no-op.

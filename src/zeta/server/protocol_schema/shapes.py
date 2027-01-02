@@ -308,6 +308,8 @@ DEFS: dict[str, dict[str, object]] = {
             "native_context_boundaries": OBJECT,
         },
         {
+            "profile": STRING,
+            "model_class": STRING,
             "relay_address": {**STRING, "description": "relay address `<slug>/<project_id>/<name>`"},
             "tool_allow_layers": {"type": "array", "items": STRINGS},
             # list_sessions rows only; in_scope only with session_in_scope
@@ -660,6 +662,9 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "SETTINGS_BUSY": _RETRYABLE,
     "OBSERVER_READ_ONLY": ({"method": STRING}, {"reason": {"const": "observer_read_only"}}),
     "PROJECT_NOT_FOUND": ({"project_id": STRING}, {}),
+    "PROFILE_NOT_FOUND": ({"reason": {"const": "profile_not_found"}}, {}),
+    "INVALID_PROFILE": ({"reason": {"const": "invalid_profile"}}, {}),
+    "MODEL_CLASS_NOT_FOUND": ({"reason": {"const": "model_class_not_found"}}, {}),
     "SESSION_GRANT_NOT_FOUND": ({"grant": STRING}, {}),
     "SESSION_ID_AMBIGUOUS": ({"session_id": STRING, "candidates": STRINGS}, {}),
     "SESSION_MISMATCH": ({}, {"attached_session_id": _nullable(STRING), "session_id": STRING}),

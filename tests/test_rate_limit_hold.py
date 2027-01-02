@@ -20,7 +20,7 @@ from tests.support.fake_backend import (
 from tests.support.owned import await_or_fail, hang_guard
 from tests.test_accounts import _codex_hello_sse
 from tests.test_accounts_exhaustion import _account_context, _codex_token
-from zeta.agent.child_context import _compose_child_project_context
+from zeta.agent.child_context import compose_child_project_context
 from zeta.core.project_context import ProjectContext
 from zeta.core.store import ConversationStore
 from zeta.protocol.types import (
@@ -89,7 +89,7 @@ async def test_account_switch_ends_hold_and_probes_with_new_account(
     header = "---\nname: worker\ndescription: worker\n---\n"
     profile.write_text(header + "old worker body\n", encoding="utf-8")
     agents = discover_session_agents(home=context.home, project_dir=tmp_path)
-    prompt = _compose_child_project_context(
+    prompt = compose_child_project_context(
         ProjectContext("base prompt", ()), agents.find("worker")
     )
     loop = AgentLoop(

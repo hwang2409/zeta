@@ -86,6 +86,7 @@ _EXPECTED_OWNERSHIP = {
         account_logout account_refresh account_switch login_start login_cancel run_work_list
         child_run_send
         account_list_idle_v1:account_list account_list_idle_v1:login_start
+        account_default_v1:account_set_default
         child_run_control_v1:child_run_spawn child_run_control_v1:child_run_cancel
         home_settings_v1:home_settings_update library_write_v1:skill_write
         library_write_v1:skill_delete library_write_v1:agent_profile_write
@@ -358,6 +359,7 @@ _OWNER_FAILURE_CASES = {
     "state_lanes": ("zeta.server.handlers.roles._launch_project", {}),
     "lane_mutate": ("zeta.server.handlers.roles._launch_project", {"action": "skip", "lane_id": "a" * 32}),
     "account_pool_status": ("zeta.accounts.pool.AccountPool.status", {}),
+    "account_set_default": ("zeta.accounts.selection.set_default_account", {"account": "codex:work"}),
     "device_pair_complete": ("zeta.web_devices.WebDevices.pair_complete", {"label": "phone"}),
     "device_pair_start": ("zeta.web_devices.WebDevices.pair_start", {}),
     "device_list": ("zeta.web_devices.WebDevices.devices", {}),
@@ -1944,6 +1946,24 @@ STRUCTURED_ERROR_FIXTURES = (
         "the fleet root is on another machine; read it through that machine's serve",
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"the fleet root is on another machine; read it through that machine\'s serve","data":{"code":"fleet_remote_root"}}}\n',
+    ),
+    (
+        ErrorDescriptor.PROFILE_NOT_FOUND,
+        "unknown profile 'missing'",
+        {"reason": "profile_not_found"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"unknown profile \'missing\'","data":{"code":"profile_not_found","reason":"profile_not_found"}}}\n',
+    ),
+    (
+        ErrorDescriptor.INVALID_PROFILE,
+        "external harness profile 'agy-fixture' cannot be used for a root session",
+        {"reason": "invalid_profile"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"external harness profile \'agy-fixture\' cannot be used for a root session","data":{"code":"invalid_profile","reason":"invalid_profile"}}}\n',
+    ),
+    (
+        ErrorDescriptor.MODEL_CLASS_NOT_FOUND,
+        "unknown model class 'missing'",
+        {"reason": "model_class_not_found"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"unknown model class \'missing\'","data":{"code":"model_class_not_found","reason":"model_class_not_found"}}}\n',
     ),
 )
 

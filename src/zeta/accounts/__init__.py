@@ -2,6 +2,7 @@
 
 from .pins import account_provider
 from .registry import (
+    AccountExistsError,
     AccountRegistryBrokenError,
     AccountRegistryMissingError,
     AccountUnavailableError,
@@ -26,6 +27,7 @@ __all__ = [
     "AccountCredentialLockTimeoutError",
     "AccountCredentials",
     "AccountError",
+    "AccountExistsError",
     "AccountId",
     "AccountListSnapshot",
     "AccountLockBusyError",

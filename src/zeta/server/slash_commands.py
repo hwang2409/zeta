@@ -16,6 +16,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import Protocol
 
+from ..accounts.selection import default_account_command
 from ..accounts.store import rename_account_command
 from ..accounts.usage import format_usage_lines
 from ..attention_decisions import (
@@ -28,6 +29,7 @@ from ..attention_decisions import (
 from ..attention_records import Broken
 from ..cli.usage import parse_usage_args
 from ..config.settings import load_settings
+from ..core.commands.model_default import run_model_default
 from ..core.commands.plan_commands import run_implement_command, run_plan_command
 from ..core.commands.slash_registry import BusyPolicy, SlashLock, SlashSurface
 from ..core.project_context import project_command_view
@@ -456,7 +458,12 @@ class ServerSlashSession:
         context = getattr(self._runtime.loop, "account_context", None)
         if context is None:
             return "accounts unavailable for this session"
-        if args.split():
+        requested = args.split()
+        if requested:
+            if requested[0] == "default":
+                return await asyncio.to_thread(
+                    default_account_command, context.store, self._runtime.home, args
+                )
             return await asyncio.to_thread(rename_account_command, context.store, args)
         displays = await asyncio.to_thread(context.store.list_display)
         lines: list[str] = []
@@ -477,6 +484,9 @@ class ServerSlashSession:
         requested = args.strip()
         if not requested:
             return f"model: {runtime.model} (open Settings to switch)"
+        tokens = requested.split()
+        if tokens[0] == "default":
+            return await asyncio.to_thread(run_model_default, runtime.home, tokens[1:])
         mode = runtime.policy.default.value if runtime.policy else "ask"
         try:
             await apply_settings(runtime, requested, mode)

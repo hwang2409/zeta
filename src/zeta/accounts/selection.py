@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..config import home_settings
 from .inspection import AccountProvider
-from .store import AccountId, AccountStore
+from .store import AccountError, AccountId, AccountStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,12 +18,42 @@ class Selection:
 
 
 def select_account(
-    store: AccountStore, home: Path, account: AccountId, *, checkpoint: Callable[[], None] | None = None,
+    store: AccountStore, home: Path, account: AccountId, *,
+    checkpoint: Callable[[], None] | None = None, timeout: float | None = None,
 ) -> Selection:
     """The account default is durable even if the separate settings CAS fails."""
+    store.set_default(account, timeout=timeout)
+    if account.provider == "openai":
+        return Selection("openai", None)
     provider: AccountProvider = "claude" if account.provider == "anthropic" else "codex"
-    store.set_default(account)
     return select_provider(home, provider, checkpoint=checkpoint)
+
+
+def set_default_account(
+    store: AccountStore, home: Path, reference: str, *,
+    refuse_orphans: bool = False, timeout: float | None = None,
+    checkpoint: Callable[[], None] | None = None,
+) -> tuple[AccountId, Selection]:
+    """Resolve ``provider:name`` and commit it as the provider's default account."""
+    account = store.resolve_qualified_reference(
+        reference, refuse_orphans=refuse_orphans, timeout=timeout
+    )
+    return account, select_account(store, home, account, checkpoint=checkpoint, timeout=timeout)
+
+
+def default_account_command(store: AccountStore, home: Path, args: str) -> str:
+    """Handle ``/accounts default <provider:name>`` off the event loop."""
+    requested = args.split()
+    if len(requested) != 2 or requested[0] != "default":
+        return "usage: /accounts default provider:name"
+    try:
+        account, selection = set_default_account(store, home, requested[1])
+    except home_settings.HomeSettingsError as exc:
+        return f"default set for {requested[1]}; could not set global provider ({exc.code})"
+    except (AccountError, OSError, ValueError) as exc:
+        return f"default unchanged: {exc}"
+    message = f"default account for {account.provider} set to {account}"
+    return f"{message} ({selection.notice})" if selection.notice else message
 
 
 def select_provider(home: Path, provider: str, *, checkpoint: Callable[[], None] | None = None) -> Selection:
