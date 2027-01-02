@@ -1718,6 +1718,9 @@
         "model": {
           "type": "string"
         },
+        "model_class": {
+          "type": "string"
+        },
         "name": {
           "type": "string"
         },
@@ -1745,6 +1748,9 @@
         },
         "plan_mode": {
           "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
         },
         "project_id": {
           "anyOf": [
@@ -6677,6 +6683,26 @@
       "data_code": null,
       "meaning": "params have the wrong shape, value, or negotiated capability"
     },
+    "invalid_profile": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "invalid_profile"
+          },
+          "reason": {
+            "const": "invalid_profile"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "invalid_profile",
+      "meaning": "the requested agent profile cannot be used for a root session"
+    },
     "invalid_request": {
       "code": -32600,
       "data": {
@@ -6879,6 +6905,26 @@
       },
       "data_code": null,
       "meaning": "method or negotiated feature is not supported"
+    },
+    "model_class_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "model_class_not_found"
+          },
+          "reason": {
+            "const": "model_class_not_found"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "model_class_not_found",
+      "meaning": "the requested model class does not exist"
     },
     "model_unavailable": {
       "code": -32005,
@@ -7240,6 +7286,26 @@
       },
       "data_code": null,
       "meaning": "invalid JSON or invalid UTF-8 frame"
+    },
+    "profile_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "profile_not_found"
+          },
+          "reason": {
+            "const": "profile_not_found"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "profile_not_found",
+      "meaning": "the requested agent profile does not exist"
     },
     "project_not_found": {
       "code": -32602,
@@ -12564,6 +12630,10 @@
       "implies": [],
       "requires": []
     },
+    "new_session_profile_v1": {
+      "implies": [],
+      "requires": []
+    },
     "new_session_settings": {
       "implies": [],
       "requires": []
@@ -16693,6 +16763,9 @@
                     "model": {
                       "type": "string"
                     },
+                    "model_class": {
+                      "type": "string"
+                    },
                     "name": {
                       "type": "string"
                     },
@@ -16720,6 +16793,9 @@
                     },
                     "plan_mode": {
                       "type": "boolean"
+                    },
+                    "profile": {
+                      "type": "string"
                     },
                     "project_id": {
                       "anyOf": [
@@ -17973,11 +18049,33 @@
               }
             ]
           },
+          "model_class": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "operation_id": {
             "description": "At most 128 strict UTF-8 bytes.",
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "provider": {
             "anyOf": [

@@ -52,6 +52,7 @@ from ...mcp.config import (
 )
 from ...models.catalog import ModelUnavailableError
 from ...protocol.types import StreamEvent, StreamEventType
+from ...runtime.root_profile import RootProfileError
 from ...telemetry.health import live_view
 from ...tools._shared.tool_process_record import OrphanedToolProcessError
 from .. import control as control_module
@@ -347,6 +348,26 @@ def _setup_error(preflight: NeedsSetup) -> ProtocolError:
     return ProtocolError(ErrorDescriptor.SETUP_REQUIRED, ErrorDescriptor.SETUP_REQUIRED.meaning, recovery)
 
 
+def _profile_params(self, params: dict[str, Any]) -> tuple[str | None, str | None]:
+    profile = validation.optional_string(params, "profile")
+    if profile is not None:
+        validation.require_feature(self, "new_session_profile_v1", "profile")
+    model_class = validation.optional_string(params, "model_class")
+    if model_class is not None:
+        validation.require_feature(self, "new_session_profile_v1", "model_class")
+    return profile, model_class
+
+
+def _profile_error(exc: RootProfileError) -> ProtocolError:
+    if exc.reason == "profile_not_found":
+        return ProtocolError(ErrorDescriptor.PROFILE_NOT_FOUND, str(exc), {"reason": "profile_not_found"})
+    if exc.reason == "invalid_profile":
+        return ProtocolError(ErrorDescriptor.INVALID_PROFILE, str(exc), {"reason": "invalid_profile"})
+    if exc.reason == "model_class_not_found":
+        return ProtocolError(ErrorDescriptor.MODEL_CLASS_NOT_FOUND, str(exc), {"reason": "model_class_not_found"})
+    return ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc))
+
+
 def _operation_busy() -> ProtocolError:
     descriptor = ErrorDescriptor.NEW_SESSION_OPERATION_IN_PROGRESS
     return ProtocolError(descriptor, descriptor.meaning, {"retryable": True})
@@ -382,6 +403,7 @@ def _operation_input(
     if mode is not None:
         validation.require_feature(self, "new_session_settings", "approval_mode")
         model_selection.validate(validation.required_string(params, "model"), mode)
+    _profile_params(self, params)
     try:
         _require_operation_utf8(params)
         identity = OperationIdentity.from_wire(params["operation_id"], params)
@@ -409,6 +431,7 @@ async def _operation_new_session(self, params, controller) -> dict[str, object]:
             prepared, prepared_config = runtime.prepare_operation_settings(
                 cwd=cwd, provider=params.get("provider"), model=params.get("model"),
                 approval_mode=approval, budget_limits=limits, home_yolo=settings["home_yolo"],
+                profile=params.get("profile"), model_class=params.get("model_class"),
                 **({"window_policy": policy} if policy is not None else {}),
                 **({"assignment_limit": assignment_limit} if assignment_limit is not None else {}),
             )
@@ -417,6 +440,8 @@ async def _operation_new_session(self, params, controller) -> dict[str, object]:
             raise _setup_error(exc.outcome) from None
         except HomeSettingsError as exc:
             raise home_settings_error(exc) from None
+        except RootProfileError as exc:
+            raise _profile_error(exc) from None
         except ModelUnavailableError as exc:
             raise model_selection.unavailable_error(
                 exc.refusal, typed="model_availability_v1" in self.features,
@@ -473,6 +498,7 @@ async def _new_session(
         bindings = await mcp_bindings(
             self, params, controller, cwd if cwd is not None else controller.runtime.cwd
         )
+        profile, model_class = _profile_params(self, params)
         initial_model = validation.optional_string(params, "model")
         initial_mode = validation.approval_mode(controller.runtime, params)
         if initial_mode is not None:
@@ -485,8 +511,15 @@ async def _new_session(
         typed_refusal = "model_availability_v1" in self.features
         try:
             preflight = await asyncio.to_thread(
-                controller.runtime.prepare_session, cwd, provider, initial_model
+                controller.runtime.prepare_session,
+                cwd,
+                provider,
+                initial_model,
+                profile=profile,
+                model_class=model_class,
             )
+        except RootProfileError as exc:
+            raise _profile_error(exc) from None
         except ModelUnavailableError as exc:
             raise model_selection.unavailable_error(
                 exc.refusal, typed=typed_refusal, legacy=model_selection.invalid_settings(),

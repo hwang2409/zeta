@@ -69,6 +69,11 @@ from ...project_registry import ProjectRegistryError
 from ...protocol.types import StreamEvent, StreamEventType
 from ...providers.factory import build_backend
 from ...resident.health import run_resident_health_slash
+from ...runtime.root_profile import (
+    RootProfileError,
+    parse_slash_new_args,
+    validate_slash_new_target,
+)
 from ...runtime.status import capture_slash_status
 from ...session_retention import (
     disarm_retention,
@@ -1017,7 +1022,14 @@ class SlashHandlerMixin(DevicesPanelMixin):
     def new_session_requested(self) -> bool:
         return self._new_session_requested
 
-    def request_new_session(self) -> None:
+    @property
+    def new_session_overrides(self) -> tuple[str | None, str | None]:
+        return getattr(self, "_new_session_overrides", (None, None))
+
+    def request_new_session(
+        self, *, profile: str | None = None, model_class: str | None = None
+    ) -> None:
+        self._new_session_overrides = (profile, model_class)
         self._new_session_requested = True
         self.request_exit()
 
@@ -1060,14 +1072,26 @@ class SlashHandlerMixin(DevicesPanelMixin):
     def slash_new(self, args: str) -> str:
         """Signal the CLI wrapper to start a fresh session in this window."""
 
-        if args.strip():
-            return "new unchanged: /new does not accept arguments"
+        try:
+            profile, model_class = parse_slash_new_args(args)
+        except ValueError as exc:
+            return f"new unchanged: {exc}"
         if self.active or self.pending_approvals:
             return (
                 "new unchanged: cannot start a new session while a turn or "
                 "approval is active"
             )
-        self.request_new_session()
+        if profile is not None or model_class is not None:
+            try:
+                validate_slash_new_target(
+                    profile,
+                    model_class,
+                    agent_catalog=self.loop.tool_registry.agent_catalog,
+                    model_classes=getattr(self.loop.tool_registry, "model_classes", {}),
+                )
+            except RootProfileError as exc:
+                return f"new unchanged: {exc}"
+        self.request_new_session(profile=profile, model_class=model_class)
         return "starting a fresh session..."
 
     async def slash_name(self, args: str) -> str:

@@ -65,12 +65,20 @@ def capture_slash_status(
     transcript_refs = transcript_store.branch_refs()
     policy = loop.tool_registry.approval_policy
     relay = loop.relay_status() if transcript_session_id in (None, session_id) else None
+    metadata = loop.session_metadata
+    failover = loop.root_failover
     return SlashStatusSnapshot(
         telemetry_home=telemetry_home,
         base=SlashStatus(
             session_id=session_id,
             provider=provider,
             model=model,
+            profile=metadata.profile if metadata is not None else None,
+            model_class=(
+                failover.model_class
+                if failover is not None
+                else (metadata.model_class if metadata is not None else None)
+            ),
             retained_tail=context_assembler.retained_tail,
             tokens_used_this_session=context_assembler.tokens_used_this_session,
             tokens_in_current_context=context_assembler.display_context_tokens,

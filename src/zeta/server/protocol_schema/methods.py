@@ -716,7 +716,8 @@ _SESSION = {
     "new_session": (
         {**_SESSION_START, "properties": {
             **_SESSION_START["properties"], "provider": _nullable(_TEXT), "model": _nullable(_TEXT), "cwd": _TEXT,
-            "approval_mode": _nullable(_TEXT), "operation_id": _OPERATION_ID,
+            "approval_mode": _nullable(_TEXT), "profile": _nullable(_TEXT), "model_class": _nullable(_TEXT),
+            "operation_id": _OPERATION_ID,
         }},
         {"oneOf": [{**_BUDGET_RESULT, "not": {"required": ["duplicate"]}}, _OPERATION_RESULT]},
     ),

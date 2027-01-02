@@ -15,7 +15,7 @@ from contextlib import ExitStack, aclosing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from ...accounts import AccountCredentials
 from ...accounts.model_admission import wake_on_provider_refusal
@@ -169,6 +169,9 @@ from .watch_input import WatchDispatchRefused, commit_for_dispatch
 from .watch_input import finalize as finalize_watch
 from .watch_input import refuse as refuse_watch
 
+if TYPE_CHECKING:
+    from ...core.session import SessionMetadata
+
 TaskResult = TypeVar("TaskResult")
 
 
@@ -189,6 +192,7 @@ class AgentLoop(
     SessionStartupMixin,
     LoopShutdownMixin,
 ):
+    session_metadata: SessionMetadata | None = None
     def __init__(
         self,
         backend: CompletionBackend,
