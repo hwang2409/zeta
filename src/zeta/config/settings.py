@@ -124,7 +124,7 @@ _TOP_KEYS = frozenset(
         "sandbox",
         "otel",
         "voice",
-        # Global only: [web] port and https_port for `zeta web install`.
+        # Global only: [web] allowed_logins, port, and https_port for the hosted web app / `zeta web install`.
         "web",
         "subscription_proxy",
         "watch",
@@ -152,7 +152,7 @@ _INBOX_KEYS = frozenset({"enabled"})
 _ANTHROPIC_KEYS = frozenset({"oauth_compat"})
 _COMMAND_KEYS = frozenset({"command_niceness"})
 _VOICE_KEYS = frozenset({"engine", "model"})
-_WEB_KEYS = frozenset({"port", "https_port"})
+_WEB_KEYS = frozenset({"allowed_logins", "port", "https_port"})
 DEFAULT_WEB_PORT = 8790
 DEFAULT_WEB_HTTPS_PORT = 9443
 _AGENTS_KEYS = frozenset({"explicit_finish", "max_depth", "stall_notice_minutes"})
@@ -399,6 +399,8 @@ class Settings:
     voice_model: str = DEFAULT_VOICE_MODEL
     web_port: int = DEFAULT_WEB_PORT
     web_https_port: int = DEFAULT_WEB_HTTPS_PORT
+    # None: admit only the owner login of this tailnet node
+    web_allowed_logins: tuple[str, ...] | None = None
     redacted_keys: tuple[str, ...] = ()
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
     model_classes: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAPPING)
@@ -543,6 +545,8 @@ def _load_layers(
         raise SettingsError("[subscription_proxy] is global-only")
     if "watch" in project_data:
         raise SettingsError("[watch] is global-only")
+    if "web" in project_data:
+        raise SettingsError("[web] is global-only")
     project_data = _strip_unsafe_project_keys(project_data, project_path, warnings)
     global_allow, global_deny = _validate_policy_layer(global_data, global_path)
     project_allow, project_deny = _validate_policy_layer(project_data, project_path)
@@ -909,14 +913,25 @@ def _validated_voice(voice: object) -> tuple[str, str]:
     return voice_engine, voice_model
 
 
-def _validated_web(web: object) -> tuple[int, int]:
+def _validated_web(web: object) -> tuple[int, int, tuple[str, ...] | None]:
     if not isinstance(web, Mapping) or set(web) - _WEB_KEYS:
         raise SettingsError("invalid web settings")
-    ports = (web.get("port", DEFAULT_WEB_PORT), web.get("https_port", DEFAULT_WEB_HTTPS_PORT))
-    for key, value in zip(("port", "https_port"), ports, strict=True):
+    port = web.get("port", DEFAULT_WEB_PORT)
+    https_port = web.get("https_port", DEFAULT_WEB_HTTPS_PORT)
+    for key, value in (("port", port), ("https_port", https_port)):
         if type(value) is not int or not 1 <= value <= 65535:
             raise SettingsError(f"web.{key} must be a TCP port from 1 to 65535")
-    return ports
+    logins = web.get("allowed_logins")
+    if logins is None:
+        allowed_logins = None
+    elif not isinstance(logins, list) or not all(
+        type(login) is str and 0 < len(login) <= 254 and login.isprintable() and not any(c.isspace() for c in login)
+        for login in logins
+    ):
+        raise SettingsError("web.allowed_logins must be a list of tailnet login names")
+    else:
+        allowed_logins = tuple(dict.fromkeys(logins))
+    return port, https_port, allowed_logins
 
 
 def _validate(
@@ -1018,7 +1033,7 @@ def _validate(
         except TelemetryError as exc:
             raise SettingsError(str(exc)) from None
     voice_engine, voice_model = _validated_voice(data.get("voice", {}))
-    web_port, web_https_port = _validated_web(data.get("web", {}))
+    web_port, web_https_port, web_allowed_logins = _validated_web(data.get("web", {}))
     mcp = data.get("mcp", {})
     mcp_limits = _validated_mcp_limits(mcp)
     mcp = cast(Mapping[str, Any], mcp)
@@ -1082,6 +1097,7 @@ def _validate(
         voice_model=voice_model,
         web_port=web_port,
         web_https_port=web_https_port,
+        web_allowed_logins=web_allowed_logins,
         openai_endpoints=_openai_endpoints(data.get("openai", {})),
         model_classes=model_classes,
         model_class=model_class,

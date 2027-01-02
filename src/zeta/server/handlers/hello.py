@@ -62,6 +62,7 @@ def negotiate_hello(client: _Client, params: dict[str, Any]) -> HelloNegotiation
         offered = {item for item in offered if not item.startswith("projects")}
     if client.server._borrowed:
         offered.discard("session_park")
+        offered.discard("session_close_v1")
     offered.difference_update(storage_gated_off(client.server.manager.observed_storage_epoch))
     if protocol_version == "1.1":
         offered.discard(FeatureDescriptor.NOTIFICATION_CONTEXT_V1)
@@ -122,6 +123,8 @@ def hello_reply(
         *client.server.role_hosting.notices(),
     ]
     upgrade = storage_upgrade(client.server.manager.observed_storage_epoch)
+    if client.web_identity is not None and FeatureDescriptor.WEB_IDENTITY_V1 in client.features:
+        result["web_identity"] = client.web_identity.wire()
     if upgrade is not None:
         result["storage_upgrade"] = storage_upgrade_signal(upgrade)
         startup_notices.append(upgrade.notice())

@@ -1,8 +1,9 @@
-// One same-origin socket. Requests are bounded; credentials never enter RPC frames.
-export function openSocket(token, onClose, onEvent) {
+// One same-origin socket. Requests are bounded. Serve admits the socket by its origin and
+// browser identity (this Mac's user, or an allowed tailnet login), so it carries no credential.
+export function openSocket(onClose, onEvent) {
   const url = new URL("/web/socket", location.origin);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  const socket = new WebSocket(url, ["zeta.v1", `zeta.bearer.${token}`]);
+  const socket = new WebSocket(url, ["zeta.v1"]);
   const pending = new Map();
   const timeout = 10000;
   const listReadTimeout = 30000;

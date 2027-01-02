@@ -4,20 +4,25 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import html
 import re
 from dataclasses import dataclass
 from http import HTTPStatus
 from importlib.resources import files
 from ipaddress import ip_address, ip_network
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from websockets.asyncio.server import ServerConnection
 from websockets.http11 import Request, Response
 
+from .access import WebAccess, WebIdentity
+
 SOCKET_PATH = "/web/socket"
 _ASSETS = {
     "/": ("index.html", "text/html"),
     "/web/style.css": ("style.css", "text/css"),
+    "/web/refused.css": ("refused.css", "text/css"),
     "/web/app.js": ("app.js", "text/javascript"),
     "/web/rpc.js": ("rpc.js", "text/javascript"),
     "/web/children.js": ("children.js", "text/javascript"),
@@ -39,11 +44,50 @@ _ASSETS = {
 # The entry page stays uncached: the browser fetches it fresh on every load,
 # so a new install's asset references are never read from a stale copy.
 _ENTRY = "/"
+_REFUSED_STYLE = "/web/refused.css"
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _TAILNET = re.compile(rf"(?:{_LABEL}\.)+ts\.net")
 _PRIVATE_NETWORKS = tuple(map(ip_network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
 )))
+
+
+_REFUSED_PAGE = (
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    '<meta name="color-scheme" content="light dark">'
+    "<title>Access limited · zeta</title>"
+    '<link rel="stylesheet" href="/web/refused.css"></head><body><main>'
+    "<h1>Access limited</h1>"
+    "{body}"
+    '<p class="actions"><a class="button" href="/">Retry</a></p>'
+    "</main></body></html>\n"
+)
+
+
+def _refused_page(hint: tuple[str, str] | None) -> bytes:
+    """The entry page's refusal: minimal notice with a safe next step."""
+    if hint is not None and hint[0] == "tailnet":
+        login = html.escape(hint[1])
+        body = (
+            "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
+            f'<p class="detail">You are signed in to the tailnet as <code>{login}</code>. '
+            f"Ask the owner to add <code>{login}</code> to <code>[web] allowed_logins</code> "
+            "and restart <code>zeta serve</code>.</p>"
+        )
+    elif hint is not None and hint[0] == "local_host":
+        url = html.escape(hint[1])
+        body = (
+            "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
+            f'<p class="detail">On this Mac, open <a href="{url}"><code>{url}</code></a>.</p>'
+        )
+    else:
+        body = (
+            "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
+            '<p class="detail">Open it on this Mac as the user running zeta, '
+            "or over Tailscale with an allowed tailnet login.</p>"
+        )
+    return _REFUSED_PAGE.format(body=body).encode()
 
 
 def validate_web_origin(value: str) -> str:
@@ -145,38 +189,37 @@ def _none_match(values: list[str], etag: str) -> bool:
 
 
 class WebApp:
-    def __init__(self, origin: str | None) -> None:
+    def __init__(self, origin: str | None, home: Path) -> None:
         self.proxy_origin = validate_web_origin(origin) if origin is not None else None
-        package = files(__package__).joinpath("web_assets")
+        self.access = WebAccess(home=home, proxy_origin=self.proxy_origin)
+        package = files("zeta.server").joinpath("web_assets")
         self._assets = {
             path: _Asset.load(package.joinpath(name).read_bytes(), mime, revalidate=path != _ENTRY)
             for path, (name, mime) in _ASSETS.items()
         }
 
-    @staticmethod
-    def local_origin(port: int) -> str:
-        return "http://127.0.0.1" if port == 80 else f"http://127.0.0.1:{port}"
+    def serves_http(self, connection: WebConnection, request: Request) -> bool:
+        """True for a plain HTTP request this app answers; False for a WebSocket upgrade."""
+        return connection.head or (request.path in self._assets and "Upgrade" not in request.headers)
 
-    def browser_origin(self, request: Request, port: int, *, required: bool) -> str | None:
-        hosts = request.headers.get_all("Host")
-        if len(hosts) != 1:
-            return None
-        origins = request.headers.get_all("Origin")
-        for origin in (self.local_origin(port), self.proxy_origin):
-            if (
-                origin and hosts[0] == origin.split("://", 1)[1]
-                and (origins == [origin] or (not required and not origins))
-            ):
-                return origin
-        return None
-
-    def http_response(self, connection: WebConnection, request: Request, port: int) -> Response | None:
+    def http_response(
+        self, connection: WebConnection, request: Request, identity: WebIdentity | None,
+        *, port: int | None = None,
+    ) -> Response:
         asset = self._assets.get(request.path)
-        if not connection.head and (asset is None or "Upgrade" in request.headers):
-            return None
-        origin = self.browser_origin(request, port, required=False)
         cache = "no-store"
-        if not origin:
+        if identity is None and request.path == _ENTRY:
+            response = connection.respond(HTTPStatus.FORBIDDEN, "")
+            hint = self.access.refusal_hint(request, connection.remote_address, port)
+            response.body = _refused_page(hint)
+            del response.headers["Content-Length"]
+            del response.headers["Content-Type"]
+            response.headers["Content-Length"] = str(len(response.body))
+            response.headers["Content-Type"] = "text/html; charset=utf-8"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            )
+        elif identity is None and request.path != _REFUSED_STYLE:
             response = connection.respond(HTTPStatus.FORBIDDEN, "Forbidden\n")
         elif asset is None:
             response = connection.respond(HTTPStatus.NOT_FOUND, "Not Found\n")
@@ -202,12 +245,17 @@ class WebApp:
             if etag:
                 cache = "no-cache"
                 response.headers["ETag"] = etag
-            ws_origin = origin.replace("http", "ws", 1)
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'none'; script-src 'self'; style-src 'self'; "
-                f"connect-src {ws_origin}{SOCKET_PATH}; "
-                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-            )
+            if identity is not None:
+                ws_origin = identity.origin.replace("http", "ws", 1)
+                response.headers["Content-Security-Policy"] = (
+                    "default-src 'none'; script-src 'self'; style-src 'self'; "
+                    f"connect-src 'self' {ws_origin}{SOCKET_PATH}; "
+                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                )
+            else:
+                response.headers["Content-Security-Policy"] = (
+                    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                )
         response.headers["Cache-Control"] = cache
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -216,9 +264,11 @@ class WebApp:
         return response
 
 
-def configure_web(port: int | None, enabled: bool, origin: str | None) -> tuple[int | None, WebApp | None]:
+def configure_web(
+    port: int | None, enabled: bool, origin: str | None, home: Path,
+) -> tuple[int | None, WebApp | None]:
     if enabled:
-        return (0 if port is None else port), WebApp(origin)
+        return (0 if port is None else port), WebApp(origin, home)
     if origin is not None:
         raise ValueError("--web-origin requires --web")
     return port, None
