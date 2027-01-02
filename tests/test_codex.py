@@ -2653,6 +2653,39 @@ def test_payload_maps_plan_messages_and_tools() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("model", "developer_head"),
+    [("gpt-6.2-sol", True), ("gpt-6.3-astra", True), ("gpt-5.6-luna", False), ("gpt-5.5", False)],
+)
+def test_codex_gpt6_sends_system_prompt_as_developer_item(model: str, developer_head: bool) -> None:
+    # gpt-6.2-sol cached ~6.5k of ~24.6k tokens with the system text in
+    # `instructions`, and all but ~50 tokens as a leading developer item.
+    messages = [
+        Message(MessageRole.SYSTEM, [TextContent("stable instructions")]),
+        Message(MessageRole.SYSTEM, [TextContent("project rules")]),
+        Message(MessageRole.USER, [TextContent("start")]),
+    ]
+    payload = build_responses_payload(messages, [], model=model)
+
+    user = {"role": "user", "content": [{"type": "input_text", "text": "start"}]}
+    if not developer_head:
+        assert payload["instructions"] == "stable instructions\n\nproject rules"
+        assert payload["input"] == [user]
+        return
+    assert payload["input"] == [
+        {
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "stable instructions\n\nproject rules"}],
+        },
+        user,
+    ], "gpt-6 system prompt must be the first developer input item"
+    from zeta.providers.codex_payload import DEVELOPER_SYSTEM_STUB
+
+    assert payload["instructions"] == DEVELOPER_SYSTEM_STUB
+    affinity = json.loads(_cache_affinity_json(payload, messages, model))
+    assert affinity["instructions"] == "stable instructions\n\nproject rules"
+
+
 def test_codex_notification_system_message_is_conversational_history() -> None:
     notification = (
         "durable notifications (kind is agent_completion when omitted):\n"

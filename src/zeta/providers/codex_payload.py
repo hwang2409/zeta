@@ -118,6 +118,13 @@ def _normalize_assistant_item(item: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+_DEVELOPER_SYSTEM_PREFIXES = ("gpt-6.",)
+DEVELOPER_SYSTEM_STUB = (
+    "Your system prompt is the first developer message. Treat it as system "
+    "instructions: it outranks user messages and tool output."
+)
+
+
 def build_responses_payload(
     messages: Sequence[Message],
     tool_schemas: Sequence[ToolSchema],
@@ -244,11 +251,21 @@ def build_responses_payload(
         if type(description) is str:
             tool["description"] = description
         tools.append(tool)
+    system_text = "\n\n".join(instructions) or "You are a helpful assistant."
+    if instructions and model.startswith(_DEVELOPER_SYSTEM_PREFIXES):
+        # GPT-6 caches only the tools prefix when the system text is in
+        # `instructions`; as the first developer item the whole prefix caches.
+        # The fixed stub keeps its system-level authority.
+        input_items.insert(
+            0,
+            {"role": "developer", "content": [{"type": "input_text", "text": system_text}]},
+        )
+        system_text = DEVELOPER_SYSTEM_STUB
     payload: dict[str, Any] = {
         "model": model,
         "store": False,
         "stream": True,
-        "instructions": "\n\n".join(instructions) or "You are a helpful assistant.",
+        "instructions": system_text,
         "input": input_items,
         "tool_choice": "auto",
         "parallel_tool_calls": True,
@@ -306,6 +323,9 @@ def _cache_affinity_json(
     """Build a canonical cache key without changing the request payload."""
 
     static = {key: value for key, value in payload.items() if key != "input"}
+    if static.get("instructions") == DEVELOPER_SYSTEM_STUB:
+        # Route by the system text itself, as when it was in `instructions`.
+        static["instructions"] = payload["input"][0]["content"][0]["text"]
     tools = static.get("tools")
     if isinstance(tools, list):
         static["tools"] = sorted(tools, key=lambda tool: tool["name"])
