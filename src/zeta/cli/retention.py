@@ -76,9 +76,10 @@ def take_over_in_terminal(exc: object, tui_print: Callable[[str], None]) -> bool
     if pid is None:
         return False
     home = env_home().resolve()
-    surface = release.holder_surface(home, pid, session_id)
-    if surface is None:
+    presence = release.holder_presence(home, pid, session_id)
+    if presence is None:
         return False  # headless, a child, recovery, or an older zeta: it cannot be asked
+    surface = presence[0]
     where = "the browser" if surface == "serve" else "another terminal"
     tui_print(f"session {session_id[:8]} is open in {where} — take it over? [y/N]")
     if sys.stdin.readline().strip().lower() not in ("y", "yes"):
@@ -93,6 +94,9 @@ def take_over_in_terminal(exc: object, tui_print: Callable[[str], None]) -> bool
     if outcome.state == "released":
         return True
     release.clear(home, session_id)
+    if outcome.let_go:
+        tui_print("zeta: the other window let go; the session is not free yet, try again")
+        return False
     reason = {"attached": "a client is using it", "busy": "it has work running"}.get(outcome.reason or "", "it did not answer")
     tui_print(f"zeta: {where} kept the session: {reason}; try again when it is idle")
     return False

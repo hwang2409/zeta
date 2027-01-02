@@ -10,8 +10,8 @@ session lease is free, so an immediate resume succeeds.
 
     requester                         records/releases/            holder watch
     ---------                         -----------------            ------------
-    request(sid, when) ----------->   <sid>.json {when,nonce,until}
-                                                          <-----  pending(roots)
+    request(sid, when) ----------->   <sid>.json {when,nonce,until,holder}
+                                                          <-----  pending(roots), own holder only
                                       <sid>.reply.json    <-----  answer(released|waiting|declined)
     reply + lease free? -> Outcome
 """
@@ -41,6 +41,7 @@ _SESSION = re.compile(r"[0-9A-Za-z_-]{1,128}")
 When = Literal["now", "idle"]
 State = Literal["released", "waiting", "declined"]
 Holder = tuple[str | None, int]  # (surface, pid) from the session lease
+Identity = tuple[int, str]  # (pid, birth) of the holder process a request is addressed to
 OwnerProbe = Callable[[], Holder | None]
 
 
@@ -67,6 +68,7 @@ class Outcome:
     holder: Holder | None
     work: dict[str, object] | None = None
     reason: str | None = None
+    let_go: bool = False  # `waiting` only: the holder answered released, its lease is not free yet
 
 
 class HolderUnreachable(Exception):
@@ -98,8 +100,13 @@ def _releases(home: Path, *, create: bool = False) -> Iterator[int]:
 
 
 def pending(home: Path, roots: tuple[str, ...]) -> tuple[Ask, ...]:
-    """Live requests for this host's roots; none when the directory does not exist yet."""
+    """Live requests addressed to this process for its roots; none when the directory does not exist yet.
+
+    A request names the holder process it was sent to, so one left over for an earlier
+    holder of the same session never reaches a later one (a TUI started by the take-back).
+    """
     asks = []
+    pid, birth = lifecycle.process_identity()
     try:
         with _releases(home) as directory:
             now = time.time()
@@ -110,7 +117,8 @@ def pending(home: Path, roots: tuple[str, ...]) -> tuple[Ask, ...]:
                     continue  # none for this root, or one this build cannot read
                 if (raw.get("session_id") != session_id or raw.get("when") not in ("now", "idle")
                         or type(raw.get("nonce")) is not str or raw.get("by") not in ("tui", "serve")
-                        or not isinstance(raw.get("until"), int | float) or raw["until"] <= now):
+                        or not isinstance(raw.get("until"), int | float) or raw["until"] <= now
+                        or raw.get("holder") != {"pid": pid, "birth": birth}):
                     continue
                 asks.append(Ask(session_id, raw["when"], raw["nonce"], raw["by"]))
     except FileNotFoundError:
@@ -162,8 +170,8 @@ def lease_owner(sessions_dir: Path, session_id: str) -> Holder | None:
 
 
 
-def holder_surface(home: Path, pid: int, session_id: str) -> str | None:
-    """The surface of a live, release-capable presence for `pid` that holds `session_id`."""
+def holder_presence(home: Path, pid: int, session_id: str) -> tuple[str, str] | None:
+    """(surface, birth) of a live, release-capable presence for `pid` that holds `session_id`."""
     from .watch import HOSTS
 
     try:
@@ -179,23 +187,27 @@ def holder_surface(home: Path, pid: int, session_id: str) -> str | None:
     except (ProcessLookupError, *lifecycle._INVALID):
         return None
     surface = raw.get("surface")
-    return surface if surface in ("tui", "serve") else None
+    return (surface, raw["birth"]) if surface in ("tui", "serve") else None
 
 
-def _ensure_request(home: Path, session_id: str, when: When, by: lifecycle.Surface) -> str:
-    """Keep a live request with the same `when` (idempotent polls); else start a new one."""
+def _ensure_request(home: Path, session_id: str, when: When, by: lifecycle.Surface, holder: Identity) -> str:
+    """Keep a live request with the same `when` to the same holder (idempotent polls); else start a new one.
+
+    An expired request is replaced by a fresh one, so a client that keeps polling keeps asking.
+    """
     name = _request_name(session_id)
+    addressed = {"pid": holder[0], "birth": holder[1]}
     with _releases(home, create=True) as directory:
         with suppress(FileNotFoundError, *lifecycle._INVALID):
             raw = _receipt.read(directory, name)
             if (raw.get("when") == when and raw.get("by") == by and type(raw.get("nonce")) is str
-                    and raw.get("until", 0) > time.time()):
+                    and raw.get("holder") == addressed and raw.get("until", 0) > time.time()):
                 return raw["nonce"]
         nonce = secrets.token_hex(8)
         _receipt.remove(directory, _reply_name(session_id))
         _receipt.replace(directory, name, {
             "session_id": session_id, "when": when, "by": by, "nonce": nonce,
-            "until": time.time() + EXPIRY_SECONDS, "pid": os.getpid(),
+            "until": time.time() + EXPIRY_SECONDS, "pid": os.getpid(), "holder": addressed,
         })
         return nonce
 
@@ -235,15 +247,21 @@ async def take_over(
         await asyncio.to_thread(clear, home, session_id)
         return Outcome("released", None)
     lease_surface, pid = held
-    surface = await asyncio.to_thread(holder_surface, home, pid, session_id)
-    if surface is None or lease_surface not in (None, surface):
+    presence = await asyncio.to_thread(holder_presence, home, pid, session_id)
+    if presence is None or lease_surface not in (None, presence[0]):
         raise HolderUnreachable(held)
-    holder: Holder = (surface, pid)
-    nonce = await asyncio.to_thread(_ensure_request, home, session_id, when, by)
-    deadline = time.monotonic() + window
+    surface, birth = presence
+    nonce = await asyncio.to_thread(_ensure_request, home, session_id, when, by, (pid, birth))
+    return await _await_answer(home, session_id, nonce, (surface, pid), owner, time.monotonic() + window)
+
+
+async def _await_answer(
+    home: Path, session_id: str, nonce: str, holder: Holder, owner: OwnerProbe, deadline: float,
+) -> Outcome:
+    """Poll until the lease is free, the holder declines or waits, the lease moves, or `deadline`."""
     reply: Answer | None = None
     while True:
-        reply = await asyncio.to_thread(_reply, home, session_id, nonce, pid) or reply
+        reply = await asyncio.to_thread(_reply, home, session_id, nonce, holder[1]) or reply
         current = await asyncio.to_thread(owner)
         if current is None:
             await asyncio.to_thread(clear, home, session_id)
@@ -251,9 +269,9 @@ async def take_over(
         if reply is not None and reply.state == "declined":
             await asyncio.to_thread(clear, home, session_id)
             return Outcome("declined", holder, reply.work, reply.reason)
-        if current[1] != pid or time.monotonic() >= deadline or (reply is not None and reply.state == "waiting"):
-            break
+        if reply is not None and reply.state == "waiting":
+            return Outcome("waiting", holder, reply.work, reply.reason)
+        if current[1] != holder[1] or time.monotonic() >= deadline:
+            # not answered yet, or released and still closing
+            return Outcome("waiting", holder, let_go=reply is not None)
         await asyncio.sleep(_POLL)
-    if reply is not None and reply.state == "waiting":
-        return Outcome("waiting", holder, reply.work, reply.reason)
-    return Outcome("waiting", holder)  # not answered yet, or released and still closing

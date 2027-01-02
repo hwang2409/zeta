@@ -1583,14 +1583,17 @@ Result: `{"state": "released" | "waiting" | "declined", "holder": {"surface":
 - `released`: the lease is free now; `resume` the session next.
 - `waiting`: the request stands. With `when: "idle"` the holder releases at its
   turn end and `work` says what it is still running; the request expires 10
-  minutes after it was first made. A `waiting` without `work` means the holder
+  minutes after it was first made, and a call after that starts a fresh
+  10-minute request. A `waiting` without `work` means the holder
   has not answered yet (it answers within about one second).
 - `declined`: `reason: "attached"` (a serve holder has the session attached to a
   live client) or `reason: "busy"` (`when: "now"` and the holder has work; `work`
   is set). A declined request is forgotten; a later call asks again.
 - The call is idempotent per session: call again with the same `when` to poll;
-  the server keeps one request per session in the home, so a restart of either
-  host keeps it. A different `when` replaces the request.
+  the server keeps one request per session in the home, so a restart of the
+  requester keeps it. The request is addressed to the holder process it was
+  sent to: a new holder (for example a TUI started by the take-back command) is
+  asked again only by a later call. A different `when` replaces the request.
 - A TUI holder releases only when it has no turn, approval, running child or
   background task, draft, or open discussion fork; it then exits and prints
   ``moved to the browser; `zeta --resume <id>` takes it back``. A serve holder

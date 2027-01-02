@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from tests.test_upgrade_hosts import (  # noqa: F401 - shared fixture
     fresh_host,
 )
 from zeta.core.session import SessionManager
-from zeta.upgrade import release, watch
+from zeta.upgrade import _receipt, release, watch
 
 pytestmark = pytest.mark.platform
 
@@ -167,6 +168,17 @@ def test_idle_tui_releases_exits_and_prints_where_the_session_went(tmp_path, mon
     # test-contract: seam capture the terminal line the exit prints.
     monkeypatch.setattr(main, "_tui_print", printed.append)
     exits: list[bool] = []
+    seen_released: list[release.Answer] = []
+    read_reply = release._reply
+
+    def counted_reply(*args):
+        reply = read_reply(*args)
+        if reply is not None and reply.state == "released":
+            seen_released.append(reply)
+        return reply
+
+    # test-contract: seam count the requester's polls that read the holder's released answer.
+    monkeypatch.setattr(release, "_reply", counted_reply)
 
     async def body(_controller):
         # test-contract: seam the ordinary exit; this app has no running prompt, so the test closes it.
@@ -176,15 +188,14 @@ def test_idle_tui_releases_exits_and_prints_where_the_session_went(tmp_path, mon
             await _presence(home)
             take = _tui_take_over(home, sid)
 
-            async def close_when_released():
-                async with asyncio.timeout(hang_guard(10)):
-                    while not exits:
-                        await asyncio.sleep(0)
-                await await_or_fail(app.close(), what="TUI close")
-
-            closer = asyncio.create_task(close_when_released())
-            outcome = await await_or_fail(take("now"), what="take over an idle TUI")
-            await await_or_fail(closer, what="TUI close")
+            asked = asyncio.create_task(take("now"))
+            async with asyncio.timeout(hang_guard(10)):
+                while len(seen_released) < 3 and not asked.done():  # requester polls while the close is held
+                    await asyncio.sleep(0)
+            assert exits == [True]
+            assert not asked.done(), "released is answered only once the lease is free"
+            await await_or_fail(app.close(), what="TUI close")
+            outcome = await await_or_fail(asked, what="take over an idle TUI")
             assert outcome == release.Outcome("released", ("tui", os.getpid())), outcome
             assert exits == [True] and app.moved_to == "the browser"
             main._print_exit_hint(app)
@@ -241,3 +252,57 @@ def test_busy_tui_waits_and_releases_at_turn_end_without_the_requester(tmp_path,
             await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="watch cancel")
 
     _run_tui(app, body)
+
+
+def test_leftover_release_request_does_not_kick_a_new_holder(tmp_path, monkeypatch, fresh_host):  # noqa: F811
+    from zeta.tui.runtime.upgrade_host import start_watch
+
+    # test-contract: seam poll the request records at once instead of each second.
+    monkeypatch.setattr(watch, "POLL_SECONDS", 0.01)
+    app, home, _ = _real_tui(tmp_path, monkeypatch)
+    sid = app.loop.store.session_id
+    exits: list[bool] = []
+    # A `when: idle` request an earlier holder of this session was asked; its requester went away.
+    with release._releases(home, create=True) as directory:
+        _receipt.replace(directory, f"{sid}.json", {
+            "session_id": sid, "when": "idle", "by": "serve", "nonce": "0123456789abcdef",
+            "until": time.time() + release.EXPIRY_SECONDS, "pid": os.getpid(),
+            "holder": {"pid": os.getpid() + 1, "birth": "an earlier holder"},
+        })
+    polls = [0]
+    read_pending = release.pending
+
+    def counted_pending(*args):
+        polls[0] += 1
+        return read_pending(*args)
+
+    # test-contract: seam count the holder's polls of the release requests.
+    monkeypatch.setattr(release, "pending", counted_pending)
+
+    async def body(_controller):
+        # test-contract: seam the ordinary exit; this app has no running prompt, so the test closes it.
+        app.request_exit = lambda: exits.append(True)
+        watcher = start_watch(app, home)
+        try:
+            await _presence(home)
+            async with asyncio.timeout(hang_guard(10)):
+                while polls[0] < 3:  # several holder polls over the leftover request
+                    await asyncio.sleep(0)
+            assert not exits, f"a new holder followed a request for another process: moved_to={app.moved_to}"
+            # A live requester still reaches this holder: it asks again, addressed to this process.
+            closer = asyncio.create_task(_close_on_exit(app, exits))
+            outcome = await await_or_fail(_tui_take_over(home, sid)("now"), what="take over the new holder")
+            await await_or_fail(closer, what="TUI close")
+            assert outcome == release.Outcome("released", ("tui", os.getpid())), outcome
+        finally:
+            watcher.cancel()
+            await await_or_fail(asyncio.gather(watcher, return_exceptions=True), what="watch cancel")
+
+    _run_tui(app, body)
+
+
+async def _close_on_exit(app, exits: list[bool]) -> None:
+    async with asyncio.timeout(hang_guard(10)):
+        while not exits:
+            await asyncio.sleep(0)
+    await await_or_fail(app.close(), what="TUI close")
