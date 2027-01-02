@@ -99,6 +99,9 @@ async def test_blocked_loop_records_gc_across_stall_start(
 
     # test-contract: seam no public watchdog-record publication event exists
     watchdog._append_record = append_and_signal  # type: ignore[method-assign]
+    # A real collection would consume the fake in-progress one started here.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
     watchdog._gc_callback("start", {"generation": 2})
     watchdog.start(asyncio.get_running_loop())
     try:
@@ -108,6 +111,8 @@ async def test_blocked_loop_records_gc_across_stall_start(
         sampled.set()
         release_loop.put(None)
         await watchdog.close()
+        if gc_was_enabled:
+            gc.enable()
 
     records = [json.loads(line) for line in path.read_text().splitlines()]
     # test-contract: durability one stall episode emits one diagnostic record
