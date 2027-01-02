@@ -317,6 +317,7 @@ def test_publisher_inventory_requires_policy_for_new_session_writes_and_copies()
         ("core/checkpoints/workspace.py", "__init__", "child_directory"): "existing directory",
         ("core/session_operation/transaction.py", "transaction", "create"): "owned deterministic claim",
         ("attention_forks.py", "_create_fork_session", "create"): "borrow fork and source owner",
+        ("durable_roles/host.py", "_stage_root", "create"): "deterministic role root via owned publication claim",
         ("attention_replies.py", "_try_send_journal", "replace"): "attention record only",
 
         ("session_retention/transaction.py", "_move_to_trash", "rename"): "owned reservation revalidation",

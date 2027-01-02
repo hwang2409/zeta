@@ -61,7 +61,7 @@ from tests.support.owned import await_or_fail
 from tests.support.processes import readline_ready, wait_for_path_command
 from tests.support.raw_frames import without_instance_id
 from tests.support.serve_close import close_serve
-from tests.support.serve_contract import ServeClient
+from tests.support.serve_contract import ServeClient, check_schema
 from tests.support.server_client import (
     EventOwner,
     assert_event_order,
@@ -852,11 +852,12 @@ async def test_protocol_1_1_client_receives_sub_agent_receipt_for_known_kinds(
 async def test_protocol_1_2_client_receives_explicit_notification_events(
     tmp_path: Path,
 ) -> None:
+    initialize_storage_home(tmp_path)
     server = ZetaServer(home=tmp_path, port=0, provider="codex")
     reader, writer = await _connect(server)
     try:
         hello = (
-            await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["child_runs", "child_recovery"]})
+            await _request(reader, writer, 1, "hello", {"protocol_version": "1.2", "features": ["child_runs", "child_recovery", "watch_v1"]})
         )[-1]["result"]
         assert hello["protocol_version"] == "1.2"
         await _request(reader, writer, 2, "new_session", {"provider": "codex"})
@@ -880,7 +881,16 @@ async def test_protocol_1_2_client_receives_explicit_notification_events(
             *(NOTIFICATION_WIRE_EVENTS[kind] for kind in NOTIFICATION_KINDS),
             "sub_agent_receipt",
         ]
-        expected_payloads = {**payloads, "agent_completion": {**payloads["agent_completion"], "model": None}}
+        [watch_notice] = [item for item in notifications if item["event"] == "watch_result"]
+        check_schema(watch_notice, "/events/watch_result/params")
+        expected_payloads = {
+            **payloads,
+            "agent_completion": {**payloads["agent_completion"], "model": None},
+            "watch_result": {
+                "kind": "watch_result", "origin": "notification",
+                "result_id": payloads["watch_result"]["result_id"], "status": "accepted",
+            },
+        }
         assert [item["data"] for item in notifications] == [
             {**expected_payloads[kind], "notification_id": entry.id}
             for kind, entry in zip(NOTIFICATION_KINDS, entries, strict=True)
@@ -9453,7 +9463,7 @@ async def test_slash_wire_pin_matches_origin_main_fixture(tmp_path: Path) -> Non
     rows = fixture.read_text().splitlines()
     assert rows[0] == (
         "# baseline origin/main 66c084d8; accepted deltas: "
-        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, brief, fleet, usage, upgrade"
+        "W1, W2, W3, W5, text->output, decisions, runs_while_busy, resident-budget, resident-health, refresh, brief, fleet, usage, watch, role, lane, upgrade"
     )
     assert [without_instance_id(line) for line in observed] == rows[1:]
 
@@ -12753,7 +12763,7 @@ async def test_serve_cross_provider_model_change_updates_account_context(
 
 
 @pytest.mark.asyncio
-async def test_serve_limit_event_and_switch_action(tmp_path: Path) -> None:
+async def test_serve_limit_event_and_account_switch(tmp_path: Path) -> None:
     home = tmp_path / "home"
     first = AccountId("codex", "first")
     second = AccountId("codex", "second")
@@ -12782,8 +12792,6 @@ async def test_serve_limit_event_and_switch_action(tmp_path: Path) -> None:
         "resets_at": "2026-10-27T18:31:48Z",
         "reset_local": "oct 27 18:31 pdt",
         "window_minutes": 10080,
-        "action": "switch",
-        "alternative": "codex:second",
     }
     await client._event(
         StreamEvent(StreamEventType.ACCOUNT_LIMIT, data=limit_data),

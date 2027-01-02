@@ -67,6 +67,7 @@ from ..models.catalog import (
     OpenAIModelName,
     provider_for_model,
 )
+from ..models.classes import is_valid_model_class_name
 from ..path_identity import same_physical_path
 from .tool_policy import parse_tool_patterns, validate_tool_patterns
 
@@ -124,6 +125,10 @@ _TOP_KEYS = frozenset(
         "otel",
         "voice",
         "subscription_proxy",
+        "watch",
+        "model_classes",
+        # the root session's model class (global only; profiles name their own)
+        "model_class",
     }
 )
 _PROJECT_SAFE_KEYS = frozenset(
@@ -288,10 +293,63 @@ def _validated_codex_proxy(data: Mapping[str, Any]) -> CodexProxyConfig | None:
 
 
 @dataclass(frozen=True, slots=True)
+class WatchGitHubApp:
+    """Home-only `[watch.github_app]`: the approved app, installation, and repositories.
+
+    `private_key_path` names an owner-only key file the host reads at sign time;
+    settings hold no key material.
+    """
+
+    app_id: int
+    installation_id: int
+    repositories: tuple[tuple[int, str], ...]
+    private_key_path: Path
+
+
+_REPOSITORY_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}", re.IGNORECASE | re.ASCII)
+
+
+def _validated_watch(data: Mapping[str, Any]) -> WatchGitHubApp | None:
+    if "watch" not in data:
+        return None
+    watch = data["watch"]
+    if not isinstance(watch, dict) or watch.keys() != {"github_app"}:
+        raise SettingsError("invalid [watch] settings")
+    app = watch["github_app"]
+    if not isinstance(app, dict) or app.keys() != {"app_id", "installation_id", "repositories", "private_key_path"}:
+        raise SettingsError("invalid [watch.github_app] settings")
+    app_id, installation_id, repositories, key_path = (
+        app[key] for key in ("app_id", "installation_id", "repositories", "private_key_path")
+    )
+    positive = (lambda value: type(value) is int and 0 < value < 2**63)
+    if (
+        not positive(app_id) or not positive(installation_id)
+        or type(repositories) is not list or not 1 <= len(repositories) <= 64
+        or not isinstance(key_path, str) or not key_path.startswith("/") or "\x00" in key_path
+        or any(part in {"", ".", ".."} for part in key_path[1:].split("/"))
+    ):
+        raise SettingsError("invalid [watch.github_app] settings")
+    approved: list[tuple[int, str]] = []
+    for repository in repositories:
+        if (
+            not isinstance(repository, dict) or repository.keys() != {"id", "name"}
+            or not positive(repository["id"]) or not isinstance(repository["name"], str)
+            or _REPOSITORY_NAME.fullmatch(repository["name"]) is None
+            or repository["name"].split("/")[1] in {".", ".."}
+        ):
+            raise SettingsError("invalid [watch.github_app] repository")
+        approved.append((repository["id"], repository["name"]))
+    if len({rid for rid, _ in approved}) != len(approved) or len({name.casefold() for _, name in approved}) != len(approved):
+        raise SettingsError("duplicate [watch.github_app] repository")
+    return WatchGitHubApp(app_id, installation_id, tuple(approved), Path(key_path))
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     """Validated settings from the merged global+project files."""
 
     codex_proxy: CodexProxyConfig | None = None
+    watch_github_app: WatchGitHubApp | None = None
     provider: str | None = None
     model: str | None = None
     yolo: bool | None = None
@@ -336,6 +394,8 @@ class Settings:
     voice_model: str = DEFAULT_VOICE_MODEL
     redacted_keys: tuple[str, ...] = ()
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
+    model_classes: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAPPING)
+    model_class: str | None = None
 
 
 DEFAULT_MEMORY_MODEL = "gpt-5.6-luna"
@@ -386,6 +446,9 @@ class ResolvedConfig:
     # ``model`` came from the command line (or a serve client), not settings or a default
     model_explicit: bool = False
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
+    model_classes: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAPPING)
+    # a root session fails over through this class; None moves accounts on its own model only
+    model_class: str | None = None
     # idle-time compaction size for root sessions; 0 is off
     idle_compaction_tokens: int = 0
 
@@ -471,6 +534,8 @@ def _load_layers(
         raise SettingsError(f"[otel] is global-only; remove it from {where}")
     if "subscription_proxy" in project_data:
         raise SettingsError("[subscription_proxy] is global-only")
+    if "watch" in project_data:
+        raise SettingsError("[watch] is global-only")
     project_data = _strip_unsafe_project_keys(project_data, project_path, warnings)
     global_allow, global_deny = _validate_policy_layer(global_data, global_path)
     project_allow, project_deny = _validate_policy_layer(project_data, project_path)
@@ -641,6 +706,8 @@ def resolve(
         configured_model=settings.model,
         model_explicit=cli_model is not None,
         openai_endpoints=settings.openai_endpoints,
+        model_classes=settings.model_classes,
+        model_class=settings.model_class,
         idle_compaction_tokens=settings.idle_compaction_tokens or 0,
     )
 
@@ -945,8 +1012,14 @@ def _validate(
     )
     allow, deny, ask = _validated_approval(data, notices, warnings)
     keybindings = _validated_keybindings(data, notices)
+    model_classes = _validated_model_classes(data, notices)
+    model_class = _validated_string(data, "model_class", notices)
+    if model_class is not None and not is_valid_model_class_name(model_class):
+        notices.append("settings · ignored key 'model_class': invalid class name")
+        model_class = None
     return Settings(
         codex_proxy=_validated_codex_proxy(data),
+        watch_github_app=_validated_watch(data),
         provider=provider,
         model=model,
         yolo=yolo,
@@ -990,6 +1063,8 @@ def _validate(
         voice_engine=voice_engine,
         voice_model=voice_model,
         openai_endpoints=_openai_endpoints(data.get("openai", {})),
+        model_classes=model_classes,
+        model_class=model_class,
     )
 
 
@@ -1258,6 +1333,58 @@ def _validated_keybindings(
     if not entries:
         return _EMPTY_MAPPING
     return MappingProxyType(entries)
+
+
+def _validated_model_class_entries(
+    name: str, raw: object, notices: list[str]
+) -> tuple[str, ...] | None:
+    if type(raw) is not list or not raw:
+        notices.append(
+            f"settings · ignored key 'model_classes.{name}': "
+            "expected non-empty list of strings"
+        )
+        return None
+    if any(type(item) is not str or not item.strip() for item in raw):
+        notices.append(
+            f"settings · ignored key 'model_classes.{name}': "
+            "every entry must be a non-empty string"
+        )
+        return None
+    deduped: list[str] = []
+    for item in raw:
+        if item in deduped:
+            notices.append(
+                f"settings · ignored duplicate model {item!r} in 'model_classes.{name}'"
+            )
+            continue
+        deduped.append(item)
+    return tuple(deduped)
+
+
+def _validated_model_classes(
+    data: Mapping[str, Any], notices: list[str]
+) -> Mapping[str, tuple[str, ...]]:
+    """``[model_classes]``: table of class name -> non-empty list of distinct model strings."""
+
+    if "model_classes" not in data:
+        return _EMPTY_MAPPING
+    table = data["model_classes"]
+    if not isinstance(table, Mapping):
+        notices.append("settings · ignored key 'model_classes': expected table")
+        return _EMPTY_MAPPING
+    classes: dict[str, tuple[str, ...]] = {}
+    for name, raw in table.items():
+        if not is_valid_model_class_name(name):
+            notices.append(
+                f"settings · ignored key 'model_classes.{name}': invalid class name"
+            )
+            continue
+        entries = _validated_model_class_entries(name, raw, notices)
+        if entries is not None:
+            classes[name] = entries
+    if not classes:
+        return _EMPTY_MAPPING
+    return MappingProxyType(classes)
 
 
 __all__ = [

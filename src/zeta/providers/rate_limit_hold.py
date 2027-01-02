@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any
+
+from ..accounts._credential_identity import (
+    _credential_selection,
+    _CredentialSelection,
+    credential_fingerprint,
+)
+from ..accounts.static import StaticCredentials
+from ..accounts.store import AccountCredentials
 
 # cap a long provider retry at a bounded probe; credential changes can wake it sooner.
 RATE_LIMIT_PROBE_SECONDS = 300.0
@@ -16,6 +26,74 @@ RATE_LIMIT_CREDENTIAL_POLL_SECONDS = 5.0
 SUBSCRIPTION_LIMIT_MIN_PROBE_SECONDS = 60.0
 # a background child held longer than this wakes its parent once per hold.
 LONG_HOLD_WAKE_SECONDS = 15 * 60.0
+
+
+class _AccountSelection:
+    """Bind the selected backend before dispatch can yield to an account switch."""
+
+    def __init__(self, current: Callable[[], object]) -> None:
+        self.current = current
+        self.selected = current()
+
+    def __call__(self) -> object:
+        return self.current()
+
+
+def _selected_account(current: Callable[[], object] | None) -> object:
+    if isinstance(current, _AccountSelection):
+        return current.selected
+    return current() if current is not None else None
+
+
+async def _attempt_selection(adapter: object, refreshed_fingerprint: object) -> _CredentialSelection:
+    selection = _CredentialSelection(refreshed_fingerprint, parent=_credential_selection.get())
+    token_store = getattr(adapter, "token_store", None)
+    if (
+        refreshed_fingerprint is None and isinstance(getattr(token_store, "path", None), Path)
+        and not isinstance(token_store, (AccountCredentials, StaticCredentials))
+    ):
+        # Path-only stores have no guarded selection callback.
+        selection.record(await asyncio.to_thread(credential_fingerprint, token_store))
+    return selection
+
+
+class _HoldWake(Enum):
+    SWITCHED = auto()
+    RELOGIN = auto()
+    ELAPSED = auto()
+    POOL = auto()  # another account became usable; this account is still held
+
+
+async def _wait_for_hold_change(
+    remaining: float,
+    interval: float,
+    wait: Callable[[float], Awaitable[None]],
+    token_store: object | None,
+    sample: Callable[[object], object],
+    selected_credential: object,
+    account: Callable[[], object] | None,
+    selected_account: object,
+    pool: Callable[[], object] | None = None,
+    selected_pool: object = None,
+) -> tuple[_HoldWake, float]:
+    """The wake and the hold's remaining seconds (used only for a pool wake)."""
+    while True:
+        # check the account before each wait: a switch made at the hold event ends it at once
+        if account is not None and account() != selected_account:
+            return _HoldWake.SWITCHED, remaining
+        if pool is not None and pool() != selected_pool:
+            return _HoldWake.POOL, max(remaining, 0.0)
+        if remaining <= 0:
+            return _HoldWake.ELAPSED, 0.0
+        step = min(remaining, interval)
+        await wait(step)
+        remaining -= step
+        # the credential baseline is the attempt's own, so a relogin before the hold wakes at the first poll
+        credential = None if token_store is None else await asyncio.to_thread(sample, token_store)
+        if account is not None and account() != selected_account:
+            return _HoldWake.SWITCHED, remaining
+        if credential != selected_credential:
+            return _HoldWake.RELOGIN, remaining
 
 
 def retry_after_seconds(
@@ -32,18 +110,6 @@ def retry_after_seconds(
 def is_rate_limit_hold(error: BaseException | object, retry_after: float | None) -> bool:
     """Return whether a retry should wait as a rate-limit hold."""
     return retry_after is not None and getattr(error, "status_code", None) in {402, 429, 503, 529}
-
-
-def credential_fingerprint(token_store: object) -> tuple[int, int] | None:
-    """Stat the on-disk credential file; a re-login changes it and wakes a hold."""
-    path = getattr(token_store, "path", None)
-    if not isinstance(path, Path):
-        return None
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return None
-    return stat.st_mtime_ns, stat.st_size
 
 
 def subscription_limit_wait(resets_at: float, now: float) -> float:
@@ -100,7 +166,7 @@ def foreground_hold_text(data: Mapping[str, Any]) -> str:
     kind = "subscription limit" if data.get("limit") == "subscription" else "rate limit"
     return (
         f"foreground child not run: {who} is held by a {kind} until {stamp}. "
-        "Start it in the background to wait the hold out, or switch account or log in."
+        "Start it in the background to wait the hold out, or log in."
     )
 
 
@@ -113,7 +179,8 @@ def rate_limit_hold_text(data: Mapping[str, Any], *, pinned: bool = False) -> st
     if data.get("provider") == "agy":
         return f"agy quota exhausted; waiting for the agy quota reset at {stamp}"
     if data.get("limit") == "subscription":
-        recovery = "log in on the pinned account to retry sooner" if pinned else "switch account or log in to resume"
+        # failover already moves an unpinned session when another account has room
+        recovery = "log in on the pinned account to retry sooner" if pinned else "log in to resume"
         if data.get("reset_known") is False:
             return f"subscription limit with no reset time from the provider; checking again at {stamp}; {recovery}"
         return f"subscription limit until {stamp}; {recovery}"

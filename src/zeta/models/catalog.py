@@ -539,8 +539,8 @@ def model_successor(model: str, *, now: float | None = None) -> ModelSuccessor |
     that provider's fresh complete listings the model with the same tier family
     (``model_family``) and the highest (version, date), never a hidden one and never across
     providers. ``account`` names the first account (by name) whose listing holds it.
-    Pure. Callers apply it only to configured defaults (a profile ``model`` or
-    ``fallback_model``, settings ``model`` or ``memory_model``, ``DEFAULT_MODELS``),
+    Pure. Callers apply it only to configured defaults (a profile ``model``,
+    a ``[model_classes]`` entry, settings ``model`` or ``memory_model``, ``DEFAULT_MODELS``),
     never to a model a user or client named.
     """
 

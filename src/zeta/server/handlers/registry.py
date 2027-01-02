@@ -29,6 +29,7 @@ from ..session_controllers import SessionUse
 from ..session_replay import join_history_and_subscribe
 from . import (
     child_runs,
+    devices,
     lifecycle,
     path_completion,
     session,
@@ -218,8 +219,19 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("fleet_read_v1", "fleet.brief"): _N,
     ("fleet_send_v1", "fleet.send"): _N,
     ("session_compact_v1", "session_compact"): _O,
+    ("watch_v1", "watch"): _O,
     ("resume_candidates_v1", "resume_candidates"): _N,
     ("usage_read_v1", "usage_query"): _N,
+    ("durable_roles_v1", "role_open"): _O,
+    ("durable_roles_v1", "state_roles"): _N,
+    ("durable_roles_v1", "role_release"): _O,
+    ("durable_roles_v1", "state_lanes"): _N,
+    ("durable_roles_v1", "lane_mutate"): _O,
+    ("account_pool_v1", "account_pool_status"): _N,
+    ("web_devices_v1", "device_pair_complete"): _N,
+    ("web_devices_v1", "device_list"): _N,
+    ("web_devices_v1", "device_pair_start"): _O,
+    ("web_devices_v1", "device_revoke"): _O,
     ("upgrade_v1", "upgrade_plan"): _N,
     ("upgrade_v1", "upgrade_status"): _N,
     ("upgrade_v1", "upgrade_apply"): _O,
@@ -673,12 +685,14 @@ async def login_start(client, request_id, params, controller):
 async def login_status(client, request_id, params, controller):
     return await client.logins.login_status(
         params, openai_allowed=account_list_resource.FEATURE in client.features,
+        remote=account_list_resource.REMOTE_FEATURE in client.features,
     )
 
 
 async def login_cancel(client, request_id, params, controller):
     return await client.logins.login_cancel(
         params, openai_allowed=account_list_resource.FEATURE in client.features,
+        remote=account_list_resource.REMOTE_FEATURE in client.features,
     )
 
 
@@ -917,6 +931,8 @@ async def dispatch(
     handled, result = await client._route_request(request_id, method, params)  # type: ignore[attr-defined]
     if handled:
         return result
+    if getattr(client, "max_role", None) == "pairing" and method != devices.PAIR_COMPLETE:
+        raise devices.unauthorized()  # a zeta.pair. connection may only complete its pairing
     descriptor = MethodDescriptor.for_wire(method, client.features)  # type: ignore[attr-defined]
     if method == notification_context.REGISTER and descriptor is not None:
         _require_negotiated(client, descriptor)

@@ -3,6 +3,7 @@
 The coordinator must keep the install fenced through outcome publication, and
 console entry must acquire launch admission before trusting the selected build.
 This bridge does not close the host or infer writer release from a PID or a lock.
+On any failure it records why and runs the same command as an ordinary launch.
 """
 
 from __future__ import annotations
@@ -14,12 +15,12 @@ import shutil
 import stat
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn
 
-from . import _receipt, lifecycle
+from . import _fallback, _receipt, lifecycle
 from .hooks import HANDOFF_ENV as _INHERITED
 from .lifecycle import Handoff, RecoveryRequired
 
@@ -138,12 +139,20 @@ def _wait(home: Path, handoff: Handoff, command: tuple[str, ...], deadline: floa
 
 
 def _main() -> NoReturn:
+    home = handoff = None
+    command: list[str] = []
     try:
-        _, home, deadline, *command = sys.argv
+        _, raw_home, deadline, *command = sys.argv
+        home = Path(raw_home)
         handoff = take_handoff()
         if handoff is None or not command or not os.path.isabs(command[0]):
             raise ValueError("missing waiter entry evidence")
-        _wait(Path(home), handoff, tuple(command), float(deadline))
-    except (*lifecycle._INVALID, RecoveryRequired):
+        _wait(home, handoff, tuple(command), float(deadline))
+    except (*lifecycle._INVALID, RecoveryRequired) as exc:
+        # Never end the host here: record why, then start its same command as an ordinary launch.
+        _fallback.record(home, None if handoff is None else handoff.key, "waiter", exc)
+        if command and os.path.isabs(command[0]):
+            with suppress(OSError):
+                _fallback.exec_ordinary(command)
         # Do not echo argv, the inherited environment, or malformed record content.
         raise SystemExit("zeta: upgrade recovery required; host not relaunched") from None

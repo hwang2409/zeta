@@ -17,7 +17,7 @@ from tests.support.fake_backend import (
     ScriptedTurn,
     _public_input_prompt,
 )
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_accounts import _codex_hello_sse
 from tests.test_accounts_exhaustion import _account_context, _codex_token
 from zeta.agent.child_context import _compose_child_project_context
@@ -260,3 +260,138 @@ async def _serve_mapping(event: StreamEvent) -> list[tuple[str, dict[str, object
 
 async def _collect(events):
     return [event async for event in events]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relogin_at", ["entry", "poll"])
+async def test_static_credential_rate_limit_hold_checks_fingerprint_off_loop_and_wakes_on_relogin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relogin_at: str,
+) -> None:
+    import threading
+
+    import zeta.providers.completion as completion_module
+    from tests.support.storage_homes import initialize_storage_home
+    from zeta.accounts import AccountId, AccountStore
+    from zeta.accounts.static import StaticCredentials
+    from zeta.models.catalog import OpenAIModelMetadata
+    from zeta.providers.completion import credential_fingerprint
+    from zeta.providers.openai_compat import OpenAICompatBackend
+    from zeta.tui.render import render_event
+
+    home = tmp_path / "isolated"
+    initialize_storage_home(home)
+    account = AccountId("openai", "hold")
+    creds = StaticCredentials(AccountStore(home), account)
+    first_key = "initial-hold-secret-key"
+    relogin_key = "relogin-replacement-hold-secret-key"
+    await asyncio.to_thread(creds.save, first_key)
+
+    loop_thread = threading.get_ident()
+    event_loop = asyncio.get_running_loop()
+    fingerprint_threads: list[int] = []
+    check_entered = asyncio.Event()
+    release_check = threading.Event()
+    block_next_check = False
+
+    def observed_fingerprint(token_store: object) -> tuple[int, ...] | None:
+        nonlocal block_next_check
+        fingerprint_threads.append(threading.get_ident())
+        if block_next_check and threading.get_ident() != loop_thread:
+            block_next_check = False
+            event_loop.call_soon_threadsafe(check_entered.set)
+            assert release_check.wait(hang_guard(10)), "hold fingerprint barrier timed out"
+        return credential_fingerprint(token_store)
+
+    monkeypatch.setattr(completion_module, "credential_fingerprint", observed_fingerprint)
+
+    requests: list[str] = []
+    waits: list[float] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.headers["authorization"])
+        if len(requests) == 1:
+            if relogin_at == "entry":
+                await asyncio.to_thread(creds.save, relogin_key)
+            return httpx.Response(
+                429,
+                headers={"retry-after": "600"},
+                json={"error": {"message": "rate limited"}},
+                request=request,
+            )
+        chunk = json.dumps({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}],
+        })
+        done = json.dumps({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        })
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=f"data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n",
+            request=request,
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    backend = OpenAICompatBackend(
+        model="openai:fixture/vendor/model",
+        base_url="https://fixture.invalid/v1",
+        capabilities=OpenAIModelMetadata(),
+        client=client,
+        credential=creds,
+    )
+    store = ConversationStore(tmp_path / "sessions")
+    loop = AgentLoop(backend, store, skill_catalog=SkillCatalog.empty())
+
+    async def relogin_during_hold(delay: float) -> None:
+        nonlocal block_next_check
+        waits.append(delay)
+        if len(waits) == 1:
+            if relogin_at == "poll":
+                await asyncio.to_thread(creds.save, relogin_key)
+            block_next_check = True
+
+    backend._completion_wait = relogin_during_hold
+    turn = asyncio.create_task(_collect(loop.run_turn("hello", origin=MessageOrigin.USER)))
+    entered_task = asyncio.create_task(await_or_fail(check_entered.wait(), what="hold check starts"))
+    try:
+        await asyncio.wait(
+            {turn, entered_task},
+            timeout=hang_guard(10),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        assert check_entered.is_set(), (
+            "rate-limit hold credential_fingerprint ran synchronously on the event loop thread"
+        )
+        # Event loop remains unblocked while the credential stat runs off-loop.
+        await await_or_fail(asyncio.sleep(0), what="event loop responsive during hold fingerprint")
+        release_check.set()
+        events = await await_or_fail(turn, what="held openai turn completes after relogin")
+    finally:
+        release_check.set()
+        if not entered_task.done():
+            entered_task.cancel()
+        if not turn.done():
+            turn.cancel()
+        await await_or_fail(asyncio.gather(entered_task, turn, return_exceptions=True), what="settle hold tasks")
+        await loop.close()
+        await client.aclose()
+        store.close()
+
+    assert loop_thread not in fingerprint_threads, (
+        "rate-limit hold credential_fingerprint ran synchronously on the event loop thread"
+    )
+    assert waits == [5], "first hold check must compare against the credential that got the 429"
+    assert len(fingerprint_threads) == 1, "hold entry must not take its own credential sample"
+    assert requests == [f"Bearer {first_key}", f"Bearer {relogin_key}"]
+    retries = [event for event in events if event.type is StreamEventType.RETRY]
+    assert [event.data.get("kind") for event in retries] == ["provider_rate_limit_hold"]
+    rendered_tui = render_event(retries[0]).plain
+    serve_frames = await _serve_mapping(retries[0])
+    assert [name for name, _fields in serve_frames] == ["retry"]
+    assert first_key not in rendered_tui and relogin_key not in rendered_tui
+    assert first_key not in repr(serve_frames) and relogin_key not in repr(serve_frames)
+    assert any(event.delta == "hello" for event in events)

@@ -102,9 +102,11 @@ def test_entrypoint_shutdown_releases_every_lease(
     async def startup_async(*args):
         startup(*args)
 
-    async def close(loop):
+    async def close(loop, **kwargs):
+        # Close the real owners first: a double that skips them strands the
+        # loop's tasks on this test's event loop after the injected failure.
+        await original_close(loop, **kwargs)
         if entry == "tui-new" and len(apps) == 1:
-            await original_close(loop)
             return
         raise RuntimeError("injected close")
 

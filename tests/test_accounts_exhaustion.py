@@ -28,13 +28,12 @@ from zeta.accounts import (
     AccountUsage,
     SessionAccountContext,
 )
-from zeta.accounts.availability import AccountDisplay
 from zeta.accounts.exhaustion import (
     SubscriptionLimit,
     classify_subscription_limit,
 )
 from zeta.accounts.home import AccountHome
-from zeta.accounts.status import recovery_alternatives
+from zeta.accounts.status import account_status
 from zeta.accounts.usage import (
     UsageSnapshot,
     UsageState,
@@ -185,45 +184,6 @@ def test_limit_marks_account_known_exhausted_until_reset(tmp_path: Path) -> None
     assert persisted.known_exhausted(NOW)
     assert format_usage_lines(persisted)[0].startswith("7d 100% · resets ")
     assert not persisted.known_exhausted(NOW + timedelta(hours=1, seconds=1))
-
-
-def _displays(*states: tuple[AccountId, UsageState]) -> list[AccountDisplay]:
-    return [AccountDisplay(account, account.name, usage=state) for account, state in states]
-
-
-def test_offers_switch_only_with_exactly_one_fresh_unexhausted_alternative() -> None:
-    a, b, c = AccountId("codex", "a"), AccountId("codex", "b"), AccountId("codex", "c")
-    assert recovery_alternatives(a, _displays((a, _state(100)), (b, _state(20))), NOW) == (b,)
-    assert recovery_alternatives(a, _displays((a, _state(100))), NOW) == ()
-    assert (
-        recovery_alternatives(a, _displays((a, _state(100)), (b, _state(20)), (c, _state(30))), NOW)
-        == ()
-    )
-    assert (
-        recovery_alternatives(
-            a, _displays((a, _state(100)), (b, _state(20, age=timedelta(minutes=16)))), NOW
-        )
-        == ()
-    )
-    assert recovery_alternatives(a, _displays((a, _state(100)), (b, _state(100))), NOW) == ()
-
-
-def test_switch_never_replays_failed_request() -> None:
-    # Recovery returns a selection only; the caller must wait for new user input.
-    other = AccountId("codex", "other")
-    assert recovery_alternatives(
-        ACCOUNT, _displays((ACCOUNT, _state(100)), (other, _state(1))), NOW
-    ) == (other,)
-
-
-def test_child_limit_failure_never_switches_parent() -> None:
-    limit = SubscriptionLimit(ACCOUNT, NOW + timedelta(hours=1), 10080)
-    assert (
-        limit.recovery_event(frozen=True, alternatives=(AccountId("codex", "other"),))[
-            "action"
-        ]
-        == "none"
-    )
 
 
 def _codex_token(account_id: str) -> str:
@@ -1156,8 +1116,8 @@ async def test_codex_limit_end_to_end_emits_account_limit_once_and_holds(
         limit_event = next(
             event for event in events if event.type is StreamEventType.ACCOUNT_LIMIT
         )
-        assert limit_event.data["alternative"] == str(second)
-        assert limit_event.data["action"] == "switch"
+        # the event names the spent account only; failover, not the user, picks a target
+        assert limit_event.data["account"] == str(first)
         persisted = read_usage(context.store, first)
         assert persisted.snapshot is not None
         assert persisted.snapshot.windows == (
@@ -1407,6 +1367,11 @@ def _reject_extra_usage(context: SessionAccountContext) -> dict[str, object]:
     return event
 
 
+def _usable_alternatives(context: SessionAccountContext, name: str) -> int:
+    """The other anthropic accounts failover may pick (``failover_target_blocked`` is the one rule)."""
+    return account_status(context.store.list_display(), AccountId("anthropic", name))["usable_alternatives"]
+
+
 def test_alternatives_exclude_same_identity_account(tmp_path: Path) -> None:
     same = (DUP_EMAIL, DUP_WORKSPACE)
     home, runtime = _identity_home(
@@ -1416,11 +1381,10 @@ def test_alternatives_exclude_same_identity_account(tmp_path: Path) -> None:
         _seed_fresh(runtime.store, name, 10.0)
     context, opened = _pinned(home, runtime, tmp_path, "default2")
     try:
-        event = _reject_extra_usage(context)
-        assert event["alternative"] == "anthropic:other", (
-            "anthropic:default signs in to the same provider account, so it fails the same way"
+        _reject_extra_usage(context)
+        assert _usable_alternatives(context, "default2") == 1, (
+            "only anthropic:other: anthropic:default signs in to the same provider account, so it fails the same way"
         )
-        assert event["action"] == "switch"
     finally:
         opened.store.close()
 
@@ -1432,13 +1396,13 @@ def test_same_identity_account_alone_is_no_alternative(tmp_path: Path) -> None:
         _seed_fresh(runtime.store, name, 10.0)
     context, opened = _pinned(home, runtime, tmp_path, "default2")
     try:
-        event = _reject_extra_usage(context)
-        assert (event["action"], event["alternative"]) == ("accounts", None)
+        _reject_extra_usage(context)
+        assert _usable_alternatives(context, "default2") == 0
     finally:
         opened.store.close()
 
 
-def test_extra_usage_rejected_account_is_not_suggested_until_a_success(tmp_path: Path) -> None:
+def test_extra_usage_rejected_account_is_no_alternative_until_a_success(tmp_path: Path) -> None:
     home, runtime = _identity_home(
         tmp_path, {"default": ("a@example.test", "A Org"), "x": ("x@example.test", "X Org")}
     )
@@ -1449,14 +1413,12 @@ def test_extra_usage_rejected_account_is_not_suggested_until_a_success(tmp_path:
         # the 5-minute probe snapshot is gone: a plan-window poll says 49%
         _seed_fresh(runtime.store, "default", 49.0)
         assert not read_usage(runtime.store, AccountId("anthropic", "default")).known_exhausted()
-        event = _reject_extra_usage(second)
-        assert (event["action"], event["alternative"]) == ("accounts", None), (
-            "a plan-window poll cannot show that extra usage is back"
-        )
+        _reject_extra_usage(second)
+        assert _usable_alternatives(second, "x") == 0, "a plan-window poll cannot show that extra usage is back"
         first.clear_limit_hold(AccountId("anthropic", "default"))
         _seed_fresh(runtime.store, "default", 49.0)
-        event = _reject_extra_usage(second)
-        assert (event["action"], event["alternative"]) == ("switch", "anthropic:default")
+        _reject_extra_usage(second)
+        assert _usable_alternatives(second, "x") == 1
     finally:
         first_opened.store.close()
         second_opened.store.close()
@@ -1492,16 +1454,18 @@ async def test_successful_completion_clears_extra_usage_rejection(tmp_path: Path
     try:
         await asyncio.to_thread(_reject_extra_usage, first)
         await asyncio.to_thread(_seed_fresh, runtime.store, "default", 49.0)
-        event = await asyncio.to_thread(_reject_extra_usage, second)
-        assert event["alternative"] is None, "rejected for extra usage and no success since"
+        await asyncio.to_thread(_reject_extra_usage, second)
+        assert await asyncio.to_thread(_usable_alternatives, second, "x") == 0, (
+            "rejected for extra usage and no success since"
+        )
 
         events = await await_or_fail(
             _collect(loop.run_turn("hello", origin=MessageOrigin.USER)), what="turn on the rejected account"
         )
         assert StreamEventType.ERROR not in [item.type for item in events]
         await asyncio.to_thread(_seed_fresh, runtime.store, "default", 49.0)
-        event = await asyncio.to_thread(_reject_extra_usage, second)
-        assert event["alternative"] == "anthropic:default", (
+        await asyncio.to_thread(_reject_extra_usage, second)
+        assert await asyncio.to_thread(_usable_alternatives, second, "x") == 1, (
             "a successful turn on the account clears its extra-usage rejection"
         )
     finally:

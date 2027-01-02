@@ -30,10 +30,14 @@ def valid_child_model(value: object) -> bool:
 
 
 # The writer owns the closed reason set; persisted readers check only types and bounds.
-# "same_provider_headroom" is no longer written (a held child now moves account); stored notices still name it.
+# A moved or switched record's reason is the failover cause; a not_switched one says why.
 SWITCH_REASONS = frozenset({
-    "subscription_limit", "target_account_held", "no_target_account", "no_fallback_model",
-    "same_provider_headroom", "already_switched", "pinned", "switch_failed",
+    "usage_limit", "account_limit", "login_required", "model_unavailable", "exhausted", "switch_failed",
+})
+# Reasons older writers stored (once-only switching, pinned children); notices still name them.
+STORED_SWITCH_REASONS = SWITCH_REASONS | frozenset({
+    "subscription_limit", "target_account_held", "no_target_account", "no_target_model",
+    "same_provider_headroom", "no_fallback_model", "already_switched", "pinned",
 })
 
 
@@ -67,6 +71,7 @@ class ChildRunPhase(Enum):
     STARTING = "starting"
     RUNNING = "running"
     IDLE = "idle"
+    PARKED = "parked"
     FINISH_GATE_MODEL = "finish_gate_model"
     FINISH_GATE_WAIT_WORK = "finish_gate_wait_work"
     FINISH_GATE_WAIT_TASK_SAFETY = "finish_gate_wait_task_safety"
@@ -244,6 +249,7 @@ def transition_child_run(
         ChildRunPhase.STARTING,
         ChildRunPhase.CANCELING,
         ChildRunPhase.FINISHING,
+        ChildRunPhase.PARKED,
     }:
         progress = facts.progress
         if (
@@ -383,6 +389,7 @@ def parse_legacy_child_lifecycle(lifecycle: dict[str, object]) -> ChildRunRecord
         for phase in (
             ChildRunPhase.RUNNING,
             ChildRunPhase.IDLE,
+            ChildRunPhase.PARKED,
             ChildRunPhase.FINISHING,
             ChildRunPhase.COMPLETED,
             ChildRunPhase.CANCELED,

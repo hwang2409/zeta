@@ -132,7 +132,7 @@ def test_extra_usage_400_without_overage_reset_has_no_known_reset(
 ) -> None:
     limit = classify_subscription_limit("anthropic", ACCOUNT, _error(recorded))
     assert limit is not None
-    event = limit.recovery_event(frozen=False, alternatives=())
+    event = limit.limit_event()
     assert event.get("reset_known") is False, "a probe time must not read as a reset"
     assert event.get("detail") == detail, "the provider's fix hint reaches the client"
     # old clients still get a string: the next check time
@@ -150,7 +150,7 @@ def test_extra_usage_detail_is_one_capped_printable_line() -> None:
     ).encode()
     limit = classify_subscription_limit("anthropic", ACCOUNT, http_error(400, body, {}))
     assert limit is not None
-    event = limit.recovery_event(frozen=False, alternatives=())
+    event = limit.limit_event()
     detail = event.get("detail")
     assert isinstance(detail, str), "a long multi-line hint is still sent"
     assert detail.startswith(
@@ -362,7 +362,7 @@ class _Held:
             RATE_LIMIT_429,
             (
                 r"^anthropic:first subscription limit until \w{3} \d\d \d\d:\d\d; "
-                r"switch account or log in to resume$"
+                r"log in to resume$"
             ),
         ),
         (
@@ -370,7 +370,7 @@ class _Held:
             (
                 r"^anthropic:first subscription limit with no reset time from the provider; "
                 r"checking again at (\w{3} \d\d )?\d\d:\d\d; "
-                r"switch account or log in to resume \("
+                r"log in to resume \("
                 + re.escape(EXTRA_USAGE)
                 + r"\)$"
             ),
@@ -380,7 +380,7 @@ class _Held:
             (
                 r"^anthropic:first subscription limit with no reset time from the provider; "
                 r"checking again at (\w{3} \d\d )?\d\d:\d\d; "
-                r"switch account or log in to resume \("
+                r"log in to resume \("
                 + re.escape(OUT_OF_EXTRA_USAGE)
                 + r"\)$"
             ),
@@ -390,7 +390,7 @@ class _Held:
                 recorded,
                 (
                     r"^anthropic:first subscription limit until (\w{3} \d\d )?\d\d:\d\d; "
-                    r"switch account or log in to resume$"
+                    r"log in to resume$"
                 ),
             )
             for recorded in (FIVE_HOUR, OPUS_WEEK, SONNET_WEEK)
@@ -431,7 +431,6 @@ async def test_recorded_exhaustion_holds_turn_with_plain_message(
         assert suggestion.data.get("detail") == detail
         assert render_event(suggestion).plain == (
             f"account limit · anthropic:first · no reset time from the provider · {detail}"
-            " · opening /accounts"
         )
     else:
         assert suggestion.data.get("reset_known") is True

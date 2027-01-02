@@ -57,8 +57,11 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     ("/events/account_limit/params", {"event": "account_limit", "session_id": "s", "data": {
         "account": "anthropic:first", "resets_at": "2026-12-18T19:05:00Z", "window_minutes": 5,
         "reset_local": "dec 18 19:05 utc", "reset_known": False,
-        "detail": "You're out of extra usage. Add more at claude.ai/settings/usage and keep going.",
-        "action": "accounts", "alternative": None}}),
+        "detail": "You're out of extra usage. Add more at claude.ai/settings/usage and keep going."}}),
+    # account_failover from a root session: no agent_instance_id (ZETA-630 S4)
+    ("/events/account_failover/params", {"event": "account_failover", "session_id": "s", "data": {
+        "cause": "usage_limit", "class": None, "from_account": "codex:first", "to_account": "codex:second",
+        "from_model": "gpt-6.2-sol", "to_model": "gpt-6.2-sol"}}),
     # validation.optional_string accepts an explicit null
     ("/methods/new_session/params", {"model": None, "provider": None, "approval_mode": None}),
     ("/methods/project_init/params", {"directory": "/tmp/p", "name": None}),

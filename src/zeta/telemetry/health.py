@@ -127,7 +127,8 @@ _VOLUME_STATES = frozenset(VolumeState)
 
 
 @lru_cache(maxsize=1)
-def _build() -> tuple[str, str | None]:
+def build_identity() -> tuple[str, str | None]:
+    """Return the installed zeta version and its build commit SHA, or None when unknown."""
     dist = distribution("zeta")
     sha = None
     try:
@@ -150,7 +151,7 @@ def _generation(pid: int) -> tuple[str, int]:
 
 class ProcessHealth:
     def __init__(self) -> None:
-        self.version, self.sha = _build()
+        self.version, self.sha = build_identity()
         _generation(os.getpid())
         self.counts = Counts()
 

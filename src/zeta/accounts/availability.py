@@ -50,14 +50,16 @@ class ExtraUsageRejections:
             self._identities[account] = identity
             self._rejected[account] = identity
 
-    def clear(self, account: AccountId) -> None:
-        """A request on ``account`` succeeded; memory only, safe on the event loop."""
+    def clear(self, account: AccountId) -> tuple[AccountId, ...]:
+        """A request on ``account`` succeeded; return the accounts it cleared. Memory only."""
         with self._lock:
             identity = self._identities.get(account)
-            self._rejected.pop(account, None)
+            cleared = [account] if self._rejected.pop(account, False) is not False else []
             if identity is not None:
-                for other in [key for key, value in self._rejected.items() if value == identity]:
-                    del self._rejected[other]
+                cleared += [key for key, value in self._rejected.items() if value == identity]
+                for other in cleared:
+                    self._rejected.pop(other, None)
+            return tuple(cleared)
 
     def _observe(self, identities: Mapping[AccountId, str | None]) -> frozenset[AccountId]:
         with self._lock:

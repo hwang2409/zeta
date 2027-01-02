@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import json
 import os
@@ -65,7 +66,6 @@ from .transport import (
     StreamProgressDiagnostics,
     build_response_error,
     cleanup_transport,
-    close_transport_resources,
     is_control_exception,
     request_error,
     sse_lines,
@@ -91,6 +91,12 @@ CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 AUTHORIZE_URL = "https://claude.ai/oauth/authorize"
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 API_URL = "https://api.anthropic.com/v1/messages"
+# Request bodies above this size go to the official endpoint gzip-compressed.
+# Level 1 keeps ~92% of level 6's byte savings at under half its CPU on real bodies.
+REQUEST_GZIP_MIN_BYTES = 16 * 1024
+REQUEST_GZIP_LEVEL = 1
+# Set once the endpoint rejects a gzip body; identity bodies for the rest of the process.
+_request_gzip_rejected = False
 DEFAULT_REDIRECT_URI = "http://localhost:53692/callback"
 OAUTH_BETA = "oauth-2025-04-20"
 CLAUDE_CODE_BETA = "claude-code-20250219"
@@ -607,10 +613,7 @@ class AnthropicBackend(CompletionBackend):
         self._lease.retire()
 
     async def aclose(self, *, report_failure=None):
-        self._lease.start_close()
-        return await close_transport_resources(
-            self._lease.aclose(report_failure), report_failure=report_failure
-        )
+        return await self._lease.aclose_owner(report_failure=report_failure)
 
     async def _complete_once(
         self,
@@ -699,20 +702,36 @@ class AnthropicBackend(CompletionBackend):
                 serializer_version="anthropic-messages-v1",
                 adapter="anthropic-messages", provider=self.provider, model=self.model,
             )
-            stream_context = client.stream(
-                "POST",
-                self.base_url,
-                headers=headers,
-                content=body,
-            )
+            account = getattr(self.token_store, "account", None)
             authorization = headers.get("authorization", "")
             if remember_access is not None and authorization.startswith("Bearer "):
                 remember_access(authorization.removeprefix("Bearer "))
-            response = await stream_context.__aenter__()
-            status = response.status_code
+            gzip_body = self._gzips_request(body)
+            # Off the event loop: image-heavy bodies take ~20 ms per MB (zlib releases the GIL).
+            compressed = (
+                await asyncio.to_thread(gzip.compress, body, REQUEST_GZIP_LEVEL, mtime=0) if gzip_body else b""
+            )
+            while True:
+                stream_context = client.stream(
+                    "POST",
+                    self.base_url,
+                    headers={**headers, "content-encoding": "gzip"} if gzip_body else headers,
+                    content=compressed if gzip_body else body,
+                )
+                response = await stream_context.__aenter__()
+                status = response.status_code
+                if not gzip_body or status not in (400, 415):
+                    break
+                error, rejects_gzip = await _gzip_rejection(response, account)
+                if not rejects_gzip:
+                    raise error
+                _reject_request_gzip()
+                # cleanup_transport closes only a live response; this one is closed here.
+                response = None
+                await stream_context.__aexit__(None, None, None)
+                gzip_body = False
             try:
                 if response.status_code >= 400:
-                    account = getattr(self.token_store, "account", None)
                     raise await build_response_error(
                         response,
                         lambda status, body, headers: _http_error(
@@ -761,6 +780,7 @@ class AnthropicBackend(CompletionBackend):
                     http_error_type=AnthropicHTTPError,
                     diagnostics_path=self.diagnostics_path,
                     provider="claude",
+                    lease=self._lease,
                 )
             except BaseException as exc:
                 primary_exception = exc
@@ -775,6 +795,13 @@ class AnthropicBackend(CompletionBackend):
                         kind = getattr(primary_exception, "anthropic_error_type", None)
                         primary_exception.upstream_response = UpstreamResponse(status, kind)
                 raise primary_exception
+
+    def _gzips_request(self, body: bytes) -> bool:
+        return (
+            not _request_gzip_rejected
+            and self.base_url == API_URL
+            and len(body) > REQUEST_GZIP_MIN_BYTES
+        )
 
     def _record_retry_exhausted(self, error: RuntimeError, retries: int) -> None:
         if self.diagnostics_path is None:
@@ -1418,6 +1445,25 @@ def build_request_payload(
     }
     payload["system"] = [identity, *payload.get("system", [])]
     return payload
+
+
+async def _gzip_rejection(
+    response: httpx.Response, account: Any
+) -> tuple[AnthropicBackendError, bool]:
+    """Build the HTTP error; say whether it rejects the request's Content-Encoding."""
+    captured = bytearray()
+
+    def build(status_code: int, error_body: bytes, headers: Mapping[str, str]):
+        captured.extend(error_body)
+        return _http_error(status_code, error_body, headers, account=account)
+
+    error = await build_response_error(response, build)
+    return error, b"content-encoding" in bytes(captured).lower()
+
+
+def _reject_request_gzip() -> None:
+    global _request_gzip_rejected
+    _request_gzip_rejected = True
 
 
 def serialize_request_payload(payload: Mapping[str, Any]) -> bytes:
