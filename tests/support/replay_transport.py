@@ -87,21 +87,33 @@ class ReplayClient:
                 frame = json.loads(line)
                 self.wire_received.append(frame)
                 return frame
-            first, second = await await_or_fail(
-                self.reader.readexactly(2),
-                what=describe,
-            )
+            while True:
+                first, second = await await_or_fail(
+                    self.reader.readexactly(2),
+                    what=describe,
+                )
+                opcode = first & 0x0F
+                if opcode == 8:
+                    return None
+                assert opcode in (1, 9, 10) and second & 0x80 == 0, (
+                    f"unexpected websocket frame: opcode={opcode:#x} fin={first >> 7} "
+                    f"masked={second >> 7}; {describe()}"
+                )
+                size = second & 0x7F
+                if size == 126:
+                    size = int.from_bytes(await self.reader.readexactly(2), "big")
+                elif size == 127:
+                    size = int.from_bytes(await self.reader.readexactly(8), "big")
+                payload = await self.reader.readexactly(size)
+                if opcode == 1:
+                    break
+                # serve pings every 20 s; answer as a real client does, or serve closes us
+                if opcode == 9:
+                    self.writer.write(_masked_frame(payload, opcode=0xA))
+                    await await_or_fail(self.writer.drain(), what="pong")
         except (asyncio.IncompleteReadError, ConnectionError):
             return None
-        if first & 0x0F == 8:
-            return None
-        assert first & 0x0F == 1 and second & 0x80 == 0
-        size = second & 0x7F
-        if size == 126:
-            size = int.from_bytes(await self.reader.readexactly(2), "big")
-        elif size == 127:
-            size = int.from_bytes(await self.reader.readexactly(8), "big")
-        frame = json.loads(await self.reader.readexactly(size))
+        frame = json.loads(payload)
         self.wire_received.append(frame)
         return frame
 
@@ -267,13 +279,13 @@ async def negotiate(
     return await client.request(1, "hello", params)
 
 
-def _masked_frame(payload: bytes) -> bytes:
+def _masked_frame(payload: bytes, *, opcode: int = 0x1) -> bytes:
     size = len(payload)
     if size < 126:
-        header = bytes((0x81, 0x80 | size))
+        header = bytes((0x80 | opcode, 0x80 | size))
     elif size <= 0xFFFF:
-        header = bytes((0x81, 0x80 | 126)) + size.to_bytes(2, "big")
+        header = bytes((0x80 | opcode, 0x80 | 126)) + size.to_bytes(2, "big")
     else:
-        header = bytes((0x81, 0x80 | 127)) + size.to_bytes(8, "big")
+        header = bytes((0x80 | opcode, 0x80 | 127)) + size.to_bytes(8, "big")
     mask = b"test"
     return header + mask + bytes(value ^ mask[index % 4] for index, value in enumerate(payload))

@@ -344,3 +344,22 @@ def test_a_scope_charge_without_a_stalled_stream_never_ends_itself(monkeypatch: 
     scope = session_replay.ReplayScopeId.top("scope")
     assert replay.reserve(scope, 1, keeps_up) is None, "a scope charge ended the session's streams"
     assert replay.reserve("slow-join", 1, keeps_up) == "slow-join", "a slow join past the normal cap did not end itself"
+
+
+@pytest.mark.asyncio
+async def test_the_websocket_replay_client_answers_a_serve_keepalive_ping(tmp_path: Path) -> None:
+    """Serve pings an idle websocket after 20 s; a slow run must read on past it."""
+    server = _server(tmp_path, "websocket", 1)
+    await server.start()
+    client = await connect_replay(server, "websocket")
+    try:
+        await negotiate(client)
+        assert server._websocket is not None and server._websocket.server is not None
+        (connection,) = server._websocket.server.connections
+        # the library keepalive writes this same frame once a connection is open ping_interval seconds
+        pong = await connection.ping(b"keepalive")
+        assert "result" in await client.request(2, "status", {})
+        await await_or_fail(pong, what="the replay client answers the ping")
+    finally:
+        await client.close()
+        await server.close()
