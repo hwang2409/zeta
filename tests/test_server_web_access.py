@@ -12,7 +12,7 @@ from websockets.http11 import Request
 
 from tests.support.owned import await_or_fail
 from zeta.config.settings import SettingsError, load_settings
-from zeta.server.web_access import REDISCOVER_SECONDS, WebAccess, peer_socket_uid
+from zeta.server.web.access import REDISCOVER_SECONDS, WebAccess, peer_socket_uid
 
 PORT = 8799
 PROXY = "https://mac.tail123.ts.net:9444"

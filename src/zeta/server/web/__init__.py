@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from websockets.asyncio.server import ServerConnection
 from websockets.http11 import Request, Response
 
-from .web_access import WebAccess, WebIdentity
+from .access import WebAccess, WebIdentity
 
 SOCKET_PATH = "/web/socket"
 _ASSETS = {
@@ -170,7 +170,7 @@ class WebApp:
     def __init__(self, origin: str | None, home: Path) -> None:
         self.proxy_origin = validate_web_origin(origin) if origin is not None else None
         self.access = WebAccess(home=home, proxy_origin=self.proxy_origin)
-        package = files(__package__).joinpath("web_assets")
+        package = files("zeta.server").joinpath("web_assets")
         self._assets = {
             path: _Asset.load(package.joinpath(name).read_bytes(), mime, revalidate=path != _ENTRY)
             for path, (name, mime) in _ASSETS.items()

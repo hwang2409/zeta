@@ -38,7 +38,7 @@ from ..runtime.offload import await_joined_offload
 from ..web_devices import WebDevices, WebDevicesError
 from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 from .web import SOCKET_PATH, WebApp, WebConnection
-from .web_access import local_origins
+from .web.access import local_origins
 
 if TYPE_CHECKING:
     from .server import ZetaServer, _Client

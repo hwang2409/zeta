@@ -29,7 +29,7 @@ from pathlib import Path
 
 from websockets.http11 import Request
 
-from ..config.settings import SettingsError, load_settings
+from ...config.settings import SettingsError, load_settings
 
 # A request with one of these came through a proxy; it is never a local request.
 _PROXY_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded")

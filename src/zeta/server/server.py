@@ -89,7 +89,7 @@ from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
 from .web import configure_web
-from .web_access import WebIdentity
+from .web.access import WebIdentity
 
 logger = logging.getLogger(__name__)
 
