@@ -102,7 +102,8 @@ class PromptRuntimeMixin:
         home = self._zeta_home or env_home()
         previous = None
         while True:
-            self._proxy_process_status = await asyncio.to_thread(read_process_status, home)
+            if self._codex_proxy_configured:  # only a configured `zeta subscription-proxy codex` writes this status
+                self._proxy_process_status = await asyncio.to_thread(read_process_status, home)
             current = self._proxy_status_text()
             watches_changed = await self._refresh_viewed_watch_projection()
             if current != previous or watches_changed:

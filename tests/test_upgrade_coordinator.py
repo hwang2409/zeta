@@ -361,6 +361,100 @@ async def test_a_host_that_cannot_drain_aborts_without_waiting_or_changing(world
     assert repo.head() == repo.old and epoch(home) == OLD_EPOCH and backups(home) == []
 
 
+class _TickFence:
+    """A fence that runs one table step per watch tick, after the announce and before the request check."""
+
+    def __init__(self, steps):
+        self.steps = steps
+        self.roots = ("lead",)
+        self.ticks = 0
+        self.refreshed: set[int] = set()
+        self.done = asyncio.Event()
+
+    async def refresh(self):
+        self.refreshed.add(self.ticks)
+
+    def session_ids(self):
+        return self.roots
+
+    def close_admission(self):
+        pass
+
+    def reopen_admission(self):
+        pass
+
+    def declined(self):
+        return None
+
+    def inventory(self):
+        if self.ticks < len(self.steps):
+            self.steps[self.ticks](self)
+        elif self.ticks == len(self.steps):
+            self.done.set()
+        self.ticks += 1
+        return ()
+
+
+@pytest.mark.asyncio
+async def test_an_idle_watch_reads_owners_only_on_root_changes_and_sees_each_request_in_its_tick(world, monkeypatch):
+    home, _ = world
+    build = life.Build("0" * 40, "/fixture/src/zeta/__init__.py", "/fixture/bin/python")
+    records = home / "run" / "upgrade"
+
+    def write(attempt_id, *, keep_mtime=False):
+        def step(fence):
+            before = os.stat(records)
+            attempt = life.Attempt(attempt_id * 32, life.identify_home(home), build, build, OLD_EPOCH, OLD_EPOCH)
+            with life._receipt.home_dir(home) as (fd, _), life._receipt.records(fd) as directory:
+                life._receipt.publish(directory, watch.request_name(attempt.attempt_id), {
+                    "attempt": asdict(attempt), "drain_until": 4e9, "park_until": 4e9})
+            if keep_mtime:  # a coarse clock: the new name shares the directory mtime of the last look
+                os.utime(records, ns=(before.st_atime_ns, before.st_mtime_ns))
+                assert os.stat(records).st_mtime_ns == before.st_mtime_ns
+        return step
+
+    def remove(attempt_id):
+        return lambda fence: os.unlink(records / watch.request_name(attempt_id * 32))
+
+    def roots(*names):
+        return lambda fence: setattr(fence, "roots", names)
+
+    def both(*steps):
+        return lambda fence: [step(fence) for step in steps]
+
+    def nothing(fence):
+        pass
+
+    # (step during the tick, owners read this tick, requests handed to the drain this tick)
+    table = [
+        (nothing, True, ""),                          # first look: no presence yet
+        (write("a"), False, "a"),                     # idle, unchanged roots: no owner read; a new request
+        (write("b", keep_mtime=True), True, "b"),     # the decline republishes; same-mtime request still seen
+        (roots("lead", "second"), True, ""),          # a root added during a tick ...
+        (nothing, True, ""),                          # ... is read on the next
+        (roots("lead"), False, ""),                   # a root removed ...
+        (both(write("c"), remove("c")), True, ""),    # ... is read on the next; a request gone before the look
+        (remove("a"), False, ""),                     # a seen request removed: nothing new
+        (write("d"), False, "d"),
+    ]
+    fence = _TickFence([step for step, _, _ in table])
+    delivered: dict[int, str] = {}
+
+    async def drain(request: watch.Request) -> bool:
+        delivered[fence.ticks - 1] = delivered.get(fence.ticks - 1, "") + request.attempt.attempt_id[0]
+        return False
+
+    monkeypatch.setattr(watch, "POLL_SECONDS", 0)
+    watcher = asyncio.create_task(watch.watch(home=home, surface="serve", fence=fence, drain_host=drain))
+    try:
+        await await_or_fail(fence.done.wait(), timeout=hang_guard(10), what="watch ticks")
+    finally:
+        watcher.cancel()
+        await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), hang_guard(10))
+    observed = [(tick in fence.refreshed, delivered.get(tick, "")) for tick in range(len(table))]
+    assert observed == [(refresh, ids) for _, refresh, ids in table]
+
+
 def test_a_request_for_another_home_is_not_taken(world, tmp_path, monkeypatch):
     home, repo = world
     other = tmp_path.resolve() / "other"

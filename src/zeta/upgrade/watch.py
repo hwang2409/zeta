@@ -65,7 +65,25 @@ def _withdraw(home: Path) -> None:
         _receipt.remove(hosts, f"{os.getpid()}.json")
 
 
+def _unseen_request(home: Path, seen: set[str]) -> bool:
+    """A cheap unchecked look at the request names, so an idle tick skips the checked open and ACL reads.
+
+    A name, not the directory's mtime: a request is renamed into place, so its name is listed from that
+    rename on, while a coarse filesystem clock can give two changes the same mtime. What the name holds,
+    and whether the directory is safe, the checked read decides.
+    """
+    try:
+        names = os.listdir(home / "run" / "upgrade")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return any(name.endswith(REQUEST) and name.removesuffix(REQUEST) not in seen for name in names)
+
+
 def _requests(home: Path, seen: set[str]) -> Request | None:
+    if not _unseen_request(home, seen):
+        return None
     with _receipt.home_dir(home) as (fd, identity), _receipt.records(fd) as records:
         for name in sorted(os.listdir(records)):
             attempt_id = name.removesuffix(REQUEST)
@@ -95,8 +113,13 @@ Presence = tuple[tuple[str, ...], bool]
 async def announce(home: Path, surface: lifecycle.Surface, fence: WatchedFence,
                    published: Presence | None = None) -> Presence | None:
     """Publish presence when it changed. A host awaits the first one before it serves, so its
-    home writes happen at startup and on host state changes (busy or idle)."""
-    await fence.refresh()
+    home writes happen at startup and on host state changes (busy or idle).
+
+    An idle host whose roots did not change already holds their owners, so it reads them again only
+    when its root set changes or it is not idle; a drain reads them itself on each check.
+    """
+    if published != (fence.session_ids(), True):
+        await fence.refresh()
     state = (fence.session_ids(), fence.inventory() is not None)
     if state != published:
         await asyncio.to_thread(_presence, home, surface, *state)
