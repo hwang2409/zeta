@@ -7,6 +7,7 @@ owner and the observers faster than one loop turn can write them.
 from __future__ import annotations
 
 import asyncio
+import functools
 import socket
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from tests.support.replay_transport import (
 from tests.support.sockets import short_socket_path
 from zeta.protocol.types import TextContent, ToolCall
 from zeta.server import ZetaServer, session_replay
+from zeta.server import transport as serve_transport
 from zeta.server.protocol import EventDescriptor
 from zeta.server.server import _Client
 from zeta.server.session_replay import output as replay_output
@@ -32,6 +34,15 @@ pytest_plugins = ("tests.support.socket_fixtures",)
 
 TRANSPORTS: tuple[Transport, ...] = ("unix", "websocket")
 FEATURES = ("session_replay_seq", "child_runs", "child_run_events", "child_recovery")
+
+
+@pytest.fixture(autouse=True)
+def _keepalive_pings_without_a_pong_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These clients share serve's loop, so the kernel buffers a whole burst ahead of them and
+    a pong waits behind it. On a slow runner that lag passes the 20 s pong deadline and serve
+    closes a fast reader mid-burst, which is not the eviction under test (ZETA-657)."""
+    # test-contract: seam serve still pings; an in-process client's pong lag is serve's own load
+    monkeypatch.setattr(serve_transport, "serve", functools.partial(serve_transport.serve, ping_timeout=None))
 
 
 def _server(tmp_path: Path, transport: Transport, width: int) -> ZetaServer:
