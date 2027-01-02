@@ -744,7 +744,8 @@ while not marker.exists():
 """
 
 
-def test_a_closed_host_that_exited_is_started_again_in_its_tmux_window(world, tmp_path):
+@pytest.mark.parametrize("alone", [False, True], ids=["beside-a-window", "only-window-of-its-session"])
+def test_a_closed_host_that_exited_is_started_again_in_its_tmux_window(world, tmp_path, alone):
     import shutil
 
     if shutil.which("tmux") is None:
@@ -763,12 +764,21 @@ def test_a_closed_host_that_exited_is_started_again_in_its_tmux_window(world, tm
                               timeout=hang_guard(10)).stdout
 
     def windows():
-        return tmux("list-windows", "-t", "=work", "-F", "#{window_index}").split()
+        # tmux ends the session with its only window: then it has none.
+        listed = subprocess.run(["tmux", "-S", str(socket), "list-windows", "-t", "=work", "-F", "#{window_index}"],
+                                capture_output=True, text=True, check=False, timeout=hang_guard(10))
+        return listed.stdout.split()
 
+    host_argv = [str(program), str(home), json.dumps(asdict(build)), str(marker)]
     try:
-        tmux("new-session", "-d", "-s", "work", "sleep 600")
-        tmux("new-window", "-d", "-t", "=work:3", "-c", str(work), str(program), str(home),
-             json.dumps(asdict(build)), str(marker))
+        tmux("new-session", "-d", "-s", "keep", "sleep 600")  # keeps the server up when `work` ends
+        if alone:
+            first = tmux("new-session", "-d", "-P", "-F", "#{window_index}", "-s", "work", "-c", str(work),
+                         *host_argv).strip()
+            tmux("move-window", "-s", f"=work:{first}", "-t", "=work:3")
+        else:
+            tmux("new-session", "-d", "-s", "work", "sleep 600")
+            tmux("new-window", "-d", "-t", "=work:3", "-c", str(work), *host_argv)
         deadline = time.monotonic() + hang_guard(30)
         while not (hosts := coordinator._hosts(home)) and time.monotonic() < deadline:
             # test-contract: latency the host runs in a tmux pane with no readiness signal
@@ -1062,11 +1072,12 @@ async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope
         coordinator._write_journal(home, coordinator.Journal(
             "b" * 32, "aborted", str(tmp_path), "1" * 40, "2" * 40, OLD_EPOCH, TARGET_EPOCH, False,
             [{"pid": partial, "surface": "tui", "roots": [mine, other], "idle": True, "sha": "1" * 40},
-             {"pid": foreign, "surface": "tui", "roots": [hidden], "idle": True, "sha": "1" * 40}],
-            step="aborted", parked=[partial, foreign], reopened=[foreign], recreated=[foreign],
-            failed=[f"pid {partial} reopened as an ordinary launch after waiter failed: ValueError: {mine}",
-                    f"pid {foreign} reopened as an ordinary launch after waiter failed: ValueError: x"],
+             {"pid": foreign, "surface": "tui", "roots": [hidden], "idle": True, "sha": "1" * 40, "recreated": True}],
+            step="aborted", parked=[partial, foreign], reopened=[foreign],
             error=f"tui pid {partial} ({mine}, {other}) was still busy; tui pid {foreign} ({hidden}) could not drain"))
+        for pid, message in ((partial, mine), (foreign, "x")):
+            _publish_record(home, f"{'b' * 32}.unknown-{pid}.failed.json",
+                            {"pid": pid, "stage": "waiter", "error": "ValueError", "message": message})
         await harness.server.start()
         reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path))
         harness.writers.append(writer)

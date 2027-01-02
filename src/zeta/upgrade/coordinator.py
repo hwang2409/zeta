@@ -25,7 +25,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -37,7 +37,6 @@ from ._provenance import Build, birth_of
 from .report import target_moved
 
 UPGRADE_LOCK = ".upgrade.lock"
-JOURNAL = "coordinator.json"
 APPLY_LOG = "apply.log"
 DRAIN_SECONDS = 600.0
 # The parked hosts' wait for an outcome: drain, backup, and migration together.
@@ -119,10 +118,11 @@ class Journal:
     error: str | None = None
     reopened: list[int] = field(default_factory=list)
     parked: list[int] = field(default_factory=list)  # hosts that closed and wait to relaunch
-    recreated: list[int] = field(default_factory=list)  # reopened hosts that exited: started again in their slot
-    failed: list[str] = field(default_factory=list)  # each reopen that fell back to an ordinary launch, and why
     backups_before: list[str] = field(default_factory=list)
     updated: float = 0.0
+
+
+_JOURNAL_KEYS = frozenset(item.name for item in fields(Journal))
 
 
 def _canonical(home: Path) -> Path:
@@ -137,8 +137,9 @@ def _canonical(home: Path) -> Path:
 def _read_journal(home: Path) -> Journal | None:
     try:
         with _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
-            raw = _receipt.read(records, JOURNAL)
-        return Journal(**raw)
+            raw = _receipt.read(records, _receipt.JOURNAL)
+        # A journal from a newer or older build may carry keys this one does not know.
+        return Journal(**{key: value for key, value in raw.items() if key in _JOURNAL_KEYS})
     except FileNotFoundError:
         return None
     except (*lifecycle._INVALID,) as exc:
@@ -148,7 +149,7 @@ def _read_journal(home: Path) -> Journal | None:
 def _write_journal(home: Path, journal: Journal) -> None:
     journal.updated = time.time()
     with _receipt.home_dir(home) as (fd, _), _receipt.records(fd, create=True) as records:
-        _receipt.replace(records, JOURNAL, asdict(journal))
+        _receipt.replace(records, _receipt.JOURNAL, asdict(journal))
 
 
 def _hosts(home: Path, *, prune: bool = False) -> tuple[Host, ...]:
@@ -744,28 +745,45 @@ def _finish(home: Path, journal: Journal, parked, say, timing: Timing) -> None:
     while waiting and time.monotonic() < deadline:
         live = _hosts(home)
         for pid, birth in list(waiting.items()):
-            roots = set(known.get(pid, {}).get("roots", ()))
-            others = {root for host in live if host.pid != pid for root in host.roots}
-            if pid in journal.recreated:
-                back = roots and any(roots <= set(host.roots) and host.build is not None and host.build.sha == sha
-                                     for host in live)
-            else:
-                back = any(host.pid == pid and host.birth == birth and host.build is not None
-                           and host.build.sha == sha for host in live)
-            if back or (roots and roots <= others and not _alive(pid, birth)):
+            host = known.get(pid, {})
+            if _back(host, pid, birth, sha, live):
                 del waiting[pid]
                 journal.reopened.append(pid)
-            elif pid not in journal.recreated and not _alive(pid, birth):
-                pane = known.get(pid, {}).get("pane")
-                if pane is not None and roots and _pane.recreate(pane):
-                    journal.recreated.append(pid)
-                    say(f"{known[pid]['surface']} pid {pid} exited; started it again in its tmux slot")
+            elif not host.get("recreated") and not _alive(pid, birth):
+                if _recreate(host, pid, say):
                     deadline = max(deadline, time.monotonic() + timing.reopen)
                 else:
                     del waiting[pid]  # `status` names its resume command
         time.sleep(0.2)
-    journal.failed = _failures(home, journal.attempt_id)
     _step(home, journal, say, journal.state)
+
+
+def _back(host: dict, pid: int, birth: str, sha: str, live: tuple[Host, ...]) -> bool:
+    """The waiting host runs `sha` again: as itself, or once started again, as its roots' new host.
+
+    It also counts as back when it exited and other hosts have all its roots open now.
+    """
+    roots = set(host.get("roots", ()))
+    if host.get("recreated"):
+        same = bool(roots) and any(roots <= set(item.roots) and _on(item, sha) for item in live)
+    else:
+        same = any(item.pid == pid and item.birth == birth and _on(item, sha) for item in live)
+    others = {root for item in live if item.pid != pid for root in item.roots}
+    return same or bool(roots) and roots <= others and not _alive(pid, birth)
+
+
+def _on(host: Host, sha: str) -> bool:
+    return host.build is not None and host.build.sha == sha
+
+
+def _recreate(host: dict, pid: int, say) -> bool:
+    """Start a host that exited in its recorded tmux slot; False when it has none."""
+    pane = host.get("pane")
+    if pane is None or not host.get("roots") or not _pane.recreate(pane):
+        return False
+    host["recreated"] = True  # in its journal host entry, which older builds keep opaque
+    say(f"{host['surface']} pid {pid} exited; started it again in its tmux slot")
+    return True
 
 
 def _failures(home: Path, attempt_id: str) -> list[str]:
@@ -833,8 +851,11 @@ def status(home: Path) -> dict:
     journal.backup = _new_backup(home, journal)
     view = {key: getattr(journal, key) for key in (
         "attempt_id", "step", "from_sha", "to_sha", "from_epoch", "to_epoch", "backup", "error",
-        "reopened", "parked", "recreated", "failed", "updated")}
-    view["hosts"] = [{key: value for key, value in host.items() if key != "pane"} for host in journal.hosts]
+        "reopened", "parked", "updated")}
+    view["hosts"] = [{key: value for key, value in host.items() if key not in ("pane", "recreated")}
+                     for host in journal.hosts]
+    view["recreated"] = [host["pid"] for host in journal.hosts if host.get("recreated")]
+    view["failed"] = _failures(home, journal.attempt_id)
     log = home / "run" / "upgrade" / APPLY_LOG
     view["log"] = str(log) if log.is_file() else None
     return {"state": state, "running": running, "attempt": view, "steps": _steps(home, journal, state)}

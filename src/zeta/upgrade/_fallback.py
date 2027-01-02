@@ -1,8 +1,9 @@
 """A parked host that cannot reopen through its handoff starts as an ordinary launch.
 
 A failure between park and host startup never ends the host: it leaves
-`run/upgrade/<attempt>.<generation>.failed.json` (the stage, the exception class,
-and a short message; never argv or environment) and then runs its same command
+`run/upgrade/<attempt>.<generation>.failed.json` (`<attempt>.unknown-<pid>` when
+its handoff is unreadable; the stage, the exception class, and a short message;
+never argv or environment) and then runs its same command
 without the handoff. That ordinary launch keeps every launch fence: the install
 lock and the recovery refusal.
 """
@@ -23,14 +24,23 @@ _EXEC_SECONDS = 5.0  # a tool reinstall can replace the launcher while we exec i
 
 
 def record(home: Path | None, key: str | None, stage: str, error: BaseException) -> None:
-    """Best effort: a failure to record never stops the fallback."""
+    """Best effort: a failure to record never stops the fallback.
+
+    With no readable handoff, the record belongs to the coordinator journal's attempt,
+    so `status` shows it with that attempt; with no attempt at all there is none to keep.
+    """
     if home is None:
         return
     pid = os.getpid()
     message = (str(error).splitlines() or [""])[0][:200]
-    with suppress(OSError, ValueError, TypeError), _receipt.home_dir(home) as (fd, _), \
+    with suppress(OSError, ValueError, TypeError, KeyError), _receipt.home_dir(home) as (fd, _), \
             _receipt.records(fd, create=True) as records:
-        _receipt.replace(records, f"{key or f'unknown.{pid}'}{FAILED}",
+        if key is None:
+            attempt_id = _receipt.read(records, _receipt.JOURNAL)["attempt_id"]
+            if not isinstance(attempt_id, str) or not attempt_id.isalnum():
+                return
+            key = f"{attempt_id}.unknown-{pid}"
+        _receipt.replace(records, f"{key}{FAILED}",
                          {"pid": pid, "stage": stage, "error": type(error).__name__, "message": message})
 
 

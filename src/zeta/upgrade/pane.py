@@ -81,7 +81,8 @@ def recreate(pane: dict) -> bool:
     """Start the recorded command again in the recorded slot; True once tmux started it.
 
     A dead pane that tmux kept is respawned; else the command gets a new pane in its
-    window, or a new window at its index when the window closed with it.
+    window, a new window at its index when the window closed with it, or a new session
+    with that window when it was the session's only one.
     """
     try:
         socket, target, session, cwd = pane["socket"], pane["pane"], pane["session"], pane["cwd"]
@@ -95,11 +96,21 @@ def recreate(pane: dict) -> bool:
     window = f"={session}:{index}"
     # `display -t` falls back to another pane or window when its target is gone: list instead.
     dead = f"{target}\t1" in (_tmux(socket, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_dead}") or "").split("\n")
-    windows = (_tmux(socket, "list-windows", "-t", f"={session}", "-F", "#{window_index}") or "").split()
+    windows = _tmux(socket, "list-windows", "-t", f"={session}", "-F", "#{window_index}")
     if dead:
-        command = ["respawn-pane", "-t", target, *start]
-    elif str(index) in windows:
-        command = ["split-window", "-d", "-t", window, *start]
-    else:
-        command = ["new-window", "-d", "-t", window, *start]
-    return _tmux(socket, *command) is not None
+        return _tmux(socket, "respawn-pane", "-t", target, *start) is not None
+    if windows is None:
+        return _new_session(socket, session, index, start)
+    if str(index) in windows.split():
+        return _tmux(socket, "split-window", "-d", "-t", window, *start) is not None
+    return _tmux(socket, "new-window", "-d", "-t", window, *start) is not None
+
+
+def _new_session(socket: str, session: str, index: int, start: list[str]) -> bool:
+    # tmux ended the session with its only window: start it again, then move the window to its index.
+    made = _tmux(socket, "new-session", "-d", "-P", "-F", "#{window_index}", "-s", session, *start)
+    if made is None:
+        return False
+    if made != str(index):
+        _tmux(socket, "move-window", "-s", f"={session}:{made}", "-t", f"={session}:{index}")
+    return True
