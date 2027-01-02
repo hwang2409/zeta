@@ -157,9 +157,17 @@ def test_user_git_config_entries_are_kept_and_children_off_still_get_the_git_env
     [result] = run(layout, off, work, "env; git config user.name")
     stdout = result["structuredContent"]["stdout"]
     assert "GIT_CONFIG_COUNT=4\n" in stdout and "GIT_CONFIG_KEY_3=maintenance.auto\n" in stdout
+    assert "GIT_OPTIONAL_LOCKS=0\n" in stdout
     assert stdout.endswith("kept\n")
     assert result["structuredContent"]["sandbox"] == {"state": "off", "reason": None}
     assert "zeta sandbox: off; writes are not restricted." in result["content"][0]["text"]
+
+
+def test_child_git_env_sets_git_optional_locks() -> None:
+    """Sandboxed children skip git's optional index-refresh locks on read commands."""
+    env: dict[str, str] = {}
+    ChildWriteScope("on", None).apply_env(env)
+    assert env.get("GIT_OPTIONAL_LOCKS") == "0"
 
 
 @pytest.mark.parametrize("relative", ["checkout/src", "home/.zeta/agents", "home/.zeta/projects/p1"])

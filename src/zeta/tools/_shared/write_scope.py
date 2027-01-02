@@ -157,6 +157,7 @@ class ChildWriteScope:
             environment[f"GIT_CONFIG_KEY_{index}"] = key
             environment[f"GIT_CONFIG_VALUE_{index}"] = value
         environment["GIT_CONFIG_COUNT"] = str(count + len(_CHILD_GIT_CONFIG))
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
         if self.tmux_dir is not None:
             environment["TMUX_TMPDIR"] = self.tmux_dir
 
