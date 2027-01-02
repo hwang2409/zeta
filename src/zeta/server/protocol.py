@@ -241,16 +241,11 @@ class ErrorDescriptor(Enum):
         "session_id_ambiguous",
         "the session id prefix matches more than one session",
     )
-    SESSION_MISMATCH = (
-        -32003,
-        "session_mismatch",
-        "the requested session is not the attached session",
-    )
-    MCP_TOOL_REFRESH_FAILED = (
-        -32005,
-        "mcp_tool_refresh_failed",
-        "an MCP tools/list refresh failed",
-    )
+    SESSION_MISMATCH = (-32003, "session_mismatch", "the requested session is not the attached session")
+    MCP_TOOL_REFRESH_FAILED = (-32005, "mcp_tool_refresh_failed", "an MCP tools/list refresh failed")
+    PROFILE_NOT_FOUND = (-32602, "profile_not_found", "the requested agent profile does not exist")
+    INVALID_PROFILE = (-32602, "invalid_profile", "the requested agent profile cannot be used for a root session")
+    MODEL_CLASS_NOT_FOUND = (-32602, "model_class_not_found", "the requested model class does not exist")
     INVALID_TELEMETRY_PARAMS = (-32602, "invalid_params", "telemetry read parameters or cursor are invalid")
     INVALID_STATE_PARAMS = (-32602, "invalid_params", "state read parameters or cursor are invalid")
     STATE_READ_UNAVAILABLE = (-32005, "state_unavailable", "stored state is not available to read")
@@ -370,6 +365,7 @@ class FeatureDescriptor(StrEnum):
     SESSION_TREE_BUDGET_WINDOWS_V1 = "session_tree_budget_windows_v1", ("session_tree_budget_v1",)
     SESSION_TREE_BUDGET_SET_V1 = "session_tree_budget_set_v1", ("session_tree_budget_v1",)
     NEW_SESSION_SETTINGS = "new_session_settings"
+    NEW_SESSION_PROFILE_V1 = "new_session_profile_v1"
     USER_MESSAGE_EVENT = "user_message_event"
     USER_MESSAGE_DELIVERY_ID = "user_message_delivery_id"
     SEND_IMAGES_DELIVERY_ID = "send_images_delivery_id"

@@ -51,6 +51,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.SESSION_CWD: '`new_session` accepts `cwd`',
     FeatureDescriptor.NEW_SESSION_SETTINGS: '`new_session` accepts `approval_mode` (with `model`) as an initial setting',
+    FeatureDescriptor.NEW_SESSION_PROFILE_V1: (
+        '`new_session` accepts optional `profile` (agent profile name) and `model_class` '
+        '(configured or packaged class); explicit `model` wins over both'
+    ),
     FeatureDescriptor.USER_MESSAGE_EVENT: '`send`, `steer`, and `send_images` emit `user_message`',
     FeatureDescriptor.USER_MESSAGE_DELIVERY_ID: (
         'with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events '

@@ -13,6 +13,7 @@ from typing import Any
 
 from ...config.tool_policy import validate_tool_patterns
 from ...models.catalog import OpenAIModelName
+from ...models.classes import is_valid_model_class_name
 from ...relay.address import canonical_relay_assignment_senders, valid_address
 from ...skills import SkillCatalog
 from ...skills.agent_catalog import AgentCatalog
@@ -116,6 +117,8 @@ class SessionMetadata:
     project_id: str | None = None
     project_role: str | None = None
     parent_session_id: str | None = None
+    profile: str | None = None
+    model_class: str | None = None
     relay_address: str | None = None
     relay_assignment_senders: tuple[str, ...] = ()
     _relay_assignment_senders_stored: bool = field(
@@ -163,6 +166,8 @@ class SessionMetadata:
         project_id: str | None = None,
         project_role: str | None = None,
         parent_session_id: str | None = None,
+        profile: str | None = None,
+        model_class: str | None = None,
         project_memory_offset: int | None = None,
         project_memory_length: int | None = None,
         project_memory_digest: str | None = None,
@@ -198,6 +203,8 @@ class SessionMetadata:
             project_id=project_id,
             project_role=project_role,
             parent_session_id=parent_session_id,
+            profile=profile,
+            model_class=model_class,
             project_memory_offset=project_memory_offset,
             project_memory_length=project_memory_length,
             project_memory_digest=project_memory_digest,
@@ -304,6 +311,12 @@ class SessionMetadata:
         project_id = value.get("project_id")
         project_role = value.get("project_role")
         parent_session_id = value.get("parent_session_id")
+        profile = value.get("profile")
+        model_class = value.get("model_class")
+        if profile is not None and (type(profile) is not str or not profile):
+            raise SessionError(f"session profile is invalid: {path}")
+        if model_class is not None and not is_valid_model_class_name(model_class):
+            raise SessionError(f"session model class is invalid: {path}")
         if any(
             item is not None and (type(item) is not str or not item)
             for item in (project_id, project_role, parent_session_id)
@@ -450,6 +463,8 @@ class SessionMetadata:
             project_id=project_id,
             project_role=project_role,
             parent_session_id=parent_session_id,
+            profile=profile,
+            model_class=model_class,
             relay_address=relay_address,
             relay_assignment_senders=relay_assignment_senders,
             _relay_assignment_senders_stored=has_relay_senders,
@@ -491,6 +506,8 @@ class SessionMetadata:
             "project_id": self.project_id,
             "project_role": self.project_role,
             "parent_session_id": self.parent_session_id,
+            **({"profile": self.profile} if self.profile is not None else {}),
+            **({"model_class": self.model_class} if self.model_class is not None else {}),
             **({"relay_address": self.relay_address} if self.relay_address is not None else {}),
             "relay_authority": "information",
             "project_memory_offset": self.project_memory_offset,

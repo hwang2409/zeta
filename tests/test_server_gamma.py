@@ -1348,6 +1348,8 @@ def test_documented_session_metadata_matches_the_serializer() -> None:
     project = SessionMetadata.new(
         **common,
         project_id="project_1",
+        profile="explore",
+        model_class="default",
         tool_allow=("read",),
         tool_allow_layers=(("read",), ("read", "bash")),
     ).to_dict()

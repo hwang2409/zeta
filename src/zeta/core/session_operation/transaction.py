@@ -7,7 +7,7 @@ import fcntl
 import os
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ...storage_format import StorageFeature, feature_enabled
 from ..session_execution import RUNTIME_LEASE_NAME, execution_owner_state
@@ -51,6 +51,17 @@ class PreparedInitialSession:
     tool_allow_layers: tuple[tuple[str, ...], ...] = ()
     compaction_budget: int = 200_000
     budget_pinned: bool = False
+    profile: str | None = None
+    model_class: str | None = None
+    system_prompt: str = ""
+    context_files: tuple[str, ...] = ()
+    skill_catalog: Any = None
+    agent_catalog: Any = None
+    project_memory_offset: int | None = None
+    project_memory_length: int | None = None
+    project_memory_digest: str | None = None
+    prompt_recipe: str | None = None
+    prompt_components: dict[str, dict[str, int | str]] | None = None
 
 
 @dataclass(slots=True)
@@ -215,6 +226,13 @@ async def create_or_recover(manager, identity, prepare, resident):
             tool_allow=creation.tool_allow, tool_deny=creation.tool_deny,
             tool_allow_layers=creation.tool_allow_layers, compaction_budget=creation.compaction_budget,
             budget_pinned=creation.budget_pinned,
+            profile=creation.profile, model_class=creation.model_class,
+            system_prompt=creation.system_prompt, context_files=creation.context_files,
+            skill_catalog=creation.skill_catalog, agent_catalog=creation.agent_catalog,
+            project_memory_offset=creation.project_memory_offset,
+            project_memory_length=creation.project_memory_length,
+            project_memory_digest=creation.project_memory_digest,
+            prompt_recipe=creation.prompt_recipe, prompt_components=creation.prompt_components,
             _session_id=session_id, _publication_attempt=attempt, _pending_operation=pending,
         )
         try:
