@@ -3268,12 +3268,13 @@ def check_browser(
         expect(page.locator("#masthead-signed-in")).to_have_text("This Mac")
         expect(page.locator("#list-status")).to_contain_text("No sessions on this server yet.")
         assert page.locator("input[type=password]").count() == 0
-        page.keyboard.press("Tab")
-        expect(page.get_by_role("link", name="Skip to sessions")).to_be_focused()
-        page.screenshot(path=artifacts / "01-before-connect.png")
+        # with no session rows, the signed-in page puts focus on the catalog heading
+        expect(page.locator("#catalog-title")).to_be_focused()
+        page.screenshot(path=artifacts / "01-connected-empty.png")
 
         seed(home / "zeta", home)
-        page.get_by_role("button", name="Refresh").click()
+        page.reload()  # the project list is read once per connection
+        expect(page.locator("#connection")).to_have_text("Connected")
         expect(page.get_by_role("listitem")).to_have_count(20)
         expect(page.get_by_text("Stored", exact=True)).to_have_count(20)
         expect(page.get_by_role("button", name="First line fallback second line trimmed")).to_be_visible()

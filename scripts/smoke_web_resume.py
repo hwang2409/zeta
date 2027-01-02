@@ -256,4 +256,4 @@ def check_resume(endpoint: str, artifacts: Path) -> None:
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait(timeout=5)
-    print("R1 resume smoke: parked root row, Resume open, observer hidden, and edge cases passed")
+    print("R1 resume smoke: parked root row, Resume open, and edge cases passed")
