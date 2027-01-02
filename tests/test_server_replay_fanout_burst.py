@@ -23,7 +23,9 @@ from tests.support.replay_transport import (
 from tests.support.sockets import short_socket_path
 from zeta.protocol.types import TextContent, ToolCall
 from zeta.server import ZetaServer, session_replay
+from zeta.server.protocol import EventDescriptor
 from zeta.server.server import _Client
+from zeta.server.session_replay import output as replay_output
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -207,6 +209,69 @@ async def test_a_stuck_observer_is_still_evicted_within_the_record_cap(
         )
     finally:
         release.set()
+        for client in clients:
+            await client.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_a_write_older_than_the_stall_time_keeps_up_while_its_peer_reads(
+    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy loop or host makes a fast peer's write wait past the stall time; only a
+    peer that reads none of its backlog for that long has stopped (ZETA-657)."""
+    # test-contract: seam a short stall time stands in for a slow runner
+    monkeypatch.setattr(replay_output, "WRITER_STALL_SECONDS", 0.05)
+    server = _server(tmp_path, transport, 1)
+    await server.start()
+    clients: list[ReplayClient] = []
+    try:
+        owner = await connect_replay(server, transport)
+        clients.append(owner)
+        await negotiate(owner, extra=FEATURES, protocol_version="1.2")
+        created = await owner.request(2, "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        assert "error" not in await owner.request(3, "session_history_and_subscribe", {"session_id": session_id})
+        observer = await _joined(server, transport, session_id, observer=True)
+        clients.append(observer)
+        connections = server.connections
+        state = next(state for state in connections._connections.values() if state.role == "observer")
+        output, stream = state.output, connections.replay.stream_id(state.connection)
+        assert output is not None and stream is not None
+        transport_buffer = state.connection.writer.transport
+        # test-contract: seam a write waits until its peer read the whole backlog, so one read cannot end it
+        transport_buffer.set_write_buffer_limits(high=512_000, low=0)
+        peer_socket = observer.writer.transport
+
+        def pending() -> bool:
+            return output.current_write is not None and not output.current_write.done()
+
+        # the observer's socket reads nothing while frames arrive, so one write waits on its peer
+        peer_socket.pause_reading()
+        for _ in range(64):
+            connections.publish_connection(
+                state.connection, EventDescriptor.ASSISTANT_DELTA, session_id, delta="x" * 48_000,
+            )
+            await asyncio.sleep(0)
+            if pending():
+                break
+        assert pending(), "no write waited on the peer"
+        # test-contract: latency the stall rule ages a pending write on the loop clock
+        await asyncio.sleep(0.1)
+        assert not connections._stream_keeps_up(stream), "a peer that read nothing keeps up"
+        unread = transport_buffer.get_write_buffer_size()
+        # the peer reads again, and stops once the server's backlog moved
+        peer_socket.resume_reading()
+        for _ in range(100):
+            await asyncio.sleep(0)
+            if transport_buffer.get_write_buffer_size() < unread:
+                break
+        peer_socket.pause_reading()
+        assert transport_buffer.get_write_buffer_size() < unread, "the peer's read moved no bytes"
+        assert pending(), "the write finished: the peer read its whole backlog"
+        assert connections._stream_keeps_up(stream), "a peer that reads its backlog was called stalled"
+    finally:
         for client in clients:
             await client.close()
         await server.close()

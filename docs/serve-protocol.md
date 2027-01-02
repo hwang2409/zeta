@@ -6123,11 +6123,13 @@ error code and message. Provider status and origin remain internal.
   `evicted`; global pressure ends the largest holder first, so one slow
   connection does not end the other streams of its session. A burst from one
   loop turn (for example a parallel agent fan-out) is not a slow connection:
-  while a stream's connection is ready and its pending write is younger than
-  1.0 second, its record limits are 256 per stream and 1,024 globally. Past
+  while a stream's connection is ready and its peer read part of its pending
+  write within the last 1.0 second, its record limits are 256 per stream and
+  1,024 globally. Past
   256 global records the largest holder is still ended, unless it is such a
   fast stream; then the charge ends the largest stalled stream (one whose
-  connection is not ready or whose pending write is older than 1.0 second) or
+  connection is not ready or whose peer read none of its pending write for
+  1.0 second) or
   frees an ended stream's records; with none, a stream
   that does not keep up ends itself and any other charge is admitted up to
   the 1,024 limit. Byte

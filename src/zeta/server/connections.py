@@ -48,7 +48,7 @@ from .session_replay import (
     image_echo_handles,
 )
 from .session_replay.children import ChildRunProjection
-from .session_replay.output import ReplayOutput, _OutputFrame
+from .session_replay.output import ReplayOutput, _OutputFrame, unread_bytes
 from .session_replay.rows import RowFacts
 
 logger = logging.getLogger(__name__)
@@ -117,7 +117,9 @@ class _OutputState:
     writer_task: asyncio.Task[None] | None = None
     current_frame: _OutputFrame | None = None
     current_write: asyncio.Task[tuple[bool, FrameWriteCancelled | None]] | None = None
-    write_started: float = 0.0  # loop time current_write started
+    # loop time the peer last read part of the pending write's backlog, and that backlog
+    write_progress: float = 0.0
+    write_unread: int = 0
     ready: asyncio.Future[bool] | None = None
     callers_settled: asyncio.Event = field(default_factory=asyncio.Event)
     pending_callers: int = 0
@@ -847,7 +849,8 @@ class ConnectionRegistry(ReplayOutput):
         try:
             # eager: a write the peer accepts at once ends in this step, so one
             # writer turn drains a whole burst instead of one frame per few turns
-            output.write_started = self.loop.time()
+            output.write_progress = self.loop.time()
+            output.write_unread = unread_bytes(state.connection)
             output.current_write = asyncio.Task(
                 self._write_physical(state.connection, item.payload),
                 loop=self.loop,  # py3.12 Task(eager_start=True) needs an explicit loop

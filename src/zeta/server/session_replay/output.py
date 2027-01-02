@@ -38,8 +38,15 @@ from . import (
 if TYPE_CHECKING:
     from ..session_controllers import SessionUse
 
-# a peer whose one frame write has waited this long has stopped reading
+# a peer that has read none of its pending write's bytes for this long has stopped reading
 WRITER_STALL_SECONDS = 1.0
+
+
+def unread_bytes(connection: Any) -> int:
+    """Bytes the connection's transport still holds for its peer (0 if it cannot say)."""
+    transport = getattr(getattr(connection, "writer", None), "transport", None)
+    size = getattr(transport, "get_write_buffer_size", None)
+    return size() if callable(size) else 0
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +200,10 @@ class ReplayOutput:
         """An active stream whose ready writer keeps up: its backlog is one burst, not a slow peer.
 
         Writes start eagerly, so each writer turn drains the whole queue while the
-        peer reads. A write pending past WRITER_STALL_SECONDS means it stopped.
+        peer reads. A pending write waits for the peer to read the transport's
+        backlog; a peer that read none of it for WRITER_STALL_SECONDS stopped. A
+        peer that reads slower than a burst arrives still keeps up: time alone
+        also counts a busy loop or host, not the peer.
         """
         if not isinstance(key, str):
             return False
@@ -205,7 +215,13 @@ class ReplayOutput:
         if output is None or output.phase != "ready" or output.overflowed:
             return False
         write = output.current_write
-        return write is None or write.done() or self.loop.time() - output.write_started < WRITER_STALL_SECONDS
+        if write is None or write.done():
+            return True
+        unread, now = unread_bytes(state.connection), self.loop.time()
+        if unread < output.write_unread:
+            output.write_progress = now  # the peer read since the last check
+        output.write_unread = unread
+        return now - output.write_progress < WRITER_STALL_SECONDS
 
     def close_deferred_replay_when_done(
         self, session_id: str, task: asyncio.Task[Any]
