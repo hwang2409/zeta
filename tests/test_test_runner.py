@@ -139,7 +139,11 @@ def assert_not_running(pid: int) -> None:
     except ProcessLookupError:
         return
     if sys.platform == "linux":
-        state = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()[0]
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+        except FileNotFoundError:
+            return
+        state = stat.rpartition(b")")[2].split()[0]
         assert state in (b"Z", b"X"), f"pid {pid} still runs (state {state!r})"
         return
     # proc_pidinfo(PROC_PIDTBSDINFO) fails with ESRCH once a process has exited,
