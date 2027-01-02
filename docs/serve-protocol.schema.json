@@ -12424,6 +12424,10 @@
         "live_config_changed"
       ]
     },
+    "home_read_scope_v1": {
+      "implies": [],
+      "requires": []
+    },
     "home_settings_v1": {
       "implies": [],
       "requires": []
@@ -12719,6 +12723,12 @@
       "implies": [],
       "requires": []
     },
+    "state_sessions_query_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "telemetry_content_v1": {
       "implies": [],
       "requires": [
@@ -12829,6 +12839,12 @@
                 "const": "event"
               },
               "type": "array"
+            },
+            "read_scope": {
+              "enum": [
+                "home",
+                "launch"
+              ]
             },
             "requests": {
               "items": {
@@ -21592,6 +21608,18 @@
           "project_id": {
             "anyOf": [
               {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "query": {
+            "anyOf": [
+              {
+                "maxLength": 200,
                 "minLength": 1,
                 "type": "string"
               },

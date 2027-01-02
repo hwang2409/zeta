@@ -159,6 +159,8 @@ _RAW_DELETION = {
     # a removed worktree's receipt, in the repository's git dir
     ("worktrees/__init__.py", "_write_receipt_atomic", "unlink"),
     ("worktrees/__init__.py", "remove", "unlink"),
+    # the user's own launchd/systemd unit file on `zeta web uninstall`; not stored zeta data
+    ("web_service.py", "uninstall", "unlink"),
     # Private macOS executable alias staging temp and superseded build aliases; not stored session or project data.
     ("cli/process_name.py", "_materialize_alias", "unlink"),
     ("cli/process_name.py", "_cleanup_old_aliases", "unlink"),

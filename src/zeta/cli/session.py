@@ -36,6 +36,12 @@ def add_subcommand(commands: argparse._SubParsersAction) -> None:
         action="store_true",
         help="list only the sessions retention would delete now; read-only",
     )
+    listing.add_argument(
+        "--query",
+        metavar="TEXT",
+        default=None,
+        help="filter sessions by title, preview, cwd, or session id prefix",
+    )
     rename = verbs.add_parser("rename", help="set a session name (empty clears it)")
     rename.add_argument("session_id", help="session id or unique prefix")
     rename.add_argument("name", help="display name; pass an empty string to clear")
@@ -96,6 +102,9 @@ def run(
 
         return run_stats(args.session_id, as_json=args.json, out=out, err=err)
     if verb == "list" and args.retention_dry_run:
+        if args.query is not None:
+            print("zeta: --query cannot be combined with --retention-dry-run", file=err)
+            return 2
         return _run_retention_dry_run(out, err)
     if verb == "scrub":
         from ..core.store.session_scrub import SessionScrubError, scrub_sessions
@@ -109,7 +118,7 @@ def run(
         return 0
     manager = SessionManager(env_home())
     if verb == "list":
-        return _run_list(manager, out)
+        return _run_list(manager, out, err, query=args.query)
     if verb == "rename":
         try:
             metadata = manager.rename(args.session_id, args.name)
@@ -126,32 +135,115 @@ def run(
     return 2
 
 
-def _run_list(manager: SessionManager, out: IO[str]) -> int:
-    previews = manager.list_session_previews(limit=1000)
-    if not previews:
-        print("no stored zeta sessions", file=out)
-        return 0
-    header = f"{'ID':10}  {'AGE':>10}  {'NAME':20}  PREVIEW"
-    print(header, file=out)
-    for preview in previews:
-        age = format_relative_age(preview.updated_at)
-        name = (preview.name or "-")[:20]
+def _print_session_rows(
+    rows: list[tuple[str, str, str | None, str, bool, int | None]],
+    out: IO[str],
+) -> None:
+    print(f"{'ID':10}  {'AGE':>10}  {'NAME':20}  PREVIEW", file=out)
+    for session_id, updated_at, raw_name, preview_text, in_use, owner_pid in rows:
+        age = format_relative_age(updated_at)
+        name = (raw_name or "-")[:20]
         # Server preview is now the literal first user message with no
         # placeholder text — mirror the TUI/frontend client empty-state label here so
         # a session that has not sent its first turn still renders as
         # something readable, not a blank column (ZETA-134 review r2).
-        text = preview.preview or "(no user message)"
+        text = preview_text or "(no user message)"
         usage = ""
-        if preview.in_use:
-            usage = (
-                f" [in use, pid {preview.owner_pid}]"
-                if preview.owner_pid
-                else " [in use]"
+        if in_use:
+            usage = f" [in use, pid {owner_pid}]" if owner_pid else " [in use]"
+        print(f"{session_id[:8]:10}  {age:>10}  {name:20}{usage}  {text}", file=out)
+
+
+def _run_list(
+    manager: SessionManager,
+    out: IO[str],
+    err: IO[str],
+    *,
+    query: str | None = None,
+) -> int:
+    if query is not None:
+        return _run_query_list(manager, query, out, err)
+    previews = manager.list_session_previews(limit=1000)
+    if not previews:
+        print("no stored zeta sessions", file=out)
+        return 0
+    _print_session_rows(
+        [
+            (p.session_id, p.updated_at, p.name, p.preview, p.in_use, p.owner_pid)
+            for p in previews
+        ],
+        out,
+    )
+    return 0
+
+
+def _query_row_tuple(
+    manager: SessionManager, row: dict[str, object],
+) -> tuple[str, str, str | None, str, bool, int | None]:
+    from datetime import UTC, datetime
+
+    sid = str(row["session_id"])
+    updated_ns = int(row["updated_ns"])  # type: ignore[arg-type]
+    updated_at = datetime.fromtimestamp(updated_ns / 1_000_000_000, tz=UTC).isoformat()
+    title = row["title"]
+    preview = row["preview"]
+    try:
+        in_use, owner_pid = manager.session_owner_status(sid)
+    except SessionError:
+        in_use, owner_pid = False, None
+    return (
+        sid,
+        updated_at,
+        str(title) if title else None,
+        str(preview) if preview else "",
+        in_use,
+        owner_pid,
+    )
+
+
+def _run_query_list(
+    manager: SessionManager,
+    query: str,
+    out: IO[str],
+    err: IO[str],
+) -> int:
+    from ..read_page import InvalidParams
+    from ..server.protocol import MethodDescriptor, ProtocolError
+    from ..server.read_sessions import QUERY_MAX_CHARS, read_session_page
+
+    if not 1 <= len(query) <= QUERY_MAX_CHARS:
+        print(f"zeta: --query must be 1 to {QUERY_MAX_CHARS} characters", file=err)
+        return 2
+    rows: list[dict[str, object]] = []
+    cursor: str | None = None
+    while len(rows) < 1000:
+        page_limit = min(200, 1000 - len(rows))
+        params: dict[str, object] = {"query": query, "limit": page_limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        try:
+            page = read_session_page(
+                manager.home,
+                MethodDescriptor.STATE_SESSIONS,
+                params,
+                lambda _: True,
+                {},
+                session_query=True,
             )
-        print(
-            f"{preview.session_id[:8]:10}  {age:>10}  {name:20}{usage}  {text}",
-            file=out,
-        )
+        except InvalidParams as exc:
+            print(f"zeta: {exc}", file=err)
+            return 2
+        except ProtocolError as exc:
+            print(f"zeta: {exc}", file=err)
+            return 1
+        rows.extend(page["items"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    if not rows:
+        print("no matching stored zeta sessions", file=out)
+        return 0
+    _print_session_rows([_query_row_tuple(manager, row) for row in rows], out)
     return 0
 
 

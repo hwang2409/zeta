@@ -372,6 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
     from .project import add_subcommand as _add_project_subcommand
     from .session import add_subcommand as _add_session_subcommand
     from .usage import add_subcommand as _add_usage_subcommand
+    from .web import add_subcommand as _add_web_subcommand
 
     _add_session_subcommand(commands)
     _add_project_subcommand(commands)
@@ -379,6 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_decisions_subcommand(commands)
     _add_fleet_subcommand(commands)
     _add_usage_subcommand(commands)
+    _add_web_subcommand(commands)
 
     otel = commands.add_parser("otel", help="OpenTelemetry tools")
     otel_commands = otel.add_subparsers(dest="otel_action", required=True)
@@ -463,6 +465,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_parser.add_argument("--model", dest="serve_model")
     serve_parser.add_argument("--cwd", help="working directory for new sessions")
+    serve_parser.add_argument(
+        "--read-scope",
+        choices=("launch", "home"),
+        default="launch",
+        help="stored-session read scope: launch project only (default) or every session in the home",
+    )
     serve_parser.add_argument(
         "--approval-reconnect-grace",
         type=int,
@@ -1374,7 +1382,7 @@ def _main(
         from ..telemetry.receiver.reclaim import run_reclaim
         return run_reclaim(env_home())
     devices = args.command == "serve" and args.serve_devices is not None
-    if devices or args.command in {"session", "usage", "project", "inbox", "fleet"}:
+    if devices or args.command in {"session", "usage", "project", "inbox", "fleet", "web"}:
         from importlib import import_module
 
         return import_module(".devices" if devices else f".{args.command}", __package__).run(args)
@@ -1415,6 +1423,7 @@ def _main(
                 cli_yolo=args.yolo,
                 max_turns=args.max_turns,
                 approval_reconnect_grace=args.approval_reconnect_grace,
+                read_scope=args.read_scope,
             )
             asyncio.run(run_server(server))
             park_finished(command=(entrypoint, *original_argv))
