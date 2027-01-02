@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
 from ..accounts.home import AccountHomes, keep_request_admission
 from ..runtime.cleanup import CloseOnce, close_session
 from .bootstrap import surface_shutdown_notifications
+
+if TYPE_CHECKING:
+    from ..accounts.remote_login import LoginBroker
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,8 @@ class RuntimeCloseMixin:
         self._account_homes: AccountHomes | None = None
         self._close_task: CloseOnce | None = None
         self._stop_child_activity_watch: Callable[[], None] | None = None
+        # /accounts login: this process's host login broker, made on first use
+        self._host_logins: LoginBroker | None = None
 
     async def close(self) -> None:
         if self._closed:
@@ -54,6 +60,8 @@ class RuntimeCloseMixin:
     async def _close_runtime(self) -> None:
         self._closing = True
         await self._cancel_observer_start()
+        if self._host_logins is not None:
+            await self._host_logins.close()
         if (watch := getattr(self, "_upgrade_watch", None)) is not None:
             watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)

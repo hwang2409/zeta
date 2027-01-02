@@ -3390,6 +3390,41 @@ def test_machine_id_lock_create_race_enoent_is_retried(
     assert value == (home / ".machine-id").read_text(encoding="ascii").strip()
 
 
+@pytest.mark.platform
+def test_machine_id_replaced_after_open_is_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A concurrent repair can os.replace .machine-id after a reader opened the
+    # corrupt file: the reader's inode then has no link, which is not unsafe.
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / ".machine-id").write_text("corrupt\n", encoding="ascii")
+    repaired = "0123456789abcdef0123456789abcdef"
+    from zeta.fleet import machine_identity
+
+    real_open = os.open
+    replaced: list[str] = []
+
+    def racing_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == ".machine-id" and not replaced:
+            stage = home / ".machine-id.other.tmp"
+            stage.write_text(repaired + "\n", encoding="ascii")
+            stage.chmod(0o600)
+            os.replace(stage, home / ".machine-id")
+            replaced.append("replaced")
+        return fd
+
+    monkeypatch.setattr(machine_identity.os, "open", racing_open)
+    try:
+        value = _machine_id(home)
+    except RemoteSyncError as exc:
+        value = f"failed: {exc.__cause__!r}"
+    assert replaced == ["replaced"]
+    assert value == repaired, value
+    assert (home / ".machine-id").read_text(encoding="ascii").strip() == repaired
+
+
 def test_machine_id_temp_file_cleaned_after_write_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -34,7 +34,8 @@ RETIRE_CALLERS = {
     "parking.py:ParkedPairs.close",
     "handlers/lifecycle.py:_session_swap",
     "handlers/lifecycle.py:_Outgoing.leave",
-
+    # the role re-host worker's own pair, opened headless and never parked
+    "role_hosting.py:ServeRoleHosting.close_unadmitted",
 }
 # close state that only `SessionControllers` holds
 CLOSE_STATE = {"closing", "close_task", "closing_session_id", "_closing", "_close_pair", "closing_tasks"}

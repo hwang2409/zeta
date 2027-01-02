@@ -105,6 +105,12 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.project_inbox", "_directory_handles", "in-memory value"),
     ("zeta.project_inbox_replies.__init__", "_cached_reply_candidates", "in-memory value"),
     ("zeta.tools.todo.__init__", "_todo", "tool arguments"),
+    # watch tool and serve watch actions: request arguments, never persisted as given
+    ("zeta.agent.notifications", "watch_action", "tool arguments"),
+    ("zeta.watch.runtime", "action", "tool arguments"),
+    ("zeta.watch.service", "register", "tool arguments"),
+    # GitHub REST ruleset parameters; only the derived evidence is stored.
+    ("zeta.watch.github", "_policy", "rpc params"),
 )
 
 

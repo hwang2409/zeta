@@ -853,3 +853,24 @@ async def test_close_site_releases_its_borrow_and_returns(
         await _drain_left()
         for client in site.clients:
             await await_or_fail(_REAL_CLIENT.aclose(client), what="client close")
+
+
+async def test_cancelled_wait_at_its_deadline_logs_nothing() -> None:
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: seen.append(context))
+    waiter = asyncio.create_task(
+        must_complete_close.MonotonicDeadlineClock().wait_until(loop.time() - 1)
+    )
+    try:
+        # turn 1: the waiter arms its already-due timer
+        await asyncio.sleep(0)
+        # turn 2: this step runs before the timer, and cancels the waiter's future
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await await_or_fail(waiter, what="cancelled deadline wait")
+    finally:
+        loop.set_exception_handler(previous)
+    assert [context.get("exception") for context in seen] == []

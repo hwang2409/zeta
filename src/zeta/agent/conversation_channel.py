@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..accounts.pins import account_pin_key
+from ..accounts.registry import AccountId
 from ..accounts.session import SessionAccountContext
 from ..accounts.status import AccountStatus, account_status_text
 from ..core.agent_progress import (
@@ -42,6 +43,8 @@ from ..providers.rate_limit_hold import caller_outwaited
 from ..runtime.offload import await_joined_offload
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager
+
     from ..runtime.loop import AgentLoop
     from .background_owner import BackgroundAgentOwner
     from .child_run_owner import ChildRunTransitionOwner
@@ -183,6 +186,8 @@ class _DeliveryTarget:
     loop: asyncio.AbstractEventLoop
     flow: StepDeliveryFlow
     accepted: set[asyncio.Future[Any]] = field(default_factory=set)
+    fence: Callable[[], AbstractAsyncContextManager[None]] | None = None
+    withdrawn: bool = False
 
 
 def has_follow_up_loop(*, accepts_follow_ups: bool, background: bool) -> bool:
@@ -223,7 +228,8 @@ class HoldWake:
     A long hold is a stall with a known end. Re-probes that re-enter the hold
     are the same hold; a response, turn end, or error ends it. Foreground children
     record their status but do not wake their blocked parent. With ``failover``,
-    the first subscription hold of an episode tries the provider switch once.
+    each subscription hold runs Deciding once, and again on each pool wake (an
+    account became usable again); a continuing switch wakes no parent.
     """
 
     def __init__(
@@ -253,7 +259,7 @@ class HoldWake:
     async def start(self) -> None:
         await self._update_status(held=False)
 
-    async def _update_status(self, *, held: bool) -> None:
+    async def _update_status(self, *, held: bool, current_step: str | None = None) -> None:
         if self._store is None or not isinstance(self._accounts, SessionAccountContext):
             return
         statuses = await asyncio.to_thread(self._accounts.status_snapshot, held=held)
@@ -264,8 +270,8 @@ class HoldWake:
                 **self._status, "held": held, "usable_alternatives": 0,
                 "cached_used_percent": None,
             }
-        if self._status is not None:
-            self._store.update_agent_lifecycle(account_status=self._status)
+        if self._status is not None or current_step is not None:
+            self._store.update_agent_lifecycle(account_status=self._status, current_step=current_step)
 
     def held_account_text(self) -> str | None:
         if self._status is not None and self._status["held"]:
@@ -291,6 +297,9 @@ class HoldWake:
         ):
             return False
         hold = event.data
+        if hold.get("wake") == "pool":
+            # an account became usable again: Deciding runs, never a bare retry of the held account
+            self._attempted_this_hold = False
         if self._switched_from is not None and _held_on(hold) != self._switched_from:
             # a hold on the switch or move target is a new hold, not a repeat of the one that left
             self._woken = self._attempted_this_hold = False
@@ -307,20 +316,51 @@ class HoldWake:
         return True
 
     async def _try_switch(self, hold: Mapping[str, Any]) -> SwitchOutcome | None:
-        """Try an account move or provider switch once per subscription hold; either ends the hold."""
+        """Run Deciding once per subscription hold or pool wake; a commit ends the hold."""
         if self._failover is None or hold.get("limit") != "subscription" or self._attempted_this_hold:
             return None
         # inline on the only consumer task: the producer waits, so no event races the attempt
         self._attempted_this_hold = True
-        switch = await self._failover.attempt(hold, self._status)
-        if switch.continues:
-            self._accounts, self._status = switch.accounts, None
-            self._model = switch.record.get("to_model") or self._model
-            await self._publish(hold, switch)  # S7: the notice replaces this episode's wake
-            await self._failover.close_retired(switch.retired)  # S6
-            await self._update_status(held=False)
+        named = hold.get("account")
+        held = AccountId(*named.split(":", 1)) if isinstance(named, str) and ":" in named else None
+        switch = await self._failover.attempt("usage_limit", held)
+        if switch is not None and switch.continues:
+            await self.switched(switch)
+            # a stale repeat of the hold it left wakes nobody; a hold on the target is new
             self._woken, self._switched_from = True, _held_on(hold)
         return switch
+
+    @property
+    def failover(self) -> ChildFailover | None:
+        return self._failover
+
+    async def switched(self, switch: SwitchOutcome) -> None:
+        """Follow the child to the account or model it continues on."""
+        assert self._failover is not None
+        self._accounts, self._status = self._failover.accounts, None
+        self._model = switch.record.get("to_model") or self._model
+        resumed = switch.record.get("state") == "resumed"
+        await self._update_status(
+            held=False, current_step=f"resumed on {switch.record.get('to_account')}" if resumed else None,
+        )
+
+    async def waiting(self, step: str) -> None:
+        """A refused child with no target waits for the pool: held, so its quiet time is no stall."""
+        await self._update_status(held=True, current_step=step)
+
+    async def publish_waiting(
+        self, switch: SwitchOutcome, *, provider: str, limit: str, until: float, reset_known: bool,
+    ) -> None:
+        """Wake the parent once for a refused child with no target and no provider hold."""
+        if self._channel is None or self._woken:
+            return
+        self._woken = True
+        now = time.time()
+        await self._publish({
+            "provider": provider,
+            "account": switch.record.get("from_account"), "limit": limit, "until": until,
+            "retry_after": max(until - now, 0.0), "reset_known": reset_known,
+        }, switch)
 
     async def _publish(self, hold: Mapping[str, Any], switch: SwitchOutcome | None) -> None:
         if self._channel is None:
@@ -357,24 +397,9 @@ def _hold_text(
     child_instance_id: str, hold: Mapping[str, Any], account: str | None,
     status: AccountStatus | None, switch: SwitchOutcome | None, *, until: str, cause: str, observed_at: str,
 ) -> str:
-    """The parent's one hold notice: the move or switch it made, or why the child keeps waiting."""
+    """The parent's one hold notice: why the child keeps waiting (a continuing switch sends none)."""
     # with no provider reset, `until` is only the next check, never a reset
     reset = "no reset time from the provider" if hold.get("reset_known") is False else f"resets {until}"
-    if switch is not None and switch.record["state"] == "moved":
-        record = switch.record
-        return (
-            f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
-            f"({reset}) and moved to {record['to_account']} on the same model {record['to_model']}. "
-            "It keeps its worktree and conversation and continues."
-        )
-    if switch is not None and switch.continues:
-        record = switch.record
-        return (
-            f"child {child_instance_id} hit the subscription limit on {record['from_account'] or hold['provider']} "
-            f"({reset}) and switched from {record['from_model']} to {record['to_model']} on "
-            f"{record['to_account']}. It keeps its worktree and conversation and continues. "
-            "It will not switch back."
-        )
     if switch is not None:
         outcome = f"{switch.note} "
     elif account is not None:
@@ -384,15 +409,22 @@ def _hold_text(
         )
     else:
         outcome = "This child waits and retries. "
+    exhausted = switch is not None and switch.record.get("reason") == "exhausted"
     return (
         f"child {child_instance_id} is held by a {cause} on "
-        f"{account or hold['provider']} until {until} (as of {observed_at}); "
+        f"{account or hold['provider']} ({reset}; as of {observed_at}); "
         + (f"{account_status_text(status)}. " if status is not None else "")
         + outcome
-        + "A hold on one child does not mean the provider is exhausted."
-    )
+        + ("" if exhausted else "A hold on one child does not mean the provider is exhausted.")
+    ).strip()
 
 
+# a hold's ``limit`` -> the notice's reason and words; login and model come only from a failover wait
+_HOLD_CAUSES = {
+    "subscription": ("subscription_limit", "subscription limit"),
+    "login": ("login_required", "refused login"),
+    "model": ("model_unavailable", "model refusal"),
+}
 _HOLD_ENDS = frozenset(
     {StreamEventType.MESSAGE_START, StreamEventType.TURN_END, StreamEventType.ERROR}
 )
@@ -556,17 +588,21 @@ class ConversationChannel:
         """Take the deliveries still producing into ``store``'s released target."""
         return tuple(self._released_deliveries.pop(store, ()))
 
+    def has_delivery_flow(self, instance_id: str | None) -> bool:
+        return instance_id in self._delivery_targets
+
     def register_delivery_flow(
         self,
         instance_id: str | None,
         flow: StepDeliveryFlow,
         *,
         loop: asyncio.AbstractEventLoop | None = None,
+        fence: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ) -> None:
         if instance_id in self._delivery_targets:
             raise RuntimeError(f"delivery flow already registered: {instance_id!r}")
         self._delivery_targets[instance_id] = _DeliveryTarget(
-            loop or asyncio.get_running_loop(), flow
+            loop or asyncio.get_running_loop(), flow, fence=fence,
         )
         # cards already in the store (resume, recovery) were written before this target existed
         for entry in flow.store._delivery_fold.active_notifications.values():
@@ -581,11 +617,21 @@ class ConversationChannel:
                 if not stores:
                     self._question_stores.pop(child_id, None)
 
-    async def unregister_delivery_flow(self, instance_id: str | None) -> None:
-        target = self._delivery_targets.pop(instance_id, None)
-        if target is not None:
-            self._forget_question_store(target.flow.store)
-        if target is not None and target.accepted:
+    def _evict_delivery_flow(self, instance_id: str | None, flow: StepDeliveryFlow) -> None:
+        target = self._delivery_targets.get(instance_id)
+        if target is not None and target.flow is flow:
+            target.withdrawn = True
+            self._delivery_targets.pop(instance_id, None)
+            self._forget_question_store(flow.store)
+
+    async def unregister_delivery_flow(
+        self, instance_id: str | None, *, flow: StepDeliveryFlow | None = None,
+    ) -> None:
+        target = self._delivery_targets.get(instance_id)
+        if target is None or (flow is not None and target.flow is not flow):
+            return
+        self._evict_delivery_flow(instance_id, target.flow)
+        if target.accepted:
             await asyncio.gather(*tuple(target.accepted), return_exceptions=True)
 
     async def produce_to(
@@ -639,10 +685,25 @@ class ConversationChannel:
         return result
 
     async def _on_target_loop[T](self, target: _DeliveryTarget, work: Coroutine[Any, Any, T], /) -> T:
-        """Run ``work`` on the loop that owns ``target``'s store."""
+        """Run ``work`` on the loop that owns ``target``'s store, under its fence if it has one."""
+        fence = target.fence
+        if fence is not None:
+            async def fenced() -> T:
+                if target.withdrawn:
+                    work.close()
+                    raise LookupError("source delivery flow withdrawn")
+                async with fence():
+                    return await work
+
+            run: Coroutine[Any, Any, T] = fenced()
+        else:
+            run = work
         if target.loop is asyncio.get_running_loop():
-            return await work
-        future = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work, target.loop))
+            return await run
+        future = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(run, target.loop))
+        if fence is not None:
+            # Fenced delivery joins on the owner loop through lease release.
+            return await future
         target.accepted.add(future)
         try:
             return await future
@@ -797,9 +858,8 @@ class ConversationChannel:
 
         from .pending_delivery import NotificationInput
 
-        subscription = hold.get("limit") == "subscription"
+        reason, cause = _HOLD_CAUSES.get(str(hold.get("limit")), ("rate_limit", "provider rate limit"))
         until = datetime.fromtimestamp(hold["until"], UTC).isoformat()
-        cause = "subscription limit" if subscription else "provider rate limit"
         observed_at = datetime.now(UTC).isoformat()
         text = _hold_text(
             child_instance_id, hold, account, status, provider_switch,
@@ -813,12 +873,14 @@ class ConversationChannel:
             "description": description,
             "status": "held",
             CHILD_CATEGORY: (
+                # a plain rate limit, a known reset, or a continuing switch recovers without input;
+                # a subscription, login, or model hold with no known reset needs the parent
                 "recovering_hold"
                 if (provider_switch is not None and provider_switch.continues)
-                or not subscription or hold.get("reset_known") is True
+                or reason == "rate_limit" or hold.get("reset_known") is True
                 else "unrecovering_hold"
             ),
-            "reason": "subscription_limit" if subscription else "rate_limit",
+            "reason": reason,
             "until": until,
             "provider": str(hold["provider"]),
             "account": account,
@@ -1036,12 +1098,16 @@ class ConversationChannel:
             if not holders:
                 return
             for target in holders:
-                await self._on_target_loop(
-                    target,
-                    target.flow.store._commit_storage_command(
-                        _FinishAgentChildCommand(marker_key=marker_key)
-                    ),
-                )
+                try:
+                    await self._on_target_loop(
+                        target,
+                        target.flow.store._commit_storage_command(
+                            _FinishAgentChildCommand(marker_key=marker_key)
+                        ),
+                    )
+                except LookupError:
+                    if not target.withdrawn:
+                        raise  # a withdrawn source store left the snapshot; the next pass skips it
 
     async def publish_question(
         self,

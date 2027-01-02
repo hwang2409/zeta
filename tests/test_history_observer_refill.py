@@ -311,6 +311,7 @@ def test_external_owner_lease_refuses_the_refill(closed: Path) -> None:
 @pytest.mark.parametrize("stale", ["facts", "schema"])
 def test_stale_index_of_a_closed_session_is_replaced(closed: Path, stale: str) -> None:
     index = closed / _SID / _INDEX
+    current = f'"schema_version":{HistoryIndex.SCHEMA_VERSION}'
     if stale == "facts":
         old = index.read_bytes()
         _append_turns(closed, 100, 2)
@@ -320,15 +321,15 @@ def test_stale_index_of_a_closed_session_is_replaced(closed: Path, stale: str) -
             facts = _stored_facts(index)
             connection.execute(
                 "UPDATE meta SET value=? WHERE key='facts'",
-                (facts.replace('"schema_version":16', '"schema_version":15'),),
+                (facts.replace(current, f'"schema_version":{HistoryIndex.SCHEMA_VERSION - 1}'),),
             )
-        assert '"schema_version":15' in _stored_facts(index)
+        assert f'"schema_version":{HistoryIndex.SCHEMA_VERSION - 1}' in _stored_facts(index)
     stale_facts = _stored_facts(index)
 
     pages = _observer_pages(closed)
     assert all(page is not None for page in pages)
     assert _stored_facts(index) != stale_facts
-    assert '"schema_version":16' in _stored_facts(index)
+    assert current in _stored_facts(index)
     if stale == "facts":
         assert "needle 101" in repr(pages[1].groups)
 

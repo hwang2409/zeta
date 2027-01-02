@@ -176,6 +176,7 @@
             "failed",
             "finishing",
             "idle",
+            "parked",
             "running",
             "suspended"
           ]
@@ -854,6 +855,16 @@
           ]
         },
         "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model_class": {
           "anyOf": [
             {
               "type": "string"
@@ -6149,6 +6160,54 @@
       "data_code": null,
       "meaning": "invalid delivery_tool_policy"
     },
+    "device_cannot_pair": {
+      "code": -32001,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "device_cannot_pair"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "device_cannot_pair",
+      "meaning": "a device-authenticated connection cannot mint pairing codes"
+    },
+    "device_limit": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "device_limit"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "device_limit",
+      "meaning": "32 devices are already paired"
+    },
+    "device_not_found": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "device_not_found"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "device_not_found",
+      "meaning": "no paired device has this id"
+    },
     "fleet_operation_conflict": {
       "code": -32005,
       "data": {
@@ -7094,6 +7153,22 @@
       "data_code": null,
       "meaning": "operation is blocked by active turn, tool, or background-agent work"
     },
+    "pairing_code_consumed": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "pairing_code_consumed"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "pairing_code_consumed",
+      "meaning": "the pairing code was already used or expired"
+    },
     "parse_error": {
       "code": -32700,
       "data": {
@@ -7189,6 +7264,54 @@
       },
       "data_code": "result_too_large",
       "meaning": "not even one item fits one frame"
+    },
+    "role_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "role_busy"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "role_busy",
+      "meaning": "another process hosts the role and cannot be taken over now"
+    },
+    "role_conflict": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "role_conflict"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "role_conflict",
+      "meaning": "the role changed; reread it and decide again"
+    },
+    "role_root_superseded": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "role_root_superseded"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "role_root_superseded",
+      "meaning": "this root handed its role to a newer root"
     },
     "secret_detected": {
       "code": -32602,
@@ -8170,9 +8293,137 @@
       },
       "data_code": "unattached_idle_timeout",
       "meaning": "the connection never claimed a session, role, or subscription and was idle past the deadline"
+    },
+    "unauthorized": {
+      "code": -32001,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "unauthorized"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "unauthorized",
+      "meaning": "the method is not allowed for this connection's role"
+    },
+    "watch_access_refused": {
+      "code": -32012,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "watch_access_refused"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "watch_access_refused",
+      "meaning": "watch is unavailable to this caller"
+    },
+    "web_devices_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "web_devices_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "web_devices_unavailable",
+      "meaning": "the home is below the web-devices storage epoch, or its devices file is refused"
     }
   },
   "events": {
+    "account_failover": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "account_failover_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "agent_instance_id": {
+                "type": "string"
+              },
+              "cause": {
+                "enum": [
+                  "usage_limit",
+                  "account_limit",
+                  "login_required",
+                  "model_unavailable"
+                ]
+              },
+              "class": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "from_account": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "from_model": {
+                "type": "string"
+              },
+              "to_account": {
+                "type": "string"
+              },
+              "to_model": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "cause",
+              "class",
+              "from_account",
+              "from_model",
+              "to_account",
+              "to_model"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "account_failover"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "account_limit": {
       "access": "read",
       "destination": "session",
@@ -8190,23 +8441,6 @@
             "properties": {
               "account": {
                 "type": "string"
-              },
-              "action": {
-                "enum": [
-                  "none",
-                  "switch",
-                  "accounts"
-                ]
-              },
-              "alternative": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "detail": {
                 "type": "string"
@@ -8226,8 +8460,6 @@
             },
             "required": [
               "account",
-              "action",
-              "alternative",
               "reset_local",
               "resets_at",
               "window_minutes"
@@ -8667,7 +8899,9 @@
               "reason": {
                 "enum": [
                   "rate_limit",
-                  "subscription_limit"
+                  "subscription_limit",
+                  "login_required",
+                  "model_unavailable"
                 ]
               },
               "retry_after": {
@@ -11025,7 +11259,9 @@
                   "reason": {
                     "enum": [
                       "rate_limit",
-                      "subscription_limit"
+                      "subscription_limit",
+                      "login_required",
+                      "model_unavailable"
                     ]
                   },
                   "retry_after": {
@@ -11168,6 +11404,36 @@
                   "headline",
                   "kind",
                   "task_id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "watch_result"
+                  },
+                  "notification_id": {
+                    "type": "string"
+                  },
+                  "origin": {
+                    "const": "notification"
+                  },
+                  "result_id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "accepted"
+                  },
+                  "tui_presented": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "result_id",
+                  "status"
                 ],
                 "type": "object"
               },
@@ -11878,6 +12144,62 @@
         "type": "object"
       }
     },
+    "watch_result": {
+      "access": "read",
+      "destination": "session",
+      "features": [
+        "watch_v1"
+      ],
+      "field_features": {},
+      "legacy_observers": false,
+      "params": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/EventParams"
+          }
+        ],
+        "properties": {
+          "data": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "watch_result"
+              },
+              "notification_id": {
+                "type": "string"
+              },
+              "origin": {
+                "const": "notification"
+              },
+              "result_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "status": {
+                "const": "accepted"
+              },
+              "tui_presented": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "result_id",
+              "status"
+            ],
+            "type": "object"
+          },
+          "event": {
+            "const": "watch_result"
+          }
+        },
+        "required": [
+          "data",
+          "event"
+        ],
+        "type": "object"
+      }
+    },
     "zeta_updated": {
       "access": "read",
       "destination": "global",
@@ -11935,7 +12257,22 @@
       "implies": [],
       "requires": []
     },
+    "account_failover_v1": {
+      "implies": [],
+      "requires": []
+    },
     "account_list_idle_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "account_login_remote_v1": {
+      "implies": [],
+      "requires": [
+        "account_list_idle_v1",
+        "login_callback_submit_v1"
+      ]
+    },
+    "account_pool_v1": {
       "implies": [],
       "requires": []
     },
@@ -12020,6 +12357,10 @@
       "requires": []
     },
     "delivery_tool_policy_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "durable_roles_v1": {
       "implies": [],
       "requires": []
     },
@@ -12365,6 +12706,16 @@
       "requires": []
     },
     "user_message_event": {
+      "implies": [],
+      "requires": []
+    },
+    "watch_v1": {
+      "implies": [],
+      "requires": [
+        "child_runs"
+      ]
+    },
+    "web_devices_v1": {
       "implies": [],
       "requires": []
     },
@@ -12980,6 +13331,166 @@
       },
       "since": "1.1"
     },
+    "account_pool_status": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "account_pool_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "accounts": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "account": {
+                  "type": "string"
+                },
+                "extra_usage": {
+                  "type": "boolean"
+                },
+                "headroom": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "login_since": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "mark": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "cause": {
+                          "enum": [
+                            "rate_limit",
+                            "usage_limit"
+                          ]
+                        },
+                        "until": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "cause",
+                        "until"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "picks": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "account",
+                "extra_usage",
+                "headroom",
+                "label",
+                "login_since",
+                "mark",
+                "picks"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "alert": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "accounts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "classes": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "episode": {
+                    "type": "string"
+                  },
+                  "opened_at": {
+                    "type": "number"
+                  },
+                  "refs": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "accounts",
+                  "classes",
+                  "episode",
+                  "opened_at",
+                  "refs"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "classes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "models": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "models",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "accounts",
+          "alert",
+          "classes"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
     "account_refresh": {
       "access": "controller_write",
       "control_lane": false,
@@ -13502,6 +14013,7 @@
               "failed",
               "finishing",
               "idle",
+              "parked",
               "running",
               "suspended"
             ]
@@ -14391,6 +14903,162 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "device_list": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "web_devices_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "devices": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "created_at": {
+                  "type": "string"
+                },
+                "current": {
+                  "type": "boolean"
+                },
+                "device_id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "last_seen_at": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "created_at",
+                "current",
+                "device_id",
+                "label",
+                "last_seen_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "devices"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "device_pair_complete": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "web_devices_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "device_token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "device_token"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "device_pair_start": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "web_devices_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "device_revoke": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "web_devices_v1",
+      "params": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "device_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "device_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "all": {
+                "const": true
+              }
+            },
+            "required": [
+              "all"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "revoked": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
     },
     "fleet.brief": {
       "access": "read",
@@ -15493,6 +16161,141 @@
       },
       "since": "1.0"
     },
+    "lane_mutate": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "create",
+              "queue",
+              "hold",
+              "release",
+              "retry",
+              "skip"
+            ]
+          },
+          "lane_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "tickets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "worktree": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "lane": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt": {
+                "type": "integer"
+              },
+              "blocker": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "current_ticket": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "lane_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "lead_run": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "omitted_tickets": {
+                "type": "integer"
+              },
+              "queue": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "type": "integer"
+              },
+              "role_id": {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "idle",
+                  "ready",
+                  "reserved",
+                  "confirmed",
+                  "held"
+                ]
+              }
+            },
+            "required": [
+              "attempt",
+              "blocker",
+              "current_ticket",
+              "lane_id",
+              "lead_run",
+              "name",
+              "omitted_tickets",
+              "queue",
+              "revision",
+              "role_id",
+              "status"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "lane"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
     "list_projects": {
       "access": "controller_read",
       "control_lane": false,
@@ -15906,6 +16709,9 @@
       "feature": null,
       "params": {
         "properties": {
+          "login_id": {
+            "type": "string"
+          },
           "provider": {
             "type": "string"
           }
@@ -15951,20 +16757,40 @@
       "control_lane": false,
       "feature": "login_callback_submit_v1",
       "params": {
-        "properties": {
-          "callback_url": {
-            "maxLength": 4096,
-            "type": "string"
+        "oneOf": [
+          {
+            "properties": {
+              "callback_url": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "callback_url",
+              "provider"
+            ],
+            "type": "object"
           },
-          "provider": {
-            "type": "string"
+          {
+            "properties": {
+              "callback_url": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "login_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "callback_url",
+              "login_id"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "callback_url",
-          "provider"
-        ],
-        "type": "object"
+        ]
       },
       "result": {
         "properties": {
@@ -16028,41 +16854,70 @@
           },
           "provider": {
             "type": "string"
+          },
+          "remote": {
+            "const": true
           }
         },
         "type": "object"
       },
       "result": {
-        "properties": {
-          "authorization_url": {
-            "type": "string"
-          },
-          "error": {
+        "anyOf": [
+          {
             "properties": {
-              "code": {
+              "authorization_url": {
                 "type": "string"
               },
-              "message": {
+              "error": {
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ],
+                "type": "object"
+              },
+              "state": {
+                "type": "string"
+              },
+              "warning": {
                 "type": "string"
               }
             },
             "required": [
-              "code",
-              "message"
+              "state"
             ],
             "type": "object"
           },
-          "state": {
-            "type": "string"
-          },
-          "warning": {
-            "type": "string"
+          {
+            "properties": {
+              "authorize_url": {
+                "type": "string"
+              },
+              "expires_at": {
+                "type": "integer"
+              },
+              "login_id": {
+                "type": "string"
+              },
+              "user_code": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "authorize_url",
+              "expires_at",
+              "login_id"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "state"
-        ],
-        "type": "object"
+        ]
       },
       "since": "1.1"
     },
@@ -16072,6 +16927,9 @@
       "feature": null,
       "params": {
         "properties": {
+          "login_id": {
+            "type": "string"
+          },
           "provider": {
             "type": "string"
           }
@@ -18226,6 +19084,125 @@
       },
       "since": "1.1"
     },
+    "role_open": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "new": {
+            "type": "boolean"
+          },
+          "role_id": {
+            "pattern": "^([0-9a-f]{32}|[a-z][a-z0-9-]{0,63})$",
+            "type": "string"
+          },
+          "switch_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "attached": {
+            "const": "live_turn"
+          },
+          "name": {
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionMetadata"
+          },
+          "session_tree_budget": {
+            "$ref": "#/$defs/SessionTreeBudget"
+          },
+          "session_tree_budget_window": {
+            "$ref": "#/$defs/SessionTreeBudgetWindow"
+          },
+          "took_over": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "pid": {
+                    "type": "integer"
+                  },
+                  "surface": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pid",
+                  "surface"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "role_id",
+          "session",
+          "took_over"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
+    "role_release": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "role_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          },
+          "root_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role_id",
+          "root_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "released": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "released"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
     "run_work_list": {
       "access": "controller_read",
       "control_lane": false,
@@ -20037,6 +21014,100 @@
       },
       "since": "1.0"
     },
+    "state_lanes": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "lanes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "attempt": {
+                  "type": "integer"
+                },
+                "blocker": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "current_ticket": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "lane_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "lead_run": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "omitted_tickets": {
+                  "type": "integer"
+                },
+                "queue": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "revision": {
+                  "type": "integer"
+                },
+                "role_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "idle",
+                    "ready",
+                    "reserved",
+                    "confirmed",
+                    "held"
+                  ]
+                }
+              },
+              "required": [
+                "attempt",
+                "blocker",
+                "current_ticket",
+                "lane_id",
+                "lead_run",
+                "name",
+                "omitted_tickets",
+                "queue",
+                "revision",
+                "role_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lanes"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
+    },
     "state_memory": {
       "access": "read",
       "control_lane": false,
@@ -20272,6 +21343,72 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "state_roles": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "durable_roles_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "roles": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "brief": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "current_root": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                "generation": {
+                  "type": "integer"
+                },
+                "hosted_by": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "role_id": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "brief",
+                "current_root",
+                "generation",
+                "hosted_by",
+                "name",
+                "role_id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roles"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "state_session": {
       "access": "read",
@@ -22792,6 +23929,12 @@
                       }
                     ]
                   },
+                  "failed": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
                   "from_epoch": {
                     "type": "integer"
                   },
@@ -22860,6 +24003,12 @@
                     },
                     "type": "array"
                   },
+                  "recreated": {
+                    "items": {
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  },
                   "reopened": {
                     "items": {
                       "type": "integer"
@@ -22884,11 +24033,13 @@
                   "attempt_id",
                   "backup",
                   "error",
+                  "failed",
                   "from_epoch",
                   "from_sha",
                   "hosts",
                   "log",
                   "parked",
+                  "recreated",
                   "reopened",
                   "step",
                   "to_epoch",
@@ -23290,6 +24441,57 @@
         "type": "object"
       },
       "since": "1.0"
+    },
+    "watch": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "watch_v1",
+      "params": {
+        "properties": {
+          "action": {
+            "enum": [
+              "register",
+              "list",
+              "cancel",
+              "retry"
+            ]
+          },
+          "child_run_id": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "spec": {
+            "type": "object"
+          },
+          "watch_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "watches": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "watches"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     }
   },
   "protocol_versions": [

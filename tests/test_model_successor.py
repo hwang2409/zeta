@@ -133,7 +133,7 @@ def _list_sol_successor(context, first, second) -> None:
 async def test_explicit_model_never_substituted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _with_profile(monkeypatch, "gpt-5.6-sol")
     result, loop, opened = await _spawn(
-        tmp_path / "named", {"model": "gpt-5.6-sol", "pin_provider": True}, _list_sol_successor,
+        tmp_path / "named", {"model": "gpt-5.6-sol"}, _list_sol_successor,
     )
     try:
         assert result.is_error, result.content
@@ -144,7 +144,7 @@ async def test_explicit_model_never_substituted(tmp_path: Path, monkeypatch: pyt
         await _close(loop, opened)
 
     result, loop, opened = await _spawn(
-        tmp_path / "profile", {"agent_type": "pinned", "pin_provider": True}, _list_sol_successor,
+        tmp_path / "profile", {"agent_type": "pinned"}, _list_sol_successor,
     )
     try:
         assert not result.is_error, result.content

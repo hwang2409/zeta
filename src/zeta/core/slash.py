@@ -1366,6 +1366,9 @@ def _register_builtins(
         ("theme", "slash_theme", "list themes or switch the active theme", pending),
         ("runs", "slash_runs", "list live agent runs", pending),
         ("tasks", "slash_tasks", "inspect background processes", loop_owned),
+        ("watch", "slash_watch", "register, list or cancel watches for this view", loop_owned),
+        ("role", "slash_role", "list this project's roles, or take one over: /role [<name>]", loop_owned),
+        ("lane", "slash_lane", "list or steer managed lanes: /lane [hold, release, retry, skip or queue <lane> ...]", loop_owned),
     ):
         registry.register(safe(name, delegate(method), description, reason=reason))
     for name, method, description in (
@@ -1408,6 +1411,10 @@ def _register_builtins(
         registry.register(
             safe("remote", delegate("slash_remote"), "attach to a remote session", reason=native)
         )
+        registry.register(safe(
+            "devices", delegate("slash_devices"), "web devices: /devices [list | pair | revoke <device_id>|all]",
+            reason="awaits its devices-file work on the slash lock's off-loop reader",
+        ))
         registry.register(
             safe("detach", delegate("slash_detach"), "return to the local session", reason=loop_owned)
         )

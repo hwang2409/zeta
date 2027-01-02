@@ -9,7 +9,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,7 +17,13 @@ from typing import Literal
 
 from ...locking import execution_lock
 from ...locking._lease_release import RegistryLock, drain_releases
-from ...storage_format import WriterLease
+from ...storage_format import (
+    StorageFeature,
+    StorageFormatError,
+    WriterLease,
+    feature_enabled,
+    reject_unknown_keys,
+)
 from ..checkpoints import ConversationIntegrityError
 from ..fsio import write_all
 from ..session_files import SessionError, SessionInUseError, open_session_file
@@ -30,6 +36,10 @@ RUNTIME_LEASE_NAME = "runtime.lease"
 _REFILL_WAIT = 15.0
 _REFILL_POLL = 0.02
 RUNTIME_FILES = (RUNTIME_LEASE_NAME, lifetime.RUNTIME_LIFETIME_NAME, lifetime.RUNTIME_LIFETIME_STAGE)
+# A process that re-execs itself to resume a root names it here; the root's next lease consumes it.
+RESTARTED_SESSION_ENV = "ZETA_RESTARTED_SESSION"
+# What a recovery opener leaves for the next owner when it took over an unclean lease.
+_RESUME_PENDING = b'{"resume_pending":true}'
 OwnerSurface = Literal["tui", "headless", "serve", "child", "recovery"]
 
 
@@ -83,13 +93,19 @@ class _OwnedLease:
     pid: int
     refs: int
     state: Literal["owned", "recovery", "releasing"]
+    surface: OwnerSurface
     exclusive: bool
-    surface: OwnerSurface = "tui"
+    child_source: bool = False
+    private: bool = False
     mutation_lock: threading.RLock = field(default_factory=threading.RLock)
     active_runtimes: int = 0
     lifetime_fd: int | None = None
     relay_owner: object | None = None
     relay_lock: threading.Lock = field(default_factory=threading.Lock)
+    # The previous incarnation ended without a clean close, or this process re-exec'd to resume it.
+    resume_pending: bool = False
+    resume_decided: bool = False
+    drained: bool = False
     refill: bool = False
 
 
@@ -105,29 +121,69 @@ class ExecutionLeaseProbe:
 
 _REGISTRY: dict[tuple[int, int], _OwnedLease] = {}
 _REGISTRY_LOCK = RegistryLock()
+# One `zeta serve` process listens on one Unix socket: the address a takeover dials.
+_SERVE_CONTROL: str | None = None
+_CONTROL_MAX_BYTES = 1024
 
 
-def _read_owner_record(fd: int) -> dict | None:
+def _control_address(value: object) -> str | None:
+    """An absolute, bounded socket path, or None; never anything a takeover should dial."""
+
+    if type(value) is not str or not value.startswith("/") or "\0" in value:
+        return None
+    return value if len(value.encode("utf-8", "surrogatepass")) <= _CONTROL_MAX_BYTES else None
+
+
+def publish_serve_control(path: Path, *, home_epoch: int) -> None:
+    """Name the Unix socket this process's serve leases record.
+
+    A home below CHILD_PARK's epoch never gets the ``control`` key: older
+    readers of that home reject a lease record with an unknown key.
+    """
+
+    global _SERVE_CONTROL
+    enabled = feature_enabled(home_epoch, StorageFeature.CHILD_PARK)
+    _SERVE_CONTROL = _control_address(str(path)) if enabled else None
+
+
+def clear_serve_control(path: Path) -> None:
+    """Stop naming ``path``; a later serve's own socket stays published."""
+
+    global _SERVE_CONTROL
+    if _SERVE_CONTROL == _control_address(str(path)):
+        _SERVE_CONTROL = None
+
+
+def _owner_record(fd: int) -> dict[str, object] | None:
     try:
         os.lseek(fd, 0, os.SEEK_SET)
         raw = os.read(fd, 4096)
         value = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    return value if type(value) is dict else None
+    if type(value) is not dict:
+        return None
+    try:
+        reject_unknown_keys(value, "runtime_lease_owner")
+    except StorageFormatError:
+        return None
+    return value
+
+
+def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | None]:
+    return _hint_fields(_owner_record(fd))
 
 
 def _refill_epoch(fd: int) -> str | None:
     """The record's epoch when it names a history refill, else None."""
-    value = _read_owner_record(fd)
+    value = _owner_record(fd)
     if value is None or value.get("refill") is not True:
         return None
     epoch = value.get("execution_epoch")
     return epoch if type(epoch) is str else None
 
 
-def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | None]:
-    value = _read_owner_record(fd)
+def _hint_fields(value: dict[str, object] | None) -> tuple[OwnerSurface | None, int | None, str | None]:
     if value is None:
         return None, None, None
     surface = value.get("surface")
@@ -142,17 +198,18 @@ def _read_owner_hint(fd: int) -> tuple[OwnerSurface | None, int | None, str | No
     return surface, pid, epoch
 
 
-def session_owner(directory_fd: int) -> tuple[OwnerSurface | None, int] | None:
-    """Read the live owner's (surface, pid) hint without taking the execution lock."""
+def session_owner_address(directory_fd: int) -> tuple[OwnerSurface | None, int, str | None] | None:
+    """Read the live owner's (surface, pid, serve socket) hint without taking the execution lock."""
 
     try:
         fd = open_session_file(directory_fd, RUNTIME_LEASE_NAME, os.O_RDONLY)
     except FileNotFoundError:
         return None
     try:
-        surface, pid, _epoch = _read_owner_hint(fd)
+        value = _owner_record(fd)
     finally:
         os.close(fd)
+    surface, pid, _epoch = _hint_fields(value)
     if pid is None or pid <= 0:
         return None
     try:
@@ -161,7 +218,15 @@ def session_owner(directory_fd: int) -> tuple[OwnerSurface | None, int] | None:
         return None
     except PermissionError:
         pass
-    return surface, pid
+    control = _control_address(value.get("control")) if value is not None and surface == "serve" else None
+    return surface, pid, control
+
+
+def session_owner(directory_fd: int) -> tuple[OwnerSurface | None, int] | None:
+    """Read the live owner's (surface, pid) hint without taking the execution lock."""
+
+    owner = session_owner_address(directory_fd)
+    return None if owner is None else (owner[0], owner[1])
 
 
 def session_owner_status(directory_fd: int) -> tuple[bool, int | None]:
@@ -203,6 +268,13 @@ def execution_owner_state(
         return None
     finally:
         os.close(fd)
+
+
+def _consume_restart(session_id: str) -> bool:
+    if os.environ.get(RESTARTED_SESSION_ENV) != session_id:
+        return False
+    os.environ.pop(RESTARTED_SESSION_ENV, None)
+    return True
 
 
 def live_execution_owner_state(
@@ -313,6 +385,8 @@ def _publish_owner(fd: int, owner: OwnerHint, epoch: str) -> None:
         "process_start": None,
         "surface": owner.surface,
     }
+    if owner.surface == "serve" and _SERVE_CONTROL is not None:
+        fields["control"] = _SERVE_CONTROL
     if owner.refill:
         fields["refill"] = True
     record = json.dumps(
@@ -356,10 +430,18 @@ def _release_reference(owned: _OwnedLease) -> None:
         owned.refs -= 1
         if owned.refs:
             return
+        # A recovery opener does not activate the root, so it hands an unclean end on.
+        # So does a drained root (`mark_resume_pending`) and a history refill.
+        carry = owned.resume_pending and not owned.resume_decided and (
+            owned.state == "recovery" or owned.drained or owned.refill
+        )
         owned.state = "releasing"
         fd = owned.fd
         try:
             os.ftruncate(fd, 0)
+            if carry:
+                os.lseek(fd, 0, os.SEEK_SET)
+                write_all(fd, _RESUME_PENDING)
         except OSError:
             pass
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -377,6 +459,22 @@ class SessionExecutionLease:
         self.epoch = epoch
         self._closed = False
         self._runtime_active = False
+        self._close_callbacks: list[Callable[[], None]] = []
+
+    def add_close_callback(self, callback: Callable[[], None]) -> bool:
+        """Run ``callback`` when this capability closes; return False if already closed."""
+        with _REGISTRY_LOCK:
+            if self._closed:
+                return False
+            self._close_callbacks.append(callback)
+            return True
+
+    def remove_close_callback(self, callback: Callable[[], None]) -> None:
+        with _REGISTRY_LOCK:
+            try:
+                self._close_callbacks.remove(callback)
+            except ValueError:
+                pass
 
     @classmethod
     def acquire(
@@ -387,6 +485,8 @@ class SessionExecutionLease:
         owner: OwnerHint,
         recovery: bool = False,
         require_unowned: bool = False,
+        child_source: bool = False,
+        private: bool = False,
         home: Path | None = None,
     ) -> SessionExecutionLease:
         """Acquire immediately or raise a typed refusal without mutating the session.
@@ -410,6 +510,8 @@ class SessionExecutionLease:
                     owner=owner,
                     recovery=recovery,
                     require_unowned=require_unowned,
+                    child_source=child_source,
+                    private=private,
                     home=home,
                 )
             except SessionOwnedError as exc:
@@ -439,6 +541,8 @@ class SessionExecutionLease:
         owner: OwnerHint,
         recovery: bool,
         require_unowned: bool,
+        child_source: bool,
+        private: bool,
         home: Path | None,
     ) -> SessionExecutionLease:
         # the loop may do non-waiting local file ops; anything that can wait or fsyncs goes off-loop
@@ -454,7 +558,14 @@ class SessionExecutionLease:
                 del _REGISTRY[identity]
                 local = None
             if local is not None:
-                if local.state not in {"owned", "recovery"} or local.exclusive or require_unowned:
+                if (
+                    local.state not in {"owned", "recovery"}
+                    or local.exclusive
+                    or local.private
+                    or require_unowned
+                    or child_source
+                    or private
+                ):
                     raise SessionOwnedError(
                         session_id,
                         owner_epoch=local.epoch if local.refill else None,
@@ -512,6 +623,11 @@ class SessionExecutionLease:
                 raise
             epoch = uuid.uuid4().hex
             try:
+                # Consume the re-exec marker first so an unclean end cannot leave it for a later lease.
+                # A history refill is not the resumed owner: it leaves the marker in place.
+                restarted = not owner.refill and _consume_restart(session_id)
+                # A clean close truncates the lease; any record left is an unclean end.
+                resume_pending = os.fstat(fd).st_size > 0 or restarted
                 _publish_owner(fd, owner, epoch)
             except BaseException:
                 os.close(fd)
@@ -523,9 +639,12 @@ class SessionExecutionLease:
                 pid=os.getpid(),
                 refs=1,
                 state="recovery" if recovery else "owned",
+                surface=owner.surface,
                 # a refill is never exclusive: a real owner here takes it over
                 exclusive=require_unowned and not owner.refill,
-                surface=owner.surface,
+                child_source=child_source,
+                private=private or child_source,
+                resume_pending=resume_pending,
                 refill=owner.refill,
             )
             _REGISTRY[identity] = owned
@@ -541,6 +660,7 @@ class SessionExecutionLease:
             owned = _REGISTRY.get(identity)
             if (
                 owned is None
+                or owned.private
                 or owned.pid != os.getpid()
                 or owned.exclusive
                 or owned.state not in {"owned", "recovery"}
@@ -577,31 +697,47 @@ class SessionExecutionLease:
         memo[id(self)] = self
         return self
 
+    @classmethod
+    def acquire_or_retain(
+        cls,
+        directory_fd: int,
+        *,
+        session_id: str,
+        owner: OwnerHint,
+        home: Path | None = None,
+        execution: SessionExecutionLease | None = None,
+    ) -> SessionExecutionLease:
+        if execution is None:
+            return cls.acquire(directory_fd, session_id=session_id, owner=owner, home=home)
+        info = os.fstat(directory_fd)
+        execution.assert_owned()
+        if execution._owned.identity != (info.st_dev, info.st_ino):
+            raise SessionError("execution authority does not own this root")
+        return execution.retain()
+
     def retain(self) -> SessionExecutionLease:
         """Return another capability retaining this exact kernel lock and epoch."""
 
-        self.assert_owned(self.epoch)
         with _REGISTRY_LOCK:
+            self._assert_owned_locked(self.epoch)
             self._owned.refs += 1
         return type(self)(self._owned, self.epoch)
 
     def assert_owned(self, epoch: str | None = None) -> None:
         """Fence mutations made by closed, releasing, or replaced capabilities."""
 
-        owned = self._owned
-        expected = self.epoch if epoch is None else epoch
         with _REGISTRY_LOCK:
-            if (
-                self._closed
-                or owned.state not in {"owned", "recovery"}
-                or expected != owned.epoch
-                or _REGISTRY.get(owned.identity) is not owned
-            ):
-                raise StaleSessionOwnerError("session execution capability is stale")
+            self._assert_owned_locked(self.epoch if epoch is None else epoch)
 
-    @property
-    def owner_surface(self) -> OwnerSurface:
-        return self._owned.surface
+    def _assert_owned_locked(self, epoch: str) -> None:
+        owned = self._owned
+        if (
+            self._closed
+            or owned.state not in {"owned", "recovery"}
+            or epoch != owned.epoch
+            or _REGISTRY.get(owned.identity) is not owned
+        ):
+            raise StaleSessionOwnerError("session execution capability is stale")
 
     @property
     def is_active_owned(self) -> bool:
@@ -640,6 +776,40 @@ class SessionExecutionLease:
             if self._owned.relay_owner is owner:
                 self._owned.relay_owner = None
 
+    def mark_resume_pending(self) -> None:
+        """An upgrade drain stopped this root: its next incarnation shows the resume line."""
+        owned = self._owned
+        with owned.mutation_lock:
+            self.assert_owned()
+            owned.resume_pending = owned.drained = True
+            owned.resume_decided = False
+
+    def claim_resume_notice(self, *, children: int, watches: int) -> bool:
+        """Decide the resume line once per lease incarnation; True only when it carries information.
+
+        It does after a restart (an unclean end of the previous incarnation, or a re-exec that
+        named this root) or when the activation re-attached children or re-armed watches. The
+        first caller decides; a retained runtime on the same lease gets False. It may block.
+        """
+
+        owned = self._owned
+        with owned.mutation_lock:
+            if owned.resume_decided:
+                return False
+            owned.resume_decided = True
+            return owned.resume_pending or children > 0 or watches > 0
+
+    @property
+    def surface(self) -> OwnerSurface:
+        return self._owned.surface
+
+    def claim_child_source_runtime(self) -> None:
+        """Bind a privately acquired source lease to one scheduler until close."""
+        with self.serialize_mutation():
+            if not self._owned.child_source or self._owned.active_runtimes:
+                raise SessionOwnedError("child source")
+            self.activate_runtime()
+
     def activate_runtime(self) -> None:
         """Mark this retained capability as one active runtime."""
 
@@ -655,6 +825,8 @@ class SessionExecutionLease:
         """Compose only for the first runtime, then publish this one as active."""
 
         with self.serialize_mutation():
+            if self._owned.child_source:
+                raise SessionOwnedError("child source")
             should_compose = self._owned.active_runtimes == 0
             try:
                 yield should_compose
@@ -668,6 +840,8 @@ class SessionExecutionLease:
             if self._closed:
                 return
             self._closed = True
+            callbacks = tuple(self._close_callbacks)
+            self._close_callbacks.clear()
             owned = self._owned
             if self._runtime_active:
                 owned.active_runtimes -= 1
@@ -679,10 +853,14 @@ class SessionExecutionLease:
         # this inode) until the detached marker fd is closed. No marker guard
         # is needed: any concurrent publication uses a different inode.
         try:
-            if marker_fd is not None:
-                os.close(marker_fd)
+            try:
+                if marker_fd is not None:
+                    os.close(marker_fd)
+            finally:
+                _release_reference(owned)
         finally:
-            _release_reference(owned)
+            for callback in callbacks:
+                callback()
 
 
 class StoreRuntimeLeaseMixin:
@@ -697,6 +875,7 @@ class StoreRuntimeLeaseMixin:
         execution_lease: SessionExecutionLease | None,
         owner_surface: OwnerSurface,
         recovery_owner: bool,
+        child_source: bool,
     ) -> SessionExecutionLease:
         if execution_lease is not None:
             return execution_lease.retain()
@@ -705,6 +884,7 @@ class StoreRuntimeLeaseMixin:
             session_id=session_id,
             owner=OwnerHint(owner_surface),
             recovery=recovery_owner,
+            child_source=child_source,
             home=self._storage_lease.home,
         )
 

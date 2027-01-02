@@ -25,7 +25,7 @@ from zeta import storage_format
 from zeta.upgrade import _launch, coordinator, watch
 from zeta.upgrade import lifecycle as life
 from zeta.upgrade._install import Install
-from zeta.upgrade.report import render_plan
+from zeta.upgrade.report import render_plan, render_status
 
 pytestmark = pytest.mark.platform
 
@@ -758,6 +758,150 @@ async def test_status_counts_only_hosts_that_closed(world, monkeypatch):
     assert journal.parked == []
 
 
+# A serve host in its own process: it parks through the real waiter; its relaunch writes a marker.
+_PARKING_HOST = """
+import asyncio, json, os, sys, time
+from pathlib import Path
+from uuid import uuid4
+from zeta.upgrade import _waiter, watch
+from zeta.upgrade import lifecycle as life
+
+home, build, marker = Path(sys.argv[1]), life.Build(**json.loads(sys.argv[2])), Path(sys.argv[3])
+life._launch = life._Launch(build, life.process_identity())
+if len(sys.argv) > 4:  # the relaunched command
+    watch._presence(home, "serve", ("lead",), True)
+    marker.write_text(json.dumps({"pid": os.getpid(), "handoff": _waiter._INHERITED in os.environ}))
+    time.sleep(600)
+watch._presence(home, "serve", ("lead",), True)
+while (request := watch._requests(home, set())) is None:
+    time.sleep(0.05)
+handoff = life.Handoff(request.attempt.attempt_id, "serve", *life.process_identity(), uuid4().hex)
+root = life.RootDrain(life.Root("lead", "1" * 32), True, True, True, ())
+proof = asyncio.run(life.prove_finish(home=home, attempt=request.attempt, handoff=handoff, roots=(root,),
+                                      deadline=request.drain_deadline))
+life.publish_finish(home=home, proof=proof)
+_waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, *sys.argv, "relaunched"),
+                    deadline=request.park_deadline)
+"""
+
+
+def test_a_parked_host_whose_relaunch_fails_at_the_waiter_starts_its_ordinary_command(world, monkeypatch, tmp_path):
+    home, repo = world
+    build = life.Build(repo.old, str(repo.root / "src/zeta/__init__.py"), "/fixture/bin/python")
+    program, marker = tmp_path / "host.py", tmp_path / "relaunched.json"
+    program.write_text(_PARKING_HOST, encoding="utf-8")
+
+    def unreadable_receipt(*, home, attempt, outcome, parked):
+        # test-contract: seam the terminal receipt the waiter reads is invalid, so its relaunch fails.
+        _publish_record(home, f"{attempt.attempt_id}.json", {"version": 1})
+
+    monkeypatch.setattr(life, "publish_outcome", unreadable_receipt)
+    with subprocess.Popen([sys.executable, str(program), str(home), json.dumps(asdict(build)), str(marker)],
+                          stdin=subprocess.DEVNULL) as host:
+        try:
+            deadline = time.monotonic() + hang_guard(30)
+            while not coordinator._hosts(home) and host.poll() is None and time.monotonic() < deadline:
+                # test-contract: latency the host is another process with no readiness signal
+                time.sleep(0.05)
+            timing = coordinator.Timing(drain=hang_guard(30), outcome=hang_guard(30), reopen=hang_guard(30),
+                                        settle=0.2)
+            journal = coordinator.apply(home, install=FixtureInstall(repo.root, setup=FAIL_BEFORE_BACKUP),
+                                        target=repo.target, timing=timing)
+            assert marker.exists(), "the parked host ended instead of starting its ordinary command"
+            assert json.loads(marker.read_text(encoding="utf-8")) == {"pid": host.pid, "handoff": False}
+            assert journal.state == "aborted" and journal.parked == journal.reopened == [host.pid]
+            (failed,) = (home / "run" / "upgrade").glob(f"{journal.attempt_id}.*.failed.json")
+            record = json.loads(failed.read_text(encoding="utf-8"))
+            assert (record["pid"], record["stage"], record["error"]) == (host.pid, "waiter", "ValueError")
+            text = render_status(coordinator.status(home))
+            assert "reopened 1 of 1 closed hosts" in text and f"pid {host.pid} reopened as an ordinary launch" in text
+        finally:
+            host.kill()
+
+
+# A TUI stand-in: its first run records its pane in presence, then exits when told;
+# the run the coordinator starts again records where it runs.
+_PANE_HOST = """
+import json, os, sys, time
+from pathlib import Path
+from zeta.upgrade import watch
+from zeta.upgrade import lifecycle as life
+
+home, build, marker = Path(sys.argv[1]), life.Build(**json.loads(sys.argv[2])), Path(sys.argv[3])
+life._launch = life._Launch(build, life.process_identity())
+watch._presence(home, "tui", ("lead",), True)
+if "--resume" in sys.argv:
+    marker.with_name("again.json").write_text(json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}))
+    time.sleep(600)
+while not marker.exists():
+    time.sleep(0.05)
+"""
+
+
+@pytest.mark.parametrize("alone", [False, True], ids=["beside-a-window", "only-window-of-its-session"])
+def test_a_closed_host_that_exited_is_started_again_in_its_tmux_window(world, tmp_path, alone):
+    import shutil
+
+    if shutil.which("tmux") is None:
+        pytest.skip("tmux is not installed")
+
+    home, repo = world
+    build = life.Build(repo.old, str(repo.root / "src/zeta/__init__.py"), "/fixture/bin/python")
+    program, marker, work = tmp_path / "host.py", tmp_path / "exit", tmp_path / "work"
+    program.write_text(f"#!{sys.executable}\n{_PANE_HOST}", encoding="utf-8")
+    program.chmod(0o755)
+    work.mkdir()
+    socket = Path(os.environ.get("TMUX_TMPDIR", "/tmp")) / f"reopen-{uuid4().hex[:8]}"
+
+    def tmux(*args):
+        return subprocess.run(["tmux", "-S", str(socket), *args], check=True, capture_output=True, text=True,
+                              timeout=hang_guard(10)).stdout
+
+    def windows():
+        # tmux ends the session with its only window: then it has none.
+        listed = subprocess.run(["tmux", "-S", str(socket), "list-windows", "-t", "=work", "-F", "#{window_index}"],
+                                capture_output=True, text=True, check=False, timeout=hang_guard(10))
+        return listed.stdout.split()
+
+    host_argv = [str(program), str(home), json.dumps(asdict(build)), str(marker)]
+    try:
+        tmux("new-session", "-d", "-s", "keep", "sleep 600")  # keeps the server up when `work` ends
+        if alone:
+            first = tmux("new-session", "-d", "-P", "-F", "#{window_index}", "-s", "work", "-c", str(work),
+                         *host_argv).strip()
+            tmux("move-window", "-s", f"=work:{first}", "-t", "=work:3")
+        else:
+            tmux("new-session", "-d", "-s", "work", "sleep 600")
+            tmux("new-window", "-d", "-t", "=work:3", "-c", str(work), *host_argv)
+        deadline = time.monotonic() + hang_guard(30)
+        while not (hosts := coordinator._hosts(home)) and time.monotonic() < deadline:
+            # test-contract: latency the host runs in a tmux pane with no readiness signal
+            time.sleep(0.05)
+        (host,) = hosts
+        raw = json.loads((home / "run" / "upgrade" / watch.HOSTS / f"{host.pid}.json").read_text(encoding="utf-8"))
+        parked = (life.Handoff("d" * 32, "tui", host.pid, host.birth, "e" * 32),)
+        journal = coordinator.Journal(
+            "d" * 32, "aborted", str(repo.root), repo.old, repo.target, OLD_EPOCH, TARGET_EPOCH, False,
+            [{**host.to_json(), "pane": raw.get("pane")}], step="aborted")
+        marker.touch()  # the host exits, and tmux closes its window
+        while "3" in windows() and time.monotonic() < deadline:
+            # test-contract: latency tmux closes the window on its own schedule
+            time.sleep(0.05)
+        assert "3" not in windows()
+        coordinator._finish(home, journal, parked, lambda _: None, coordinator.Timing(reopen=hang_guard(30)))
+        assert journal.reopened == [host.pid], "the exited host was not started again"
+        assert "3" in windows()
+        again = json.loads((tmp_path / "again.json").read_text(encoding="utf-8"))
+        assert again == {"cwd": str(work.resolve()), "argv": [str(home), json.dumps(asdict(build)), str(marker),
+                                                               "--resume", "lead"]}
+        assert tmux("display", "-p", "-t", "=work:3", "#{pane_current_path}").strip() == str(work.resolve())
+        assert "reopened 1 of 1 closed hosts (1 in a new pane)" in render_status(coordinator.status(home))
+    finally:
+        subprocess.run(["tmux", "-S", str(socket), "kill-server"], capture_output=True, check=False,
+                       timeout=hang_guard(10))
+        socket.unlink(missing_ok=True)
+
+
 def test_spawned_apply_writes_its_output_to_the_upgrade_log(world):
     home, _ = world
     coordinator.spawn_apply(home, "f" * 40)  # this worktree is no upgradable install: apply refuses
@@ -896,6 +1040,44 @@ def test_an_install_checkout_off_main_is_refused(world):
     assert any("not main" in item for item in plan.blockers), plan.blockers
 
 
+@pytest.mark.asyncio
+async def test_plan_and_apply_block_on_backup_disk_need_before_draining_hosts(world, monkeypatch):
+    from types import SimpleNamespace
+
+    home, repo = world
+    host = Host(home, repo, monkeypatch)
+    drain_calls = []
+    drain_now = host.drain
+
+    async def record_drain(request):
+        drain_calls.append(request)
+        return await drain_now(request)
+
+    # test-contract: seam observe whether the host was asked to drain.
+    monkeypatch.setattr(host, "drain", record_drain)
+    # Free space is above the 20 GiB floor (+ logical file sizes) but below floor + backup need.
+    tight = SimpleNamespace(f_frsize=4096, f_bavail=((20 << 30) // 4096) + 4)
+    # test-contract: seam simulate a filesystem with tight free space above the 20 GiB floor.
+    monkeypatch.setattr(os, "statvfs", lambda _path: tight)
+    monkeypatch.setattr(os, "fstatvfs", lambda _fd: tight)
+    install = FixtureInstall(repo.root)
+
+    def check_plan():
+        found = coordinator.plan(home, install=install)
+        assert any("not enough disk" in item for item in found.blockers), found.blockers
+        return found
+
+    def apply_expecting_refusal():
+        with pytest.raises(coordinator.UpgradeError, match="not enough disk"):
+            coordinator.apply(home, install=install, target=repo.target, timing=FAST)
+
+    await run_with_host(host, apply_expecting_refusal, before=check_plan)
+    assert drain_calls == [] and host.handoffs == []
+    assert not [name for name in _record_names(home) if name.endswith(watch.REQUEST)]
+    assert coordinator.status(home)["state"] == "none" and backups(home) == []
+    assert repo.head() == repo.old and epoch(home) == OLD_EPOCH
+
+
 def test_plan_refuses_what_the_backup_would_refuse_before_any_drain(world):
     home, repo = world
     install = FixtureInstall(repo.root)
@@ -984,9 +1166,12 @@ async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope
         coordinator._write_journal(home, coordinator.Journal(
             "b" * 32, "aborted", str(tmp_path), "1" * 40, "2" * 40, OLD_EPOCH, TARGET_EPOCH, False,
             [{"pid": partial, "surface": "tui", "roots": [mine, other], "idle": True, "sha": "1" * 40},
-             {"pid": foreign, "surface": "tui", "roots": [hidden], "idle": True, "sha": "1" * 40}],
-            step="aborted", parked=[partial, foreign],
+             {"pid": foreign, "surface": "tui", "roots": [hidden], "idle": True, "sha": "1" * 40, "recreated": True}],
+            step="aborted", parked=[partial, foreign], reopened=[foreign],
             error=f"tui pid {partial} ({mine}, {other}) was still busy; tui pid {foreign} ({hidden}) could not drain"))
+        for pid, message in ((partial, mine), (foreign, "x")):
+            _publish_record(home, f"{'b' * 32}.unknown-{pid}.failed.json",
+                            {"pid": pid, "stage": "waiter", "error": "ValueError", "message": message})
         await harness.server.start()
         reader, writer = await asyncio.open_unix_connection(str(harness.server.socket_path))
         harness.writers.append(writer)
@@ -1003,6 +1188,7 @@ async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope
         attempt = status["attempt"]
         assert [(host["pid"], host["roots"]) for host in attempt["hosts"]] == [(partial, [mine])]
         assert attempt["parked"] == [partial] and attempt["error"] == OUT_OF_SCOPE, attempt
+        assert attempt["recreated"] == attempt["reopened"] == [] and len(attempt["failed"]) == 1, attempt
         assert OUT_OF_SCOPE in plan["blockers"]
         for text in (json.dumps(plan), json.dumps(status)):
             assert other not in text and hidden not in text and f"pid {foreign}" not in text, text

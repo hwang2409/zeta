@@ -82,7 +82,8 @@ def _fields(item):
     fields = {"name": item.name, "description": item.description}
     if isinstance(item, AgentPreset):
         fields.update(
-            tools=item.tools, model=item.model, allow_delegation=item.allow_delegation,
+            tools=item.tools, model=item.model, model_class=item.model_class,
+            allow_delegation=item.allow_delegation,
             accepts_follow_ups=item.accepts_follow_ups, explicit_finish=item.explicit_finish,
             max_turns=item.max_turns,
         )

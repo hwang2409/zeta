@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -44,6 +45,9 @@ from ...protocol.types import (
     ToolCall,
     bounded_child_harness,
 )
+from ...watch.ledger import WATCH_STATUS_HINTS
+from ...watch.polling import RateLimited
+from ...watch.reader import list_watches
 from .. import theme
 from ..hyperlinks import linked_lines
 from .agent_sync import (
@@ -203,9 +207,17 @@ def _read_lifecycle(path: str) -> dict[str, Any]:
 
 
 def _switched_from(lifecycle: dict[str, Any] | None) -> str | None:
+    """The child's last account move or model switch, from its lifecycle record."""
     record = lifecycle.get("provider_switch") if lifecycle else None
-    if type(record) is dict and record.get("state") == "switched" and isinstance(source := record.get("from_model"), str):
-        return f"switched from {strip_terminal_controls(source)}"
+    if type(record) is not dict:
+        return None
+    reason = record.get("reason")
+    cause = f" ({reason.replace('_', ' ')})" if isinstance(reason, str) and reason != "recovered" else ""
+    source, target = record.get("from_account"), record.get("to_account")
+    if record.get("state") == "moved" and isinstance(source, str) and isinstance(target, str):
+        return strip_terminal_controls(f"moved {source} -> {target}{cause}")
+    if record.get("state") in ("switched", "recovered") and isinstance(model := record.get("from_model"), str):
+        return strip_terminal_controls(f"switched from {model}{cause}")
     return None
 
 
@@ -1275,6 +1287,56 @@ class AgentRunCommandMixin:
             f"[{row['agent_type']}]  ({_count(row['turns_used'], 'turn')})"
             for row in runs
         )
+
+    async def slash_watch(self, args: str) -> str:
+        """Read the exact viewed owner; only a live owner can mutate its watches."""
+        action, _, value = args.strip().partition(" ")
+        if not action or action == "list" and not value:
+            request: dict[str, Any] = {"action": "list"}
+        elif action in {"cancel", "retry"} and value:
+            request = {"action": action, "watch_id": value.strip()}
+        elif action == "register" and value:
+            try:
+                request = {"action": "register", "spec": json.loads(value)}
+            except json.JSONDecodeError:
+                return "watch registration requires a JSON selector object"
+        else:
+            return "use /watch list, /watch register <selector JSON> or /watch cancel|retry <watch-id>"
+        nav = self._agent_navigation
+        run = nav.published_child_handle if nav.child_view_active else None
+        if nav.child_view_active and run is None:
+            return "watch owner is unavailable"
+        try:
+            if request == {"action": "list"}:
+                store = self.loop.store
+                rows = await list_watches(
+                    store, store.session_id, run,
+                    owner=getattr(self.loop, "_background_owner", None),
+                )
+                opened = getattr(self.loop, "_role_opened", None)
+                if run is None and opened is not None:
+                    rows += await opened.watch_receipts()
+            else:
+                loop = self.loop._background_owner.loop_for_run(run) if run is not None else self.loop
+                if loop is None:
+                    return "watch owner is not active"
+                rows = await loop.watch_action(request)
+        except (OSError, RateLimited):
+            return "watch state is unavailable"
+        except ValueError as exc:
+            return str(exc)
+        if not rows:
+            return "no watches"
+        lines = []
+        for row in rows:
+            state = row["state"]
+            if state == "dispatched":
+                lines.append("watch dispatched by previous role owner")
+                continue
+            guidance = WATCH_STATUS_HINTS.get(state)
+            hint = f" · {guidance}" if guidance else ""
+            lines.append(f"{row['watch_id']}  {state}  " + json.dumps(row["spec"], ensure_ascii=True) + hint)
+        return "\n".join(lines)
 
     async def slash_send(self, args: str) -> str:
         parts = args.strip().split(maxsplit=1)

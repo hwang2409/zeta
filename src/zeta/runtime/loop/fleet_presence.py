@@ -15,6 +15,7 @@ from ...fleet.presence import (
     activate_root_presence,
     deactivate_root_presence,
 )
+from ..cleanup import DeferredCancellation
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,7 @@ class FleetPresenceMixin:
         lease = self.store._runtime_lease
         if lease is None or not lease.is_active_owned:
             return None
-        if lease.owner_surface not in FLEET_SURFACES:
+        if lease.surface not in FLEET_SURFACES:
             return None
         return self.store.root_dir.parent, lease
 
@@ -89,29 +90,34 @@ class FleetPresenceMixin:
             role = _resolve_root_role(self, metadata)
             name = getattr(metadata, "name", None) if metadata is not None else None
             cwd = getattr(metadata, "cwd", None) if metadata is not None else self.store.cwd
+            # The worker commits its row even if this await is cancelled (a TUI exit
+            # during activation), so hold the cancel until the owner keeps the record.
+            cancellation = DeferredCancellation()
             try:
-                record = await asyncio.to_thread(
+                record = await cancellation.finish(asyncio.to_thread(
                     activate_root_presence,
                     home,
                     self.store.session_id,
                     execution_epoch=lease.epoch,
-                    surface=lease.owner_surface,
+                    surface=lease.surface,
                     project_id=project_id,
                     role=role,
                     name=name,
                     cwd=str(cwd or ""),
-                )
+                ))
             except (FleetPresenceError, OSError):
                 logger.warning(
                     "could not activate fleet presence for session %s",
                     self.store.session_id,
                     exc_info=True,
                 )
-                return
-            self._fleet_presence = record
-            self._fleet_presence_home = home
-            if self._closed:
-                await self._deactivate_fleet_presence_locked()
+            else:
+                self._fleet_presence = record
+                self._fleet_presence_home = home
+                if self._closed:
+                    await self._deactivate_fleet_presence_locked()
+            if cancellation.cancelled:
+                raise asyncio.CancelledError
 
     async def _deactivate_fleet_presence_locked(self) -> None:
         record = self._fleet_presence

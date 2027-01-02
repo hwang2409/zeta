@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import time
 import weakref
+from typing import Any
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.filters import to_filter
@@ -14,6 +15,8 @@ from ...core.session import env_home
 from ...diagnostics.tui_stalls import start_tui_stall_watchdog
 from ...subscription_proxy.status import read_process_status
 from ...upgrade.hooks import tui_startup
+from ...watch.polling import RateLimited
+from ...watch.reader import list_watches
 from .. import theme
 from ..cards.picker_card import PickerCardControl
 from ..composer import FullScreenPromptSession
@@ -36,6 +39,65 @@ class PromptRuntimeMixin:
         now = time.monotonic_ns()
         return snapshot.display(now) if snapshot is not None and snapshot.deadline_ns > now else None
 
+    def _viewed_watch_rows(self) -> tuple[dict[str, Any], ...]:
+        """Render only the last status published for this view owner."""
+        revision = self._agent_navigation.view_owner_revision
+        if getattr(self, "_watch_view_requested", None) != revision:
+            self._watch_view_requested = revision
+            self._schedule_watch_projection_refresh()
+        published_revision, rows = getattr(self, "_watch_view_projection", (None, ()))
+        return rows if published_revision == revision else ()
+
+    async def _refresh_viewed_watch_projection(self) -> bool:
+        nav = self._agent_navigation
+        revision = nav.view_owner_revision
+        sequence = self._watch_read_sequence = getattr(self, "_watch_read_sequence", 0) + 1
+        rows = ()
+        run = nav.published_child_handle if nav.child_view_active else None
+        if not nav.child_view_active or run is not None:
+            store = self.loop.store
+            try:
+                rows = await list_watches(
+                    store, store.session_id, run,
+                    owner=getattr(self.loop, "_background_owner", None),
+                )
+            except (OSError, ValueError, RateLimited):
+                pass
+        # A slower read (including one failed or revoked) cannot replace a more
+        # recent request, and a view change invalidates every old-owner read.
+        if sequence != self._watch_read_sequence or revision != nav.view_owner_revision:
+            return False
+        published = (revision, rows)
+        if published == getattr(self, "_watch_view_projection", None):
+            return False
+        self._watch_view_projection = published
+        return True
+
+    def _schedule_watch_projection_refresh(self) -> None:
+        if getattr(self, "_exit_requested", False):
+            return
+        # Invalidate any in-flight read immediately so a stale snapshot cannot
+        # publish after a change notice and before its replacement starts.
+        self._watch_read_sequence = getattr(self, "_watch_read_sequence", 0) + 1
+        task = getattr(self, "_watch_projection_task", None)
+        if task is not None and not task.done():
+            self._watch_projection_dirty = True
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def run_refresh() -> None:
+            while not getattr(self, "_exit_requested", False):
+                self._watch_projection_dirty = False
+                if await self._refresh_viewed_watch_projection():
+                    self._invalidate_prompt()
+                if not getattr(self, "_watch_projection_dirty", False):
+                    break
+
+        self._watch_projection_task = loop.create_task(run_refresh())
+
     async def _watch_proxy_status(self) -> None:
         if not self._codex_proxy_configured:
             return  # only a configured `zeta subscription-proxy codex` writes this status
@@ -44,8 +106,9 @@ class PromptRuntimeMixin:
         while True:
             self._proxy_process_status = await asyncio.to_thread(read_process_status, home)
             current = self._proxy_status_text()
-            if current != previous:
-                if self.status_card_active:
+            watches_changed = await self._refresh_viewed_watch_projection()
+            if current != previous or watches_changed:
+                if current != previous and self.status_card_active:
                     self._set_status_card(self._status_values)
                 self._invalidate_prompt()
                 previous = current
@@ -126,6 +189,7 @@ class PromptRuntimeMixin:
                 finder_window=self._finder_control.window(),
                 finder_active=lambda: app._active_finder.finder_active,
                 queued_messages=lambda: app.queued_messages,
+                watch_card_rows=lambda: app._viewed_watch_rows(),
                 decisions_answer_window=app._decisions_answer_field.window,
                 overlay_field_windows=(app._finder_field.window,),
                 picker_card=PickerCardControl(lambda: app._picker_card()),
@@ -178,6 +242,9 @@ class PromptRuntimeMixin:
         self._run_result = RuntimeResult.EXIT
         self._decisions_switching = False
         proxy_status = asyncio.create_task(self._watch_proxy_status())
+        unregister_watch = self.loop._background_owner.register_watch_change_listener(
+            self._schedule_watch_projection_refresh
+        )
         if not resume_ui:
             self.resume_choices.start(self._invalidate_prompt)
         watchdog = start_tui_stall_watchdog(
@@ -296,7 +363,12 @@ class PromptRuntimeMixin:
             # Covers failures before the inner cleanup (a prompt crash during
             # activation); a no-op once the inner cleanup restored the queue.
             self._restore_startup_submissions()
+            unregister_watch()
             proxy_status.cancel()
+            watch_refresh = getattr(self, "_watch_projection_task", None)
+            if watch_refresh is not None and not watch_refresh.done():
+                watch_refresh.cancel()
+                await asyncio.gather(watch_refresh, return_exceptions=True)
             await asyncio.gather(proxy_status, return_exceptions=True)
             if not self._suspending_for_fork:
                 await self.resume_choices.aclose()

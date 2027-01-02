@@ -15,6 +15,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from pathlib import Path
 from typing import Generic, Protocol, TextIO, TypeVar
 from urllib.parse import parse_qsl
 
@@ -166,6 +167,21 @@ BuildAuthorizationURL = Callable[[str, str, str], str]
 TokenHandle = Callable[[TokenT], str | None]
 
 
+class DeviceAuthorization(Protocol):
+    """A pending device authorization: the user opens the URL and types the code."""
+
+    verification_url: str
+    user_code: str
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceLogin(Generic[TokenT]):
+    """A provider's device-code flow: no redirect, so it works from any device."""
+
+    request: Callable[[httpx.AsyncClient], Awaitable[DeviceAuthorization]]
+    complete: Callable[[httpx.AsyncClient, DeviceAuthorization], Awaitable[TokenT]]
+
+
 @dataclass(frozen=True, slots=True)
 class LoginProvider(Generic[TokenT]):
     """Provider operations required by the shared login flow."""
@@ -178,6 +194,7 @@ class LoginProvider(Generic[TokenT]):
     credential_store: CredentialSink[TokenT]
     token_handle: TokenHandle[TokenT]
     fixed_callback_host: str | None = None
+    device_login: DeviceLogin[TokenT] | None = None
 
 
 class LoginError(RuntimeError):
@@ -317,6 +334,12 @@ class CallbackSlot:
         self._contract: CallbackContract | None = None
         self._result: asyncio.Future[AuthorizationCode] | None = None
         self._closed = False
+
+    @property
+    def settled(self) -> bool:
+        """A valid callback was accepted: the login now runs its exchange and publication."""
+        result = self._result
+        return result is not None and result.done() and not result.cancelled() and result.exception() is None
 
     def __repr__(self) -> str:
         return f"CallbackSlot(open={self._result is not None})"
@@ -572,11 +595,16 @@ async def run_login(
     on_publication_commit: Callable[[], bool] | None = None,
     publication_owner: Callable[[Callable[[], Awaitable[object]]], Awaitable[object]] | None = None,
     callback: CallbackSlot | None = None,
+    on_user_code: Callable[[str], None] | None = None,
 ) -> str | None:
     """Run one provider login and return its optional account handle.
 
     The loopback listener and any caller holding ``callback`` feed one slot;
     the first valid redirect completes the login. The slot is closed on exit.
+    With ``on_user_code`` a provider that has a device flow uses it instead: the
+    code goes only to that callback, then the verification URL is announced.
+    Every path publishes through one step, which also clears the account's
+    pool ``login`` flag and bumps ``pool.wake``.
     """
 
     async def announce(url: str) -> None:
@@ -599,9 +627,14 @@ async def run_login(
             await publish()
         else:
             await publication_owner(publish)
+        await _clear_login_mark(provider.credential_store)
 
     slot = CallbackSlot() if callback is None else callback
     try:
+        if on_user_code is not None and provider.device_login is not None:
+            tokens = await _device_login(provider.device_login, on_user_code, announce, timeout_seconds)
+            await publish_tokens(tokens, publication_timeout_seconds)
+            return provider.token_handle(tokens)
         pkce = build_pkce()
         if provider.fixed_callback_host is not None:
             tokens = await _fixed_login(provider, pkce, slot, announce, timeout_seconds)
@@ -616,6 +649,32 @@ async def run_login(
         )
     finally:
         slot.close()
+
+
+async def _clear_login_mark(sink: object) -> None:
+    """Credentials are saved: tell every process the account is usable again (off loop, awaited)."""
+    from ..accounts.pool import clear_login_mark
+
+    path = getattr(sink, "path", None)
+    if isinstance(path, Path):
+        # awaited even through a cancel: a CLI process may exit right after the login
+        await _wait_bounded_work(asyncio.create_task(asyncio.to_thread(clear_login_mark, path)))
+
+
+async def _device_login(
+    device: DeviceLogin[TokenT],
+    on_user_code: Callable[[str], None],
+    announce: Callable[[str], Awaitable[None]],
+    timeout_seconds: float,
+) -> TokenT:
+    try:
+        async with asyncio.timeout(timeout_seconds), httpx.AsyncClient(trust_env=False) as client:
+            authorization = await device.request(client)
+            on_user_code(authorization.user_code)
+            await announce(authorization.verification_url)
+            return await device.complete(client, authorization)
+    except TimeoutError:
+        raise LoginError("login timed out") from None
 
 
 async def _loopback_login(
@@ -730,6 +789,7 @@ __all__ = [
     "AuthorizationCode",
     "CallbackContract",
     "CallbackSlot",
+    "DeviceLogin",
     "LoginError",
     "LoginListenerError",
     "LoginPortInUseError",

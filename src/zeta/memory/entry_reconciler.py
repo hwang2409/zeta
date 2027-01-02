@@ -7,18 +7,18 @@ format-1 reconciliation remains in :mod:`zeta.memory.reconciler`.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from zeta.oauth import ProviderLoginRequiredError
 from zeta.project_errors import ProjectRegistryError, UnsupportedMemoryFormatError
 from zeta.providers.completion import CompletionRetryBudget
+from zeta.runtime.offload import await_joined_offload
 
 from .entry_request import (
     _MAX_OPERATIONS,
@@ -762,6 +762,12 @@ def _sum_usage(total: dict[str, int], addition: Mapping[str, int]) -> dict[str, 
     return result
 
 
+class _StorageOffload(Protocol):
+    def __call__[**P, R](
+        self, call: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Awaitable[R]: ...
+
+
 async def reconcile_entry_range(
     *,
     registry: ProjectRegistry,
@@ -771,11 +777,12 @@ async def reconcile_entry_range(
     invoke: EntryInvoke,
     as_of: date,
     now: str,
+    offload: _StorageOffload = await_joined_offload,
 ) -> EntryReconciliationResult:
     """Reconcile one durable transcript fragment into format-2 state."""
     usage: dict[str, int] = {}
     budget = CompletionRetryBudget()
-    projection = await asyncio.to_thread(
+    projection = await offload(
         registry.memory_transactions.read, project_id
     )
     if projection.format != 2:
@@ -795,7 +802,7 @@ async def reconcile_entry_range(
         else reconciliation_key
     )
     # A crash after the publish and before the cursor write repeats a range.
-    if await asyncio.to_thread(
+    if await offload(
         registry._entry_range_reconciled, project_id, key
     ):
         return EntryReconciliationResult(
@@ -846,7 +853,7 @@ async def reconcile_entry_range(
         selected_end,
     )
     try:
-        result = await asyncio.to_thread(
+        result = await offload(
             registry._compare_and_swap_entries,
             project_id,
             expected_digest=snapshot.digest,

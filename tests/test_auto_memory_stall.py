@@ -14,7 +14,7 @@ import pytest
 import zeta.memory.auto as auto_memory
 from tests.support.credentials import named_account_credentials
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.test_accounts import _codex_hello_sse
 from tests.test_accounts_exhaustion import _codex_token
 from tests.test_auto_memory import SESSION, _no_op_proposal, _proposal, _runner
@@ -398,4 +398,261 @@ async def test_status_is_healthy_only_after_a_reconcile_and_shows_the_login_paus
         assert runner.last_reconciled_seq == 4
         assert await _status_lines(tmp_path, runner) == ("healthy", "healthy")
     finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["eviction", "scheduled-retry", "scheduled-retry-cas-conflict"])
+async def test_login_pause_resumes_unfinished_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    scheduled = mode != "eviction"
+    conflict = mode == "scheduled-retry-cas-conflict"
+    # Force one row per scan chunk without replacing the scanner or extraction.
+    # test-contract: seam force multiple chunks with a small transcript
+    monkeypatch.setattr(auto_memory, "_MAX_TRANSCRIPT_CHUNK_BYTES", 1)
+    now = [1_000.0]
+    credential = ["initial"]
+    calls: list[int] = []
+    receipts_at_call: list[list[dict]] = []
+    cas_calls: list[tuple[str, int, int] | None] = []
+    publications: list[tuple[list[dict], list[dict]]] = []
+
+    def invoke(prompt: str, budget=None) -> str:
+        rows = json.loads(prompt.split("Completed transcript rows:", 1)[1])
+        assert len(rows) == 1
+        seq = rows[0]["seq"]
+        calls.append(seq)
+        if conflict:
+            receipts_at_call.append(failures())
+        if seq == 2:
+            if credential[0] == "initial":
+                raise ProviderLoginRequiredError("not logged in")
+            if conflict and not cas_calls:
+                return _proposal(prompt)
+            if scheduled:
+                raise RuntimeError("retry failed after login")
+        return _no_op_proposal(prompt)
+
+    runner, registry, project_id, notices = await asyncio.to_thread(
+        _runner, tmp_path, invoke, transcript_count=3, token_threshold=10**9,
+        minimum_interval=0, retry_backoff_seconds=60, retry_clock=lambda: now[0],
+    )
+    runner._credential_generation = lambda: credential[0]
+
+    def failures() -> list[dict]:
+        return json.loads(runner.position_path.read_text(encoding="utf-8"))["pending_failures"]
+
+    try:
+        original_failures = []
+        if scheduled:
+            await asyncio.to_thread(
+                runner.state.record_failure,
+                seq_start=1, seq_end=3, validation_summary="initial failure",
+                reason="eviction", usage={}, retry_backoff_seconds=60, now=now[0],
+                occurred_at="2026-10-08T00:00:00+00:00",
+            )
+            original_failures = failures()
+            if conflict:
+                real_cas = registry._compare_and_swap_entries
+                real_publish = runner.state._publish_bytes
+
+                def cas_with_stale_digest(*args, **kwargs):
+                    cas_calls.append(kwargs["evidence"])
+                    kwargs["expected_digest"] = "0" * 64
+                    return real_cas(*args, **kwargs)
+
+                def observe_publish(directory_fd: int, name: str, payload: bytes) -> None:
+                    before = failures()
+                    real_publish(directory_fd, name, payload)
+                    publications.append((before, failures()))
+
+                # test-contract: seam force the real entry CAS to reject the stale snapshot
+                monkeypatch.setattr(registry, "_compare_and_swap_entries", cas_with_stale_digest)
+                # test-contract: seam observe the real atomic position publication
+                monkeypatch.setattr(runner.state, "_publish_bytes", observe_publish)
+            now[0] += 60
+        else:
+            runner.before_eviction(1, 3)
+        await await_or_fail(runner.drain(), what="pause after first no-op chunk")
+        assert calls == [1, 2]
+        assert notices[-1].startswith("automatic project-memory reconciliation paused: ")
+        assert (await asyncio.to_thread(registry._entry_memory_log, project_id)) == []
+        assert runner.last_reconciled_seq == (0 if scheduled else 1)
+        assert failures() == original_failures, "auth pause must not replace or age a retry receipt"
+
+        credential[0] = "rotated"
+        runner.activity(3)
+        await await_or_fail(runner.drain(), what="resume unfinished chunks after login")
+        if conflict:
+            assert calls == [1, 2, 2, 2, 3], "entry CAS conflict must retry only the unfinished suffix"
+            assert cas_calls == [(SESSION, 2, 2)]
+            assert receipts_at_call == [original_failures] * len(calls)
+            assert publications == [(original_failures, failures())], "replace the original receipt in one write"
+        else:
+            assert calls == [1, 2, 2, 3], "relogin must not replay the paid no-op chunk"
+        assert (await asyncio.to_thread(registry._entry_memory_log, project_id)) == []
+        if scheduled:
+            (tail,) = failures()
+            assert (tail["seq_start"], tail["seq_end"]) == (2, 2)
+            assert tail["attempt_count"] == 2
+            assert tail["retry_after"] == now[0] + 120
+            assert "scheduled-retry" in tail["reason"]
+            assert runner.last_reconciled_seq == 1
+            assert runner.state.unreconciled_rows(3) == 1
+        else:
+            assert failures() == []
+            assert runner.last_reconciled_seq == 3
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "relogin_at", ["entry-sample", "entry-write", "entry-write-alone", "unchanged", "paused"],
+)
+async def test_static_credential_login_pause_check_is_nonblocking_and_wakes_on_relogin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relogin_at: str,
+) -> None:
+    import functools
+    import threading
+
+    from tests.support.storage_homes import initialize_storage_home
+    from zeta.accounts import AccountId, AccountStore
+    from zeta.accounts.static import StaticCredentials
+    from zeta.providers.completion import credential_fingerprint
+
+    accounts_home = tmp_path / "accounts"
+    initialize_storage_home(accounts_home)
+    account = AccountId("openai", "mem")
+    creds = StaticCredentials(AccountStore(accounts_home), account)
+    await asyncio.to_thread(creds.save, "initial-secret-key-canary")
+    await asyncio.to_thread(creds.reject, "initial-secret-key-canary")
+
+    # The first request already selected the rejected credential when the
+    # scheduler's generation read is blocked in the entry-sample case.
+    rejected = await await_or_fail(asyncio.to_thread(creds.read), what="select rejected key")
+    now = [1_000.0]
+    calls: list[str | None] = []
+
+    async def invoke(prompt: str, budget=None) -> str:
+        if relogin_at == "entry-sample" and not calls:
+            key = rejected
+        else:
+            key = await await_or_fail(asyncio.to_thread(creds.read), what="select current key")
+        calls.append(key)
+        if key is None:
+            raise ProviderLoginRequiredError("openai account unavailable")
+        return _no_op_proposal(prompt)
+
+    runner, _registry, _project_id, notices = await asyncio.to_thread(
+        _runner,
+        tmp_path,
+        invoke,
+        provider="openai",
+        model="openai:fixture/vendor/model",
+        token_threshold=1,
+        minimum_interval=0,
+        retry_backoff_seconds=60,
+        retry_clock=lambda: now[0],
+    )
+    loop_thread = threading.get_ident()
+    check_threads: list[int] = []
+    check_entered = asyncio.Event()
+    release_check = threading.Event()
+    block_next_check = relogin_at == "entry-sample"
+    relogin_key = "relogin-replacement-secret-key-canary"
+    event_loop = asyncio.get_running_loop()
+    real_fingerprint = functools.partial(credential_fingerprint, creds)
+
+    def observed_fingerprint() -> tuple[int, ...] | None:
+        nonlocal block_next_check
+        check_threads.append(threading.get_ident())
+        sampled = real_fingerprint()
+        if block_next_check and threading.get_ident() != loop_thread:
+            block_next_check = False
+            event_loop.call_soon_threadsafe(check_entered.set)
+            assert release_check.wait(hang_guard(10)), "credential fingerprint barrier timed out"
+        return sampled
+
+    runner._credential_generation = observed_fingerprint
+    # Hold pause entry after the failed credential is sampled.
+    publish_pause = runner.state.record_pause
+
+    def gated_pause(**kwargs):
+        event_loop.call_soon_threadsafe(check_entered.set)
+        assert release_check.wait(hang_guard(10)), "pause publication barrier timed out"
+        publish_pause(**kwargs)
+
+    if relogin_at != "paused":
+        if relogin_at in {"entry-write", "entry-write-alone", "unchanged"}:
+            monkeypatch.setattr(runner.state, "record_pause", gated_pause)
+        drain = None
+        try:
+            runner.catch_up()
+            drain = asyncio.create_task(runner.drain())
+            await await_or_fail(check_entered.wait(), what="pause entry after initial sample")
+            if relogin_at != "unchanged":
+                await asyncio.to_thread(creds.save, relogin_key)
+            with_activity = relogin_at in {"entry-sample", "entry-write"}
+            if with_activity:
+                await asyncio.to_thread(_append_rows, runner.session_dir, 5, 6)
+                runner.activity(6)
+                runner.before_eviction(5, 6)
+            release_check.set()
+            await await_or_fail(drain, what="settle after pause entry")
+            if relogin_at == "unchanged":
+                assert calls == [None], "unchanged credentials must not spin"
+                assert runner.last_reconciled_seq == 0
+            else:
+                assert calls == [None, relogin_key], "relogin during pause write must trigger exactly one next attempt"
+                assert runner.last_reconciled_seq == (6 if with_activity else 4)
+            assert sum(row["outcome"] == "paused" for row in _diagnostics(runner)) == 1
+            assert loop_thread not in check_threads
+        finally:
+            release_check.set()
+            await runner.close()
+            if drain is not None:
+                await await_or_fail(drain, what="settle entry drain")
+        return
+
+    try:
+        runner.activity(4)
+        await await_or_fail(runner.drain(), what="first paused attempt")
+        assert calls == [None]
+        assert check_threads, "pause must record credential fingerprint"
+        assert loop_thread not in check_threads, (
+            "pause credential fingerprint ran synchronously on the event loop thread"
+        )
+        tui, serve = await _status_lines(tmp_path, runner)
+        assert tui == serve and tui.startswith("paused: "), tui
+
+        # Foreground transcript activity inside backoff must not block on stat I/O.
+        block_next_check = True
+        runner.activity(4)
+        await await_or_fail(check_entered.wait(), what="off-loop credential check starts")
+        # Event loop remains responsive while the credential stat is held off-loop.
+        tick = asyncio.create_task(asyncio.sleep(0))
+        await await_or_fail(tick, what="event loop ticks while credential check is held")
+        release_check.set()
+        await await_or_fail(runner.drain(), what="paused drain settles")
+        assert calls == [None], "still-rejected credential inside backoff must not call provider"
+        assert loop_thread not in check_threads, (
+            "login gate credential fingerprint ran synchronously on the event loop thread"
+        )
+
+        # Actual static-key relogin wakes the gate inside backoff without polling or key exposure.
+        await asyncio.to_thread(creds.save, relogin_key)
+        runner.activity(4)
+        await await_or_fail(runner.drain(), what="relogin drain")
+        assert calls == [None, relogin_key]
+        assert runner.last_reconciled_seq == 4
+        assert loop_thread not in check_threads
+        tui_after, serve_after = await _status_lines(tmp_path, runner)
+        assert (tui_after, serve_after) == ("healthy", "healthy")
+        rendered_state = repr((notices, tui, serve, tui_after, serve_after, _diagnostics(runner)))
+        assert "initial-secret-key-canary" not in rendered_state
+        assert relogin_key not in rendered_state
+    finally:
+        release_check.set()
         await runner.close()

@@ -15,9 +15,11 @@ from typing import Any
 
 from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
+from ..accounts.remote_login import LoginBroker
 from ..config import home_settings
 from ..config.settings import load_settings
 from ..core.session import SessionError, env_home
+from ..core.session_execution import clear_serve_control, publish_serve_control
 from ..locking._lease_release import (
     drain_releases,
     pending_releases,
@@ -36,6 +38,7 @@ from ..storage_format import (
 from ..telemetry import Telemetry, TelemetryError
 from ..upgrade.hooks import serve_request_admission, serve_startup
 from ..upgrade.serve_host import reopen_root, watch_upgrades
+from ..web_devices import WebDevices
 from . import (
     accounts,
     login,
@@ -52,6 +55,7 @@ from .attention_forms import (
 from .connections import Admission, ConnectionRegistry
 from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
+from .handlers.devices import pairing_hello
 from .handlers.hello import HelloNegotiation, hello_reply, negotiate_hello
 from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
@@ -72,6 +76,7 @@ from .protocol import (
     resource_error,
     settles_admitted_work,
 )
+from .role_hosting import ServeRoleHosting
 from .runtime import BackendFactory, ServerRuntime
 from .session_controllers import (
     HelloAdmission,
@@ -146,6 +151,8 @@ class ZetaServer:
         prebound_socket: socket.socket | None = None,
         telemetry: Telemetry | None = None,
     ) -> None:
+        # Unix-socket-only serve: no TCP or WebSocket port.
+        unix_only = port is None and ws_port is None and (prebound_socket is None or prebound_socket.family == socket.AF_UNIX)
         if socket_path is not None and port is not None:
             raise ValueError("choose socket_path or port, not both")
         if port is not None and not 0 <= port <= 65535:
@@ -197,6 +204,7 @@ class ZetaServer:
             cli_yolo=cli_yolo,
             max_turns=max_turns,
             backend_factory=backend_factory,
+            unix_listener_only=unix_only,
         )
         self._enforce_approvals = runtime.enforce_approvals
         self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)
@@ -223,6 +231,12 @@ class ZetaServer:
                 and resolved_discovery.name.startswith("serve.tcp.")
             ):
                 raise ValueError("WebSocket discovery must not use a reserved TCP discovery path")
+        # None below WEB_DEVICES' epoch: device and pairing handshakes are then refused
+        self.web_devices = (
+            WebDevices(self.home)
+            if feature_enabled(runtime.manager._storage_lease.observed_epoch, StorageFeature.WEB_DEVICES)
+            else None
+        )
         self._websocket = (
             WebSocketServer(
                 port=ws_port,
@@ -233,6 +247,7 @@ class ZetaServer:
                 secure_parent=ws_discovery is None,
                 accept=self._accept,
                 instance_id=self.instance_id,
+                devices=self.web_devices,
             )
             if ws_port is not None
             else None
@@ -268,6 +283,7 @@ class ZetaServer:
         self._close_task: CloseOnce | None = None
         self.foreground_event_publisher = foreground_event_publisher or ForegroundEventPublisher()
         self._account_homes = None if self._borrowed else runtime.account_homes
+        self._watch_notice = runtime.watch_notice
         control = ServeControl(self, runtime, self.foreground_event_publisher)
         # every pair shares this manager; sessionless reads use it with no record
         self.manager = runtime.manager
@@ -275,11 +291,16 @@ class ZetaServer:
         self.controllers = SessionControllers(
             control, owns_runtime=not self._borrowed, retention_owner=self._retention_owner, drain_events=self._drain_record_events,
         )
+        self.role_hosting = ServeRoleHosting(self, runtime)
         self.account_operations = AccountOperations(
             self.controllers.records,
             lambda: self.controllers.controller_mode == "multi",
             self.controls,
             self.controllers.is_closing,
+        )
+        # every login this serve starts, for every connection: attempts outlive their connection only when remote
+        self.login_broker = LoginBroker(
+            self.home, publication_owner=partial(self.account_operations.run, "login_publication", None),
         )
         self._borrowed_source = (control.event_source(runtime.session_id if runtime.opened is not None else None)
                                  if foreground_event_publisher is not None else None)
@@ -494,6 +515,10 @@ class ZetaServer:
                     self.socket_path, self._accept
                 )
                 self._server = self._unix_listener.server
+                # Role leases this serve takes name this socket, so a takeover reaches this serve.
+                publish_serve_control(
+                    self.socket_path, home_epoch=self.manager._storage_lease.observed_epoch
+                )
         else:
             try:
                 self._server = await asyncio.start_server(
@@ -523,6 +548,7 @@ class ZetaServer:
             self._foreground_subscription = self._foreground_event_publisher.subscribe()
             self._foreground_task = asyncio.create_task(self._publish_foreground_events())
         self.controllers.bind_retention_planner()
+        self.role_hosting.start()
 
     async def serve_forever(self) -> None:
         if self._server is None:
@@ -564,6 +590,7 @@ class ZetaServer:
             registry.stop_admission()
         if self._tcp_discovery is not None:
             self._tcp_discovery.stop_admission()
+        await attempt(self.role_hosting.close())
         self.controllers.freeze()
         self.account_operations.freeze()
         if self._account_homes is not None:
@@ -591,6 +618,7 @@ class ZetaServer:
         releases = tuple(asyncio.create_task(client.release_controller()) for client in clients)
         logins = tuple(asyncio.create_task(client.logins.close()) for client in clients)
         await drain(logins)
+        await attempt(self.login_broker.close())
         if registry is not None:
             await attempt(registry.stop_reads())
         for handler in handlers:
@@ -616,6 +644,7 @@ class ZetaServer:
             if self._websocket is not None:
                 await attempt(self._websocket.close())
             if self._unix_listener is not None:
+                clear_serve_control(self.socket_path)
                 await attempt(self._unix_listener.close())
             elif self._server is not None:
                 self._server.close()
@@ -691,7 +720,7 @@ class _Client:
             )
             server.connections.register(self)
         self.connections = server.connections
-        self.logins = login.Logins(server.home, account_operations=server.account_operations)
+        self.logins = login.Logins(server.login_broker)
         self._mcp_auth_connection = MCPAuthConnection()
         self._attention_forms = None
         self._staged_attention_forms = None
@@ -700,6 +729,9 @@ class _Client:
         self._attached = False
         self.role: str | None = None
         self.max_role = getattr(reader, "max_role", server._max_role)
+        # web_devices_v1: the paired device of a zeta.device. connection, the code hash of a zeta.pair. one
+        self.device_id: str | None = getattr(reader, "device_id", None)
+        self.pairing_code: str | None = getattr(reader, "pairing_code", None)
         self.protocol_version = "1.0"
         self.features: frozenset[str] = frozenset()
         self._write_lock = asyncio.Lock()
@@ -1197,6 +1229,14 @@ class _Client:
         if release is not None:
             await asyncio.shield(release)
 
+    async def wait_for_lost_holder(self, session_id: str, deadline: float) -> None:
+        """A multi controller lost while its request runs still holds its
+        sessions until that request ends; an acquisition of one of them waits
+        for the release, as a legacy controller hello waits for the slot."""
+        holder = self.server.controllers.holder_of(session_id)
+        if holder is not None and holder is not self:
+            await self.connections.wait_for_lost_controller(deadline, holder)
+
     def _release_dead_connection(self) -> None:
         if self._local_close or self.connections.frozen:
             return
@@ -1271,11 +1311,16 @@ class _Client:
                 raise first
 
     async def _route_hello(self, params: dict[str, Any]) -> tuple[bool, object]:
+        if self.max_role == "pairing":
+            return True, pairing_hello(self, params)
         hello = negotiate_hello(self, params)
         deadline = control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS
         if hello.role == "controller":
             start = time.monotonic()
             await self.connections.wait_for_lost_controller(deadline)
+            requested_id = params.get("session_id")
+            if "multi_controller" in hello.features and isinstance(requested_id, str):
+                await self.wait_for_lost_holder(requested_id, max(0.0, deadline - (time.monotonic() - start)))
             deadline = max(0.0, deadline - (time.monotonic() - start))
         self.protocol_version = hello.protocol_version
         self._client_version = hello.client_version

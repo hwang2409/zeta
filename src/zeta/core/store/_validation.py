@@ -19,7 +19,13 @@ from ...protocol.types import (
     _validate_json_value,
     bounded_child_harness,
 )
-from ...storage_format import reject_unknown_keys, require_closed_variant
+from ...storage_format import (
+    ACCEPTED_KEY_SETS,
+    CLOSED_VARIANTS,
+    reject_unknown_keys,
+    require_closed_variant,
+)
+from ...watch.ledger import encode_watch_result, encode_watch_scope
 from ..child_notice import validate_child_notice
 from ..delivery_tool_policy import (
     DELIVERY_POLICY_BOUNDS,
@@ -35,6 +41,8 @@ _MAX_ORPHANED_FROM_LENGTH = 512
 AGENT_COMPLETION_NOTIFICATION_KIND = "agent_completion"
 CHILD_IDLE_NOTIFICATION_KIND = "child_idle"
 CHILD_HOLD_NOTIFICATION_KIND = "child_hold"
+# login_required and model_unavailable: a failover child waiting with no target (ACCOUNT_FAILOVER)
+CHILD_HOLD_REASONS = CLOSED_VARIANTS["child_hold.reason"]
 CHILD_STALL_NOTIFICATION_KIND = "child_stall"
 TASK_EXITED_NOTIFICATION_KIND = "task_exited"
 PROJECT_INBOX_NOTIFICATION_KIND = "project_inbox"
@@ -171,7 +179,7 @@ def validate_child_hold_notification_data(data: Mapping[str, Any]) -> None:
         data.get("origin") != "notification"
         or data.get("kind") != CHILD_HOLD_NOTIFICATION_KIND
         or data.get("status") != "held"
-        or data.get("reason") not in {"rate_limit", "subscription_limit"}
+        or data.get("reason") not in CHILD_HOLD_REASONS
         or any(
             type(data.get(key)) is not str or not data[key]
             for key in (
@@ -372,6 +380,24 @@ def validate_child_recovered(data: Mapping[str, Any]) -> None:
         raise ValueError("invalid child recovery notice")
 
 
+def validate_watch_result_data(data: Mapping[str, Any]) -> None:
+    """Validate the accepted, owner-scoped result in the existing input log."""
+    if set(data) != ACCEPTED_KEY_SETS["watch_result"]:
+        raise ValueError("invalid watch result input fields")
+    if data["kind"] != "watch_result" or data["origin"] != "notification":
+        raise ValueError("invalid watch result input origin")
+    if type(data["result_id"]) is not str or re.fullmatch(r"[a-f0-9]{32}", data["result_id"]) is None:
+        raise ValueError("invalid watch result ID")
+    owner = data["owner"]
+    if (type(owner) is not dict or set(owner) != ACCEPTED_KEY_SETS["watch_result.owner"]
+        or type(owner["session_id"]) is not str or not 0 < len(owner["session_id"]) <= 256
+        or type(owner["incarnation_id"]) is not str or re.fullmatch(r"[a-f0-9]{32}", owner["incarnation_id"]) is None
+        or owner["run_id"] is not None and (type(owner["run_id"]) is not str or not 0 < len(owner["run_id"]) <= 256)):
+        raise ValueError("invalid watch result owner")
+    encode_watch_scope(data["scope"])
+    encode_watch_result(data["result"])
+
+
 def _validate_fleet_notification(data: Mapping[str, Any]) -> None:
     # Fleet also uses session publication helpers; defer that import until decode.
     from ...fleet.provenance import validate_fleet_notification
@@ -388,6 +414,7 @@ NOTIFICATION_VALIDATORS = {
     CHILD_HOLD_NOTIFICATION_KIND: validate_child_hold_notification_data,
     CHILD_STALL_NOTIFICATION_KIND: validate_child_stall_notification_data,
     TASK_EXITED_NOTIFICATION_KIND: validate_task_exited_notification_data,
+    "watch_result": validate_watch_result_data,
     PROJECT_INBOX_NOTIFICATION_KIND: validate_project_inbox_notification_data,
     CHILD_QUESTION_NOTIFICATION_KIND: validate_child_question_notification_data,
     CHILD_QUESTION_WITHDRAWN_NOTIFICATION_KIND: validate_child_question_notification_data,

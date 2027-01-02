@@ -365,7 +365,9 @@ NOTICES: dict[str, dict[str, object]] = {
     "child_recovered": _notice("child_recovered", _RECOVERY),
     "child_suspended": _notice("child_suspended", _RECOVERY),
     "child_hold": _notice("child_hold", {
-        **_CHILD_NOTICE, "status": {"const": "held"}, "reason": _enum("rate_limit", "subscription_limit"),
+        **_CHILD_NOTICE, "status": {"const": "held"}, "reason": _enum(
+            "rate_limit", "subscription_limit", "login_required", "model_unavailable",
+        ),
         "until": _TEXT, "provider": _TEXT, "account": _nullable(STRING), "retry_after": {"type": "number"},
     }, {"provider_switch": OBJECT}),
     "child_stall": _notice("child_stall", {
@@ -376,6 +378,11 @@ NOTICES: dict[str, dict[str, object]] = {
         "task_exited", {"task_id": _TEXT, "headline": _TEXT, "exit_code": _nullable(INTEGER)},
         {"output_tail": STRING, "background_phase": STRING, "note": STRING},
     ),
+    "watch_result": {"data": _object(
+        {"kind": {"const": "watch_result"}, "result_id": _TEXT, "status": {"const": "accepted"}},
+        {"origin": {"const": "notification"}, "notification_id": STRING, "tui_presented": BOOLEAN},
+        closed=True,
+    )},
     "fleet_message": _notice("fleet_message", {
         "event_id": {"type": "string", "pattern": "^fleet:[0-9a-f]{32}$"},
         "operation_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
@@ -449,13 +456,18 @@ _EVENT_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     })}, {}),
     "account_limit": ({"data": _object({
         "account": STRING, "resets_at": STRING, "window_minutes": INTEGER, "reset_local": STRING,
-        "action": _enum("none", "switch", "accounts"), "alternative": _nullable(STRING),
     }, {"reset_known": BOOLEAN, "detail": STRING})}, {}),
     "account_state_unknown": (_DATA, {}),
     "model_successor": ({"data": _object({
         "configured_model": STRING, "successor_model": STRING, "provider": STRING,
         "source": _enum("profile", "settings", "default"), "account": STRING,
     })}, {}),
+    # a child names itself with ``agent_instance_id``; a root session's own switch has none
+    "account_failover": ({"data": _object({
+        "cause": _enum("usage_limit", "account_limit", "login_required", "model_unavailable"),
+        "class": _nullable(STRING), "from_account": _nullable(STRING), "to_account": STRING,
+        "from_model": STRING, "to_model": STRING,
+    }, {"agent_instance_id": STRING}, closed=True)}, {}),
     # every builder sends tool_calls; the agent loop also sends turn and sometimes completion
     "turn_end": ({"data": _object({"tool_calls": INTEGER}, {"turn": INTEGER, "completion": True})}, {}),
     # a session_history row only; never sent live

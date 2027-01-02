@@ -467,9 +467,8 @@ async def test_subscription_limit_days_away_with_known_reset_is_board_only(tmp_p
         assert hold["until"] == datetime.fromtimestamp(resets_at, UTC).isoformat()
         assert "subscription limit" in str(hold["text"])
         assert "as of " in str(hold["text"])
-        # a built-in preset names no profile model, so it stays held and says why
-        assert hold["provider_switch"]["reason"] == "no_fallback_model"
-        assert "No provider switch: the general profile names no model" in str(hold["text"])
+        # the fake child model is outside the subscription providers: it never fails over
+        assert "provider_switch" not in hold
         assert "0 other codex accounts with headroom" in str(hold["text"])
         child = await tree.child_state()
         assert child["state"] == "running"
