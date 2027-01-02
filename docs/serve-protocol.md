@@ -6123,19 +6123,17 @@ error code and message. Provider status and origin remain internal.
   `evicted`; global pressure ends the largest holder first, so one slow
   connection does not end the other streams of its session. A burst from one
   loop turn (for example a parallel agent fan-out) is not a slow connection:
-  while a stream's connection is ready and its pending write is younger than
-  1.0 second, its record limits are 256 per stream and 1,024 globally. Past
-  256 global records the largest holder is still ended, unless it is such a
-  fast stream; then the charge ends the largest stalled stream (one whose
-  connection is not ready or whose pending write is older than 1.0 second) or
-  frees an ended stream's records; with none, a stream
-  that does not keep up ends itself and any other charge is admitted up to
-  the 1,024 limit. Byte
-  limits are the same
-  for every stream. A scope holds at
-  most two waiting events (one `assistant_message`, one echo). They count in
-  these limits as one holder per scope until pressure eviction, then remain
-  bounded at two without being charged. Older pages continue to use
+  while a stream's connection is ready and its peer read part of its pending
+  write within the last 1.0 second, its record limits are 256 per stream and
+  1,024 globally. Past 256 global records the largest holder is still ended,
+  unless it is such a fast stream; then the charge ends the largest stalled
+  stream (one whose connection is not ready or whose peer read none of its
+  pending write for 1.0 second) or frees an ended stream's records; with
+  none, a stream that does not keep up ends itself and any other charge is
+  admitted up to the 1,024 limit. Byte limits are the same for every stream.
+  A scope holds at most two waiting events (one `assistant_message`, one
+  echo). They count in these limits as one holder per scope until pressure
+  eviction, then remain bounded at two without being charged. Older pages continue to use
   `session_history` and do not change the live stream.
 - `child_run_history`: takes `session_id` for the active top-level session, or for a root that is not resident on this serve (read-only; see "roots not resident on this serve"), and a durable child `run_id`. It returns the same backward history projection as `session_history`: `messages`, `next_before`, and `history_validator`. Omit `before` or set it to null for the newest page; continuations supply `before` and the returned validator. The method requires the negotiated `child_run_history` feature, is available to observers, and returns `-32012` with `child_run_not_found` for a valid but absent child, and `-32602` for malformed ids or parameters. Only a continuation that supplies `before` with its `history_validator` returns `-32009` with `stale_history_snapshot`; a newest-page read (`before` omitted or null) retries a child transcript that moves during reader acquisition and serves a consistent snapshot instead.
 - joining during a reply (`in_flight_replay` feature, requires
