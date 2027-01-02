@@ -4,6 +4,7 @@ import asyncio
 import os
 import signal
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -133,7 +134,11 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
         with pytest.raises(expected[row]):
             await await_or_fail(create_tool_subprocess_shell(command, on_spawn=on_spawn), what="failed spawn")
         assert reaped == published and len(reaped) == 1
-        assert not signaled  # The owned process group was not proven before release.
+        if sys.platform == "darwin" and row != "publish_error":
+            # Darwin resumes the command in its own session before the first await, so cleanup kills its group.
+            assert signaled == [signal.SIGKILL]
+        else:
+            assert not signaled  # The owned process group was not proven before release.
         assert all(sig == signal.SIGKILL for sig in leader_signals)
         return
 

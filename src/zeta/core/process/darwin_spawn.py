@@ -48,7 +48,14 @@ def _check(result: int) -> None:
 
 
 def _strings(values: Sequence[bytes]) -> ctypes.Array[ctypes.c_char_p]:
+    _reject_nul(values)
     return (ctypes.c_char_p * (len(values) + 1))(*values, None)
+
+
+def _reject_nul(values: Sequence[bytes]) -> None:
+    # c_char_p stops at NUL, so `rm -rf /tmp/a\0/b` would run as `rm -rf /tmp/a`.
+    if any(b"\0" in value for value in values):
+        raise ValueError("embedded null byte")
 
 
 @contextmanager
@@ -92,6 +99,7 @@ def spawn_stopped(
     """
 
     executable, *arguments = argv
+    _reject_nul([os.fsencode(executable)])
     if os.path.dirname(executable):
         candidates = [executable]
     else:

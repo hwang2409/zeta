@@ -350,7 +350,7 @@ async def test_launcher_exit_before_failure_preserves_spawn_error(
     # test-contract: seam the readiness failure after the real spawn owner reaps.
     monkeypatch.setattr(tool_spawn, "_release", fail_after_reap)
     with pytest.raises(RuntimeError, match="tool subprocess launcher failed to start"):
-        await create_tool_subprocess_shell("printf unreachable")
+        await create_tool_subprocess_shell("sleep 30")
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="Darwin spawns the command itself, stopped, with no launcher")
@@ -410,6 +410,42 @@ async def test_on_spawn_runs_before_the_go_byte_lets_the_command_run(
             await asyncio.wait_for(process.wait(), 10)
     assert events == ["on_spawn ran=False", "go"], "the command could run before on_spawn recorded its pid"
     assert marker.exists()
+
+
+def _darwin_status(pid: int) -> int:
+    import ctypes
+
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    info = ctypes.create_string_buffer(tool_spawn._PROC_BSDINFO_SIZE)
+    assert libproc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, len(info)) == len(info)
+    return int.from_bytes(info.raw[4:8], sys.byteorder)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only Darwin spawns the command itself stopped")
+@pytest.mark.asyncio
+async def test_command_without_prepare_runs_before_zeta_first_yields() -> None:
+    # A zeta that dies after on_spawn must not leave the command stopped: recovery never sends SIGCONT.
+    statuses: list[int] = []
+    loop = asyncio.get_running_loop()
+
+    def on_spawn(pid: int) -> None:
+        loop.call_soon(lambda: statuses.append(_darwin_status(pid)))
+
+    process = await await_or_fail(create_tool_subprocess_shell("sleep 30", on_spawn=on_spawn), what="spawn")
+    try:
+        assert statuses and statuses[0] != 4, f"command was still stopped (SSTOP) at zeta's first yield: {statuses}"
+    finally:
+        process.kill()
+        await await_or_fail(process.wait(), what="killed command exit")
+
+
+@pytest.mark.asyncio
+async def test_command_with_embedded_nul_runs_nothing(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    # A truncated argv would run `touch <marker>` instead of the approved text.
+    with pytest.raises(ValueError, match="null byte"):
+        await await_or_fail(create_tool_subprocess_shell(f"touch {shlex.quote(str(marker))}\0suffix"), what="spawn")
+    assert not marker.exists()
 
 
 @pytest.mark.asyncio

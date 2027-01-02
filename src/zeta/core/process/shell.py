@@ -534,6 +534,10 @@ async def _create_tool_subprocess(
         try:
             if on_spawn is not None:
                 on_spawn(proc.pid)
+            if proc.ready is None and prepare is None:
+                # Darwin: resume before any await, so a zeta that dies from here on never
+                # leaves a stopped, unrecoverable command. Its pipes already exist.
+                _resume_stopped(proc)
             await asyncio.shield(waiter)
             await _release(process=proc)
         except BaseException:
@@ -573,17 +577,30 @@ async def _read_launcher_byte(fd: int) -> bytes:
 
 async def _release(*, process: _SpawnedProcess) -> None:
     """Let the owned command run, after ``on_spawn`` and ``prepare`` have seen its pid."""
-    if process.ready is None:
-        # Darwin: the command itself was spawned stopped in its own session.
-        process.group_ready = True
-        if process.prepare is not None:
-            if process.returncode is not None:
-                raise RuntimeError("tool subprocess lost ownership before exec")
-            await process.prepare(process.pid)
-        if process.returncode is None:
-            # Unreaped, so the pid still names this child.
-            os.kill(process.pid, signal.SIGCONT)
+    await (_release_stopped(process) if process.ready is None else _release_launcher(process))
+
+
+def _resume_stopped(process: _SpawnedProcess) -> None:
+    process.group_ready = True
+    if process.returncode is None:
+        # Unreaped, so the pid still names this child.
+        os.kill(process.pid, signal.SIGCONT)
+
+
+async def _release_stopped(process: _SpawnedProcess) -> None:
+    # Darwin: the command itself was spawned stopped in its own session. Without
+    # ``prepare`` it was already resumed before the first await (see _create_tool_subprocess).
+    if process.prepare is None:
         return
+    process.group_ready = True
+    if process.returncode is not None:
+        raise RuntimeError("tool subprocess lost ownership before exec")
+    await process.prepare(process.pid)
+    _resume_stopped(process)
+
+
+async def _release_launcher(process: _SpawnedProcess) -> None:
+    assert process.ready is not None
     fd = process.ready.fileno()
     try:
         try:

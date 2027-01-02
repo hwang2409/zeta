@@ -66,7 +66,7 @@ class SeatbeltSandbox:
         return (executable, *args)
 
     def launch(self, argv: Sequence[str]) -> tuple[tuple[str, ...], None]:
-        """``(executable, argv0, *args)`` run under this profile; the launcher applies nothing."""
+        """``(executable, argv0, *args)`` run under this profile; ``sandbox-exec`` applies it, so the spawn gets no Landlock rules."""
 
         return self._wrap(argv), None
 
