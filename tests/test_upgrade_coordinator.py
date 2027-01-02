@@ -936,6 +936,44 @@ def test_an_install_checkout_off_main_is_refused(world):
     assert any("not main" in item for item in plan.blockers), plan.blockers
 
 
+@pytest.mark.asyncio
+async def test_plan_and_apply_block_on_backup_disk_need_before_draining_hosts(world, monkeypatch):
+    from types import SimpleNamespace
+
+    home, repo = world
+    host = Host(home, repo, monkeypatch)
+    drain_calls = []
+    drain_now = host.drain
+
+    async def record_drain(request):
+        drain_calls.append(request)
+        return await drain_now(request)
+
+    # test-contract: seam observe whether the host was asked to drain.
+    monkeypatch.setattr(host, "drain", record_drain)
+    # Free space is above the 20 GiB floor (+ logical file sizes) but below floor + backup need.
+    tight = SimpleNamespace(f_frsize=4096, f_bavail=((20 << 30) // 4096) + 4)
+    # test-contract: seam simulate a filesystem with tight free space above the 20 GiB floor.
+    monkeypatch.setattr(os, "statvfs", lambda _path: tight)
+    monkeypatch.setattr(os, "fstatvfs", lambda _fd: tight)
+    install = FixtureInstall(repo.root)
+
+    def check_plan():
+        found = coordinator.plan(home, install=install)
+        assert any("not enough disk" in item for item in found.blockers), found.blockers
+        return found
+
+    def apply_expecting_refusal():
+        with pytest.raises(coordinator.UpgradeError, match="not enough disk"):
+            coordinator.apply(home, install=install, target=repo.target, timing=FAST)
+
+    await run_with_host(host, apply_expecting_refusal, before=check_plan)
+    assert drain_calls == [] and host.handoffs == []
+    assert not [name for name in _record_names(home) if name.endswith(watch.REQUEST)]
+    assert coordinator.status(home)["state"] == "none" and backups(home) == []
+    assert repo.head() == repo.old and epoch(home) == OLD_EPOCH
+
+
 def test_plan_refuses_what_the_backup_would_refuse_before_any_drain(world):
     home, repo = world
     install = FixtureInstall(repo.root)
