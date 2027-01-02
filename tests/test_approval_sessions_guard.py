@@ -134,6 +134,12 @@ async def test_heredoc_bodies_and_quotes_are_data_not_redirects(
         ("bash", {"command": cd + "python3 - <<'E'\nif n>50: print(n)\n"}, DENY),
         ("bash", {"command": f'echo "x > {f}'}, DENY),
         ("bash", {"command": f"echo x >$'{f}'"}, DENY),
+        # Constructs the lexer does not model fall back too: a case pattern `)`,
+        # an expanding heredoc delimiter (Bash reads it literally), `#` in `((`.
+        ("bash", {"command": f'echo "$(case a in a) echo x >{f};; esac)"'}, DENY),
+        ("bash", {"command": f"cat <<E\n$(case a in a) echo x >{f};; esac)\nE"}, DENY),
+        ("bash", {"command": f"cat <<$HOME\n$HOME\necho x >{f}\n{tmp_path}"}, DENY),
+        ("bash", {"command": f"(( x #)) ; echo x >{f}"}, DENY),
     ]
     await _assert_guard(s, work, rows)
 

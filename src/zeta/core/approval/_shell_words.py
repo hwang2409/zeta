@@ -4,7 +4,9 @@ Quote- and heredoc-aware: it reads argv words, write-redirect targets, the
 commands inside substitutions, and the offset of every `>` that Bash reads as
 text (inside quotes, a heredoc body, a comment, or `$((...))`), not as a
 redirect. Input it cannot read reliably (unbalanced quotes, an unterminated
-heredoc or substitution) raises `ValueError`, and the caller fails closed.
+heredoc or substitution) and constructs it does not model (`case`, `[[`,
+`((`, `select`, `coproc`, function definitions, a heredoc delimiter with an
+expansion) raise `ValueError`, and the caller fails closed.
 """
 
 from __future__ import annotations
@@ -18,6 +20,11 @@ type Lexed = tuple[list[SimpleCommand], frozenset[int]]
 _BLANKS = " \t"
 _SEPARATORS = ";&|\n()"
 _WORD_END = _BLANKS + _SEPARATORS + "<>"
+# Reserved words after which the next word is still a command name.
+_COMMAND_PREFIXES = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"})
+# Constructs whose own grammar (case patterns end in `)`, `[[ =~ ]]` regexes,
+# `#` inside `((`, bodies defined now and run later) this reader does not model.
+_UNMODELED = frozenset({"case", "[[", "select", "coproc", "function"})
 # Inside `${...}` and `$((...))`, quotes, nesting, and substitutions run or hide text.
 _UNSCANNED_PARAMETER = re.compile(r"[$`'\"\\{<>]")
 _UNSCANNED_ARITHMETIC = re.compile(r"[$`'\"\\{]")
@@ -57,6 +64,10 @@ def simple_commands(
     data: set[int] = set()
     _Lexer(command, 0, variables, reads_script, commands, data).commands_until(None)
     return commands, frozenset(data)
+
+
+def _at_command(argv: list[str]) -> bool:
+    return all(word in _COMMAND_PREFIXES for word in argv)
 
 
 class _Lexer:
@@ -141,6 +152,8 @@ class _Lexer:
                 self.pos += 1
                 end_command()
             elif char == "(":
+                if self.peek(1) == "(" or not _at_command(argv):
+                    raise ValueError("`((` or a function definition this reader does not model")
                 self.pos += 1
                 depth += 1
                 end_command()
@@ -158,6 +171,8 @@ class _Lexer:
                 raw = self.text[start:self.pos]
                 if self.peek() in ("<", ">") and (raw.isdigit() or raw[:1] + raw[-1:] == "{}"):
                     continue  # `2>`, `{fd}>`: a descriptor, not an argument
+                if raw in _UNMODELED and _at_command(argv):
+                    raise ValueError(f"`{raw}` this reader does not model")
                 argv.append(word)
 
     def redirect(self, targets: list[str]) -> None:
@@ -177,6 +192,8 @@ class _Lexer:
             self.pos += strip
             start = self.skip_blanks()
             delimiter = self.required_word()
+            if any(char in self.text[start:self.pos] for char in "$`"):
+                raise ValueError("Bash reads an expanding heredoc delimiter literally")
             quoted = any(quote in self.text[start:self.pos] for quote in "'\"\\")
             self.heredocs.append((delimiter, strip, not quoted))
             return

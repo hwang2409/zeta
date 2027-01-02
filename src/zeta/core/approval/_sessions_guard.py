@@ -3,6 +3,8 @@
 Defense in depth, not a boundary: the 2026-12-06 root death was an agent's
 `cp -al` of a live session. Zeta's own storage writes never pass through
 approval, so only tool calls (model, `!cmd`, custom-command spans) are checked.
+Accepted gap: it stops shell-level writes (`cp -al`, `rm`, redirects), not programs
+that run their argument or input text (`python3 -c`, `node -e`, `git -c alias.x=!...`).
 """
 
 from __future__ import annotations
