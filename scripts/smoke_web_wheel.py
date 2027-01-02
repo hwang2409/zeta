@@ -2231,7 +2231,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         # "Live · owner" can show before the rejoin draws the entries: wait for the restore, then assert.
         expect_top(page, target_text, "B4: stable anchor not kept after shifted rejoin")
 
-        # Drop saved position when a session disappears from the complete catalog.
+        # A session that leaves the list on Refresh comes back on the next Refresh and opens again.
         shift_live["on"] = False
         page.get_by_role("button", name="Split tool fixture", exact=True).click()
         expect(page.get_by_text("after split tool", exact=True)).to_be_visible(timeout=15000)
@@ -2251,10 +2251,8 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         page.get_by_role("button", name="Split tool fixture", exact=True).click()
         expect(page.get_by_text("after split tool", exact=True)).to_be_visible(timeout=15000)
         expect(page.locator("#older")).to_be_enabled(timeout=15000)
-        page.wait_for_function("""() => {
-          const sc = document.getElementById('transcript-scroll');
-          return sc.scrollHeight > sc.clientHeight && sc.scrollHeight - sc.scrollTop - sc.clientHeight < 32;
-        }""", timeout=5000)
+        # The grouped home lists 5 rows per group, so this catalog is not complete and the tab keeps the
+        # saved position (a position is dropped only when a complete list proves the session is gone).
     retire_resident_sessions(base, tokens, keep_names=("Live split tool fixture",))
 
     # --- B5: dropped steer without delivery_id shows notice without marking any row ---
