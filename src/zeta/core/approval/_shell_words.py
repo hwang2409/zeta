@@ -60,6 +60,9 @@ def simple_commands(
     A heredoc body is data unless a command on its line `reads_script`
     (`bash <<E`, `cat <<E | sh`); then it is scanned as commands too.
     """
+    if "\\\n" in command:
+        # Bash joins `\<newline>` before it reads words and heredoc delimiters.
+        raise ValueError("line continuation this reader does not model")
     commands: list[SimpleCommand] = []
     data: set[int] = set()
     _Lexer(command, 0, variables, reads_script, commands, data).commands_until(None)
@@ -130,7 +133,7 @@ class _Lexer:
         while True:
             char = self.peek()
             if not char:
-                if close is not None or self.heredocs:
+                if close is not None or self.heredocs or depth:
                     raise ValueError("unterminated substitution or heredoc")
                 end_command()
                 return
@@ -154,7 +157,9 @@ class _Lexer:
                 self.pos += 1
                 end_command()
             elif char == "(":
-                if self.peek(1) == "(" or not _at_command(argv):
+                # `!(...)` with extglob is a pattern word, not `!` and a subshell.
+                attached = self.pos > 0 and self.text[self.pos - 1] not in _BLANKS + _SEPARATORS
+                if self.peek(1) == "(" or attached or not _at_command(argv):
                     raise ValueError("`((` or a function definition this reader does not model")
                 self.pos += 1
                 depth += 1
