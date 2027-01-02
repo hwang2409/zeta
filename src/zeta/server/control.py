@@ -247,11 +247,7 @@ class ServeControl:
         )
 
     def turn_running(self) -> bool:
-        """A turn, or the handoff that starts one, is running on this pair."""
-        return any(
-            task is not None and not task.done()
-            for task in (self._turn_task, self._turn_handoff_task)
-        )
+        return any(task is not None and not task.done() for task in (self._turn_task, self._turn_handoff_task))
 
     def wake_can_start(self) -> bool:
         """A wake turn needs the host commands its binding requires."""
