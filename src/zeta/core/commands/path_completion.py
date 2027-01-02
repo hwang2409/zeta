@@ -21,6 +21,12 @@ class PathCompletion:
     kind: str
 
 
+@dataclass(frozen=True, slots=True)
+class FolderCompletion:
+    text: str
+    display: str
+
+
 def _cursor_line_start(text: str) -> int:
     # `$` matches at EOF or before one trailing `\n`; neither branch of
     # `_PATH_TOKEN_RE` can match `\n`, so any match starts on that line.
@@ -71,11 +77,51 @@ def complete_paths(
     return result, truncated
 
 
+def complete_folders(
+    directory: Path,
+    basename: str,
+    *,
+    root: Path,
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[FolderCompletion], bool]:
+    """Complete one directory level under ``root`` (directories only)."""
+
+    try:
+        resolved_root = root.resolve()
+        resolved_dir = directory.resolve()
+    except (OSError, RuntimeError):
+        return [], False
+    if not resolved_dir.is_relative_to(resolved_root):
+        raise ValueError("directory is outside root")
+    if _escapes_base_through_symlink(directory, root) or _escapes_base_through_symlink(
+        directory, resolved_root
+    ):
+        raise ValueError("directory escapes root through symlink")
+    matches, scan_truncated = _matching_entries(
+        resolved_dir,
+        basename,
+        basename.startswith("."),
+        cancel_event,
+        directories_only=True,
+        contained_in=resolved_root,
+    )
+    matches.sort(key=lambda item: (not item[0], item[1]))
+    truncated = scan_truncated or len(matches) > PATH_COMPLETION_LIMIT
+    result = [
+        FolderCompletion(text=f"{resolved_dir / name}/", display=name)
+        for _, name in matches[:PATH_COMPLETION_LIMIT]
+    ]
+    return result, truncated
+
+
 def _matching_entries(
     directory: Path,
     basename: str,
     show_hidden: bool,
     cancel_event: threading.Event | None,
+    *,
+    directories_only: bool = False,
+    contained_in: Path | None = None,
 ) -> tuple[list[tuple[bool, str]], bool]:
     try:
         entries = os.scandir(directory)
@@ -99,6 +145,16 @@ def _matching_entries(
                 is_directory = entry.is_dir()
             except OSError:
                 continue
+            if directories_only and not is_directory:
+                continue
+            if contained_in is not None:
+                try:
+                    if entry.is_symlink() and not Path(entry.path).resolve().is_relative_to(
+                        contained_in
+                    ):
+                        continue
+                except (OSError, RuntimeError):
+                    continue
             matches.append((is_directory, name))
     return matches, scan_truncated
 
@@ -152,4 +208,4 @@ def _quoted_candidate(candidate: str, quoted: bool, is_directory: bool) -> str:
     return f'"{candidate}{closing_quote}'
 
 
-__all__ = ["PathCompletion", "complete_paths"]
+__all__ = ["FolderCompletion", "PathCompletion", "complete_folders", "complete_paths"]
