@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,11 +30,13 @@ class _SubmittedMutationOutcome:
 
 
 class _AsyncWriteLock(asyncio.Lock):
-    def __init__(self, queued: Callable[[], None]) -> None:
+    def __init__(self, owner: Any) -> None:
         super().__init__()
-        self._queued = queued
+        # Weak: the store owns this lock, and a strong back-reference made
+        # every store a cycle that only a full collection frees.
+        self._owner = weakref.ref(owner)
 
     async def acquire(self) -> bool:
-        if self.locked():
-            self._queued()
+        if self.locked() and (owner := self._owner()) is not None:
+            owner._async_write_queued()
         return await super().acquire()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -57,6 +58,8 @@ class _ChildLeases:
     visible: bool
     task_registry: BackgroundTaskRegistry | None = None
     store_closed: bool = False
+    # Weak: the leases must not extend the loop's life; release breaks its cycles.
+    loop: weakref.ref[Any] | None = None
 
 
 def _close_stacks(stacks: list[ExitStack]) -> None:
@@ -448,6 +451,8 @@ class BackgroundAgentOwner:
             if stack is not None:
                 # The store is closed; this drops what pins the child's runtime.
                 await self.notification_store._to_thread_store(stack.close)
+                if leases.loop is not None and (loop := leases.loop()) is not None:
+                    loop.drop_reference_cycles()
         finally:
             self._store_close_stores.pop(task, None)
             self._store_close_tasks.discard(task)
@@ -553,6 +558,7 @@ class BackgroundAgentOwner:
         """Record a built child loop for project-context reads; ``unregister`` drops it."""
         if (leases := self._stores.get(loop.store)) is not None:
             leases.visible = True
+            leases.loop = weakref.ref(loop)
         self.project_context_loops[loop.store.session_id] = loop
         if loop.agent_instance_id is not None:
             self._loops_by_run[loop.agent_instance_id] = loop

@@ -141,9 +141,13 @@ async def _advance_workers(executor: ThreadPoolExecutor, workers: int) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cyclic_collection", [True, False], ids=["collected", "refcount"])
 async def test_finished_children_are_released_before_root_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cyclic_collection: bool
 ) -> None:
+    # refcount: with the cycle collector off, a finished child's runtime must
+    # be freed by refcounting alone. The TUI freezes its heap, so a child that
+    # dies as a reference cycle waits for a whole-heap rescan.
     # The conftest safety net keeps every loop and registry alive until
     # teardown; this test closes its own and measures reachability.
     # test-contract: seam untracked loops so the collector sees real reachability
@@ -161,6 +165,9 @@ async def test_finished_children_are_released_before_root_exit(
     store = ConversationStore(tmp_path)
     loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
     loops, stores = _record_children(loop._background_owner)
+    if not cyclic_collection:
+        gc.collect()
+        gc.disable()
     try:
         await _start(loop)
         await wait_background_owner(loop)
@@ -170,14 +177,18 @@ async def test_finished_children_are_released_before_root_exit(
         # A worker still holding a finished call is not a product reference.
         await _advance_workers(default_executor, _DEFAULT_WORKERS)
         await _advance_workers(context_executor, context_executor._max_workers)
-        gc.collect()
+        if cyclic_collection:
+            gc.collect()
         alive_loops = sum(ref() is not None for ref in loops)
         alive_stores = sum(ref() is not None for ref in store_refs)
         assert (alive_loops, alive_stores) == (0, 0), (
             f"{alive_loops} child loops and {alive_stores} child stores of "
-            f"{_CHILDREN} finished children are still reachable before root exit"
+            f"{_CHILDREN} finished children are still "
+            f"{'reachable' if cyclic_collection else 'held by reference cycles'} before root exit"
         )
     finally:
+        if not cyclic_collection:
+            gc.enable()
         await loop.close()
         store.close()
 

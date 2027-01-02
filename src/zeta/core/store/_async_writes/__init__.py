@@ -858,7 +858,7 @@ class AsyncDurableWritesMixin:
     """Commit typed mutations off-loop and install only their deltas."""
 
     def _initialize_async_writes(self: ConversationStore) -> None:
-        self._async_write_lock = _AsyncWriteLock(lambda: self._async_write_queued())
+        self._async_write_lock = _AsyncWriteLock(self)
         self._mutation_lock = threading.RLock()
         self._durable_write_condition = threading.Condition()
         self._durable_writes_in_flight = 0
@@ -932,6 +932,8 @@ class AsyncDurableWritesMixin:
             if installed_ref is not None:
                 start_offset = installed_ref.offset
         if delta._resident_patch.replace_entries:
+            from .._rows import store_generation_reader  # _rows imports this package
+
             self._before_incremental_state_install()
             self._reset_generation += 1
             if delta.resident_rows is None:
@@ -943,7 +945,7 @@ class AsyncDurableWritesMixin:
                 self.directory_fd,
                 delta.log_cursor.identity,
                 self._reset_generation,
-                lambda: self._reset_generation,
+                store_generation_reader(self),
             )
             self._entry_ids = {ref.id for ref in self._resident_rows.rows}
         elif entries:

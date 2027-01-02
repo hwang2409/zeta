@@ -6,12 +6,14 @@ import hashlib
 import json
 import os
 import re
+import weakref
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from operator import attrgetter
 from pathlib import Path
+from typing import Any
 
 from ...agent.receipt import encode_json
 from ...protocol.types import Message, is_passive_harness_message
@@ -394,6 +396,23 @@ class NotificationEvidence:
         if isinstance(handle, str) and handle:
             return cls(ref.id, ref.seq, kind or "agent_completion", handle)
         return None
+
+
+def store_generation_reader(store: Any) -> Callable[[], int]:
+    """Read ``store._reset_generation`` without a strong reference to the store.
+
+    The store owns its resident rows, so a closure over the store would make
+    every store a reference cycle that only a full collection frees. Rows of a
+    store that is gone read a generation no source has, so they count as stale.
+    """
+
+    ref = weakref.ref(store)
+
+    def read() -> int:
+        owner = ref()
+        return -1 if owner is None else owner._reset_generation
+
+    return read
 
 
 class ResidentRows:

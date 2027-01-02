@@ -96,6 +96,7 @@ from ._rows import (
     TranscriptRows,
     _message_identity_digest,
     sent_message_receipts,
+    store_generation_reader,
 )
 from ._session_state import (
     ChildMarkers,
@@ -289,7 +290,7 @@ class ConversationStore(
                     self.directory_fd,
                     None,
                     self._reset_generation,
-                    lambda: self._reset_generation,
+                    store_generation_reader(self),
                 )
                 if _strict_snapshot:
                     self._load_full(require_complete=True)

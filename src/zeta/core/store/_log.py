@@ -45,7 +45,7 @@ from ..transcript_recovery.stream import TranscriptObservation, TranscriptStream
 from ._client_delivery import CLIENT_DELIVERY_METADATA
 from ._delivery_fold import DeliveryFold
 from ._incremental_validation import _ApprovalValidationOverlay
-from ._rows import MessageFacts, ResidentRows, RowRef
+from ._rows import MessageFacts, ResidentRows, RowRef, store_generation_reader
 
 if TYPE_CHECKING:
     from ._client_delivery import ClientDelivery
@@ -159,7 +159,7 @@ class _FullLoadValidator:
             store.directory_fd,
             (source.stat.st_dev, source.stat.st_ino, source.stat.st_ctime_ns),
             store._reset_generation,
-            lambda: store._reset_generation,
+            store_generation_reader(store),
         )
         self.state._entry_prefix_digest = b""
         self.state._reset_incremental_validation_state()
@@ -476,7 +476,7 @@ class _FullLoadValidator:
                     self.source.stat.st_ctime_ns,
                 ),
                 self.store._reset_generation,
-                lambda: self.store._reset_generation,
+                store_generation_reader(self.store),
             )
 
     @property
@@ -620,7 +620,7 @@ class ConversationLogMixin:
             self.directory_fd,
             state.log_identity,
             self._reset_generation,
-            lambda: self._reset_generation,
+            store_generation_reader(self),
         )
         self._transcript_generation += 1
         return previous
@@ -1371,7 +1371,7 @@ class ConversationLogMixin:
             self.directory_fd,
             self._log_identity,
             self._reset_generation,
-            lambda: self._reset_generation,
+            store_generation_reader(self),
         )
         self._log_offset = stat.st_size
         self._log_mtime_ns = stat.st_mtime_ns

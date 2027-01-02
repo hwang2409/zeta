@@ -207,6 +207,12 @@ def _sandbox_check() -> ctypes._CFuncPtr | None:
     return function
 
 
+@cache
+def _confstr() -> ctypes._CFuncPtr:
+    # One handle per process: each CDLL is a reference cycle, and this runs per child.
+    return ctypes.CDLL(None).confstr
+
+
 def darwin_user_dir() -> str | None:
     """The real per-user folder under /private/var/folders (holds ``T/`` and ``C/``)."""
 
@@ -214,6 +220,6 @@ def darwin_user_dir() -> str | None:
         return None
     buffer = ctypes.create_string_buffer(1024)
     # _CS_DARWIN_USER_TEMP_DIR: the user temp dir that mktemp uses when TMPDIR is unset.
-    if not 0 < ctypes.CDLL(None).confstr(65537, buffer, len(buffer)) <= len(buffer):
+    if not 0 < _confstr()(65537, buffer, len(buffer)) <= len(buffer):
         return None
     return os.path.dirname(os.path.realpath(buffer.value.decode()))

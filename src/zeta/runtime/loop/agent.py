@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 from collections.abc import (
     AsyncIterator,
@@ -624,6 +625,25 @@ class AgentLoop(
             killed = result
         lifetime.finish()
         return killed
+
+    def drop_reference_cycles(self) -> None:
+        """Let refcounting free this closed child's runtime instead of a full collection.
+
+        The loop, its tool registry and its context assembler hold each other
+        through bound methods and closures. As cyclic garbage a finished child
+        waits for a whole-heap rescan, which the TUI's frozen heap makes rare.
+        The tree owner calls this once the child's store closed and its leases
+        were released: nothing reads this runtime again. The registry is this
+        child's own clone and the assembler its own, so dropping their
+        attributes changes no shared object. Plain values (``_closed``, ids,
+        depth) stay readable: they cannot hold a reference.
+        """
+        if not self._closed:
+            return
+        for part in (self.context_assembler, self.tool_registry, self):
+            attributes = vars(part)
+            for name in [name for name, value in attributes.items() if gc.is_tracked(value)]:
+                del attributes[name]
 
     def session_start(self) -> None:
         if self.hooks is not None:
