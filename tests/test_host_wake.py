@@ -527,6 +527,56 @@ async def test_verify_rebinds_a_removed_socket(short_home, subscriptions) -> Non
 
 
 @pytest.mark.asyncio
+async def test_a_subscribe_racing_the_last_close_joins_the_registered_host(short_home, subscriptions, monkeypatch) -> None:
+    old = await subscriptions(short_home, WakeTopic.INBOX, _Calls())
+    attached, proceed = threading.Event(), threading.Event()
+    real_attach = host_wake._attach
+    calls = 0
+
+    def attach(home: Path | str) -> object:
+        nonlocal calls
+        calls += 1
+        host = real_attach(home)
+        if calls == 1:
+            attached.set()
+            assert proceed.wait(hang_guard()), "the test never released the first attach"
+        return host
+
+    # test-contract: seam park the new subscribe between its attach and the registry lock
+    monkeypatch.setattr(host_wake, "_attach", attach)
+    inbox = _Calls()
+    opening = asyncio.ensure_future(subscriptions(short_home, WakeTopic.INBOX, inbox))
+    try:
+        assert await await_or_fail(asyncio.to_thread(attached.wait, hang_guard()), what="first attach")
+        await old.aclose()  # the last other subscriber detaches the host just joined
+    finally:
+        proceed.set()
+    sub = await await_or_fail(opening, what="subscribe after the race")
+
+    assert sub.live, "the new subscription joined the detached, closed host"
+    host_wake.wake_hosts(short_home, WakeTopic.INBOX)
+    await inbox.reach(1, "same-process wake of the raced subscription")
+
+
+@pytest.mark.asyncio
+async def test_a_queued_release_after_a_rebind_of_the_same_path_keeps_the_live_socket(short_home, subscriptions) -> None:
+    first = await host_wake.subscribe(short_home, WakeTopic.INBOX, _Calls())
+    await first.aclose()
+    inbox = _Calls()
+    sub = await subscriptions(short_home, WakeTopic.INBOX, inbox)
+    path = _own_socket(short_home)
+    info = os.lstat(path)
+    # The old release runs late and Linux reused the freed inode number: its
+    # identity now matches the live socket's.
+    await asyncio.to_thread(host_wake._release, path, (info.st_dev, info.st_ino))
+
+    assert path.exists(), "a queued release unlinked the live socket"
+    assert sub.live
+    await _run_writer(short_home, WakeTopic.INBOX)
+    await inbox.reach(1, "cross-process wake after the late release")
+
+
+@pytest.mark.asyncio
 async def test_subscribe_and_aclose_do_their_filesystem_work_off_the_loop(short_home, monkeypatch) -> None:
     loop_thread = threading.get_ident()
     seen: dict[str, int] = {}

@@ -279,18 +279,23 @@ async def subscribe(
     is then false and the poller keeps its fast period).
     """
     loop = asyncio.get_running_loop()
-    host = await asyncio.to_thread(_attach, home)
-    sub = WakeSubscription(host, topics, callback, loop)
-    if host is None:
-        return sub
-    with _lock:
-        host.subs = (*tuple(ref for ref in host.subs if ref() is not None), weakref.ref(sub))
-        reader = host.reader_loop
-        if reader is not None and reader.is_closed():
-            host.reader_loop = reader = None
-        if reader is None and host.sock is not None:
-            _add_reader(host, loop)
-    return sub
+    while True:
+        host = await asyncio.to_thread(_attach, home)
+        if host is None:
+            return WakeSubscription(None, topics, callback, loop)
+        with _lock:
+            # The last other subscriber closed while we attached: that host is
+            # detached and closed, so attach again to the registered one.
+            if _hosts.get(host.key) is not host:
+                continue
+            sub = WakeSubscription(host, topics, callback, loop)
+            host.subs = (*tuple(ref for ref in host.subs if ref() is not None), weakref.ref(sub))
+            reader = host.reader_loop
+            if reader is not None and reader.is_closed():
+                host.reader_loop = reader = None
+            if reader is None and host.sock is not None:
+                _add_reader(host, loop)
+            return sub
 
 
 def _attach(home: Path | str) -> _Host | None:
@@ -463,10 +468,8 @@ def _install_reader(host: _Host, loop: asyncio.AbstractEventLoop) -> None:
             _add_reader(host, loop)
 
 
-def _on_readable(host: _Host) -> None:
-    sock = host.sock
-    if sock is None:
-        return
+def _read_mask(sock: socket.socket) -> int:
+    """Drain up to ``_READ_LIMIT`` datagrams into one topic mask."""
     count = 0
     mask = 0
     while count < _READ_LIMIT:
@@ -479,8 +482,14 @@ def _on_readable(host: _Host) -> None:
             mask = int(_ALL)  # anything but one known topic byte means all topics
         else:
             mask |= data[0]
-    if count >= _ALL_TOPICS_AT:
-        mask = int(_ALL)
+    return int(_ALL) if count >= _ALL_TOPICS_AT else mask
+
+
+def _on_readable(host: _Host) -> None:
+    sock = host.sock
+    if sock is None:
+        return
+    mask = _read_mask(sock)
     if not mask:
         return
     topics = WakeTopic(mask)
@@ -542,6 +551,11 @@ def _close_socket(
 
 def _release(path: Path, identity: _Key) -> None:
     with _bind_lock:
+        with _lock:
+            # Linux reuses a freed inode number at once: a live rebind of the
+            # same name can match the old identity, so the live host wins.
+            if any(host.sock is not None and host.path == path for host in _hosts.values()):
+                return
         _unlink_if_owned(path, identity)
 
 

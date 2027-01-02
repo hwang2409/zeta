@@ -32,7 +32,6 @@ class LoopShutdownMixin:
                         task.result()
         finally:
             if self.agent_depth == 0:
-                await self._close_project_inbox_wake()
                 await self._background_owner.wait_for_store_closes()
                 if self.step_delivery is not None:
                     await self._background_owner.conversation_channel.unregister_delivery_flow(
@@ -42,6 +41,8 @@ class LoopShutdownMixin:
                 await self.store._to_thread_store(
                     self._background_owner.close_leases
                 )
+                # Last: a wake is advisory, so its close never skips store closes or leases.
+                await self._close_project_inbox_wake()
         return killed
     async def _close_runtime_tasks(self, cancel_background: bool) -> None:
         tracked_tasks = tuple(
