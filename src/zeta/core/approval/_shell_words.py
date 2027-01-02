@@ -114,6 +114,8 @@ class _Lexer:
 
     def commands_until(self, close: str | None) -> None:
         """Read commands up to `close` (`)` of a substitution) or the end of text."""
+        if close is not None and self.heredocs:
+            raise ValueError("substitution on a line with a queued heredoc")
         argv: list[str] = []
         targets: list[str] = []
         line_start = len(self.commands)
@@ -181,6 +183,8 @@ class _Lexer:
         if text.startswith(("<(", ">("), pos):
             self.pos += 2
             self.commands_until(")")
+            if self.peek() and self.peek() not in _WORD_END:
+                raise ValueError("process substitution attached to word text")
             return
         if text.startswith("<<<", pos):
             self.pos += 3

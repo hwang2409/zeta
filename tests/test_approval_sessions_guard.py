@@ -140,6 +140,13 @@ async def test_heredoc_bodies_and_quotes_are_data_not_redirects(
         ("bash", {"command": f"cat <<E\n$(case a in a) echo x >{f};; esac)\nE"}, DENY),
         ("bash", {"command": f"cat <<$HOME\n$HOME\necho x >{f}\n{tmp_path}"}, DENY),
         ("bash", {"command": f"(( x #)) ; echo x >{f}"}, DENY),
+        # `#` after process substitution continues the word; a queued heredoc does not
+        # close inside a later `$(`.
+        ("bash", {"command": f"cat <(true)# >{f}"}, DENY),
+        ("bash", {"command": f"cat >(cat)# >{f}"}, DENY),
+        ("bash", {"command": f"echo <(true)#; echo hi >{f}"}, DENY),
+        ("bash", {"command": f"cat <<E $(true\n>{f}\nE\n)"}, DENY),
+        ("bash", {"command": f"cat <<E; echo $(true\n>{f}\nE\n)"}, DENY),
     ]
     await _assert_guard(s, work, rows)
 
