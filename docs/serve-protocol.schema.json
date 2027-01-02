@@ -12512,6 +12512,10 @@
       "implies": [],
       "requires": []
     },
+    "folder_complete_v1": {
+      "implies": [],
+      "requires": []
+    },
     "home_instruction_v1": {
       "implies": [],
       "requires": [
@@ -16080,6 +16084,56 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "folder_complete": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "folder_complete_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "entries": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "display": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "display",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entries",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
     },
     "fork_message": {
       "access": "session_mutation",
