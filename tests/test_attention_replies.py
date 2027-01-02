@@ -14,7 +14,7 @@ import pytest
 
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail
-from zeta import attention_replies, project_inbox
+from zeta import attention_replies, host_wake, project_inbox
 from zeta.attention_records import AttentionRecord, AttentionStore, Broken
 from zeta.attention_replies import AttentionReplies, ReplyConflict, ReplyOutcome
 from zeta.core.session import SessionManager
@@ -368,7 +368,6 @@ _PUBLICATION_ROWS = (
     "publication-duplicate",
     "publication-recovery",
     "publication-none",
-    "publication-callback-error",
 )
 
 
@@ -459,11 +458,16 @@ def test_attention_replies_public_table(
     """Exercise durable reply outcomes only through the public AttentionReplies API."""
     fixture = _fixture(tmp_path, count=3)
     publications: list[bool] = []
-    replies = AttentionReplies(
-        fixture.home,
-        fixture.session_id,
-        on_inbox_visible=lambda: publications.append(True),
-    )
+    real_wake = host_wake.wake_hosts
+
+    def record_wake(home: Path | str, topics: host_wake.WakeTopic) -> None:
+        if topics & host_wake.WakeTopic.INBOX:
+            publications.append(True)
+        real_wake(home, topics)
+
+    # test-contract: seam count the INBOX wakes that the replies' inbox writes send
+    monkeypatch.setattr(host_wake, "wake_hosts", record_wake)
+    replies = AttentionReplies(fixture.home, fixture.session_id)
 
     if case.startswith("publication-"):
         target = fixture.records[0]
@@ -483,18 +487,6 @@ def test_attention_replies_public_table(
                 sealer.reply(target.id, "answer", fixture.answerer_session_id)
             replies.recover()
             assert len(publications) == 1
-            return
-        if case == "publication-callback-error":
-            failing = AttentionReplies(
-                fixture.home,
-                fixture.session_id,
-                on_inbox_visible=lambda: (_ for _ in ()).throw(
-                    RuntimeError("wake unavailable")
-                ),
-            )
-            outcome = failing.reply(target.id, "answer", fixture.answerer_session_id)
-            assert outcome.items[0].message_id is not None
-            assert len(fixture.inbox_messages()) == 1
             return
         if case in {"publication-exception-after", "publication-cancel-after"}:
             failure = (
@@ -529,7 +521,9 @@ def test_attention_replies_public_table(
             with pytest.raises(RuntimeError, match="finish failed"):
                 replies.reply(target.id, "answer", fixture.answerer_session_id)
             replies.recover()
-            assert len(publications) == 2
+            # The recovered send finds its message already published: it writes
+            # nothing, so it wakes nobody (only the first send woke).
+            assert len(publications) == 1
             assert len(fixture.inbox_messages()) == 1
             return
         assert case == "publication-success"

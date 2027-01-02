@@ -780,6 +780,21 @@ _INBOX_ROW_KEYS = {
 }
 
 
+class _SignalInbox(ProjectInbox):
+    """Signal each relay import on the test loop; the import itself wakes pollers through the inbox."""
+
+    def __init__(self, registry: ProjectRegistry, *, sessions_root: Path) -> None:
+        super().__init__(registry, sessions_root=sessions_root)
+        self._owner = asyncio.get_running_loop()
+        self.imported = asyncio.Event()
+
+    def publish_relay_information(self, record: dict[str, Any], **recipient: Any) -> Any:
+        outcome = super().publish_relay_information(record, **recipient)
+        if outcome == "imported":
+            self._owner.call_soon_threadsafe(self.imported.set)
+        return outcome
+
+
 @pytest.mark.asyncio
 async def test_logged_out_terminal_relay_reply_has_typed_cause(tmp_path: Path) -> None:
     """A logged-out node's terminal reply reaches the host's inbox, serve, and /inbox with its cause."""
@@ -795,11 +810,11 @@ async def test_logged_out_terminal_relay_reply_has_typed_cause(tmp_path: Path) -
 
     # The host is a real relay bridge that imports into its project inbox.
     host_registry = ProjectRegistry(host_home / "projects")
-    host_inbox = ProjectInbox(host_registry, sessions_root=host_home / "sessions")
-    imported = asyncio.Event()
+    host_inbox = _SignalInbox(host_registry, sessions_root=host_home / "sessions")
+    imported = host_inbox.imported
     bridge = RelayBridge(
         host_home, host_inbox, project_id=host_pid, session_id=host_sid,
-        notify=imported.set, notice=lambda _notice: None, transport=wire,
+        notice=lambda _notice: None, transport=wire,
     )
     aid = _hex_id(621)
     try:

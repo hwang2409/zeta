@@ -230,7 +230,7 @@ async def project_memory_update(client, request_id, params, controller):
     return await client.connections.run_blocking(lambda: _owner_call(registry, project_id, write))
 
 
-def _sender(runtime) -> tuple[str, str, Any]:
+def _sender(runtime) -> tuple[str, str]:
     """The owned session and its project are the sender, exactly as `/inbox send` uses them."""
     from ...protocol import ErrorDescriptor, resource_error
 
@@ -239,7 +239,7 @@ def _sender(runtime) -> tuple[str, str, Any]:
     project_id = runtime.opened.metadata.project_id
     if project_id is None:
         raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE)
-    return project_id, runtime.session_id, runtime.loop
+    return project_id, runtime.session_id
 
 
 async def project_inbox_send(client, request_id, params, controller):
@@ -265,7 +265,7 @@ async def project_inbox_send(client, request_id, params, controller):
         raise invalid_resource_params()
     title, body = _text(mutation["title"]), _text(mutation["body"], empty=True)
     projects = _projects(client)
-    from_project, from_session, loop = _sender(controller.runtime)
+    from_project, from_session = _sender(controller.runtime)
     # One delivery id per sender session and recipient: a retry maps to the same message id,
     # so the owner's immutable-record check gives idempotency and rejects a changed payload.
     message_id = hashlib.sha256(
@@ -292,12 +292,10 @@ async def project_inbox_send(client, request_id, params, controller):
             # The operator retired this delivery: not delivered, and nobody wakes for it.
             raise invalid_resource_params(reason="delivery_retired", detail=str(exc)) from None
         except InboxReplyCloseError as exc:
-            loop.notify_project_inbox_publication()
             return {"data": {
                 "message_id": exc.message_id, "pending": False,
                 "close_status": "pending" if exc.pending else "failed",
             }}
-        loop.notify_project_inbox_publication()  # wake the sender poller; others poll as usual
         return {"data": {"message_id": sent, "pending": False}}
 
     return await client.connections.run_blocking(lambda: _owner_call(projects.registry, to_project, send))

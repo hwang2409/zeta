@@ -11,7 +11,6 @@ rather than hidden in a mixin.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from ..core.session_files import SessionError, reference_publication
@@ -29,9 +28,7 @@ class SentDelivery:
     def __init__(self, inbox: ProjectInbox) -> None:
         self._inbox = inbox
 
-    def deliver_tracked(
-        self, *, on_visible: Callable[[], None] | None = None, **kwargs: Any
-    ) -> tuple[str, SentLedgerOutcome[None]]:
+    def deliver_tracked(self, **kwargs: Any) -> tuple[str, SentLedgerOutcome[None]]:
         from ..project_inbox import (
             InboxConflictError,
             InboxDeliveryPendingError,
@@ -97,12 +94,6 @@ class SentDelivery:
                             "automatically. Do not resend this message."
                         ) from exc
                     raise
-            if on_visible is not None:
-                try:
-                    on_visible()
-                except Exception:  # noqa: BLE001,S110
-                    # The durable record stays authoritative if its wake fails.
-                    pass
             try:
                 self._close_replied_message(record, body)
             except (InboxError, OSError, SessionError, StorageFormatError) as exc:

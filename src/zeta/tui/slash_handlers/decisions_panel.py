@@ -475,16 +475,10 @@ class DecisionsMixin:
     def _attention_replies(self, session_id: str):
         from ...attention_replies import AttentionReplies
 
-        on_visible = (
-            self.loop.notify_project_inbox_publication
-            if session_id == self.loop.store.session_id
-            else None
-        )
         return AttentionReplies(
             self._home,
             session_id,
             registry_state=_registry_state(self),
-            on_inbox_visible=on_visible,
         )
 
     async def _recover_decisions(self, session_id: str):

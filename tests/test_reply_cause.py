@@ -128,6 +128,21 @@ def test_reconciliation_row_stores_cause_only_for_provider_replies() -> None:
     check(worst)
 
 
+class _SignalInbox(ProjectInbox):
+    """Signal each relay import on the test loop; the import itself wakes pollers through the inbox."""
+
+    def __init__(self, registry: ProjectRegistry, *, sessions_root: Path) -> None:
+        super().__init__(registry, sessions_root=sessions_root)
+        self._owner = asyncio.get_running_loop()
+        self.imported = asyncio.Event()
+
+    def publish_relay_information(self, record: dict[str, Any], **recipient: Any) -> Any:
+        outcome = super().publish_relay_information(record, **recipient)
+        if outcome == "imported":
+            self._owner.call_soon_threadsafe(self.imported.set)
+        return outcome
+
+
 async def _host(tmp_path: Path, wire: _RelayWire, *, epoch: int | None = None, machine: str = "ctrl"):
     kwargs = {} if epoch is None else {"epoch": epoch}
     home, _, sid, pid, address = await _create_resident_fixture_async(
@@ -135,14 +150,13 @@ async def _host(tmp_path: Path, wire: _RelayWire, *, epoch: int | None = None, m
     )
     await _enroll_relay(home, wire, machine=machine)
     registry = ProjectRegistry(home / "projects")
-    inbox = ProjectInbox(registry, sessions_root=home / "sessions")
-    imported = asyncio.Event()
+    inbox = _SignalInbox(registry, sessions_root=home / "sessions")
     bridge = RelayBridge(
-        home, inbox, project_id=pid, session_id=sid, notify=imported.set,
+        home, inbox, project_id=pid, session_id=sid,
         notice=lambda _n: None, transport=wire,
     )
     assert await bridge.join("lead") == address
-    return bridge, registry, inbox, pid, address, imported
+    return bridge, registry, inbox, pid, address, inbox.imported
 
 
 @pytest.mark.asyncio
