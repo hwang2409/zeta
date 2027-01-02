@@ -386,6 +386,15 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see '
         '[local upgrade](#local-upgrade-upgrade_v1-feature)'
     ),
+    FeatureDescriptor.HOME_READ_SCOPE_V1: (
+        'hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started '
+        'with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility)'
+    ),
+    FeatureDescriptor.STATE_SESSIONS_QUERY_V1: (
+        '`state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for '
+        'case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and '
+        'session rows add `preview` (at most 160 code points) and `cwd`'
+    ),
 }
 
 

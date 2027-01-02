@@ -476,6 +476,8 @@ class FeatureDescriptor(StrEnum):
     WEB_DEVICES_V1 = "web_devices_v1"
     WEB_IDENTITY_V1 = "web_identity_v1"
     UPGRADE_V1 = "upgrade_v1"
+    HOME_READ_SCOPE_V1 = "home_read_scope_v1"
+    STATE_SESSIONS_QUERY_V1 = "state_sessions_query_v1", ("state_read_v1",)
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)

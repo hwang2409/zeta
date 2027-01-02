@@ -18,6 +18,7 @@ from ..protocol import (
     storage_gated_off,
     storage_upgrade_signal,
 )
+from ..session_visibility import list_scope
 from .devices import PAIR_COMPLETE
 from .registry import state_read_available
 
@@ -98,6 +99,10 @@ def hello_reply(
     }
     if hello.extended and hello.requested_features:
         capabilities["features"] = list(hello.features)
+    if FeatureDescriptor.HOME_READ_SCOPE_V1 in hello.features:
+        scope = list_scope(client.server)
+        # home mode always resolves a scope; only launch mode can be unresolved (unreadable registry)
+        capabilities["read_scope"] = scope.mode if scope is not None else "launch"
     unavailable = client.server.manager.project_registry_unavailable
     result = hello_result(
         hello.protocol_version,

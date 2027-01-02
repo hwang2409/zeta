@@ -1203,9 +1203,22 @@ With the `session_mcp_bindings` feature, `new_session` and `resume` accept an op
 ### Session visibility
 
 One rule decides which stored top-level sessions a connection may read by id
-or resume. The read scope of every connection is the project resolved for
+or resume. The operator chooses the scope mode once at serve startup with
+`zeta serve --read-scope launch|home` (default `launch`); the client cannot
+choose or widen it. With the `home_read_scope_v1` feature negotiated on
+`hello`, the server echoes `home_read_scope_v1` in `capabilities.features` and
+reports the active mode in `capabilities.read_scope` (`"home"` or `"launch"`).
+
+In `home` mode (`zeta serve --read-scope home`), every stored session of the
+home is in scope for every connection of that serve: covered by-id reads
+(`session_history_read`, `state_session`, etc.), `resume`, and writes
+(`rename_session`, `delete_session`, `repair_transcript`) admit sessions
+from any project rather than refusing with `session_out_of_scope`, and
+`list_sessions` and `state_sessions` report `in_scope: true` on every row.
+
+In the default `launch` mode, the read scope of every connection is the project resolved for
 serve's launch cwd at startup, or no project when startup confirms there is no
-project. The client cannot choose or widen it: attaching, resuming, or
+project. Attaching, resuming, or
 creating a session in another project with `new_session {cwd}` does not change
 it. The scope moves at most once, and only from no project to a project: when
 a project is later registered whose root is exactly serve's launch cwd (for
@@ -2323,7 +2336,7 @@ or task command is returned.
 
 | request | params | order (descending) |
 |---|---|---|
-| `state_sessions` | optional `project_id`, `status` | `updated_ns`, `session_id` |
+| `state_sessions` | optional `project_id`, `status`, and (with `state_sessions_query_v1`) `query` | `updated_ns`, `session_id` |
 | `state_session` | required `session_id`, `collection` (`agents`, `background_tasks`, or `attention`) | `attention`: `updated_ns`, `attention_id`; otherwise same as the selected list |
 | `state_agents` | optional `session_id`, `status` | `started_ns` (null last), `run_id` |
 | `state_background_tasks` | optional `session_id`, `status` | `started_ns` (null last), `task_id` |
@@ -2347,6 +2360,18 @@ nanoseconds; missing times are null.
   `attention_open` (open action-required items), and `bytes` (top-level transcript size, read from file metadata).
   With the `session_in_scope` feature they also contain `in_scope`, as in
   `list_sessions`: `true`, `false`, or `null` when serve cannot tell.
+  With the `state_sessions_query_v1` feature (`state_read_v1` required),
+  `state_sessions` rows also contain `preview` (at most 160 Unicode code points,
+  sanitized to one line from the same bounded first-user-message prefix that
+  `list_sessions` reads, or `""` when none) and `cwd`, and `state_sessions`
+  accepts an optional nullable `query` string (1–200 characters; rejected with
+  `-32602` `invalid_params` when empty, longer than 200 characters, or sent
+  without `state_sessions_query_v1`). `query` matches case-insensitively when
+  it is a substring of `title`, `preview`, or `cwd`, or a prefix of
+  `session_id`; it combines with `project_id` and `status`, and is bound to
+  `cursor` (passing a cursor from another query or without a matching query
+  returns `-32602` `invalid_params`). `zeta session list --query <text>` uses
+  the same reader.
   `attention_open` counts only `decision` and `deferred` items owned by that
   top-level session and matching its project (including null for an unassigned
   session). It is not a project-wide total. It excludes resolved, FYI (`answer`
@@ -6844,6 +6869,8 @@ negotiate a feature sees the behavior from before the feature existed.
 | `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
 | `web_identity_v1` | none | none | adds `web_identity` `{kind, login?}` (kind `tailnet` or `local`) to the `hello` result of a hosted web app socket (see [Packaged web client](#packaged-web-client)) |
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
+| `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |
+| `state_sessions_query_v1` | `state_read_v1` | none | `state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and session rows add `preview` (at most 160 code points) and `cwd` |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

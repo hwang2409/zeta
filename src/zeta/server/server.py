@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import Any
+from typing import Any, Literal
 
 from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
@@ -151,6 +151,7 @@ class ZetaServer:
         max_role: str = "controller",
         prebound_socket: socket.socket | None = None,
         telemetry: Telemetry | None = None,
+        read_scope: Literal["launch", "home"] = "launch",
     ) -> None:
         # Unix-socket-only serve: no TCP or WebSocket port.
         unix_only = port is None and ws_port is None and (prebound_socket is None or prebound_socket.family == socket.AF_UNIX)
@@ -206,6 +207,7 @@ class ZetaServer:
             max_turns=max_turns,
             backend_factory=backend_factory,
             unix_listener_only=unix_only,
+            read_scope=read_scope,
         )
         self._enforce_approvals = runtime.enforce_approvals
         self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)

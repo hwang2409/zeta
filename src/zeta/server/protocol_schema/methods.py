@@ -271,9 +271,14 @@ def _page(items: dict[str, object] = _ROWS, **extra: object) -> dict[str, object
     return _object({"items": items, "next_cursor": _CURSOR, **extra})
 
 
-def _state_list(states: object, selector: str) -> tuple[dict[str, object], dict[str, object]]:
+def _state_list(
+    states: object, selector: str, extra: dict[str, object] | None = None,
+) -> tuple[dict[str, object], dict[str, object]]:
     return (
-        _params(optional={selector: _nullable(_TEXT), "status": _nullable(_enum(*sorted(states))), "limit": _PAGE, "cursor": _CURSOR}),
+        _params(optional={
+            selector: _nullable(_TEXT), "status": _nullable(_enum(*sorted(states))),
+            "limit": _PAGE, "cursor": _CURSOR, **(extra or {}),
+        }),
         _page(as_of_ns=INTEGER),
     )
 
@@ -310,7 +315,9 @@ def _home_page(*collections: str) -> tuple[dict[str, object], dict[str, object]]
 
 
 _STATE = {
-    "state_sessions": _state_list(_SESSION_STATES, "project_id"),
+    "state_sessions": _state_list(_SESSION_STATES, "project_id", {
+        "query": _nullable({"type": "string", "minLength": 1, "maxLength": 200}),
+    }),
     "state_agents": _state_list(_AGENT_STATES, "session_id"),
     "state_background_tasks": _state_list(_TASK_STATES, "session_id"),
     "state_session": (
