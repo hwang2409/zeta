@@ -733,6 +733,8 @@ def _posix_spawn(
     niceness: int,
     landlock: list[object] | None,
 ) -> _SpawnedProcess:
+    if any((b"\0" in arg if isinstance(arg, bytes) else "\0" in arg) for arg in args):
+        raise ValueError("embedded null byte")
     if stdin < 0 and stdin not in (subprocess.PIPE, subprocess.DEVNULL):
         raise ValueError("tool subprocess stdin must be a descriptor, PIPE or DEVNULL")
     if stdout not in (subprocess.PIPE, subprocess.DEVNULL):
