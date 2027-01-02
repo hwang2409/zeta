@@ -1646,9 +1646,16 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         )
         draft_font = page.locator("#draft").evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
         assert draft_font >= 16.0, f"A: #draft font size must be >= 16px, got {draft_font}"
-        for sel in ("#back-sessions", "#head-toggle", "#open-approvals", "#open-children", "#send"):
+        for sel in ("#back-sessions", "#head-toggle", "#send"):
             box = page.locator(sel).bounding_box()
             assert box and box["width"] >= 44 and box["height"] >= 44, f"A: {sel} target < 44x44: {box!r}"
+        # Approvals (with nothing pending) and Child agents sit under More on a phone.
+        expect(page.locator("#open-children")).to_be_hidden()
+        page.locator("#head-toggle").click()
+        for sel in ("#open-approvals", "#open-children"):
+            box = page.locator(sel).bounding_box()
+            assert box and box["width"] >= 44 and box["height"] >= 44, f"A: {sel} target < 44x44: {box!r}"
+        page.locator("#head-toggle").click()
 
         # m5: phone draft auto-grows up to its max-height and shrinks back when cleared.
         empty_draft_h = page.locator("#draft").bounding_box()["height"]
