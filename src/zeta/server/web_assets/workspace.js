@@ -498,7 +498,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const canCopy = Boolean(value && controller() && !value.pending);
     view.update(s.older ?? s.transcript, emptyText, reset, anchor, {canCopy, hasEarlier: hasOlder, canLoadEarlier: canOlder});
   }
+  let selectedAt = -Infinity; // when the current selection began; an older list read cannot reset it
   function initialize(row, note, {focus = true, reclaiming = false} = {}) {
+    selectedAt = performance.now();
     hideSetup();
     saveReading(selected);
     cancelReclaim();
@@ -1447,7 +1449,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           if (!presentIds.has(id)) dropSavedSession(id);
         }
       }
-      if (!selected?.session_id) return;
+      if (!selected?.session_id || startedAt < selectedAt) return;
       const fresh = rows.find((row) => row.session_id === selected.session_id);
       if (!fresh) {
         if (presentIds && !presentIds.has(selected.session_id)) dropSavedSession(selected.session_id);
