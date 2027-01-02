@@ -3,7 +3,7 @@
 ## status
 
 phase 1 account storage, selection, mutable display labels, and offline identity display are implemented. phase 2 verified explicit usage refresh and phase 3 verified exhaustion recovery are implemented.
-account autopilot (model classes, the machine-wide pool, continuous failover, remote login, and device pairing) is implemented; see the next section. it replaces the one-key switch offer of phase 3.
+account autopilot (model classes, the machine-wide pool, continuous failover, remote login, and web devices) is implemented; see the next section. it replaces the one-key switch offer of phase 3.
 
 ## account autopilot
 
@@ -81,16 +81,17 @@ attempt there (codex device code; anthropic by sending the callback URL with
 account's login flag and wakes waiting sessions. an attempt is single use and
 ends after 10 minutes; logins run one at a time per provider.
 
-**device pairing.** a phone or another browser gets its own device token from one
-pairing, so a login link works without pasting a serve token:
+**web devices.** a browser on another device opens the web app over the tailnet
+with no pasted token or code: serve admits the allowed tailnet login and records
+the device (its tailnet node). the owner can sign a device out and allow it again:
 
 | step | host command | TUI |
 |---|---|---|
-| mint a code (10 minutes, single use) | `zeta serve devices pair` | `/devices pair` |
-| list paired devices | `zeta serve devices list` | `/devices list` |
-| revoke one or all | `zeta serve devices revoke <device_id>` or `--all` | `/devices revoke <device_id>` or `all` |
+| list this Mac and the tailnet devices | `zeta serve devices list` | `/devices list` |
+| sign a device out | `zeta serve devices revoke <device_id>` | `/devices revoke <device_id>` |
+| allow it again | `zeta serve devices allow <device_id>` | `/devices allow <device_id>` |
 
-a running serve closes the sockets of a revoked device within a second. the link
+a running serve closes the sockets of a signed-out device within a second. the link
 in the attention item is `<web origin>/#/login/<ref>` from `zeta serve --web
 --web-origin <url>`; the ref is not a secret and grants nothing, and it dies when
 its account logs in or the episode closes. serve shapes are in

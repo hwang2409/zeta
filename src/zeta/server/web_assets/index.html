@@ -18,6 +18,7 @@
           <span class="masthead-endpoint" id="masthead-endpoint"></span>
           <span class="masthead-sep" aria-hidden="true">·</span>
           <span class="masthead-identity"><span class="masthead-signed-in-label">Signed in as </span><span class="masthead-signed-in" id="masthead-signed-in"></span></span>
+          <button type="button" id="open-devices" class="masthead-devices" aria-haspopup="dialog" hidden>Devices</button>
         </span>
         <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
         <span class="alerts-control" id="alerts-control" hidden>
@@ -26,7 +27,7 @@
       </span>
     </div>
     <div id="connection-banner" class="connection-banner" hidden>
-      <p id="connection-error" class="connection-notice"></p>
+      <p id="connection-error" class="connection-notice" role="status"></p>
       <button type="button" id="reconnect" class="masthead-retry" hidden>Retry now</button>
     </div>
     <p id="alerts-status" class="help masthead-alerts-status" role="status" hidden></p>
@@ -34,10 +35,19 @@
   </header>
   <section id="refused" class="refused" role="alert" aria-labelledby="refused-title" hidden>
     <h1 id="refused-title">Access limited</h1>
-    <p>This web app is open only on this Mac and to the allowed tailnet logins.</p>
+    <p id="refused-text">This web app is open only on this Mac and to the allowed tailnet logins.</p>
     <p id="refused-login" class="refused-detail"></p>
     <button type="button" class="primary" id="refused-retry">Retry</button>
   </section>
+  <dialog id="devices" class="devices" aria-labelledby="devices-title">
+    <div class="devices-head">
+      <h2 id="devices-title">Devices</h2>
+      <button type="button" id="devices-close">Close</button>
+    </div>
+    <p class="help">This Mac and every tailnet device that opened this app. A signed-out device is refused until it is allowed again.</p>
+    <p id="devices-status" class="help" role="status"></p>
+    <ul id="devices-rows" class="devices-rows" aria-label="Devices"></ul>
+  </dialog>
   <main class="layout">
     <section class="catalog" id="catalog" tabindex="-1" aria-labelledby="catalog-title">
       <div class="catalog-heading">

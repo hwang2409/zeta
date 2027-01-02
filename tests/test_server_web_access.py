@@ -1,7 +1,8 @@
-"""Hosted web app admission: every rule through ``WebAccess.admit``, plus the real peer-socket lookup."""
+"""Hosted web app admission: every rule through ``WebAccess.admit``, device rules included, plus the real peer-socket lookup."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 from pathlib import Path
@@ -12,7 +13,16 @@ from websockets.http11 import Request
 
 from tests.support.owned import await_or_fail
 from zeta.config.settings import SettingsError, load_settings
-from zeta.server.web.access import REDISCOVER_SECONDS, WebAccess, peer_socket_uid
+from zeta.server.web import access as web_access
+from zeta.server.web.access import (
+    NODE_CACHE_SECONDS,
+    REDISCOVER_SECONDS,
+    WebAccess,
+    WebIdentity,
+    WebRefusal,
+    peer_socket_uid,
+)
+from zeta.web_devices import TailnetNode, WebDevices, WebDevicesError
 
 PORT = 8799
 PROXY = "https://mac.tail123.ts.net:9444"
@@ -22,15 +32,19 @@ OWNER = "owner@example.com"
 FRIEND = "friend@example.com"
 ME = os.getuid()
 _UNREADABLE = object()
+# each login's tailnet node: its client address (the last X-Forwarded-For element) and whois answer
+IPS = {OWNER: "100.64.0.9", FRIEND: "100.64.0.8"}
+NODES = {IPS[OWNER]: TailnetNode("nOwner1CNTRL", "owner-mac", OWNER), IPS[FRIEND]: TailnetNode("nFriend2CNTRL", "friend-phone", FRIEND)}
 
 
 def _request(*pairs: tuple[str, str]) -> Request:
     return Request("/web/socket", Headers(list(pairs)))
 
 
-def _tailnet(login: str | None = OWNER, *extra: tuple[str, str]) -> Request:
+def _tailnet(login: str | None = OWNER, *extra: tuple[str, str], ip: str | None = None) -> Request:
     login_header = (("Tailscale-User-Login", login),) if login is not None else ()
-    return _request(("Host", PROXY_HOST), ("Origin", PROXY), *login_header, ("X-Forwarded-For", "100.64.0.9"), *extra)
+    forwarded = (("X-Forwarded-For", f"10.9.9.9, {ip or IPS.get(login, IPS[OWNER])}"),) if ip != "" else ()
+    return _request(("Host", PROXY_HOST), ("Origin", PROXY), *login_header, *forwarded, *extra)
 
 
 def _local(*extra: tuple[str, str], host: str = f"127.0.0.1:{PORT}", origin: str = LOCAL) -> Request:
@@ -49,8 +63,21 @@ class _Owner:
         return self.login
 
 
+class _Whois:
+    """A ``tailscale whois`` that counts calls; an address it does not know is a failed lookup."""
+
+    def __init__(self, nodes: dict[str, TailnetNode] | None = None) -> None:
+        self.nodes = dict(NODES if nodes is None else nodes)
+        self.calls: list[str] = []
+
+    def __call__(self, ip: str) -> TailnetNode | None:
+        self.calls.append(ip)
+        return self.nodes.get(ip)
+
+
 async def _access(tmp_path: Path, *, setting: str | object | None = None, owner: str | None = OWNER, uid: int | None = ME,
-                  now: list[float] | None = None) -> tuple[WebAccess, _Owner]:
+                  now: list[float] | None = None, whois: _Whois | None = None) -> tuple[WebAccess, _Owner]:
+    tmp_path.chmod(0o700)  # the zeta home the device store lives in is private
     if setting is _UNREADABLE:
         (tmp_path / "settings.toml").mkdir()
     elif isinstance(setting, str):
@@ -59,14 +86,20 @@ async def _access(tmp_path: Path, *, setting: str | object | None = None, owner:
     clock = now or [1000.0]
     access = WebAccess(
         home=tmp_path, proxy_origin=PROXY, peer_uid=lambda _peer, _server: uid,
-        discover_owner=lookup, clock=lambda: clock[0],
+        discover_owner=lookup, whois=whois or _Whois(), clock=lambda: clock[0],
     )
     await await_or_fail(access.start(), what="web access start")
     return access, lookup
 
 
-async def _admit(access: WebAccess, request: Request, *, peer: str = "127.0.0.1", socket: bool = True):
+async def _admission(access: WebAccess, request: Request, *, peer: str = "127.0.0.1", socket: bool = True):
     return await await_or_fail(access.admit(request, (peer, 50123), PORT, socket=socket), what="admit")
+
+
+async def _admit(access: WebAccess, request: Request, **kwargs) -> WebIdentity | None:
+    admission = await _admission(access, request, **kwargs)
+    assert isinstance(admission, WebIdentity | WebRefusal)
+    return admission if isinstance(admission, WebIdentity) else None
 
 
 @pytest.mark.parametrize(
@@ -76,7 +109,7 @@ async def _admit(access: WebAccess, request: Request, *, peer: str = "127.0.0.1"
         ("owner login, setting unset", _tailnet(), None, OWNER, ME, ("tailnet", OWNER, "100.64.0.9")),
         ("other login, setting unset", _tailnet(FRIEND), None, OWNER, ME, None),
         ("listed login, setting set", _tailnet(FRIEND), f'[web]\nallowed_logins = ["{FRIEND}"]\n', OWNER, ME,
-         ("tailnet", FRIEND, "100.64.0.9")),
+         ("tailnet", FRIEND, "100.64.0.8")),
         ("owner not listed, setting set", _tailnet(), f'[web]\nallowed_logins = ["{FRIEND}"]\n', OWNER, ME, None),
         ("empty list admits no login", _tailnet(), "[web]\nallowed_logins = []\n", OWNER, ME, None),
         ("refused settings file admits no login", _tailnet(), "[web]\nallowed_logins = 123\n", OWNER, ME, None),
@@ -119,6 +152,76 @@ async def test_admission_rules(tmp_path, case, request_, setting, owner, uid, ex
         assert lookup.calls == 0, case
     if identity is not None:
         assert identity.origin == (PROXY if identity.kind == "tailnet" else request_.headers["Origin"]), case
+
+
+BLOCKED = "blocked"
+
+
+def _raises(_ip: str) -> TailnetNode:
+    raise OSError("tailscale is not running")
+
+
+@pytest.mark.parametrize(
+    ("case", "request_", "nodes", "prior", "uid", "proxy_check", "expected"),
+    [
+        ("new node admitted and recorded", _tailnet(), None, None, ME, False, ("admit", "nOwner1CNTRL")),
+        ("allowed node admitted again", _tailnet(), None, False, ME, False, ("admit", "nOwner1CNTRL")),
+        ("signed-out node refused with the signed-out page", _tailnet(), None, True, ME, False,
+         ("refuse", ("device_revoked", "mac"))),
+        ("whois failure refused", _tailnet(), {}, None, ME, False, ("refuse", None)),
+        ("whois that cannot run refused", _tailnet(), _raises, None, ME, False, ("refuse", None)),
+        ("node of another login refused", _tailnet(), {IPS[OWNER]: NODES[IPS[FRIEND]]}, None, ME, False, ("refuse", None)),
+        ("no X-Forwarded-For refused", _tailnet(ip=""), None, None, ME, False, ("refuse", None)),
+        ("X-Forwarded-For not an address refused", _tailnet(ip="--help"), None, None, ME, False, ("refuse", None)),
+        ("node spoofing This Mac refused", _tailnet(), {IPS[OWNER]: TailnetNode("local", "x", OWNER)}, None, ME, False,
+         ("refuse", None)),
+        # Linux: the proxy socket must belong to root (tailscaled) or serve's own user
+        ("proxy socket of another local user refused", _tailnet(), None, None, ME + 1, True, ("refuse", None)),
+        ("proxy socket not found refused", _tailnet(), None, None, None, True, ("refuse", None)),
+        ("proxy socket of root admitted", _tailnet(), None, None, 0, True, ("admit", "nOwner1CNTRL")),
+        ("proxy socket of serve's user admitted", _tailnet(), None, None, ME, True, ("admit", "nOwner1CNTRL")),
+        ("local admission is This Mac", _local(), None, None, ME, True, ("admit", "local")),
+    ],
+)
+async def test_device_rules(tmp_path, monkeypatch, case, request_, nodes, prior, uid, proxy_check, expected) -> None:
+    # test-contract: seam the Linux-only proxy uid rule runs on every platform here
+    monkeypatch.setattr(web_access, "PROXY_UID_CHECK", proxy_check)
+    whois = _raises if callable(nodes) else _Whois(nodes)
+    access, _lookup = await _access(tmp_path, uid=uid, whois=whois)
+    store = WebDevices(tmp_path)
+    if prior is not None:
+        assert await asyncio.to_thread(store.admit, NODES[IPS[OWNER]])
+        assert await asyncio.to_thread(store.set_blocked, "nOwner1CNTRL", prior)
+    admission = await _admission(access, request_)
+    if expected[0] == "admit":
+        assert isinstance(admission, WebIdentity) and admission.device_id == expected[1], case
+        if admission.kind == "tailnet":
+            assert admission.client_ip == IPS[OWNER], case  # the last X-Forwarded-For element
+    else:
+        assert admission == WebRefusal(expected[1]), case
+    recorded = {row["device_id"]: row["blocked"] for row in await asyncio.to_thread(store.listing)}
+    admitted_tailnet = expected[0] == "admit" and expected[1] != "local"
+    assert recorded.get("nOwner1CNTRL") == (prior if prior is not None else (False if admitted_tailnet else None)), case
+    assert recorded["local"] is False, case
+    if isinstance(whois, _Whois) and "address" in case:
+        assert whois.calls == [], case  # a non-address never reaches the tailscale CLI
+    with pytest.raises(WebDevicesError):
+        await asyncio.to_thread(store.set_blocked, "local", True)  # This Mac is never signed out
+
+
+async def test_whois_is_cached_per_address_for_five_minutes_and_failures_are_not(tmp_path) -> None:
+    now = [1000.0]
+    whois = _Whois({})
+    access, _lookup = await _access(tmp_path, whois=whois, now=now)
+    assert await _admit(access, _tailnet()) is None
+    whois.nodes = dict(NODES)
+    assert (await _admit(access, _tailnet())).device_id == "nOwner1CNTRL"
+    assert (await _admit(access, _tailnet())).device_id == "nOwner1CNTRL"
+    assert whois.calls == [IPS[OWNER], IPS[OWNER]]  # the failure was not kept; the success was
+    now[0] += NODE_CACHE_SECONDS
+    whois.nodes = {}
+    assert await _admit(access, _tailnet()) is None  # the cached node expired and whois now fails: refused
+    assert whois.calls == [IPS[OWNER]] * 3
 
 
 async def test_assets_may_omit_origin_and_peers_must_be_loopback(tmp_path) -> None:
@@ -168,6 +271,8 @@ def test_web_setting_is_global_and_validated(tmp_path) -> None:
     home, project = tmp_path / "home", tmp_path / "repo"
     home.mkdir()
     project.mkdir()
+    defaults = load_settings(home=home).settings
+    assert (defaults.web_port, defaults.web_https_port, defaults.web_allowed_logins) == (8790, 9443, None)
     (home / "settings.toml").write_text(
         f'[web]\nport = 8799\nhttps_port = 9449\nallowed_logins = ["{OWNER}", "{OWNER}"]\n'
     )

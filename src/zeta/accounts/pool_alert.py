@@ -18,7 +18,7 @@ The alert is keyed on the exhausted account set, not a class: every class that r
 out on the same accounts extends one item. The item is ``deferred`` (only the operator
 can log in or wait). Its ``why`` names the classes and, per account, the reset time or
 "needs login" with host commands, plus a web login link ``<web origin>/#/login/<ref>``
-only when a running serve has a web origin and offers device pairing and remote login.
+only when a running serve publishes a web origin and the home offers remote login.
 A ref grants nothing; it dies when its account logs in or the episode closes. No token,
 code, callback URL, user code, or login identity enters the item, a log, or an event.
 
@@ -393,9 +393,9 @@ def alert_text(
 def web_origin(home: Path) -> str | None:
     """The web login origin of a running serve on ``home``, or None.
 
-    Only when its discovery record names a ``web_origin``, offers device pairing
-    (``web_devices_v1``), and the home is at the pool epoch (``account_login_remote_v1``).
-    Reads three keys of the record; nothing from it is logged.
+    Only when its live discovery record names a ``web_origin`` (the hosted web app,
+    reached over the tailnet) and the home is at the pool epoch (``account_login_remote_v1``).
+    Reads two keys of the record; nothing from it is logged.
     """
     try:
         with open_reader(home) as epoch:
@@ -409,8 +409,8 @@ def web_origin(home: Path) -> str | None:
         return None
     if not isinstance(value, dict):
         return None
-    origin, auth, pid = value.get("web_origin"), value.get("ws_auth"), value.get("pid")
-    if not isinstance(auth, list) or "device" not in auth or type(pid) is not int or not _alive(pid):
+    origin, pid = value.get("web_origin"), value.get("pid")
+    if type(pid) is not int or not _alive(pid):
         return None
     return _origin(origin)
 

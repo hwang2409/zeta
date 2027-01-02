@@ -29,7 +29,6 @@ from ..session_controllers import SessionUse
 from ..session_replay import join_history_and_subscribe
 from . import (
     child_runs,
-    devices,
     lifecycle,
     path_completion,
     session,
@@ -229,10 +228,9 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("durable_roles_v1", "lane_mutate"): _O,
     ("account_pool_v1", "account_pool_status"): _N,
     ("account_default_v1", "account_set_default"): _O,
-    ("web_devices_v1", "device_pair_complete"): _N,
-    ("web_devices_v1", "device_list"): _N,
-    ("web_devices_v1", "device_pair_start"): _O,
-    ("web_devices_v1", "device_revoke"): _O,
+    ("web_devices_v2", "device_list"): _N,
+    ("web_devices_v2", "device_revoke"): _O,
+    ("web_devices_v2", "device_allow"): _O,
     ("upgrade_v1", "upgrade_plan"): _N,
     ("upgrade_v1", "upgrade_status"): _N,
     ("upgrade_v1", "upgrade_apply"): _O,
@@ -932,8 +930,6 @@ async def dispatch(
     handled, result = await client._route_request(request_id, method, params)  # type: ignore[attr-defined]
     if handled:
         return result
-    if getattr(client, "max_role", None) == "pairing" and method != devices.PAIR_COMPLETE:
-        raise devices.unauthorized()  # a zeta.pair. connection may only complete its pairing
     descriptor = MethodDescriptor.for_wire(method, client.features)  # type: ignore[attr-defined]
     if method == notification_context.REGISTER and descriptor is not None:
         _require_negotiated(client, descriptor)

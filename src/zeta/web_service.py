@@ -125,7 +125,7 @@ class Unit:
     @property
     def argv(self) -> list[str]:
         origin = [] if self.origin is None else ["--web-origin", self.origin]
-        return [self.program, "serve", "--web", "--ws", str(self.port), *origin]
+        return [self.program, "serve", "--web", "--ws", str(self.port), "--read-scope", "home", *origin]
 
     @property
     def log(self) -> Path:

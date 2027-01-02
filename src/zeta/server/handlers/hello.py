@@ -19,7 +19,6 @@ from ..protocol import (
     storage_upgrade_signal,
 )
 from ..session_visibility import list_scope
-from .devices import PAIR_COMPLETE
 from .registry import state_read_available
 
 if TYPE_CHECKING:
@@ -91,8 +90,6 @@ def hello_reply(
     requests = MethodDescriptor.advertised(
         hello.protocol_version, client.features, role
     )
-    if role != "pairing":  # only a zeta.pair. connection may complete a pairing
-        requests = [method for method in requests if method != PAIR_COMPLETE]
     capabilities: dict[str, object] = {
         "requests": requests,
         "notifications": ["event"],

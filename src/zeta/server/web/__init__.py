@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from websockets.asyncio.server import ServerConnection
 from websockets.http11 import Request, Response
 
-from .access import WebAccess, WebIdentity
+from .access import WebAccess, WebIdentity, WebRefusal
 
 SOCKET_PATH = "/web/socket"
 _ASSETS = {
@@ -40,6 +40,7 @@ _ASSETS = {
     "/web/resume.js": ("resume.js", "text/javascript"),
     "/web/delivery.js": ("delivery.js", "text/javascript"),
     "/web/notify.js": ("notify.js", "text/javascript"),
+    "/web/devices.js": ("devices.js", "text/javascript"),
 }
 # The entry page stays uncached: the browser fetches it fresh on every load,
 # so a new install's asset references are never read from a stale copy.
@@ -56,38 +57,43 @@ _REFUSED_PAGE = (
     '<!doctype html><html lang="en"><head><meta charset="utf-8">'
     '<meta name="viewport" content="width=device-width, initial-scale=1">'
     '<meta name="color-scheme" content="light dark">'
-    "<title>Access limited · zeta</title>"
-    '<link rel="stylesheet" href="/web/refused.css"></head><body><main>'
-    "<h1>Access limited</h1>"
+    "<title>{title} · zeta</title>"
+    '<link rel="stylesheet" href="/web/refused.css"></head><body><main data-reason="{reason}">'
+    "<h1>{title}</h1>"
     "{body}"
     '<p class="actions"><a class="button" href="/">Retry</a></p>'
     "</main></body></html>\n"
 )
+_LIMITED = "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
 
 
 def _refused_page(hint: tuple[str, str] | None) -> bytes:
     """The entry page's refusal: minimal notice with a safe next step."""
-    if hint is not None and hint[0] == "tailnet":
+    title, reason = "Access limited", "access_limited"
+    if hint is not None and hint[0] == "device_revoked":
+        title, reason = "Signed out", "device_revoked"
+        body = (
+            f"<p>This device was signed out on <code>{html.escape(hint[1])}</code>. "
+            "Ask the owner to allow it again.</p>"
+        )
+    elif hint is not None and hint[0] == "tailnet":
         login = html.escape(hint[1])
         body = (
-            "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
-            f'<p class="detail">You are signed in to the tailnet as <code>{login}</code>. '
+            _LIMITED
+            + f'<p class="detail">You are signed in to the tailnet as <code>{login}</code>. '
             f"Ask the owner to add <code>{login}</code> to <code>[web] allowed_logins</code> "
             "and restart <code>zeta serve</code>.</p>"
         )
     elif hint is not None and hint[0] == "local_host":
         url = html.escape(hint[1])
-        body = (
-            "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
-            f'<p class="detail">On this Mac, open <a href="{url}"><code>{url}</code></a>.</p>'
-        )
+        body = _LIMITED + f'<p class="detail">On this Mac, open <a href="{url}"><code>{url}</code></a>.</p>'
     else:
         body = (
-            "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
-            '<p class="detail">Open it on this Mac as the user running zeta, '
+            _LIMITED
+            + '<p class="detail">Open it on this Mac as the user running zeta, '
             "or over Tailscale with an allowed tailnet login.</p>"
         )
-    return _REFUSED_PAGE.format(body=body).encode()
+    return _REFUSED_PAGE.format(title=title, reason=reason, body=body).encode()
 
 
 def validate_web_origin(value: str) -> str:
@@ -203,15 +209,14 @@ class WebApp:
         return connection.head or (request.path in self._assets and "Upgrade" not in request.headers)
 
     def http_response(
-        self, connection: WebConnection, request: Request, identity: WebIdentity | None,
-        *, port: int | None = None,
+        self, connection: WebConnection, request: Request, admission: WebIdentity | WebRefusal,
     ) -> Response:
         asset = self._assets.get(request.path)
         cache = "no-store"
-        if identity is None and request.path == _ENTRY:
+        identity = admission if isinstance(admission, WebIdentity) else None
+        if isinstance(admission, WebRefusal) and request.path == _ENTRY:
             response = connection.respond(HTTPStatus.FORBIDDEN, "")
-            hint = self.access.refusal_hint(request, connection.remote_address, port)
-            response.body = _refused_page(hint)
+            response.body = _refused_page(admission.hint)
             del response.headers["Content-Length"]
             del response.headers["Content-Type"]
             response.headers["Content-Length"] = str(len(response.body))

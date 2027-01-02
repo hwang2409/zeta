@@ -89,6 +89,32 @@ code { font-family: var(--mono); }
 }
 .connection-notice { font-size: .8125rem; color: var(--muted); max-width: 64ch; }
 .connection-banner[data-severity="error"] .connection-notice { color: var(--danger); }
+.masthead-devices { font-size: .75rem; min-height: 1.75rem; padding: .1rem .5rem; white-space: nowrap; }
+.devices {
+  width: min(calc(100% - 2rem), 40rem); max-height: min(80vh, 40rem); padding: 1rem 1.25rem;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-panel);
+}
+.devices::backdrop { background: rgb(0 0 0 / .35); }
+.devices-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .5rem; }
+.devices-head h2 { font-size: 1.05rem; }
+.devices .help { font-size: .8125rem; margin-bottom: .5rem; }
+.devices .help:empty { display: none; }
+.devices-rows { list-style: none; margin: .25rem 0 0; padding: 0; }
+.device-row {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem 1rem;
+  padding: .6rem 0; border-top: 1px solid var(--line);
+}
+.device-name { font-weight: 650; overflow-wrap: anywhere; }
+.device-tag {
+  margin-left: .45rem; padding: 0 .35rem; font: .6875rem/1.5 var(--mono);
+  border: 1px solid var(--line); border-radius: var(--radius-tag); color: var(--muted);
+}
+.device-tag[data-kind="current"] { color: var(--accent); border-color: var(--accent); }
+.device-tag[data-kind="blocked"] { color: var(--danger); border-color: var(--danger); }
+.device-meta { display: block; font: .75rem/1.4 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.device-actions { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.device-actions .help { margin: 0; font-size: .75rem; }
+.device-danger { color: var(--danger); border-color: var(--danger); }
 .masthead-retry { font-size: .75rem; min-height: 1.75rem; padding: .2rem .6rem; white-space: nowrap; }
 .masthead .masthead-alerts-status {
   width: min(100%, 78rem); max-width: none; margin: 0 auto; padding: .2rem 1.5rem .4rem;

@@ -5,9 +5,10 @@ import {inboxView, inboxFeatures} from "./inbox.js";
 import {resumeView, resumeFeatures} from "./resume.js";
 import {childrenView} from "./children.js";
 import {notifyView, notifyFeatures} from "./notify.js";
+import {devicesView, devicesFeatures} from "./devices.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["web_identity_v1", "multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures];
+const features = ["web_identity_v1", "multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures, ...devicesFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 const sessionIdPattern = /^[a-f0-9]{32}$/;
@@ -98,6 +99,7 @@ const notify = notifyView(
   (sessionId) => openSessionRoute(sessionId),
   (sessionId) => Boolean(work.viewingSession && work.id === sessionId && !children.isOpen()),
 );
+const devices = devicesView();
 const work = workspace((reload, method) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
@@ -369,6 +371,7 @@ function offline(message = "", keepRows = false, {transient = false, retry = fal
   inbox.attach(null);
   resume.attach(null);
   notify.attach(null);
+  devices.attach(null);
   work.offline();
   setConnection("Offline", "offline");
   if (transient && signedInAs) renderIdentity(true);
@@ -584,19 +587,30 @@ function retryLater(message) {
 }
 
 // The socket upgrade hides its HTTP status; the entry page answers with the same admission.
+// Returns null (admitted or unreachable), "device_revoked", or "access_limited".
 async function refused() {
   try {
-    const response = await fetch("/", {method: "HEAD", cache: "no-store"});
-    return response.status === 403;
+    const response = await fetch("/", {cache: "no-store"});
+    if (response.status !== 403) return null;
+    const page = await response.text();
+    return page.includes('data-reason="device_revoked"') ? "device_revoked" : "access_limited";
   } catch {
-    return false;
+    return null;
   }
 }
 
-function showRefused() {
+function showRefused(reason = "access_limited") {
   clearRetryTimers();
   offline();
-  if (signedInKind === "tailnet" && signedInAs) {
+  const signedOut = reason === "device_revoked";
+  const host = location.hostname.split(".")[0] || location.hostname;
+  $("refused-title").textContent = signedOut ? "Signed out" : "Access limited";
+  $("refused-text").textContent = signedOut ?
+    `This device was signed out on ${host}. Ask the owner to allow it again.` :
+    "This web app is open only on this Mac and to the allowed tailnet logins.";
+  if (signedOut) {
+    $("refused-login").textContent = signedInAs ? `Last signed in as ${signedInAs}.` : "";
+  } else if (signedInKind === "tailnet" && signedInAs) {
     $("refused-login").textContent =
       `Last signed in as ${signedInAs}. Ask the owner to add ${signedInAs} to [web] allowed_logins and restart zeta serve.`;
   } else {
@@ -640,6 +654,7 @@ async function negotiate(state, restoring = false) {
     work.attach(state);
     inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role: "controller"});
     notify.attach({features: state.features});
+    devices.attach(state);
     setConnection("Connected", "online");
     const identity = result?.web_identity;
     signedInKind = identity?.kind === "tailnet" && typeof identity.login === "string" ? "tailnet" : "local";
@@ -674,8 +689,9 @@ async function negotiate(state, restoring = false) {
     }
   } catch (error) {
     if (current !== state) return;
-    if (stage === "upgrade" && await refused()) {
-      if (current === state) showRefused();
+    const refusal = stage === "upgrade" ? await refused() : null;
+    if (refusal) {
+      if (current === state) showRefused(refusal);
       return;
     }
     if (current !== state) return;
@@ -706,6 +722,10 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("online", retryNow);
 window.addEventListener("focus", retryNow);
 $("refused-retry").addEventListener("click", () => location.reload());
+window.addEventListener("zeta-device-revoked", () => {
+  if (document.body.dataset.refused) return;
+  showRefused("device_revoked");
+});
 $("session-filter").addEventListener("input", () => {
   if (current && !current.loading) renderLoadedRows(current);
 });
