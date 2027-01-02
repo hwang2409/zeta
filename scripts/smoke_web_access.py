@@ -371,7 +371,8 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 expect(page.locator("main")).to_contain_text("[web] allowed_logins")
                 retry_link = page.get_by_role("link", name="Retry")
                 expect(retry_link).to_be_visible()
-                assert css_statuses == [200], f"expected /web/refused.css 200, got {css_statuses}"
+                # 304: the signed-out page above already loaded it, so the browser revalidates its copy
+                assert css_statuses in ([200], [304]), f"expected /web/refused.css 200 or 304, got {css_statuses}"
                 assert page.evaluate("() => getComputedStyle(document.querySelector('a.button')).textDecorationLine") == "none"
                 assert not csp_errors, f"unexpected CSP errors on 403 page: {csp_errors}"
                 page.screenshot(path=shots / "server-403-tailnet.png")
