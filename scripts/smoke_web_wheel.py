@@ -3312,6 +3312,9 @@ def check_browser(
         expect(page.locator("#connection")).to_have_text("Connected")
         page.close()
         runpy.run_path(str(Path(__file__).with_name("smoke_web_setup.py")))["check_setup"](browser, artifacts)
+        runpy.run_path(str(Path(__file__).with_name("smoke_web_access.py")))["check_live_refusal_and_ux"](
+            playwright, artifacts
+        )
         check_replay(browser, base, tokens, release, artifacts)
         retire_resident_sessions(base, tokens)
         DELTA_PAINT["check_delta_paint"](browser, base, tokens)

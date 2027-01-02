@@ -76,7 +76,7 @@ async def test_web_assets_and_printed_locations(tmp_path: Path, capsys) -> None:
         secrets = (ws.controller_token, ws.observer_token)
         assert all(token and token not in printed for token in secrets)
         for path, mime in (
-            ("/", "text/html"), ("/web/style.css", "text/css"),
+            ("/", "text/html"), ("/web/style.css", "text/css"), ("/web/refused.css", "text/css"),
             ("/web/approvals.js", "text/javascript"), ("/web/inbox.js", "text/javascript"),
             ("/web/resume.js", "text/javascript"),
             ("/web/markdown.js", "text/javascript"), ("/web/tool-summary.js", "text/javascript"),
@@ -101,13 +101,29 @@ async def test_web_assets_and_printed_locations(tmp_path: Path, capsys) -> None:
         assert (await _fetch(port, "/", headers=host + f"Origin: {_PROXY}\r\n"))[0] == 403
         proxied = f"Host: machine.tail123.ts.net\r\nTailscale-User-Login: {_LOGIN}\r\nX-Forwarded-For: 100.64.0.9\r\n"
         status, fields, _ = await _fetch(port, "/", headers=proxied)
-        assert status == 200 and "wss://machine.tail123.ts.net/web/socket" in fields["content-security-policy"]
-        # the entry page refusal is a plain notice naming the tailnet login, with no app and no token field
+        assert status == 200
+        assert "connect-src 'self' wss://machine.tail123.ts.net/web/socket" in fields["content-security-policy"]
+        # the entry page refusal on the trusted proxy path names the login and next step, with a stylesheet and no script
         forged = "Host: machine.tail123.ts.net\r\nTailscale-User-Login: <evil>@example.com\r\n"
         status, fields, body = await _fetch(port, "/", headers=forged)
         assert status == 403 and fields["content-type"] == "text/html; charset=utf-8"
         assert b"Access limited" in body and b"&lt;evil&gt;@example.com" in body and b"<input" not in body
+        assert b"[web] allowed_logins" in body and b"/web/refused.css" in body
         assert "script-src" not in fields["content-security-policy"]
+        assert "style-src 'self'" in fields["content-security-policy"]
+        assert (await _fetch(port, "/web/refused.css", headers=forged))[0] == 200
+        assert (await _fetch(port, "/web/app.js", headers=forged))[0] == 403
+        # a forged login header on a non-proxy Host or Funnel request is never echoed
+        for untrusted in (
+            host + "Tailscale-User-Login: forged@example.com\r\n",
+            "Host: evil.example\r\nTailscale-User-Login: forged@example.com\r\n",
+            "Host: machine.tail123.ts.net\r\nTailscale-User-Login: forged@example.com\r\nTailscale-Funnel-Request: ?1\r\n",
+        ):
+            status, _, body = await _fetch(port, "/", headers=untrusted)
+            assert status == 403 and b"Access limited" in body and b"forged@example.com" not in body
+        # a wrong local host with no proxy headers points the user at the loopback URL
+        status, _, body = await _fetch(port, "/", headers=f"Host: localhost.:{port}\r\n")
+        assert status == 403 and f"http://127.0.0.1:{port}/".encode() in body
     finally:
         await close_serve(server)
 

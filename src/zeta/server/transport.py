@@ -487,7 +487,7 @@ class WebSocketServer:
                 identity = await self.web.access.admit(
                     request, connection.remote_address, self.port, socket=False,
                 )
-                return self.web.http_response(connection, request, identity)
+                return self.web.http_response(connection, request, identity, port=self.port)
         if self.web and request.path == SOCKET_PATH:
             return await self._authorize_app(connection, request)
         auth_kind, bearer = _parse_subprotocol_auth(

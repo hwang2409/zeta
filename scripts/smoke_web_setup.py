@@ -32,7 +32,7 @@ def open_setup(page, base: str, shot: Path) -> None:
 
     page.goto(base)
     expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
-    expect(page.locator("#signed-in")).to_have_text("This Mac")
+    expect(page.locator("#masthead-signed-in")).to_have_text("This Mac")
     # A list load that lands after the card would hide it (a list with sessions replaces the card).
     expect(page.locator("#list-status")).not_to_have_text("Loading sessions…")
     expect(page.get_by_role("button", name="New session")).to_be_visible()

@@ -22,6 +22,7 @@ SOCKET_PATH = "/web/socket"
 _ASSETS = {
     "/": ("index.html", "text/html"),
     "/web/style.css": ("style.css", "text/css"),
+    "/web/refused.css": ("refused.css", "text/css"),
     "/web/app.js": ("app.js", "text/javascript"),
     "/web/rpc.js": ("rpc.js", "text/javascript"),
     "/web/children.js": ("children.js", "text/javascript"),
@@ -43,6 +44,7 @@ _ASSETS = {
 # The entry page stays uncached: the browser fetches it fresh on every load,
 # so a new install's asset references are never read from a stale copy.
 _ENTRY = "/"
+_REFUSED_STYLE = "/web/refused.css"
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _TAILNET = re.compile(rf"(?:{_LABEL}\.)+ts\.net")
 _PRIVATE_NETWORKS = tuple(map(ip_network, (
@@ -53,19 +55,39 @@ _PRIVATE_NETWORKS = tuple(map(ip_network, (
 _REFUSED_PAGE = (
     '<!doctype html><html lang="en"><head><meta charset="utf-8">'
     '<meta name="viewport" content="width=device-width, initial-scale=1">'
-    "<title>Access limited · zeta</title></head><body><main>"
+    '<meta name="color-scheme" content="light dark">'
+    "<title>Access limited · zeta</title>"
+    '<link rel="stylesheet" href="/web/refused.css"></head><body><main>'
     "<h1>Access limited</h1>"
-    "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
-    "{login}"
-    '<p><a href="/">Retry</a></p></main></body></html>\n'
+    "{body}"
+    '<p class="actions"><a class="button" href="/">Retry</a></p>'
+    "</main></body></html>\n"
 )
 
 
-def _refused_page(request: Request) -> bytes:
-    """The entry page's refusal: a plain notice, with the tailnet login when Tailscale sent one."""
-    logins = request.headers.get_all("Tailscale-User-Login")
-    login = f"<p>You are signed in to the tailnet as {html.escape(logins[0][:254])}.</p>" if len(logins) == 1 else ""
-    return _REFUSED_PAGE.format(login=login).encode()
+def _refused_page(hint: tuple[str, str] | None) -> bytes:
+    """The entry page's refusal: minimal notice with a safe next step."""
+    if hint is not None and hint[0] == "tailnet":
+        login = html.escape(hint[1])
+        body = (
+            "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
+            f'<p class="detail">You are signed in to the tailnet as <code>{login}</code>. '
+            f"Ask the owner to add <code>{login}</code> to <code>[web] allowed_logins</code> "
+            "and restart <code>zeta serve</code>.</p>"
+        )
+    elif hint is not None and hint[0] == "local_host":
+        url = html.escape(hint[1])
+        body = (
+            "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
+            f'<p class="detail">On this Mac, open <a href="{url}"><code>{url}</code></a>.</p>'
+        )
+    else:
+        body = (
+            "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
+            '<p class="detail">Open it on this Mac as the user running zeta, '
+            "or over Tailscale with an allowed tailnet login.</p>"
+        )
+    return _REFUSED_PAGE.format(body=body).encode()
 
 
 def validate_web_origin(value: str) -> str:
@@ -182,20 +204,22 @@ class WebApp:
 
     def http_response(
         self, connection: WebConnection, request: Request, identity: WebIdentity | None,
+        *, port: int | None = None,
     ) -> Response:
         asset = self._assets.get(request.path)
         cache = "no-store"
         if identity is None and request.path == _ENTRY:
             response = connection.respond(HTTPStatus.FORBIDDEN, "")
-            response.body = _refused_page(request)
+            hint = self.access.refusal_hint(request, connection.remote_address, port)
+            response.body = _refused_page(hint)
             del response.headers["Content-Length"]
             del response.headers["Content-Type"]
             response.headers["Content-Length"] = str(len(response.body))
             response.headers["Content-Type"] = "text/html; charset=utf-8"
             response.headers["Content-Security-Policy"] = (
-                "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             )
-        elif identity is None:
+        elif identity is None and request.path != _REFUSED_STYLE:
             response = connection.respond(HTTPStatus.FORBIDDEN, "Forbidden\n")
         elif asset is None:
             response = connection.respond(HTTPStatus.NOT_FOUND, "Not Found\n")
@@ -221,12 +245,17 @@ class WebApp:
             if etag:
                 cache = "no-cache"
                 response.headers["ETag"] = etag
-            ws_origin = identity.origin.replace("http", "ws", 1)
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'none'; script-src 'self'; style-src 'self'; "
-                f"connect-src {ws_origin}{SOCKET_PATH}; "
-                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-            )
+            if identity is not None:
+                ws_origin = identity.origin.replace("http", "ws", 1)
+                response.headers["Content-Security-Policy"] = (
+                    "default-src 'none'; script-src 'self'; style-src 'self'; "
+                    f"connect-src 'self' {ws_origin}{SOCKET_PATH}; "
+                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                )
+            else:
+                response.headers["Content-Security-Policy"] = (
+                    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                )
         response.headers["Cache-Control"] = cache
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"

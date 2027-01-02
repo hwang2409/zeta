@@ -163,6 +163,28 @@ class WebAccess:
             return None
         return WebIdentity("local", origin)
 
+    def refusal_hint(
+        self, request: Request, peer: tuple[str, int] | None, port: int | None,
+    ) -> tuple[str, str] | None:
+        """Safe next-step hint for a 403 on ``/``: trusted tailnet login, or wrong local host."""
+        if peer is None or peer[0] not in _LOOPBACK:
+            return None
+        headers = request.headers
+        hosts = headers.get_all("Host")
+        if len(hosts) != 1:
+            return None
+        proxy = self.proxy_origin
+        if proxy is not None and hosts[0] == _authority(proxy):
+            logins = headers.get_all(_LOGIN_HEADER)
+            if len(logins) == 1 and logins[0] and not headers.get_all("Tailscale-Funnel-Request"):
+                return ("tailnet", logins[0][:254])
+            return None
+        tailscale = any(name.lower().startswith("tailscale-") for name in headers)
+        proxied = tailscale or any(headers.get_all(name) for name in _PROXY_HEADERS)
+        if not proxied and port is not None and hosts[0] not in {_authority(o) for o in local_origins(port)}:
+            return ("local_host", f"http://127.0.0.1:{port}/")
+        return None
+
 
 def local_origins(port: int) -> tuple[str, str]:
     suffix = "" if port == 80 else f":{port}"
