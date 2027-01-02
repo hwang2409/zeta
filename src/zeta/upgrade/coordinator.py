@@ -558,16 +558,24 @@ def _drain(home: Path, attempt: lifecycle.Attempt, hosts: tuple[Host, ...], timi
         if not unresolved or time.monotonic() >= deadline:
             break
         time.sleep(0.2)
-    # Abort: let every host that already finished reach its waiter, so the receipt names it.
+    # Abort: let every host that already finished reach its waiter, so the receipt names it,
+    # and let every live host that still drains (its deadline is this one) say what blocked it.
     # Read once more: a host may have finished just inside its deadline, after the last read.
     # One that finishes later still reopens on the old build from the abort receipt.
     finished, parked, declined = _evidence(home, attempt.attempt_id)
     settle = time.monotonic() + timing.settle
-    while any(key not in parked for key in finished) and time.monotonic() < settle:
+
+    def settling() -> bool:
+        return any(key not in parked for key in finished) or any(
+            key not in parked and key not in declined and _alive(*key) for key in expected)
+
+    while settling() and time.monotonic() < settle:
         time.sleep(0.2)
         finished, parked, declined = _evidence(home, attempt.attempt_id)
-    busy = [expected[key].label() + (" was still busy" if key not in declined else
-                                     f" declined: {declined[key]}" if declined[key] else " could not drain")
+    # Each host names what blocked it; one that never answered may have stalled or exited.
+    busy = [f"{expected[key].label()}: {declined[key] or 'could not drain'}" if key in declined
+            else f"{expected[key].label()} finished but did not park in time" if key in finished
+            else f"{expected[key].label()} did not answer"
             for key in expected if key not in parked]
     raise _Abort("; ".join(busy), tuple(parked.values()))
 

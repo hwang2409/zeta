@@ -574,7 +574,7 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
     from zeta import storage_format
     from zeta.storage_format import open_writer
     from zeta.upgrade import _waiter
-    from zeta.upgrade.drain import finish_host
+    from zeta.upgrade.drain import Blocked, finish_host
 
     fixture = upgrade_home()
     home = fixture.home
@@ -609,7 +609,7 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
         def inventory(self):
             assert self.closed
             if kind == "unknown-ingress":
-                return None
+                return Blocked.because("serve request in flight: x")
             self.snapshots += 1
             if self.snapshots == 2:  # after the proof, before its publication
                 if kind == "epoch-moved":
@@ -639,7 +639,11 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
                 # A refusal, including a publication check that wrote nothing, leaves the host admitting.
                 assert not fence.closed and all(pin._closed for pin in pins), "refused drain kept the host fenced"
         if kind != "allow":
-            assert finished is None
+            # Every refusal names why, including the ones after the inventory was quiet.
+            assert isinstance(finished, Blocked) and finished.text(), finished
+            named = {"refuse": "finish proof refused", "child-running": f"root {fixture.root.session_id[:8]} not quiet",
+                     "unknown-ingress": "serve request in flight: x"}
+            assert finished.text() == named.get(kind, finished.text()), finished
             assert not fixture.terminal.parent.exists()
             assert len(check.calls) == (0 if kind in {"child-running", "unknown-ingress"} else 1)
             return
@@ -654,7 +658,7 @@ async def test_finish_host_retains_pin_and_fence_only_for_positive_proof(upgrade
                            "command": ("/installed/zeta", "--resume", "lead"), "deadline": deadline}]
     finally:
         writer.close()
-        if finished is not None:
+        if finished is not None and not isinstance(finished, Blocked):
             finished._pin.close()
 
 

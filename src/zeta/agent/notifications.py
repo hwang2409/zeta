@@ -35,6 +35,7 @@ from ..telemetry.facts import (
     OperationOutcome,
     Result,
 )
+from ..upgrade import hooks as upgrade_hooks
 from ..watch.reader import list_watches
 from ..watch.runtime import RuntimeWatches
 from .pending_delivery import (
@@ -83,17 +84,25 @@ logger = logging.getLogger(__name__)
 
 
 class _NotificationHold:
-    """The one owner of "may a root notification turn start now": not while the
-    active account holds a rate or subscription limit. A refusal keeps one release timer
-    armed, so the notification starts once after the reset, a switch, or a success."""
+    """The one owner of "may a root notification turn start now": not while an upgrade
+    holds admission, nor while the active account holds a rate or subscription limit.
+    A refusal keeps one release armed (the upgrade's reopen, or a timer), so the
+    notification starts once after the reopen, the reset, a switch, or a success."""
 
     def __init__(self) -> None:
         self._timer: asyncio.TimerHandle | None = None
+        self._upgrade_armed = False
 
     def admits(self, loop: Any) -> bool:
-        """Refusing arms the release timer as a side effect."""
+        """Refusing arms the release as a side effect."""
         if loop.agent_instance_id is not None:
             return True
+        if upgrade_hooks.admission_closed():
+            # Durable already: wake once the drain fails or the relaunch restores this root.
+            if not self._upgrade_armed:
+                self._upgrade_armed = True
+                upgrade_hooks.when_open(lambda: self._upgrade_release(loop))
+            return False
         until = self._held_until(loop)
         if until is None:
             self.close()
@@ -132,8 +141,15 @@ class _NotificationHold:
             return
         self._timer = flow.owner_loop.call_later(max(delay, 0.0), self._fire, loop)
 
+    def _upgrade_release(self, loop: Any) -> None:
+        self._upgrade_armed = False
+        self._wake(loop)
+
     def _fire(self, loop: Any) -> None:
         self._timer = None
+        self._wake(loop)
+
+    def _wake(self, loop: Any) -> None:
         flow = loop.step_delivery
         # a held account re-arms inside admits; the wall clock is read again on each fire
         if loop._closed or flow is None or not flow.has_pending_edge or not self.admits(loop):

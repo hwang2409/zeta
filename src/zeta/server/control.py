@@ -237,16 +237,20 @@ class ServeControl:
         if loop is None:
             return False
         return (
-            any(
-                task is not None and not task.done()
-                for task in (self._turn_task, self._turn_handoff_task)
-            )
+            self.turn_running()
             or loop.notification_turn_state != "idle"
             or self.has_pending_approvals()
             or loop.has_running_work
             # not ``receipt_pending``: it stays set after a failed delivery, so the
             # next open recovers the exit; closing the pair is the way to that retry
             or loop.tool_registry.background_tasks.exit_delivery_pending
+        )
+
+    def turn_running(self) -> bool:
+        """A turn, or the handoff that starts one, is running on this pair."""
+        return any(
+            task is not None and not task.done()
+            for task in (self._turn_task, self._turn_handoff_task)
         )
 
     def wake_can_start(self) -> bool:

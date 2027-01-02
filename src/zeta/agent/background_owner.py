@@ -690,6 +690,11 @@ class BackgroundAgentOwner:
         return bool(self._cancellers)
 
     @property
+    def running_children(self) -> tuple[tuple[str, str | None], ...]:
+        """Each running child's id and its description (model text: untrusted, unbounded)."""
+        return tuple((instance_id, self._descriptions.get(instance_id)) for instance_id in self._cancellers)
+
+    @property
     def active_descriptions(self) -> tuple[str, ...]:
         return tuple(self._descriptions.values())
 

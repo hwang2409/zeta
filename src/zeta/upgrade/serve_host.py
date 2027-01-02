@@ -4,7 +4,8 @@ The drain waits for a positive idle snapshot of every resident root, then takes
 the ordinary serve close; the CLI's post-close seam parks the process. Reads,
 approvals, and aborts pass. A request that could start work declines the drain
 at once and runs: the client never waits for an upgrade. An in-flight request,
-unsettled record, or running work is not quiet, so the drain waits for it.
+unsettled record, or running work is not quiet, so the drain waits for it and,
+at its deadline, names each one.
 """
 
 from __future__ import annotations
@@ -12,8 +13,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Collection
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from ..runtime.loop.upgrade_drain import drain_blockers
 from . import drain, hooks, host, lifecycle, watch
 
 if TYPE_CHECKING:
@@ -45,23 +47,34 @@ class _ServeFence:
     def declined(self) -> str | None:
         return hooks.drain_declined()
 
-    def inventory(self) -> tuple[lifecycle.RootDrain, ...] | None:
+    def inventory(self) -> tuple[lifecycle.RootDrain, ...] | drain.Blocked:
         server = self._server
-        if hooks.admission_held():
-            return None
         registry = server.connections
         clients = () if registry is None else registry.clients()
-        if any(client._request is not None or client._control for client in clients):
-            return None
-        records = server.controllers.settled_sessions()
-        if records is None:
-            return None
+        blockers = [drain.Blocker("work held at admission")] if hooks.admission_held() else []
+        for client in clients:
+            if client._request is not None:
+                blockers.append(drain.Blocker(f"serve request in flight: {client._request[0][:40]}"))
+            if client._control:
+                blockers.append(drain.Blocker("serve control request running"))
+        blockers += map(drain.Blocker, server.controllers.unsettled())
+        opened = [record for record in server.controllers.records()
+                  if record.owns_runtime and record.runtime.opened is not None]
+        for record in opened:
+            if (loop := record.runtime.loop) is not None:
+                control = record.control
+                blockers += drain_blockers(loop, turn_running=control.turn_running(),
+                                           approvals=(None,) if control.has_pending_approvals() else ())
+        if blockers:
+            return drain.Blocked(tuple(blockers))
         roots: dict[str, lifecycle.RootDrain] = {}
-        for record in records:
+        for record in opened:
             session_id = record.runtime.opened.metadata.session_id
             incarnation = self._incarnations.get(session_id)
-            if incarnation is None or session_id in roots:
-                return None
+            if incarnation is None:
+                return drain.Blocked.because(f"root {session_id[:8]} owner unknown")
+            if session_id in roots:
+                return drain.Blocked.because(f"root {session_id[:8]} open twice")
             kind = "parked_recoverable" if session_id in self._parked_leads else "finished"
             root = lifecycle.Root(session_id, incarnation)
             roots[session_id] = lifecycle.RootDrain(root, hooks.admission_closed(), True, True, (), kind)
@@ -72,7 +85,7 @@ class _ServeFence:
 async def drain_serve(
     server: ZetaServer, *, attempt: lifecycle.Attempt, drain_deadline: float, park_deadline: float,
     recoverable: lifecycle.RecoverableStateCheck | None = None, parked_leads: Collection[str] = (),
-) -> bool:
+) -> Literal[True] | drain.Blocked:
     """Run on the serve loop, not from a request. True means the ordinary close is under way."""
     home = server.home.resolve()
     return await host.drain_host(
@@ -87,7 +100,7 @@ async def watch_upgrades(server: ZetaServer) -> asyncio.Task[None]:
     home = server.home.resolve()
     fence = _ServeFence(server, home, frozenset())
 
-    async def drain(request: watch.Request) -> bool:
+    async def take(request: watch.Request) -> Literal[True] | drain.Blocked:
         return await drain_serve(server, attempt=request.attempt, drain_deadline=request.drain_deadline,
                                  park_deadline=request.park_deadline)
 
@@ -96,7 +109,7 @@ async def watch_upgrades(server: ZetaServer) -> asyncio.Task[None]:
     except lifecycle._INVALID:
         published = None  # not an upgradable home (for example a shared one): the watch retries
     return asyncio.create_task(
-        watch.watch(home=home, surface="serve", fence=fence, drain_host=drain, published=published))
+        watch.watch(home=home, surface="serve", fence=fence, drain_host=take, published=published))
 
 
 async def reopen_root(server: ZetaServer, session_id: str) -> None:
