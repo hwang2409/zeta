@@ -13,7 +13,7 @@ import sysconfig
 import threading
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from types import FrameType
@@ -24,7 +24,6 @@ from ..locking import open_created
 
 logger = logging.getLogger(__name__)
 
-PROBE_INTERVAL_SECONDS = 0.05
 STALL_THRESHOLD_SECONDS = 0.25
 STALL_SAMPLE_INTERVAL_SECONDS = 0.1
 STALL_LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -40,14 +39,18 @@ _STDLIB_ROOT = Path(sysconfig.get_paths()["stdlib"])
 
 
 class TUIStallWatchdog:
-    """Probe one asyncio loop from a daemon thread and log completed stalls."""
+    """Watch one asyncio loop from a daemon thread and log completed stalls.
+
+    The loop's selector records when it enters and leaves ``select``. The
+    daemon thread only reads those timestamps, so it never wakes the loop: a
+    stall is time spent outside ``select`` for at least ``stall_threshold``.
+    """
 
     def __init__(
         self,
         path: Path,
         *,
         session_id: str,
-        probe_interval: float = PROBE_INTERVAL_SECONDS,
         stall_threshold: float = STALL_THRESHOLD_SECONDS,
         sample_interval: float = STALL_SAMPLE_INTERVAL_SECONDS,
         max_bytes: int = STALL_LOG_MAX_BYTES,
@@ -55,14 +58,13 @@ class TUIStallWatchdog:
         utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
         frames: Callable[[], dict[int, FrameType]] = sys._current_frames,
         thread_names: Callable[[], dict[int, str]] | None = None,
-        before_probe: Callable[[], None] | None = None,
+        before_poll: Callable[[], None] | None = None,
         after_sample: Callable[[], None] | None = None,
     ) -> None:
-        if min(probe_interval, stall_threshold, sample_interval, max_bytes) <= 0:
+        if min(stall_threshold, sample_interval, max_bytes) <= 0:
             raise ValueError("watchdog timing and size limits must be positive")
         self.path = path
         self.session_id = session_id
-        self.probe_interval = probe_interval
         self.stall_threshold = stall_threshold
         self.sample_interval = sample_interval
         self.max_bytes = max_bytes
@@ -70,10 +72,11 @@ class TUIStallWatchdog:
         self._utc_now = utc_now
         self._frames = frames
         self._thread_names = thread_names or _current_thread_names
-        self._before_probe = before_probe
+        self._before_poll = before_poll
         self._after_sample = after_sample
-        self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread_id: int | None = None
+        self._selector: Any = None
+        self._select: Callable[..., Any] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._logging_failure_reported = False
@@ -81,20 +84,52 @@ class TUIStallWatchdog:
         self._gc_started: tuple[float, int] | None = None
         self._gc_totals = (0.0, 0, 0, 0, 0.0, 0.0, 0.0)
         self._gc_probe_start = (self._gc_totals, self._gc_started, time.perf_counter())
+        # (in select, entered, left, gc snapshot at left). Only the loop thread
+        # writes it, with one tuple assignment, so the watchdog reads a
+        # consistent state without calling into the loop.
+        self._loop_state: tuple[bool, float, float, Any] = (
+            True,
+            float("-inf"),
+            float("-inf"),
+            self._gc_probe_start,
+        )
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Start probing. Call this method from the loop thread."""
+        """Start watching. Call this method from the loop thread."""
 
         if self._thread is not None:
             raise RuntimeError("TUI stall watchdog is already started")
-        self._loop = loop
+        selector = getattr(loop, "_selector", None)
+        original = getattr(selector, "select", None)
+        if original is None:
+            raise RuntimeError("TUI stall watchdog needs a selector event loop")
         self._loop_thread_id = threading.get_ident()
+        self._loop_state = (False, float("-inf"), self._clock(), self._gc_snapshot())
+        clock = self._clock
+        gc_snapshot = self._gc_snapshot
+
+        def select(timeout: float | None = None) -> Any:
+            _parked, _entered, left, gc_at_left = self._loop_state
+            entered = clock()
+            self._loop_state = (True, entered, left, gc_at_left)
+            try:
+                return original(timeout)
+            finally:
+                self._loop_state = (False, entered, clock(), gc_snapshot())
+
         self._thread = threading.Thread(
             target=self._watch_safely,
             name="zeta-tui-stall-watchdog",
             daemon=True,
         )
-        self._thread.start()
+        selector.select = select
+        try:
+            self._thread.start()
+        except BaseException:
+            del selector.select
+            raise
+        self._selector = selector
+        self._select = select
         gc.callbacks.append(self._gc_callback)
         self._gc_callback_installed = True
 
@@ -102,6 +137,10 @@ class TUIStallWatchdog:
         """Stop the daemon thread without blocking the event loop."""
 
         self._stop.set()
+        selector = self._selector
+        if selector is not None and vars(selector).get("select") is self._select:
+            del selector.select
+        self._selector = None
         if self._gc_callback_installed:
             try:
                 gc.callbacks.remove(self._gc_callback)
@@ -118,6 +157,11 @@ class TUIStallWatchdog:
             except Exception:  # noqa: BLE001, S110 - diagnostics cannot affect shutdown
                 pass
 
+    def _gc_snapshot(
+        self,
+    ) -> tuple[tuple[float, int, int, int, float, float, float], tuple[float, int] | None, float]:
+        return (self._gc_totals, self._gc_started, time.perf_counter())
+
     def _watch_safely(self) -> None:
         try:
             self._watch()
@@ -125,51 +169,61 @@ class TUIStallWatchdog:
             self._stop.set()
 
     def _watch(self) -> None:
-        loop = self._loop
-        if loop is None:
-            return
-        while not self._stop.is_set():
-            answered = threading.Event()
-            self._gc_probe_start = (self._gc_totals, self._gc_started, time.perf_counter())
-            gc_probe_start = self._gc_probe_start
-            started_monotonic = self._clock()
-            started_utc = self._utc_now()
-            if self._before_probe is not None:
-                self._before_probe()
-            loop.call_soon_threadsafe(answered.set)
-            stacks: dict[tuple[tuple[str, int, str], ...], list[int]] = {}
-            other_threads: dict[
-                tuple[int, str],
-                dict[tuple[tuple[str, int, str], ...], list[int]],
-            ] = {}
-            observed_thread_count = 0
-            next_sample = started_monotonic + self.stall_threshold
-            while not answered.wait(self.probe_interval):
-                if self._stop.is_set():
-                    return
-                now = self._clock()
-                if now < next_sample:
-                    continue
-                observed_thread_count = max(
-                    observed_thread_count,
-                    self._sample_stacks(stacks, other_threads),
-                )
-                next_sample = now + self.sample_interval
-            self._finish_probe(
-                started_monotonic,
-                started_utc,
-                stacks,
-                other_threads,
-                observed_thread_count,
-                gc_probe_start,
-            )
-            if self._stop.wait(self.probe_interval):
+        wait = 0.0
+        while not self._stop.wait(wait):
+            if self._before_poll is not None:
+                self._before_poll()
+            parked, _entered, left, gc_at_left = self._loop_state
+            if parked:
+                # Parked in select: nothing can stall until it returns.
+                wait = self.stall_threshold
+                continue
+            busy = self._clock() - left
+            if busy < self.stall_threshold:
+                wait = self.stall_threshold - busy
+                continue
+            if not self._watch_stall(left, busy, gc_at_left):
                 return
+            wait = 0.0
 
-    def _finish_probe(
+    def _watch_stall(self, left: float, busy: float, gc_at_left: Any) -> bool:
+        """Sample one stall that began at ``left`` until the loop returns to select."""
+
+        started_utc = self._utc_now() - timedelta(seconds=busy)
+        stacks: dict[tuple[tuple[str, int, str], ...], list[int]] = {}
+        other_threads: dict[
+            tuple[int, str],
+            dict[tuple[tuple[str, int, str], ...], list[int]],
+        ] = {}
+        observed_thread_count = 0
+        while True:
+            parked, entered, current_left, _gc = self._loop_state
+            if parked or current_left != left:
+                break
+            observed_thread_count = max(
+                observed_thread_count,
+                self._sample_stacks(stacks, other_threads),
+            )
+            if self._stop.wait(self.sample_interval):
+                return False
+        # ``entered`` is this stall's end when the loop is still in the same
+        # select. If the loop has already left select again, the later of its
+        # entries is an upper bound for this stall's end.
+        ended = entered if current_left == left else min(entered, current_left)
+        self._finish_stall(
+            started_utc,
+            ended - left,
+            stacks,
+            other_threads,
+            observed_thread_count,
+            gc_at_left,
+        )
+        return True
+
+    def _finish_stall(
         self,
-        started_monotonic: float,
         started_utc: datetime,
+        duration: float,
         stacks: dict[tuple[tuple[str, int, str], ...], list[int]],
         other_threads: dict[
             tuple[int, str],
@@ -180,10 +234,7 @@ class TUIStallWatchdog:
             tuple[float, int, int, int, float, float, float], tuple[float, int] | None, float
         ] | None = None,
     ) -> None:
-        duration = self._clock() - started_monotonic
-        gc_totals = self._gc_totals
-        gc_started = self._gc_started
-        gc_end = time.perf_counter()
+        gc_end = self._gc_snapshot()
         if duration < self.stall_threshold:
             return
         try:
@@ -195,7 +246,7 @@ class TUIStallWatchdog:
                     other_threads,
                     observed_thread_count,
                     gc_probe_start,
-                    (gc_totals, gc_started, gc_end),
+                    gc_end,
                 )
             )
         except Exception:
