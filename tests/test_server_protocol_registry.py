@@ -104,6 +104,7 @@ _EXPECTED_OWNERSHIP = {
         session_tree_budget_set_v1:session_tree_budget_set
         session_compact_v1:session_compact upgrade_v1:upgrade_apply
         session_close_v1:session_close
+        session_takeover_v1:session_takeover
         watch_v1:watch
         durable_roles_v1:role_open durable_roles_v1:role_release durable_roles_v1:lane_mutate
         web_devices_v2:device_revoke web_devices_v2:device_allow
@@ -372,6 +373,9 @@ _OWNER_FAILURE_CASES = {
     "folder_complete": ("zeta.core.commands.path_completion.complete_folders", {"text": "~/"}),
     "session_close": ("zeta.server.handlers.session_close.close_owned_session", {"session_id": "test-session"}),
     "state_session_groups": ("zeta.server.handlers.state.read_session_groups", {}),
+    "session_takeover": ("zeta.server.session_visibility.require_session_visible", {
+        "session_id": "test-session", "when": "now",
+    }),
 }
 
 
@@ -1932,6 +1936,12 @@ STRUCTURED_ERROR_FIXTURES = (
         "the session is not attached to or parked by this connection",
         {"session_id": "s1"},
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32003,"message":"the session is not attached to or parked by this connection","data":{"code":"session_not_owned","session_id":"s1"}}}\n',
+    ),
+    (
+        ErrorDescriptor.HOLDER_UNREACHABLE,
+        "the session's holder cannot be asked to release it",
+        {"holder": {"surface": "headless", "pid": 7}},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"the session\'s holder cannot be asked to release it","data":{"code":"holder_unreachable","holder":{"surface":"headless","pid":7}}}}\n',
     ),
     (
         ErrorDescriptor.PROFILE_NOT_FOUND,

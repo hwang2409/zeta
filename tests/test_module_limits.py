@@ -16,7 +16,8 @@ ROOT = Path(__file__).parents[1] / "src" / "zeta"
 # 1512 for home_read_scope_v1 and state_sessions_query_v1 in server/protocol.py (ZETA-659).
 # 1515 for session_close_v1 errors and feature in server/protocol.py (ZETA-659).
 # 1516 for account_add_v1, account_default_v1, home_settings_model_v1, home_settings_rules_v1 in server/protocol.py (ZETA-659).
-MAX_FILE_LINES = 1516
+# 1518 for session_takeover_v1 and holder_unreachable in server/protocol.py (ZETA-659).
+MAX_FILE_LINES = 1518
 # Built-in todo state and tool modules keep their layer-specific boundaries.
 # Bumped on 2026-08-27 for the dedicated TUI agent-card seam and again on
 # 2026-09-06 for the ZETA-77 external tool discovery seam.

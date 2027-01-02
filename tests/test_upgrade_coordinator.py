@@ -665,6 +665,8 @@ async def test_status_counts_only_hosts_that_closed(world, monkeypatch):
 
 
 # A serve host in its own process: it parks through the real waiter; its relaunch writes a marker.
+# Like `watch.watch`, it withdraws its presence before it parks, and the relaunch writes the marker
+# before its presence: the coordinator counts a host back only from a presence record.
 _PARKING_HOST = """
 import asyncio, json, os, sys, time
 from pathlib import Path
@@ -675,8 +677,8 @@ from zeta.upgrade import lifecycle as life
 home, build, marker = Path(sys.argv[1]), life.Build(**json.loads(sys.argv[2])), Path(sys.argv[3])
 life._launch = life._Launch(build, life.process_identity())
 if len(sys.argv) > 4:  # the relaunched command
-    watch._presence(home, "serve", ("lead",), True)
     marker.write_text(json.dumps({"pid": os.getpid(), "handoff": _waiter._INHERITED in os.environ}))
+    watch._presence(home, "serve", ("lead",), True)
     time.sleep(600)
 watch._presence(home, "serve", ("lead",), True)
 while (request := watch._requests(home, set())) is None:
@@ -686,6 +688,7 @@ root = life.RootDrain(life.Root("lead", "1" * 32), True, True, True, ())
 proof = asyncio.run(life.prove_finish(home=home, attempt=request.attempt, handoff=handoff, roots=(root,),
                                       deadline=request.drain_deadline))
 life.publish_finish(home=home, proof=proof)
+watch._withdraw(home)
 _waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, *sys.argv, "relaunched"),
                     deadline=request.park_deadline)
 """

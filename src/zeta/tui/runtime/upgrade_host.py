@@ -17,7 +17,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from ...upgrade import drain, hooks, host, lifecycle, watch
+from ...upgrade import drain, hooks, host, lifecycle, release, watch
 
 
 class _TUIFence:
@@ -117,5 +117,36 @@ def start_watch(app: Any, home: Path) -> asyncio.Task[None] | None:
                    else f"upgrade declined: {reason}; this session keeps running on this build")
         return drained
 
-    return asyncio.create_task(
-        watch.watch(home=home, surface="tui", fence=_TUIFence(app, home, frozenset()), drain_host=drain))
+    fence = _TUIFence(app, home, frozenset())
+    return asyncio.create_task(watch.watch(
+        home=home, surface="tui", fence=fence, drain_host=drain,
+        release=lambda ask: release_tui(app, fence, ask)))
+
+
+def release_tui(app: Any, fence: _TUIFence, ask: release.Ask) -> release.Answer:
+    """A take-over request for the one root, on the TUI loop.
+
+    Only the drain's positive idle snapshot (no turn, approval, child, task,
+    draft, or open fork) lets go: the TUI then takes its ordinary exit and
+    prints where the session went. A busy TUI is never interrupted.
+    """
+    if app.moved_to is not None:
+        return release.Answer("released")  # the exit is under way; the root leaves presence at the close
+    if hooks.admission_closed() or fence.inventory() is None:
+        work = _work(app)
+        return release.Answer("waiting", work) if ask.when == "idle" else release.Answer("declined", work, "busy")
+    app.moved_to = "the browser" if ask.by == "serve" else "another terminal"
+    app.request_exit()
+    return release.Answer("released")
+
+
+def _work(app: Any) -> dict[str, object]:
+    loop = app.loop
+    controller = app._fork_controller
+    owner = loop._background_owner
+    return {
+        "turn": bool(app.active or loop.notification_turn_state != "idle"),
+        "approvals": 0 if controller is None else len(controller.pending_approvals),
+        "children": 0 if owner is None else len(owner.active_instance_ids),
+        "tasks": loop.tool_registry.background_tasks.running_count,
+    }

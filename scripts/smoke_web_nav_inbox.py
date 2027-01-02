@@ -360,6 +360,8 @@ def check_slow_refresh_stale(browser, base: str, tokens: dict) -> None:
 
         page.route_web_socket("**/web/socket", route)
         _connect(page, base)
+        # "Connected" comes before the first list reply: wait for the rows, then count them.
+        expect(page.locator("#session-groups .session").first).to_be_visible(timeout=15000)
         initial_count = page.locator("#session-groups .session").count()
         assert initial_count > 0, "expected initial session rows before Refresh"
 
