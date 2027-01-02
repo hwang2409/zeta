@@ -2686,6 +2686,16 @@ def test_codex_gpt6_sends_system_prompt_as_developer_item(model: str, developer_
     assert affinity["instructions"] == "stable instructions\n\nproject rules"
 
 
+def test_codex_cache_affinity_falls_back_without_developer_head() -> None:
+    from zeta.providers.codex_payload import DEVELOPER_SYSTEM_STUB
+
+    user = {"role": "user", "content": [{"type": "input_text", "text": "start"}]}
+    for input_items in ([], [user]):
+        payload = {"model": "gpt-6.2-sol", "instructions": DEVELOPER_SYSTEM_STUB, "input": input_items}
+        affinity = json.loads(_cache_affinity_json(payload, [], "gpt-6.2-sol"))
+        assert affinity["instructions"] == DEVELOPER_SYSTEM_STUB
+
+
 def test_codex_notification_system_message_is_conversational_history() -> None:
     notification = (
         "durable notifications (kind is agent_completion when omitted):\n"

@@ -255,7 +255,9 @@ def build_responses_payload(
     if instructions and model.startswith(_DEVELOPER_SYSTEM_PREFIXES):
         # GPT-6 caches only the tools prefix when the system text is in
         # `instructions`; as the first developer item the whole prefix caches.
-        # The fixed stub keeps its system-level authority.
+        # Measured authority with the fixed stub: injection resistance matched
+        # main (0/3 vs 0/3); on explicit user-vs-system-routine conflicts, the
+        # system routine was kept 1/4 vs 4/4 on main.
         input_items.insert(
             0,
             {"role": "developer", "content": [{"type": "input_text", "text": system_text}]},
@@ -317,6 +319,23 @@ def _cache_affinity_prefix(
     return affinity
 
 
+def _developer_system_text(payload: Mapping[str, Any]) -> str | None:
+    input_items = payload.get("input")
+    if not isinstance(input_items, list) or not input_items:
+        return None
+    first = input_items[0]
+    if not isinstance(first, Mapping) or first.get("role") != "developer":
+        return None
+    content = first.get("content")
+    if not isinstance(content, list) or not content or not isinstance(content[0], Mapping):
+        return None
+    part = content[0]
+    if part.get("type") != "input_text":
+        return None
+    text = part.get("text")
+    return text if isinstance(text, str) else None
+
+
 def _cache_affinity_json(
     payload: dict[str, Any], messages: Sequence[Message], model: str
 ) -> str:
@@ -325,7 +344,9 @@ def _cache_affinity_json(
     static = {key: value for key, value in payload.items() if key != "input"}
     if static.get("instructions") == DEVELOPER_SYSTEM_STUB:
         # Route by the system text itself, as when it was in `instructions`.
-        static["instructions"] = payload["input"][0]["content"][0]["text"]
+        developer_text = _developer_system_text(payload)
+        if developer_text is not None:
+            static["instructions"] = developer_text
     tools = static.get("tools")
     if isinstance(tools, list):
         static["tools"] = sorted(tools, key=lambda tool: tool["name"])
