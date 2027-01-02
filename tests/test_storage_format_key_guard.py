@@ -78,6 +78,7 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.server.read_catalog", "catalog", "rpc params"),
     ("zeta.server.read_home_state", "_page", "rpc params"),
     ("zeta.server.read_sessions", "_parse", "rpc params"),
+    ("zeta.server.read_sessions", "read_session_groups", "rpc params"),
     ("zeta.server.resource_protocol", "require_params", "rpc params"),
 
     ("zeta.server.session_replay.__init__", "join_history_and_subscribe", "rpc params"),
