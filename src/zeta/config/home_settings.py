@@ -40,7 +40,7 @@ from ..core.session_files import (
     require_off_loop_lock,
     write_session_file,
 )
-from ..models.catalog import OpenAIModelName, known_model_names
+from ..models.catalog import OpenAIModelName, is_routable_model, known_model_names
 from ..models.classes import PACKAGED_MODEL_CLASSES, is_valid_model_class_name
 from ..telemetry import OTLP_URL
 from .settings import (
@@ -258,15 +258,15 @@ def _parse_changes(
 
 
 def _is_catalog_model_candidate(value: str) -> bool:
-    if not value or len(value) > 600:
-        return False
     if value.startswith("openai:"):
+        if len(value) > 600:
+            return False
         try:
             OpenAIModelName.parse(value)
         except ValueError:
             return False
         return True
-    return value in known_model_names(include_openai=False)
+    return is_routable_model(value)
 
 
 def _require_catalog_model(value: str, settings: Settings) -> None:
@@ -282,7 +282,7 @@ def _require_catalog_model(value: str, settings: Settings) -> None:
         ):
             raise HomeSettingsError("invalid_params")
         return
-    if value not in known_model_names(include_openai=False):
+    if not is_routable_model(value):
         raise HomeSettingsError("invalid_params")
 
 

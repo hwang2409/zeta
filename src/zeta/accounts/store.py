@@ -227,9 +227,6 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         with _bounded_guard(acquire, timeout):
             yield
 
-    def _registry_lock(self, home_fd: int, timeout: float | None) -> AbstractContextManager[None]:
-        return self._registry_guard(home_fd) if timeout is None else self._registry_guard(home_fd, timeout=timeout)
-
     @contextmanager
     def _lifecycle_guard(
         self, home_fd: int, account: AccountId, *, wait: bool = True
@@ -370,7 +367,7 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         from .usage import UsageState, read_usage, usage_json
 
         displays = []
-        with self._read_home() as home_fd, self._registry_lock(home_fd, timeout):
+        with self._read_home() as home_fd, self._registry_guard(home_fd, timeout=timeout):
             registry = self._read_registry(home_fd)
             defaults = registry["defaults"]
             content = []
@@ -420,7 +417,7 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
             return str(account) in self._read_registry(home_fd)["accounts"]
 
     def set_default(self, account: AccountId, *, timeout: float | None = None) -> None:
-        with self._home() as home_fd, self._registry_lock(home_fd, timeout):
+        with self._home() as home_fd, self._registry_guard(home_fd, timeout=timeout):
             value = self._read_registry(home_fd)
             if str(account) not in value["accounts"]:
                 raise AccountError(f"account {account} does not exist; use /accounts")
@@ -504,7 +501,7 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         refuse_orphans: bool = False, timeout: float | None = None,
     ) -> AccountId:
         reference = AccountId(provider, name_or_label)
-        with self._home() as home_fd, self._registry_lock(home_fd, timeout):
+        with self._home() as home_fd, self._registry_guard(home_fd, timeout=timeout):
             registry = self._read_registry(home_fd, refuse_orphans=refuse_orphans)
             resolved = _registry_reference_index(registry).get((provider, reference.name))
         if resolved is not None:

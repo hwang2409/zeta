@@ -497,16 +497,18 @@ class SlashHandlerMixin(DevicesPanelMixin):
         requested = args.split()
         if requested and requested[0] == "login":
             return await self._login_account(requested)
+        if requested and requested[0] == "default":
+            if context is None:
+                return "accounts unavailable for this session"
+            return await asyncio.to_thread(
+                default_account_command, context.store, self._zeta_home or env_home(), args
+            )
         if requested:
             unavailable = self._accounts_switching_unavailable()
             if unavailable is not None:
                 return f"account unchanged: {unavailable}"
             if context is None:
                 return "accounts unavailable for this session"
-            if requested[0] == "default":
-                return await asyncio.to_thread(
-                    default_account_command, context.store, self._zeta_home or env_home(), args
-                )
             return await asyncio.to_thread(rename_account_command, context.store, args)
         if context is None:
             return "accounts unavailable for this session"

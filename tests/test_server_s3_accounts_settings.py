@@ -25,12 +25,13 @@ from tests.test_accounts_exhaustion import _codex_token
 from tests.test_server import _connect, _request
 from tests.test_server_login import rpc
 from tests.test_server_observers import _observer
-from zeta.accounts import AccountId, AccountStore
+from zeta.accounts import AccountId, AccountRegistryBrokenError, AccountStore
 from zeta.accounts.static import StaticCredentials
 from zeta.cli.main import build_parser
 from zeta.cli.main import main as cli_main
 from zeta.config import home_settings
 from zeta.core import login_flow
+from zeta.models.catalog import known_model_names
 from zeta.oauth import OAuthTokens
 from zeta.providers import anthropic
 from zeta.providers import login as provider_login
@@ -228,6 +229,7 @@ async def test_account_add_v1_registers_new_account_without_leaking_secrets(
     ("exists-by-name", ADD_FEATURES, {"provider": "codex", "account": "work", "new": True}, None, -32602, {"code": "invalid_params", "reason": "account_exists"}),
     ("exists-by-label", ADD_FEATURES, {"provider": "codex", "account": "alias-two", "new": True}, None, -32602, {"code": "invalid_params", "reason": "account_exists"}),
     ("exists-remote", REMOTE_ADD_FEATURES, {"provider": "claude", "account": "work", "new": True, "remote": True}, None, -32602, {"code": "invalid_params", "reason": "account_exists"}),
+    ("race-exists-after-precheck", ADD_FEATURES, {"provider": "codex", "account": "race_new", "new": True}, "race_exists", -32602, {"code": "invalid_params", "reason": "account_exists"}),
     ("remote-unnegotiated", ADD_FEATURES, {"provider": "codex", "account": "fresh", "new": True, "remote": True}, None, -32602, {"code": "invalid_params"}),
     ("broken-registry", ADD_FEATURES, {"provider": "codex", "account": "fresh", "new": True}, "broken", -32005, {"code": "state_unavailable"}),
     ("lock-busy", ADD_FEATURES, {"provider": "codex", "account": "fresh", "new": True}, "locked", -32005, {"code": "login_in_progress"}),
@@ -246,6 +248,19 @@ async def test_account_add_v1_error_table(
         lock_cm = store.provider_login_lock("codex")
         await asyncio.to_thread(lock_cm.__enter__)
     server, reader, writer, _ = await _serve_tcp(home, features)
+    if setup == "race_exists":
+        real_registered = server.login_broker.registered_account
+
+        def create_after_precheck(provider: str, reference: str):
+            existing = real_registered(provider, reference)
+            if existing is None:
+                named_account_credentials(home, provider, reference).save(
+                    OAuthTokens(_codex_token("raced"), "refresh", 4_000_000_000)
+                )
+            return existing
+
+        # test-contract: seam create the label between the serve pre-check and the lock-held check
+        monkeypatch.setattr(server.login_broker, "registered_account", create_after_precheck)
     try:
         reply = await rpc(reader, writer, "login_start", **params)
         assert "error" in reply, (case, reply)
@@ -255,6 +270,34 @@ async def test_account_add_v1_error_table(
         await close_serve(server, writer)
         if lock_cm is not None:
             await asyncio.to_thread(lock_cm.__exit__, None, None, None)
+
+
+async def test_account_add_v1_broken_registry_after_authorize_url_returns_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_oauth: list[str],
+) -> None:
+    home = await asyncio.to_thread(_setup_home, tmp_path, monkeypatch)
+    await asyncio.to_thread(_seed_accounts, home)
+    server, reader, writer, _ = await _serve_tcp(home, REMOTE_ADD_FEATURES, provider="claude")
+    try:
+        started = (await rpc(
+            reader, writer, "login_start", provider="claude", account="fresh_broken", new=True, remote=True,
+        ))["result"]
+        login_id = started["login_id"]
+        # Corrupt the registry after the authorize URL was delivered.
+        (home / "accounts.json").write_text("{broken", encoding="utf-8")
+        cb = _redirect(started["authorize_url"], code="synthetic-broken-code")
+        done_cb = await rpc(reader, writer, "login_complete", login_id=login_id, callback_url=cb)
+        assert done_cb["result"] == {"state": "pending"}
+        attempt = server.login_broker.attempt(login_id)
+        assert attempt is not None and attempt.task is not None
+        await await_or_fail(asyncio.gather(attempt.task, return_exceptions=True), what="broken publish login")
+        assert isinstance(attempt.error, AccountRegistryBrokenError)
+        status_reply = await rpc(reader, writer, "login_status", login_id=login_id)
+        assert "result" in status_reply, status_reply
+        assert status_reply["result"]["state"] == "failed"
+        assert status_reply["result"]["error"]["code"] == "login_save_failed"
+    finally:
+        await close_serve(server, writer)
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +404,18 @@ async def test_tui_and_serve_slash_accounts_default(
         ok = await app._slash_commands.dispatch(app, "/accounts default codex:second")
         assert "default account for codex set to codex:second" in ok
         assert AccountStore(home).default("codex") == AccountId("codex", "second")
+        # Home default changes are not gated on active-session switching availability.
+        turn_gate = asyncio.Event()
+        app._active_task = asyncio.create_task(turn_gate.wait())
+        try:
+            assert app._accounts_switching_unavailable() == "switching waits until the turn ends"
+            during_turn = await app._slash_commands.dispatch(app, "/accounts default codex:work")
+            assert "default account for codex set to codex:work" in during_turn
+            assert AccountStore(home).default("codex") == AccountId("codex", "work")
+        finally:
+            turn_gate.set()
+            await app._active_task
+            app._active_task = None
     finally:
         await app.close()
 
@@ -482,6 +537,9 @@ async def test_home_settings_model_v1_through_real_serve_wire(tmp_path: Path) ->
         rev = obs_get["revision"]
         for bad_change in (
             {"key": "model.default", "value": "not-in-catalog"},
+            {"key": "model.default", "value": "gpt-6.2-sol bad"},
+            {"key": "model.default", "value": "gpt-" + "x" * 256},
+            {"key": "model.default", "value": "openai:missing/model"},
             {"key": "model.default", "value": ""},
             {"key": "model.default", "value": 42},
             {"key": "model.class", "value": "unknown-class"},
@@ -493,16 +551,19 @@ async def test_home_settings_model_v1_through_real_serve_wire(tmp_path: Path) ->
             })
             assert bad["error"]["code"] == -32602 and bad["error"]["data"] == {"code": "invalid_params"}, bad_change
 
-        # Success: set model.default, verify new session captures it while existing session stays unchanged
+        # Success: set model.default (static and live-only routable codex names), verify session stays unchanged
+        assert "gpt-6.2-sol" not in known_model_names()
         first_session = (await client.request("s1", "new_session", {"provider": "codex"}))["result"]["session"]
-        upd = (await client.request("u1", "home_settings_update", {
-            "expected_revision": rev,
-            "changes": [{"key": "model.default", "value": "claude-sonnet-4-6"}],
-        }))["result"]
-        assert upd["settings"]["model"] == {
-            "default": "claude-sonnet-4-6", "class": None, "classes": ["fast", "default"],
-        }
-        assert upd["restart"] == {"serve": False, "sessions": [], "complete": True}
+        for idx, model_name in enumerate(("claude-sonnet-4-6", "gpt-6.2-sol"), start=1):
+            upd = (await client.request(f"u1-{idx}", "home_settings_update", {
+                "expected_revision": rev,
+                "changes": [{"key": "model.default", "value": model_name}],
+            }))["result"]
+            assert upd["settings"]["model"] == {
+                "default": model_name, "class": None, "classes": ["fast", "default"],
+            }
+            assert upd["restart"] == {"serve": False, "sessions": [], "complete": True}
+            rev = upd["revision"]
         still_first = (await client.request("st", "status"))["result"]["session"]
         assert still_first["session_id"] == first_session["session_id"]
         assert still_first["model"] == first_session["model"]
@@ -510,7 +571,7 @@ async def test_home_settings_model_v1_through_real_serve_wire(tmp_path: Path) ->
         # Semantic no-op keeps revision
         noop = (await client.request("u2", "home_settings_update", {
             "expected_revision": upd["revision"],
-            "changes": [{"key": "model.default", "value": "claude-sonnet-4-6"}],
+            "changes": [{"key": "model.default", "value": "gpt-6.2-sol"}],
         }))["result"]
         assert noop["revision"] == upd["revision"]
 
@@ -528,7 +589,7 @@ async def test_home_settings_model_v1_through_real_serve_wire(tmp_path: Path) ->
 
         # Stale revision
         stale = await client.request("stale", "home_settings_update", {
-            "expected_revision": rev,
+            "expected_revision": obs_get["revision"],
             "changes": [{"key": "model.class", "value": "default"}],
         })
         assert stale["error"]["code"] == -32009 and stale["error"]["data"]["code"] == "stale_revision"
@@ -666,9 +727,12 @@ async def test_tui_model_default_and_permissions_rules_parity(
     app = await asyncio.to_thread(create_app, args)
     app.console = Console(file=StringIO(), width=120, force_terminal=False)
     try:
-        # /model default <name> and --class <c>
+        # /model default <name> (static and live-only codex) and --class <c>
         assert "changed to claude-sonnet-4-6" in await app._slash_commands.dispatch(
             app, "/model default claude-sonnet-4-6"
+        )
+        assert "changed to gpt-6.2-sol" in await app._slash_commands.dispatch(
+            app, "/model default gpt-6.2-sol"
         )
         assert "changed to fast" in await app._slash_commands.dispatch(
             app, "/model default --class fast"
@@ -680,7 +744,7 @@ async def test_tui_model_default_and_permissions_rules_parity(
             app, "/model default --class nope"
         )
         view_model = await app._slash_commands.dispatch(app, "/model default")
-        assert "Home default model: claude-sonnet-4-6" in view_model
+        assert "Home default model: gpt-6.2-sol" in view_model
         assert "Home default model class: fast" in view_model
 
         # /permissions allow|ask|deny add|remove <rule> + /permissions shows home rules

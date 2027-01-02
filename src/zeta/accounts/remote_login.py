@@ -313,9 +313,7 @@ class LoginBroker:
         except asyncio.CancelledError:
             cancelled = True
         except (AccountExistsError, AccountRegistryBrokenError, AccountRegistryMissingError):
-            if new_account:
-                raise
-            result = failure("login_failed", "Could not complete sign-in. Please try again.")
+            raise
         except AccountLockBusyError as exc:
             if not locked:
                 raise
@@ -371,7 +369,7 @@ class LoginBroker:
         except AccountLockBusyError:
             raise
         except (AccountExistsError, AccountRegistryBrokenError, AccountRegistryMissingError) as exc:
-            if new_account:
+            if new_account and not url.done():
                 raise
             attempt.error = exc
             return _failure_for(exc, provider)

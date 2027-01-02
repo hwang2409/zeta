@@ -60,6 +60,7 @@ PROVIDER_MODELS: dict[str, frozenset[str]] = {
 
 ENDPOINT_SLUG = re.compile(r"[a-z0-9_-]{1,32}")
 _REMOTE_ID = re.compile(r"[A-Za-z0-9_.:@+/-]{1,512}")
+_ROUTABLE_MODEL_NAME = re.compile(r"[A-Za-z0-9_.:@+/-]{1,256}")
 UNKNOWN_OPENAI_WINDOW = 8_192
 UNKNOWN_OPENAI_CONTEXT = "unknown context; using 8,192 tokens"
 
@@ -641,6 +642,19 @@ def provider_for_model(model: str) -> str:
     raise ValueError(f"unknown model {model!r}; choose one of: {choices}")
 
 
+def is_routable_model(model: str) -> bool:
+    """Memory only: a bounded name that routes to a provider; availability is checked off-loop later."""
+    if not _ROUTABLE_MODEL_NAME.fullmatch(model):
+        return False
+    if model.startswith("openai:"):
+        return model in known_model_names(include_openai=True)  # a configured endpoint profile
+    try:
+        provider_for_model(model)
+    except ValueError:
+        return False
+    return True
+
+
 __all__ = [
     "DEFAULT_MODELS",
     "PROVIDERS",
@@ -655,6 +669,7 @@ __all__ = [
     "ModelUnavailableError",
     "default_model",
     "forget_account_listings",
+    "is_routable_model",
     "known_model_names",
     "live_model_names",
     "may_refuse",

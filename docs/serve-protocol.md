@@ -5394,7 +5394,9 @@ where `revision` is the `account_list` catalog revision. Errors: `-32602`
 (`invalid_params`) for a malformed or unknown account, `-32005`
 (`state_unavailable`) when account or settings storage is unavailable, and
 `-32008` (`account_lock_timeout`) when another process holds the account
-registry lock past the deadline. Observers receive `-32008`
+registry lock past the deadline. If settings storage fails after the default
+commits, `account_set_default` may reply `-32005` even though the default
+changed; retrying is idempotent. Observers receive `-32008`
 `observer_read_only`. In the TUI and `slash_run`, `/accounts default <id>` runs
 the same owner.
 
