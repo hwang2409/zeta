@@ -6655,7 +6655,7 @@ The shared slash registry has this order and surface availability:
 | `upgrade` | yes | upgrade this home and install to origin/main, reopening every session; /upgrade status |
 | `keys` | no | show keyboard shortcuts |
 | `mcp` | yes | show MCP server status |
-| `model` | yes | pick a model, switch to one, or set home default: `/model [name | default <name> | default --class <c>]` |
+| `model` | yes | pick a model or switch to one: `/model [name]` |
 | `vim` | yes | show or change vim mode |
 | `plan` | yes | show or change plan mode |
 | `implement` | yes | implement the proposed plan |
@@ -6697,9 +6697,9 @@ The shared slash registry has this order and surface availability:
 | `approve` | no | `/approve [key]` |
 | `always` | no | `/always [key]` — allow this tool/action for the running session |
 | `deny` | no | `/deny [key]` |
-| `accounts` | yes | list, switch, set default, or label accounts |
+| `accounts` | yes | list, switch, or label accounts |
 | `restart` | no | restart this session from the local checkout (reinstall after `pyproject` changes) |
-| `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions allow|ask|deny add|remove <rule>`; `/permissions revoke <grant>`; `/permissions clear` |
+| `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions revoke <grant>`; `/permissions clear` |
 
 `/brief` is a read-only view of the attached session. It never calls the
 provider or starts a turn, and it runs while a turn is running

@@ -22,7 +22,10 @@ def select_account(
     checkpoint: Callable[[], None] | None = None, timeout: float | None = None,
 ) -> Selection:
     """The account default is durable even if the separate settings CAS fails."""
-    store.set_default(account, timeout=timeout)
+    if timeout is None:
+        store.set_default(account)
+    else:
+        store.set_default(account, timeout=timeout)
     if account.provider == "openai":
         return Selection("openai", None)
     provider: AccountProvider = "claude" if account.provider == "anthropic" else "codex"
@@ -35,9 +38,12 @@ def set_default_account(
     checkpoint: Callable[[], None] | None = None,
 ) -> tuple[AccountId, Selection]:
     """Resolve ``provider:name`` and commit it as the provider's default account."""
-    account = store.resolve_qualified_reference(
-        reference, refuse_orphans=refuse_orphans, timeout=timeout
-    )
+    if refuse_orphans or timeout is not None:
+        account = store.resolve_qualified_reference(
+            reference, refuse_orphans=refuse_orphans, timeout=timeout
+        )
+    else:
+        account = store.resolve_qualified_reference(reference)
     return account, select_account(store, home, account, checkpoint=checkpoint, timeout=timeout)
 
 

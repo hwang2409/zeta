@@ -40,8 +40,13 @@ class PermissionsResult:
     rule_notice: str | None = None
 
 
-def _pack_home_rules(rules: dict[str, list[str]]) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    return tuple((name, tuple(rules.get(name, ()))) for name in home_settings.APPROVAL_RULE_LISTS)
+def _read_home_rules(home: Path) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    loaded = home_settings.read_settings(home)
+    return (
+        ("allow", loaded.approval_allow),
+        ("ask", loaded.approval_ask),
+        ("deny", loaded.approval_deny),
+    )
 
 
 def _run_rule_edit(home: Path, list_name: str, op: str, rule: str, inputs: PermissionsInput) -> PermissionsResult:
@@ -53,10 +58,11 @@ def _run_rule_edit(home: Path, list_name: str, op: str, rule: str, inputs: Permi
         except ValueError as exc:
             return PermissionsResult(inputs, error=f"permissions · {exc}")
     try:
-        current = home_settings.get(home, include_rules=True)
+        current = home_settings.get(home)
         if current["settings_malformed"]:
             raise home_settings.HomeSettingsError("settings_malformed")
-        rules = list(current["settings"]["approval"]["rules"][list_name])
+        home_rules = _read_home_rules(home)
+        rules = list(dict(home_rules)[list_name])
         if op == "add":
             if rule in rules:
                 return PermissionsResult(
@@ -64,7 +70,7 @@ def _run_rule_edit(home: Path, list_name: str, op: str, rule: str, inputs: Permi
                     current["settings"]["approval"]["default"],
                     resolve_approval_default(current["home_yolo"], inputs.cli_yolo, inputs.enforce_approvals),
                     changed=False,
-                    home_rules=_pack_home_rules(current["settings"]["approval"]["rules"]),
+                    home_rules=home_rules,
                     rule_notice=(
                         f"Home approval {list_name} rule already present: {rule}.\n"
                         "Current session unchanged."
@@ -88,14 +94,13 @@ def _run_rule_edit(home: Path, list_name: str, op: str, rule: str, inputs: Permi
             home,
             current["revision"],
             [{"key": f"approval.rules.{list_name}", "value": updated_list}],
-            include_rules=True,
         )
         return PermissionsResult(
             inputs,
             updated["settings"]["approval"]["default"],
             resolve_approval_default(updated["home_yolo"], inputs.cli_yolo, inputs.enforce_approvals),
             updated.get("changed", False),
-            home_rules=_pack_home_rules(updated["settings"]["approval"]["rules"]),
+            home_rules=_read_home_rules(home),
             rule_notice=(
                 f"Home approval {list_name} rule {verb}: {rule}.\n"
                 "Applies to new sessions. Current session unchanged."
@@ -121,7 +126,7 @@ def run_permissions(inputs: PermissionsInput) -> PermissionsResult:
     if changing_default and (len(parts) != 2 or parts[1] not in ("ask", "allow")):
         return PermissionsResult(inputs, error=USAGE)
     try:
-        result = home_settings.get(inputs.home, include_rules=True)
+        result = home_settings.get(inputs.home)
         if result["settings_malformed"]:
             if changing_default:
                 raise home_settings.HomeSettingsError("settings_malformed")
@@ -129,12 +134,12 @@ def run_permissions(inputs: PermissionsInput) -> PermissionsResult:
         if changing_default:
             result = home_settings.update(inputs.home, result["revision"], [
                 {"key": "approval.default", "value": parts[1]},
-            ], include_rules=True)
+            ])
         return PermissionsResult(
             inputs, result["settings"]["approval"]["default"],
             resolve_approval_default(result["home_yolo"], inputs.cli_yolo, inputs.enforce_approvals),
             result.get("changed", False),
-            home_rules=_pack_home_rules(result["settings"]["approval"]["rules"]),
+            home_rules=_read_home_rules(inputs.home),
         )
     except home_settings.HomeSettingsError as exc:
         return PermissionsResult(inputs, error=f"permissions · {exc.code}")
