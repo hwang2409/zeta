@@ -405,16 +405,16 @@ async def test_tui_and_serve_slash_accounts_default(
         assert "default account for codex set to codex:second" in ok
         assert AccountStore(home).default("codex") == AccountId("codex", "second")
         # Home default changes are not gated on active-session switching availability.
-        turn_gate = asyncio.Event()
-        app._active_task = asyncio.create_task(turn_gate.wait())
+        turn_gate: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        app._active_task = asyncio.create_task(await_or_fail(turn_gate, what="active turn gate"))
         try:
             assert app._accounts_switching_unavailable() == "switching waits until the turn ends"
             during_turn = await app._slash_commands.dispatch(app, "/accounts default codex:work")
             assert "default account for codex set to codex:work" in during_turn
             assert AccountStore(home).default("codex") == AccountId("codex", "work")
         finally:
-            turn_gate.set()
-            await app._active_task
+            turn_gate.set_result(None)
+            await await_or_fail(app._active_task, what="active turn task")
             app._active_task = None
     finally:
         await app.close()
