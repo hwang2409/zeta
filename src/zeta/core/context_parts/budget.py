@@ -19,6 +19,7 @@ class ContextRequestBudget:
         self,
         records: Sequence[ContextCalibrationRecord],
         *,
+        backend: object,
         provider_limit: int,
         safety_margin: float,
         normal_target_ratio: float,
@@ -32,6 +33,7 @@ class ContextRequestBudget:
             normal_target_ratio=normal_target_ratio,
             emergency_target_ratio=emergency_target_ratio,
         )
+        self.bind_backend(backend)
         self.provider_budgets = self.calibration.provider_budgets
         self.provider_attempt_estimate: int | None = None
         # set by a too-long request until the next dispatch: the one overflow

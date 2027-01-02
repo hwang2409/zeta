@@ -162,9 +162,9 @@ class ContextAssembler(ContextMarkerMixin):
         self.last_context: AssembledContext | None = None
         self.last_usage: dict[str, Any] = {}
         self._token_counts = MessageTokenCounts()
-        calibration_records = self.store.context_calibration_records()
         self._request_budget = ContextRequestBudget(
-            calibration_records,
+            self.store.context_calibration_records(),
+            backend=backend,
             provider_limit=self.token_budget,
             safety_margin=self.safety_margin,
             normal_target_ratio=TARGET_RATIO,
@@ -173,7 +173,6 @@ class ContextAssembler(ContextMarkerMixin):
                 self._token_counts.count(message, counter)
             ),
         )
-        self._request_budget.bind_backend(backend)
         self._request_admission = SessionRequestAdmission(
             estimate=self.estimate_request,
             budget=lambda: self.estimator_token_budget,
