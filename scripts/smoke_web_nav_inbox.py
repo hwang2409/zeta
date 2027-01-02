@@ -357,8 +357,9 @@ def check_slow_refresh_stale(browser, base: str, tokens: dict) -> None:
 
         page.route_web_socket("**/web/socket", route)
         _connect(page, base)
+        # "Connected" shows at hello, before the first list_sessions reply paints the rows
+        expect(page.locator("#rows > li").first).to_be_visible(timeout=15000)
         initial_count = page.locator("#rows > li").count()
-        assert initial_count > 0, "expected initial session rows before Refresh"
 
         fail_next = True
         page.get_by_role("button", name="Refresh", exact=True).click()
