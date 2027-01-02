@@ -258,11 +258,11 @@ def test_a_login_with_usage_still_spent_narrows_the_item_and_kills_its_link(tmp_
     os.utime(store.credential_path(CODEX_FIRST), (stamp, stamp))
     assert store.pool.commit([PoolFact(str(CODEX_FIRST), "login", time.time() - 60)])
     until = _spend(home, CODEX_FIRST, CODEX_SECOND)
-    # a running serve with a web origin and device pairing
+    # a running serve with a web origin
     run = home / "run"
     run.mkdir(mode=0o700, exist_ok=True)
     (run / "serve.ws.json").write_text(json.dumps({
-        "port": 1, "pid": os.getpid(), "ws_auth": ["subprotocol", "query", "device", "pair"],
+        "port": 1, "pid": os.getpid(), "ws_auth": ["subprotocol", "query"],
         "web_origin": "https://host.example:8443",
     }))
     class_exhausted(store, root, "codex_only", [CODEX])
@@ -298,10 +298,8 @@ def test_without_a_web_origin_the_item_has_host_text_only(tmp_path: Path) -> Non
     _spend(home, CODEX_SECOND)
     run = home / "run"
     run.mkdir(mode=0o700, exist_ok=True)
-    # no device pairing on this serve: no link even with an origin
-    (run / "serve.ws.json").write_text(json.dumps({
-        "pid": os.getpid(), "ws_auth": ["subprotocol", "query"], "web_origin": "https://host.example",
-    }))
+    # a serve without --web-origin publishes no origin, so the item has no link
+    (run / "serve.ws.json").write_text(json.dumps({"pid": os.getpid(), "ws_auth": ["subprotocol", "query"]}))
     class_exhausted(store, root, "codex_only", [CODEX])
     (item,) = _items(home)
     assert "/#/login/" not in item["why"] and "`zeta login codex --account first --replace`" in item["why"]

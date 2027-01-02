@@ -111,6 +111,13 @@ class OperationIdentity:
                       or (key == "approval_mode" and value not in ("ask", "allow", "deny"))):
                     raise ValueError(f"invalid {key}")
             identity[key] = {"present": True, "value": value}
+        for key in ("profile", "model_class"):
+            if key not in params:
+                continue
+            value = params[key]
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"invalid {key}")
+            identity[key] = {"present": True, "value": value}
         try:
             wire = _canonical(identity)
         except UnicodeError:

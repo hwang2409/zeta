@@ -87,6 +87,7 @@ from ..runtime.offload import JoinedLifetime
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
 from ..runtime.role_resume import RoleOpenedSession, close_opened
+from ..runtime.root_profile import apply_profile_prompt
 from ..skills import discover_session_skills
 from ..skills.agent_catalog import discover_session_agents
 from ..storage_format import StorageFormatError
@@ -96,7 +97,7 @@ from ..tools._shared.run_work import background_task_row
 from ..upgrade.reopen import claims_root, verify_opened_root
 from ..watch.host_authority import DeploymentGate, host_watch_effects, host_watch_notice
 from .protocol import EventDescriptor
-from .session_visibility import ReadScope
+from .session_visibility import ReadScope, validate_read_scope_mode
 
 BackendFactory = Callable[[str, str | None, Path], tuple[CompletionBackend, str]]
 SessionEventSink = Callable[[str, StreamEvent], None]
@@ -255,6 +256,7 @@ class ServerRuntime:
 
     # one shared object: sibling() copies the reference
     _launch_scope: ReadScope | _LaunchScopeState = _LaunchScopeState.NOT_CAPTURED
+    _read_scope_mode: Literal["launch", "home"] = "launch"
     opening_session_id: str | None = None
 
     def __init__(
@@ -273,7 +275,9 @@ class ServerRuntime:
         max_turns: int | None = None,
         backend_factory: BackendFactory | None = None,
         unix_listener_only: bool = False,
+        read_scope: Literal["launch", "home"] = "launch",
     ) -> None:
+        self._read_scope_mode = validate_read_scope_mode(read_scope)
         self.home = Path(home).expanduser()
         self.account_homes = AccountHomes()
         self.cwd = Path(cwd or Path.cwd()).expanduser().resolve()
@@ -403,7 +407,7 @@ class ServerRuntime:
             "_auto_memory", "cli_yolo", "_max_turns", "_test_scripted_provider",
             "enforce_approvals",
             "backend_factory", "manager", "watch_notice", "retention_event_sink", "retention_wake", "_launch_scope",
-            "role_host",
+            "_read_scope_mode", "role_host",
         ):
             if hasattr(self, name):
                 setattr(runtime, name, getattr(self, name))
@@ -527,7 +531,15 @@ class ServerRuntime:
     def requires_account(self) -> bool:
         return self.backend_factory is None and not self._test_scripted_provider
 
-    def prepare_session(self, cwd: Path | None, provider: str | None, model: str | None) -> Ready | NeedsSetup:
+    def prepare_session(
+        self,
+        cwd: Path | None,
+        provider: str | None,
+        model: str | None,
+        *,
+        profile: str | None = None,
+        model_class: str | None = None,
+    ) -> Ready | NeedsSetup:
         """Off the event loop: resolve the launch, then select and admit the new session's account.
 
         Only a model the client named is admitted here: it raises
@@ -539,8 +551,10 @@ class ServerRuntime:
         """
         ready = check(LaunchInput(
             home=self.home, account_home=account_home(self.home), cwd=cwd if cwd is not None else self.cwd,
-            user_home=login_home(), cli_provider=provider if provider is not None else self._server_provider,
-            cli_model=model if model is not None else self._server_model, cli_yolo=self.cli_yolo,
+            user_home=login_home(), cli_provider=provider, cli_model=model,
+            default_provider=self._server_provider, default_model=self._server_model,
+            cli_profile=profile, cli_model_class=model_class,
+            cli_yolo=self.cli_yolo,
             cli_tools=self._server_tools, cli_disallowed_tools=self._server_disallowed_tools,
             cli_allow_hooks=self._allow_hooks, cli_auto_memory=self._auto_memory,
             enforce_approvals=self.enforce_approvals, require_account=self.requires_account,
@@ -562,6 +576,8 @@ class ServerRuntime:
         provider: str | None = None,
         model: str | None = None,
         cwd: Path | None = None,
+        profile: str | None = None,
+        model_class: str | None = None,
         budget_limits: BudgetLimits | None = None,
         window_policy: BudgetWindowPolicy | None = None,
         assignment_limit: int | None = None,
@@ -576,7 +592,9 @@ class ServerRuntime:
         """
 
         if launch is None:
-            result = await asyncio.to_thread(self.prepare_session, cwd, provider, model)
+            result = await asyncio.to_thread(
+                self.prepare_session, cwd, provider, model, profile=profile, model_class=model_class,
+            )
             if isinstance(result, NeedsSetup):
                 raise SetupRequired(result)
             launch = result
@@ -598,9 +616,13 @@ class ServerRuntime:
 
     def _resolve_launch_scope(self) -> ReadScope | _LaunchScopeState:
         """The project identity only: project memory health does not change it."""
+        mode = self._read_scope_mode
+        fallback: ReadScope | _LaunchScopeState = (
+            ReadScope.home(launch_cwd=str(self.cwd)) if mode == "home" else _LaunchScopeState.UNAVAILABLE
+        )
         registry = self.manager.project_registry
         if registry is None:
-            return _LaunchScopeState.UNAVAILABLE
+            return fallback
         try:
             try:
                 registry.root.lstat()
@@ -608,9 +630,12 @@ class ServerRuntime:
                 projects = ()  # no projects/ at all: no project exists, the launch is project-less
             else:
                 projects = registry.list_projects_read_only()
-            return ReadScope.at_launch(projects, self.cwd)
+            scope = ReadScope.at_launch(projects, self.cwd)
+            if mode == "home":
+                scope.mode = "home"
+            return scope
         except (ProjectRegistryError, OSError, ValueError, StorageFormatError):
-            return _LaunchScopeState.UNAVAILABLE
+            return fallback
 
     @property
     def launch_scope(self) -> ReadScope:
@@ -676,6 +701,8 @@ class ServerRuntime:
                 project_projection=current_projection,
             ),
         )
+        if launch.profile_preset is not None:
+            context = apply_profile_prompt(context, launch.profile_preset)
         return (
             config,
             skill_catalog,
@@ -748,12 +775,31 @@ class ServerRuntime:
         approval_mode: str | None, budget_limits: BudgetLimits | None,
         home_yolo: bool | None, window_policy: BudgetWindowPolicy | None = None,
         assignment_limit: int | None = None,
+        profile: str | None = None, model_class: str | None = None,
     ) -> tuple[PreparedInitialSession, ResolvedConfig]:
         """Resolve the first creator's defaults; never called for a classified retry."""
-        launch = self.prepare_session(cwd, provider, model)
+        launch = self.prepare_session(cwd, provider, model, profile=profile, model_class=model_class)
         if isinstance(launch, NeedsSetup):
             raise SetupRequired(launch)
-        discovery, _, config, _, project, _ = self._new_session_project(launch, home_yolo)
+        prompt_kwargs: dict[str, Any] = {}
+        if launch.profile_preset is not None:
+            config, skill_catalog, agent_catalog, context, project, discovery = self._prepare_new_session(
+                launch, home_yolo,
+            )
+            prompt_kwargs = {
+                "profile": launch.profile_preset.name,
+                "system_prompt": context.system_prompt,
+                "context_files": tuple(str(path) for path in context.files),
+                "skill_catalog": skill_catalog,
+                "agent_catalog": agent_catalog,
+                "project_memory_offset": context.memory_offset,
+                "project_memory_length": context.memory_length,
+                "project_memory_digest": context.memory_digest,
+                "prompt_recipe": context.prompt_recipe,
+                "prompt_components": context.prompt_components,
+            }
+        else:
+            discovery, _, config, _, project, _ = self._new_session_project(launch, home_yolo)
         model = config.model or default_model(config.provider) or "unknown"
         mode = approval_mode or ("allow" if config.yolo and not config.enforce_approvals else "ask")
         budget, pinned, _ = prepare_session_budget(
@@ -767,6 +813,8 @@ class ServerRuntime:
             project_id=project.project_id if project is not None else None,
             tool_allow=config.tool_allow, tool_deny=config.tool_deny, tool_allow_layers=config.tool_allow_layers,
             compaction_budget=budget, budget_pinned=pinned,
+            model_class=launch.session_model_class,
+            **prompt_kwargs,
         ), config
 
     async def resume_operation(
@@ -985,6 +1033,8 @@ class ServerRuntime:
             project_id=project.project_id if project is not None else None,
             project_discovery=discovery,
             prepared_account=launch.account,
+            profile=launch.profile_preset.name if launch.profile_preset is not None else None,
+            session_model_class=launch.session_model_class,
         )
 
     async def _compose_root(

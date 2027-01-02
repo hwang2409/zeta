@@ -1,10 +1,14 @@
-"""Web-device pairing: the ``run/web-devices.json`` store shared by serve, the CLI, and the TUI.
+"""Tailnet devices that opened the hosted web app: ``run/web-devices.json``.
 
-The file holds only sha256 hashes of device tokens and pairing codes, never the
-clear values. Every write runs under ``run/web-devices.lock``, a leaf flock (no
-other lock is taken while it is held), then temp + fsync + rename. A malformed,
-oversized, or unsafe file is refused: device auth stays off until ``revoke --all``
-resets it. All file access is blocking; serve calls it off the event loop.
+A device is a tailnet node, named by its Tailscale ``Node.StableID``. Serve records
+each node it admits; the owner can sign one out (``blocked``) and allow it again.
+This Mac is the synthetic ``local`` row: it is never stored and cannot be blocked.
+Serve, the CLI, and the TUI share this store. Every write runs under
+``run/web-devices.lock``, a leaf flock (no other lock is taken while it is held),
+then temp + fsync + rename. A malformed, oversized, or unsafe file is refused, and
+a refused file admits no tailnet device. A version-1 file (the retired pairing
+tokens) reads as empty and is replaced on the first write. All file access is
+blocking; serve calls it off the event loop.
 """
 
 from __future__ import annotations
@@ -12,8 +16,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
-import hashlib
-import hmac
 import json
 import logging
 import os
@@ -22,6 +24,7 @@ import secrets
 import stat
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -30,35 +33,42 @@ from ..locking import open_created
 from ..storage_format import StorageFeature, feature_enabled, open_writer
 
 DEVICES_FILE, DEVICES_LOCK = "web-devices.json", "web-devices.lock"
-MAX_DEVICES, MAX_CODES, MAX_LABEL_BYTES, MAX_FILE_BYTES = 32, 4, 64, 64 * 1024
-CODE_TTL = SEEN_INTERVAL = timedelta(minutes=10)
-CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+VERSION = 2
+MAX_DEVICES, MAX_LABEL_BYTES, MAX_LOGIN_BYTES, MAX_FILE_BYTES = 256, 64, 256, 256 * 1024
+SEEN_INTERVAL = timedelta(minutes=10)
+LOCAL_DEVICE, LOCAL_LABEL = "local", "This Mac"
 UPGRADE_FIRST = "update the storage format first"
 _LOCK_TIMEOUT = 10.0
 _LOGGER = logging.getLogger(__name__)
-_HEX64 = re.compile(r"[0-9a-f]{64}")
-DEVICE_ID = re.compile(r"[0-9a-f]{16}")
-_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
-_DEVICE_KEYS = frozenset({"device_id", "label", "token_sha256", "created_at", "last_seen_at"})
-_CODE_KEYS = frozenset({"code_sha256", "expires_at"})
+# Tailscale Node.StableID; ``local`` is reserved for This Mac
+DEVICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_DEVICE_KEYS = frozenset({"device_id", "label", "login", "first_seen_at", "last_seen_at", "blocked"})
 # wire reasons: below_epoch and file_refused are both web_devices_unavailable on the wire
 _MESSAGES = {
     "below_epoch": UPGRADE_FIRST,
-    "file_refused": "run/web-devices.json is refused; reset it with `zeta serve devices revoke --all`",
+    "file_refused": "run/web-devices.json is refused; tailnet devices stay out until it is fixed or removed",
     "busy": "another process is writing run/web-devices.json",
-    "invalid_params": "label must be 1-64 bytes of printable text",
-    "pairing_code_consumed": "the pairing code was already used or expired",
-    "device_limit": f"{MAX_DEVICES} devices are already paired; revoke one first",
-    "device_not_found": "no paired device has this id",
+    "invalid_params": "the device id is not a tailnet device id",
+    "cannot_revoke_local": "This Mac cannot be signed out",
+    "device_limit": f"{MAX_DEVICES} signed-out devices are stored; allow one first",
 }
 
 
 class WebDevicesError(Exception):
-    """A refusal with a stable reason; it never carries a token, a code, or file content."""
+    """A refusal with a stable reason; it never carries file content."""
 
     def __init__(self, reason: str) -> None:
         super().__init__(_MESSAGES[reason])
         self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class TailnetNode:
+    """One tailnet node as ``tailscale whois`` names it."""
+
+    device_id: str
+    label: str
+    login: str
 
 
 def _now() -> datetime:
@@ -79,65 +89,71 @@ def _time(value: object) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-def valid_label(label: object) -> bool:
+def valid_device_id(device_id: object) -> bool:
+    return type(device_id) is str and DEVICE_ID.fullmatch(device_id) is not None and device_id != LOCAL_DEVICE
+
+
+def _bounded_text(value: object, limit: int) -> bool:
     return (
-        type(label) is str and label.strip() != "" and label.isprintable()
-        and len(label.encode("utf-8")) <= MAX_LABEL_BYTES
+        type(value) is str and value.strip() != "" and value.isprintable()
+        and len(value.encode("utf-8")) <= limit
     )
 
 
-def normalize_code(supplied: object) -> str | None:
-    """``XXXX-XXXX`` or ``XXXXXXXX`` in any case, as eight upper-case code characters."""
-    if type(supplied) is not str:
-        return None
-    if len(supplied) == 9 and supplied[4] == "-":
-        supplied = supplied[:4] + supplied[5:]
-    code = supplied.upper()
-    return code if len(code) == 8 and all(char in CODE_ALPHABET for char in code) else None
+def node_label(name: object, device_id: str) -> str:
+    """A node name cut to 64 UTF-8 bytes at a character boundary; the device id when unusable."""
+    if type(name) is not str or not name.isprintable() or not name.strip():
+        return device_id
+    label = name.strip().encode("utf-8")[:MAX_LABEL_BYTES].decode("utf-8", "ignore")
+    return label or device_id
 
 
-def _sha256(value: str) -> str:
-    return hashlib.sha256(value.encode("ascii")).hexdigest()
+def valid_node(node: TailnetNode) -> bool:
+    return (
+        valid_device_id(node.device_id) and _bounded_text(node.label, MAX_LABEL_BYTES)
+        and _bounded_text(node.login, MAX_LOGIN_BYTES)
+    )
 
 
 def _empty() -> dict[str, Any]:
-    return {"version": 1, "devices": [], "pairing": []}
+    return {"version": VERSION, "devices": []}
 
 
 def _valid_state(state: object) -> bool:
-    if type(state) is not dict or state.keys() != {"version", "devices", "pairing"}:
+    if type(state) is not dict or state.keys() != {"version", "devices"}:
         return False
-    devices, pairing = state["devices"], state["pairing"]
-    if (
-        type(state["version"]) is not int or state["version"] != 1
-        or type(devices) is not list or len(devices) > MAX_DEVICES
-        or type(pairing) is not list or len(pairing) > MAX_CODES
-    ):
+    devices = state["devices"]
+    if type(state["version"]) is not int or state["version"] != VERSION or type(devices) is not list or len(devices) > MAX_DEVICES:
         return False
     ids = set()
     for device in devices:
         if (
             type(device) is not dict or device.keys() != _DEVICE_KEYS
-            or type(device["device_id"]) is not str or not DEVICE_ID.fullmatch(device["device_id"])
-            or device["device_id"] in ids or not valid_label(device["label"])
-            or type(device["token_sha256"]) is not str or not _HEX64.fullmatch(device["token_sha256"])
-            or _time(device["created_at"]) is None or _time(device["last_seen_at"]) is None
+            or not valid_device_id(device["device_id"]) or device["device_id"] in ids
+            or not _bounded_text(device["label"], MAX_LABEL_BYTES)
+            or not _bounded_text(device["login"], MAX_LOGIN_BYTES)
+            or _time(device["first_seen_at"]) is None or _time(device["last_seen_at"]) is None
+            or type(device["blocked"]) is not bool
         ):
             return False
         ids.add(device["device_id"])
-    return all(
-        type(code) is dict and code.keys() == _CODE_KEYS
-        and type(code["code_sha256"]) is str and _HEX64.fullmatch(code["code_sha256"]) is not None
-        and _time(code["expires_at"]) is not None
-        for code in pairing
-    )
+    return True
 
 
-def _pending(state: dict[str, Any], digest: str, now: datetime) -> dict[str, Any] | None:
-    return next((
-        code for code in state["pairing"]
-        if hmac.compare_digest(code["code_sha256"], digest) and _time(code["expires_at"]) > now
-    ), None)
+def _retired(state: object) -> bool:
+    """A version-1 file: paired-device token hashes and pairing codes, which nothing reads now."""
+    return type(state) is dict and type(state.get("version")) is int and state["version"] == 1
+
+
+def _find(state: dict[str, Any], device_id: str) -> dict[str, Any] | None:
+    return next((item for item in state["devices"] if item["device_id"] == device_id), None)
+
+
+def local_row() -> dict[str, Any]:
+    return {
+        "device_id": LOCAL_DEVICE, "label": LOCAL_LABEL, "login": None,
+        "first_seen_at": None, "last_seen_at": None, "blocked": False,
+    }
 
 
 # an open that fails for these is the host's state, not the file's: retry, never refuse the file
@@ -145,7 +161,7 @@ _TRANSIENT_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.E
 
 
 class WebDevices:
-    """The paired devices and pending pairing codes of one zeta home."""
+    """The tailnet devices that opened the hosted web app from one zeta home."""
 
     def __init__(self, home: Path) -> None:
         self.home = Path(home)
@@ -167,100 +183,69 @@ class WebDevices:
             return None
         return info.st_ino, info.st_mtime_ns, info.st_size
 
-    def device_ids(self) -> frozenset[str] | None:
-        """The paired device ids, or None while device auth is off; a transient OSError propagates."""
+    def blocked_ids(self) -> frozenset[str] | None:
+        """The signed-out device ids, or None when no tailnet device may stay; a transient OSError propagates."""
         try:
-            return frozenset(device["device_id"] for device in self.read()["devices"])
+            return frozenset(device["device_id"] for device in self.read()["devices"] if device["blocked"])
         except (WebDevicesError, ValueError):
             return None
 
-    def devices(self) -> list[dict[str, str]]:
-        return [
-            {key: device[key] for key in ("device_id", "label", "created_at", "last_seen_at")}
-            for device in self.read()["devices"]
-        ]
-
-    def pending_code(self, supplied: object, now: datetime | None = None) -> str | None:
-        """The hash of a pending, unexpired code; None for anything else. Never raises."""
-        code = normalize_code(supplied)
-        if code is None:
-            return None
-        digest = _sha256(code)
-        try:
-            return digest if _pending(self.read(), digest, now or _now()) is not None else None
-        except (WebDevicesError, OSError, ValueError):
-            return None
-
-    def authenticate(self, token: object, now: datetime | None = None) -> str | None:
-        """The device id for this token, or None. Touches ``last_seen_at`` at most once per 10 minutes."""
-        if type(token) is not str or not _TOKEN.fullmatch(token):
-            return None
-        digest, now = _sha256(token), now or _now()
-        try:
-            state = self.read()
-            device = next((item for item in state["devices"] if hmac.compare_digest(item["token_sha256"], digest)), None)
-        except (WebDevicesError, OSError, ValueError):
-            return None
-        if device is None or now - _time(device["last_seen_at"]) < SEEN_INTERVAL:
-            return None if device is None else device["device_id"]
-        # the token matched: a failed last_seen_at write (busy lock, ENOSPC) must not unpair the device
-        try:
-            with self._locked() as fresh:
-                current = next((item for item in fresh["devices"] if item["device_id"] == device["device_id"]), None)
-                if current is None:
-                    return None  # revoked between the read and the lock
-                current["last_seen_at"] = _stamp(now)
-        except WebDevicesError as exc:
-            if exc.reason != "busy":
-                return None  # the file was refused between the read and the lock
-        except OSError:
-            pass
-        return device["device_id"]
+    def listing(self) -> list[dict[str, Any]]:
+        """This Mac first, then every recorded device, most recently seen first."""
+        rows = sorted(self.read()["devices"], key=lambda item: item["last_seen_at"], reverse=True)
+        return [local_row(), *({**row} for row in rows)]
 
     # writes ----------------------------------------------------------------
 
-    def pair_start(self, now: datetime | None = None) -> tuple[str, str]:
-        """Mint one code; returns its display form ``XXXX-XXXX`` and ``expires_at``. Shown once."""
-        now = now or _now()
-        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
-        expires_at = _stamp(now + CODE_TTL)
-        with self._locked() as state:
-            live = [item for item in state["pairing"] if _time(item["expires_at"]) > now]
-            state["pairing"] = [*live[-(MAX_CODES - 1):], {"code_sha256": _sha256(code), "expires_at": expires_at}]
-        return f"{code[:4]}-{code[4:]}", expires_at
+    def admit(self, node: TailnetNode, now: datetime | None = None) -> bool:
+        """Record an admitted node; False when it is signed out. Raises when it cannot be known or recorded.
 
-    def pair_complete(self, code_sha256: str, label: object, now: datetime | None = None) -> tuple[str, str]:
-        """Consume the code and pair one device; returns ``(device_id, device_token)``."""
-        if not valid_label(label):
+        ``last_seen_at`` moves at most once per 10 minutes. A known, allowed node stays
+        admitted when that touch fails (busy lock, ENOSPC); a new node must be recorded
+        first, so every device that got in is on the owner's list.
+        """
+        if not valid_node(node):
             raise WebDevicesError("invalid_params")
         now = now or _now()
-        with self._locked() as state:
-            code = _pending(state, code_sha256, now)
-            if code is None:
-                raise WebDevicesError("pairing_code_consumed")
-            if len(state["devices"]) >= MAX_DEVICES:
-                raise WebDevicesError("device_limit")
-            device_id, token = secrets.token_hex(8), secrets.token_urlsafe(32)
-            state["pairing"] = [item for item in state["pairing"] if item is not code]
-            state["devices"].append({
-                "device_id": device_id, "label": label, "token_sha256": _sha256(token),
-                "created_at": _stamp(now), "last_seen_at": _stamp(now),
-            })
-        return device_id, token
+        row = _find(self.read(), node.device_id)
+        if row is not None:
+            if row["blocked"]:
+                return False
+            if (row["label"], row["login"]) == (node.label, node.login) and now - _time(row["last_seen_at"]) < SEEN_INTERVAL:
+                return True
+        try:
+            with self._locked() as state:
+                current = _find(state, node.device_id)
+                if current is None:
+                    if len(state["devices"]) >= MAX_DEVICES:
+                        _forget_oldest_allowed(state)
+                    current = {"device_id": node.device_id, "first_seen_at": _stamp(now), "blocked": False}
+                    state["devices"].append(current)
+                elif current["blocked"]:
+                    return False
+                current.update(label=node.label, login=node.login, last_seen_at=_stamp(now))
+        except WebDevicesError as exc:
+            if row is None or exc.reason != "busy":
+                raise
+        except OSError:
+            if row is None:
+                raise
+        return True
 
-    def void_codes(self) -> None:
-        """Drop every pending code (the failed-handshake rate limit)."""
+    def set_blocked(self, device_id: str, blocked: bool) -> bool:
+        """Sign a device out (``blocked``) or allow it again; False when no such device is recorded."""
+        if device_id == LOCAL_DEVICE:
+            if blocked:
+                raise WebDevicesError("cannot_revoke_local")
+            return False
+        if not valid_device_id(device_id):
+            raise WebDevicesError("invalid_params")
         with self._locked() as state:
-            state["pairing"] = []
-
-    def revoke(self, device_id: str | None) -> int:
-        """Revoke one device, or every device for None; ``None`` also resets a refused file."""
-        with self._locked(reset_refused=device_id is None) as state:
-            before = len(state["devices"])
-            state["devices"] = [item for item in state["devices"] if device_id is not None and item["device_id"] != device_id]
-            if device_id is not None and len(state["devices"]) == before:
-                raise WebDevicesError("device_not_found")
-        return before - len(state["devices"])
+            row = _find(state, device_id)
+            if row is None:
+                return False
+            row["blocked"] = blocked
+        return True
 
     # file access -----------------------------------------------------------
 
@@ -280,7 +265,7 @@ class WebDevices:
     def _refused(self) -> WebDevicesError:
         if not self._refusal_logged:
             self._refusal_logged = True
-            _LOGGER.warning("refusing run/web-devices.json: device auth is off until `zeta serve devices revoke --all`")
+            _LOGGER.warning("refusing run/web-devices.json: no tailnet device is admitted until it is fixed or removed")
         return WebDevicesError("file_refused")
 
     def _load(self, parent_fd: int) -> dict[str, Any]:
@@ -291,7 +276,7 @@ class WebDevices:
             return _empty()
         except OSError as exc:
             if exc.errno in _TRANSIENT_ERRNOS:
-                raise  # out of descriptors or memory: the file is fine, so paired sockets stay open
+                raise  # out of descriptors or memory: the file is fine, so admitted sockets stay open
             raise self._refused() from None
         with os.fdopen(fd, "rb") as handle:
             info = os.fstat(handle.fileno())
@@ -305,13 +290,15 @@ class WebDevices:
             state = json.loads(raw)
         except ValueError:
             state = None
-        if not _valid_state(state):
+        if _retired(state):
+            state = _empty()
+        elif not _valid_state(state):
             raise self._refused()
         self._refusal_logged = False
         return state
 
     @contextlib.contextmanager
-    def _locked(self, *, reset_refused: bool = False) -> Iterator[dict[str, Any]]:
+    def _locked(self) -> Iterator[dict[str, Any]]:
         with self._parent() as parent_fd:
             lock_fd = open_created(
                 DEVICES_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent_fd,
@@ -329,16 +316,10 @@ class WebDevices:
                         if time.monotonic() >= deadline:
                             raise WebDevicesError("busy") from None
                         time.sleep(0.01)
-                try:
-                    state = self._load(parent_fd)
-                    reset = False
-                except WebDevicesError as exc:
-                    if exc.reason != "file_refused" or not reset_refused:
-                        raise
-                    state, reset = _empty(), True
+                state = self._load(parent_fd)
                 before = json.dumps(state, sort_keys=True)
                 yield state
-                if reset or json.dumps(state, sort_keys=True) != before:
+                if json.dumps(state, sort_keys=True) != before:
                     _publish(parent_fd, state)
                     self._refusal_logged = False
             finally:
@@ -363,3 +344,15 @@ def _publish(parent_fd: int, state: dict[str, Any]) -> None:
             os.close(fd)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary, dir_fd=parent_fd)
+
+
+def _forget_oldest_allowed(state: dict[str, Any]) -> None:
+    """Make room: forget the allowed device seen longest ago (it is recorded again on its next visit).
+
+    A signed-out device is never forgotten, since forgetting it would let it back in.
+    """
+    allowed = [item for item in state["devices"] if not item["blocked"]]
+    if not allowed:
+        raise WebDevicesError("device_limit")
+    oldest = min(allowed, key=lambda item: item["last_seen_at"])
+    state["devices"] = [item for item in state["devices"] if item is not oldest]

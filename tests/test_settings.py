@@ -971,3 +971,4 @@ def test_tool_policy_normalization_keeps_first_occurrence_and_case(tmp_path: Pat
     settings = load_settings(home=tmp_path).settings
     assert settings.tool_allow == ("read*", "fetch(list)", "Read*")
     assert settings.tool_deny == ("fetch(write)", "read[ab]")
+

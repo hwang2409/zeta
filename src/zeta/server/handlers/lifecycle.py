@@ -52,6 +52,7 @@ from ...mcp.config import (
 )
 from ...models.catalog import ModelUnavailableError
 from ...protocol.types import StreamEvent, StreamEventType
+from ...runtime.root_profile import RootProfileError
 from ...telemetry.health import live_view
 from ...tools._shared.tool_process_record import OrphanedToolProcessError
 from .. import control as control_module
@@ -188,6 +189,9 @@ async def _session_swap(
             server.connections.replay_session_replaced()
             yield None, _Outgoing()
         return
+    if multi and target_id is not None:
+        server.controllers.acquisition_target(self, target_id, reconnect=False)
+    await server.parking.make_room_for(self, None, target_id=target_id)
     # Keep the outgoing charge and incoming use across setup and rollback.
     with (
         _outgoing(self, target_id) if multi else contextlib.nullcontext(_Outgoing()) as leaving,
@@ -347,6 +351,26 @@ def _setup_error(preflight: NeedsSetup) -> ProtocolError:
     return ProtocolError(ErrorDescriptor.SETUP_REQUIRED, ErrorDescriptor.SETUP_REQUIRED.meaning, recovery)
 
 
+def _profile_params(self, params: dict[str, Any]) -> tuple[str | None, str | None]:
+    profile = validation.optional_string(params, "profile")
+    if profile is not None:
+        validation.require_feature(self, "new_session_profile_v1", "profile")
+    model_class = validation.optional_string(params, "model_class")
+    if model_class is not None:
+        validation.require_feature(self, "new_session_profile_v1", "model_class")
+    return profile, model_class
+
+
+def _profile_error(exc: RootProfileError) -> ProtocolError:
+    if exc.reason == "profile_not_found":
+        return ProtocolError(ErrorDescriptor.PROFILE_NOT_FOUND, str(exc), {"reason": "profile_not_found"})
+    if exc.reason == "invalid_profile":
+        return ProtocolError(ErrorDescriptor.INVALID_PROFILE, str(exc), {"reason": "invalid_profile"})
+    if exc.reason == "model_class_not_found":
+        return ProtocolError(ErrorDescriptor.MODEL_CLASS_NOT_FOUND, str(exc), {"reason": "model_class_not_found"})
+    return ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc))
+
+
 def _operation_busy() -> ProtocolError:
     descriptor = ErrorDescriptor.NEW_SESSION_OPERATION_IN_PROGRESS
     return ProtocolError(descriptor, descriptor.meaning, {"retryable": True})
@@ -382,6 +406,7 @@ def _operation_input(
     if mode is not None:
         validation.require_feature(self, "new_session_settings", "approval_mode")
         model_selection.validate(validation.required_string(params, "model"), mode)
+    _profile_params(self, params)
     try:
         _require_operation_utf8(params)
         identity = OperationIdentity.from_wire(params["operation_id"], params)
@@ -409,6 +434,7 @@ async def _operation_new_session(self, params, controller) -> dict[str, object]:
             prepared, prepared_config = runtime.prepare_operation_settings(
                 cwd=cwd, provider=params.get("provider"), model=params.get("model"),
                 approval_mode=approval, budget_limits=limits, home_yolo=settings["home_yolo"],
+                profile=params.get("profile"), model_class=params.get("model_class"),
                 **({"window_policy": policy} if policy is not None else {}),
                 **({"assignment_limit": assignment_limit} if assignment_limit is not None else {}),
             )
@@ -417,6 +443,8 @@ async def _operation_new_session(self, params, controller) -> dict[str, object]:
             raise _setup_error(exc.outcome) from None
         except HomeSettingsError as exc:
             raise home_settings_error(exc) from None
+        except RootProfileError as exc:
+            raise _profile_error(exc) from None
         except ModelUnavailableError as exc:
             raise model_selection.unavailable_error(
                 exc.refusal, typed="model_availability_v1" in self.features,
@@ -473,6 +501,7 @@ async def _new_session(
         bindings = await mcp_bindings(
             self, params, controller, cwd if cwd is not None else controller.runtime.cwd
         )
+        profile, model_class = _profile_params(self, params)
         initial_model = validation.optional_string(params, "model")
         initial_mode = validation.approval_mode(controller.runtime, params)
         if initial_mode is not None:
@@ -485,8 +514,15 @@ async def _new_session(
         typed_refusal = "model_availability_v1" in self.features
         try:
             preflight = await asyncio.to_thread(
-                controller.runtime.prepare_session, cwd, provider, initial_model
+                controller.runtime.prepare_session,
+                cwd,
+                provider,
+                initial_model,
+                profile=profile,
+                model_class=model_class,
             )
+        except RootProfileError as exc:
+            raise _profile_error(exc) from None
         except ModelUnavailableError as exc:
             raise model_selection.unavailable_error(
                 exc.refusal, typed=typed_refusal, legacy=model_selection.invalid_settings(),
@@ -749,6 +785,9 @@ async def _resume_resident(
     acquisition = None
     target_use = None
     try:
+        self.server.controllers.acquisition_target(self, session_id, reconnect=True)
+        _check_live_bindings(resident.control, bindings)
+        await self.server.parking.make_room_for(self, resident)
         with _outgoing(self, session_id, resident) as leaving:
             acquisition = self.server.controllers.reserve_existing(self, session_id)
             target_use = self.server.controllers.use_acquisition(acquisition)
@@ -983,6 +1022,38 @@ async def _resolve_id(controller: SessionUse | SessionController, session_id: st
         ) from exc
 
 
+def _check_live_bindings(
+    control: Any,
+    bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
+) -> tuple[
+    tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
+    frozenset[str] | None,
+]:
+    if bindings is None:
+        return None, None
+    headers, configs = bindings
+    # an idle session takes new bindings, as a reopen does
+    idle = not control.holds_work()
+    rebound = frozenset(headers) if idle else None
+    if not idle and (
+        not control._mcp_binding_required
+        or frozenset(headers) != control._mcp_binding_servers
+    ):
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "mcp_bindings must match the active session",
+        )
+    if not control._active_mcp_bindings or (idle and control._active_mcp_bindings != headers):
+        return (headers, configs), rebound
+    if control._active_mcp_bindings != headers:
+        # A running tool call may hold the current headers; swap them only when idle.
+        raise ProtocolError(
+            ErrorDescriptor.OPERATION_BUSY,
+            "mcp_bindings cannot change during a live turn",
+        )
+    return None, rebound
+
+
 async def _attach_live_turn(
     self,
     bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
@@ -999,30 +1070,7 @@ async def _attach_live_turn(
     a reopen: the turn, its approvals and children stay; only this connection's
     bindings are re-supplied."""
     control = (parked or controller).control
-    reattach = None
-    rebound = None
-    if bindings is not None:
-        headers, configs = bindings
-        # an idle session takes new bindings, as a reopen does
-        idle = not control.holds_work()
-        if idle:
-            rebound = frozenset(headers)
-        elif (
-            not control._mcp_binding_required
-            or frozenset(headers) != control._mcp_binding_servers
-        ):
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS,
-                "mcp_bindings must match the active session",
-            )
-        if not control._active_mcp_bindings or (idle and control._active_mcp_bindings != headers):
-            reattach = (headers, configs)
-        elif control._active_mcp_bindings != headers:
-            # A running tool call may hold the current headers; swap them only when idle.
-            raise ProtocolError(
-                ErrorDescriptor.OPERATION_BUSY,
-                "mcp_bindings cannot change during a live turn",
-            )
+    reattach, rebound = _check_live_bindings(control, bindings)
     if limits is not None:
         await _configure_resident_budget(control, limits, policy, assignment_limit)
     if parked is not None:

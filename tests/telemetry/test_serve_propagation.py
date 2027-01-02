@@ -366,10 +366,10 @@ async def test_account_list_serializes_with_registry_writer(tmp_path, monkeypatc
         assert release.wait(10), "registry writer was not released"
         write_registry(home_fd, value)
 
-    def guard(owner, home_fd):
+    def guard(owner, home_fd, *, timeout=None):
         if owner is not store:
             reading.set()
-        return registry_guard(owner, home_fd)
+        return registry_guard(owner, home_fd, timeout=timeout)
 
     writer = reader = None
     try:

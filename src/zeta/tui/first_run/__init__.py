@@ -38,6 +38,7 @@ from ...first_run.presentation import message, text_lines
 from ...models.catalog import default_model
 from ...providers.login import build_login_provider, pkce_values
 from ...providers.ollama import ollama_endpoint
+from ...web_service import hint as web_hint
 
 _NAMES = {"claude": "Claude", "codex": "Codex", "ollama": "Ollama"}
 _ACCOUNT_REASONS = {"provider_missing", "login_required", "account_default_missing", "account_unavailable"}
@@ -121,6 +122,7 @@ class _Guide:
         self.launch = launch
         self.setup = setup
         self.notice: str | None = None
+        self.web = web_hint(launch.home)
         self.choices = self._choices()
         self.index = 0
         self.offset = 0
@@ -211,6 +213,9 @@ class _Guide:
                 add(("> " if index == self.index else "  ") + row.text, index == self.index)
             if self.setup.accounts_truncated:
                 add("more accounts not shown")
+            if self.web is not None:
+                add("")
+                add(self.web)
         else:
             details: list[str]
             if self.page == "pick":

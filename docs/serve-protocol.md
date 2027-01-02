@@ -137,12 +137,6 @@ origins are rejected. A non-browser client can omit `Origin`, but it must still
 supply a credential. Credential or origin failures are rejected during the HTTP upgrade,
 before any serve protocol message is read.
 
-On a home whose storage epoch includes `web_devices`, two more credential
-kinds are accepted in `Sec-WebSocket-Protocol`, and `ws_auth` adds `device`
-and `pair`: `zeta.device.<device_token>` (a paired device, controller role) and
-`zeta.pair.<code>` (pairing role). See
-[web-device pairing](#web-device-pairing-web_devices_v1-feature).
-
 Minimal browser connection, where the launcher supplied `connection` from the
 discovery file:
 
@@ -169,22 +163,49 @@ socket.addEventListener("message", ({data}) => {
 
 `zeta serve --web` hosts the web shell and the JSON-RPC socket on a single
 loopback WebSocket listener. Add `--ws PORT` to fix the port; otherwise the
-OS chooses one. Open the printed URL. Paste the `controller_token` or
-`observer_token` from the printed local discovery file and select the matching
-role. The page does not retain the token across disconnects or reloads.
+OS chooses one. Open the printed URL; the app signs in by itself. It never asks
+for or holds a serve token.
 
 The shell has exact `GET` and `HEAD` routes for `/` and the packaged assets.
-Its browser upgrade uses `/web/socket` with the bearer subprotocol only, an
-exact browser `Origin`, and the corresponding `Host`. The app's browser
-allowlist does not add entries to `--ws-origin`, and the legacy upgrade at `/`
-is unchanged.
+Its browser upgrade uses `/web/socket` with the subprotocol `zeta.v1` alone;
+a `zeta.bearer.` credential there gets HTTP 401 (serve tokens belong on the
+native socket at `/`). Every asset request and the socket upgrade pass one of
+two admission rules, or get HTTP 403 with no detail:
+
+| kind | the request must have | admitted as |
+| --- | --- | --- |
+| `tailnet` | TCP peer `127.0.0.1`/`::1`; `Host` equal to the `--web-origin` authority; exactly one `Tailscale-User-Login` whose value is an allowed login; no `Tailscale-Funnel-Request` | controller, with that login |
+| `local` | TCP peer `127.0.0.1`/`::1`; `Host` `127.0.0.1:<port>` or `localhost:<port>`; none of `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`, or any `Tailscale-*` header; the client socket owned by a process of serve's own OS user | controller |
+
+The socket upgrade also needs exactly one `Origin` equal to the admitted origin
+(`https://<web-origin>`, or `http://127.0.0.1:<port>` / `http://localhost:<port>`);
+an asset request may omit `Origin`. The own-user check reads
+`/proc/net/tcp{,6}` on Linux and libproc (this user's processes only) on macOS;
+a lookup that cannot run refuses the request. Funnel traffic and tagged nodes
+carry no user login, so they are refused.
+
+Allowed logins come from the global setting `[web] allowed_logins = ["..."]`
+in `$ZETA_HOME/settings.toml` (a project settings file must not set `[web]`;
+the same `[web]` table also holds `port` and `https_port` for
+`zeta web install`). `allowed_logins` is read once at serve start, so editing
+it requires restarting `zeta serve` (changing `port` or `https_port` takes
+effect on the next `zeta web install`, which updates and restarts the service).
+When `allowed_logins` is unset, the only allowed login is the owner of this
+Tailscale node (`tailscale status --json`: `User[Self.UserID].LoginName`), read
+at serve start and again at most once per 60 seconds when an unknown login
+arrives. If it cannot be read, no tailnet login is admitted and serve prints
+one warning.
+
+A socket that negotiated `web_identity_v1` gets `web_identity` in its `hello`
+result: `{"kind": "tailnet", "login": "<login>"}` or `{"kind": "local"}`.
+Other transports never carry it.
 
 For a **private HTTPS** reverse proxy, pass the canonical external origin
 with `--web-origin` as well as `--web`. Use a `*.ts.net` hostname or private
 IP literal, lowercase and without a trailing slash, path or explicit `:443`.
-Keep the proxy private (for example, Tailscale Serve, not Funnel). Forward it
-to the loopback port without rewriting `Host` or `Origin`; zeta ignores
-forwarded headers. The listener itself never binds to a non-loopback address.
+Use Tailscale Serve (not Funnel): it replaces any client-sent
+`Tailscale-User-Login` with the signed-in tailnet user and keeps `Host` and
+`Origin`. The listener itself never binds to a non-loopback address.
 
 ## handshake
 
@@ -395,7 +416,10 @@ The limits are fixed, not settings:
   Ordinary controller replay and interaction replay do not count toward this
   limit. Both still use the existing bounded replay and output queues.
 - Three parked or closing sessions per connection: only a swap that parks the
-  outgoing session counts; one that parks a fourth gets `-32004` with
+  outgoing session counts. Before exceeding three, the server auto-closes the
+  least recently used idle parked session of that connection (never one with
+  running work); only when no idle parked session can be closed does the swap
+  return `-32004` with
   `data.reason: "parked_limit"`. A swap that closes the outgoing session, or
   switches to one of the connection's parked sessions, never gets this error.
   Its `data.parked` list contains only sessions charged to that connection.
@@ -676,13 +700,15 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `state_lanes` | `1.2` | `durable_roles_v1` | `read` | no |
 | `lane_mutate` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `account_pool_status` | `1.0` | `account_pool_v1` | `controller_read` | no |
-| `device_pair_complete` | `1.1` | `web_devices_v1` | `controller_read` | no |
-| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
-| `device_list` | `1.1` | `web_devices_v1` | `controller_read` | no |
-| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` | no |
+| `account_set_default` | `1.0` | `account_default_v1` | `controller_write` | no |
+| `device_list` | `1.1` | `web_devices_v2` | `controller_read` | no |
+| `device_revoke` | `1.1` | `web_devices_v2` | `controller_write` | no |
+| `device_allow` | `1.1` | `web_devices_v2` | `controller_write` | no |
+| `folder_complete` | `1.0` | `folder_complete_v1` | `controller_read` | no |
 | `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
+| `session_close` | `1.2` | `session_close_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -1035,6 +1061,21 @@ not know it cannot silently ignore it. When enforcement is on, the presence
 of `approval_mode` is rejected with `-32602` even when negotiated; callers
 can still send `model` alone.
 
+With the `new_session_profile_v1` feature, `new_session` also accepts optional
+`profile` (an agent profile name, as listed by `state_catalog {kind:"profiles"}`)
+and `model_class` (a configured or packaged model class). `profile` applies the
+profile's model, model class, tools, and prompt to the root session the same way
+a child preset does, and records `profile` in session metadata (reported by
+`state_sessions` and `session` snapshots). `model_class` selects the root
+session's initial model from the class and makes the root fail over through the
+class like settings `model_class`, persisting across resume. An explicit `model`
+wins over both `profile` and `model_class`. Passing `profile` or `model_class`
+without negotiating `new_session_profile_v1` returns `-32602`. An unknown
+profile returns `-32602` with `data.reason: "profile_not_found"`; an
+external-harness profile returns `-32602` with `data.reason: "invalid_profile"`;
+an unknown model class returns `-32602` with `data.reason: "model_class_not_found"`.
+Existing `model_unavailable` and `setup_required` error shapes are kept.
+
 #### Recovering an uncertain `new_session` reply
 
 Request `idempotent_new_session_v1` in `hello.features` on protocol 1.1 or
@@ -1181,9 +1222,22 @@ With the `session_mcp_bindings` feature, `new_session` and `resume` accept an op
 ### Session visibility
 
 One rule decides which stored top-level sessions a connection may read by id
-or resume. The read scope of every connection is the project resolved for
+or resume. The operator chooses the scope mode once at serve startup with
+`zeta serve --read-scope launch|home` (default `launch`); the client cannot
+choose or widen it. With the `home_read_scope_v1` feature negotiated on
+`hello`, the server echoes `home_read_scope_v1` in `capabilities.features` and
+reports the active mode in `capabilities.read_scope` (`"home"` or `"launch"`).
+
+In `home` mode (`zeta serve --read-scope home`), every stored session of the
+home is in scope for every connection of that serve: covered by-id reads
+(`session_history_read`, `state_session`, etc.), `resume`, and writes
+(`rename_session`, `delete_session`, `repair_transcript`) admit sessions
+from any project rather than refusing with `session_out_of_scope`, and
+`list_sessions` and `state_sessions` report `in_scope: true` on every row.
+
+In the default `launch` mode, the read scope of every connection is the project resolved for
 serve's launch cwd at startup, or no project when startup confirms there is no
-project. The client cannot choose or widen it: attaching, resuming, or
+project. Attaching, resuming, or
 creating a session in another project with `new_session {cwd}` does not change
 it. The scope moves at most once, and only from no project to a project: when
 a project is later registered whose root is exactly serve's launch cwd (for
@@ -1255,7 +1309,10 @@ state_unavailable` and deletes nothing. Not covered: the lists
 resident sessions (`session_history`, `content_read`, `child_run_*`) are
 reached only through `resume`, except the two read-only child reads above.
 
-`delete_session` returns `{session_id, index_repair}`. The removal of the
+`delete_session` returns `{session_id, index_repair}`. It refuses any session
+that is currently resident in this serve—including one attached to or parked by
+the calling connection—with `-32005` (`data.code: "active_session"`); close the
+session first (for example with `session_close`) before deleting it. The removal of the
 session directory is the commit point: a result means the session is gone, and
 a retry returns a not-found error. Deletion also removes the session's project
 link. `index_repair` is `null`, or a warning string when the project still links
@@ -1424,8 +1481,13 @@ the swap is the same as without the feature.
   no deadline while the controller stays connected. `resume` of a session that
   is closing waits for the close to end, then opens the session from disk.
 - At most 3 sessions per connection can be parked or closing at a time. Only a
-  swap that parks the outgoing session counts: one that would park one more
-  returns `-32004` with
+  swap that parks the outgoing session counts. Before a swap would exceed the
+  limit of 3, the server auto-closes the least recently used idle parked session
+  of that connection (never one with running work: an active turn, pending
+  approval, running child, running background task, pending task exit delivery,
+  or live role lanes) so the new attach succeeds. Only when no idle parked
+  session can be closed does a swap
+  that would park a fourth return `-32004` with
   `data: {"reason": "parked_limit", "parked": [session ids]}`, listing the
   parked and closing sessions. A swap that closes an idle outgoing session never
   returns this error, and neither does `resume` of a parked session, because it
@@ -1468,6 +1530,40 @@ the swap is the same as without the feature.
 ```json
 {"jsonrpc":"2.0","id":6,"result":{"session":{"session_id":"abc123","provider":"claude","model":"claude-sonnet-4-6"},"attached":"live_turn"}}
 ```
+
+#### closing a session (`session_close_v1` feature)
+
+`session_close` (`controller_write`, resolved as owned) immediately closes a
+session that the calling connection currently has attached or parked, with no
+reconnect grace.
+
+Params: required `session_id` (non-empty string), optional `stop_work` (boolean,
+default `false`). Undeclared fields return `-32602`.
+
+Result: `{"session_id": "<id>", "stopped": {"children": <n>, "tasks": <n>}}`,
+reporting how many running background children and background tasks were
+stopped by the close (`0` each for an idle close). The response is sent only
+after the session runtime closes and releases its execution lease, so an
+immediate `delete_session` succeeds without `active_session`.
+
+- If the session is not attached to or parked by this connection (including a
+  stored non-resident session, a session held by another connection, a session
+  in reconnect grace, or an unknown id), the server returns `-32003` with
+  `data.code: "session_not_owned"`.
+- If the session has running work (an active turn, pending approval, running
+  background child, running background task, pending task exit delivery, or
+  live role lanes) and `stop_work` is omitted or `false`, the server returns
+  `-32004` with `data.code: "session_busy"` and
+  `data.work: {"turn": <bool>, "approvals": <n>, "children": <n>, "tasks": <n>}`.
+- With `stop_work: true`, the server aborts any active turn and pending
+  approvals and runs the normal session close (stopping background children and
+  background tasks through the same close path as a swap close).
+- Closing the connection's attached session leaves a multi-controller
+  connection sessionless (and replaces the attached slot in legacy mode with an
+  unopened session); closing a parked session leaves the attached session
+  unchanged and emits `parked_session_changed` (`state: "closed"`).
+- Observers receive `-32008` (`observer_read_only`). A server running on a
+  borrowed TUI runtime does not negotiate `session_close_v1`.
 
 ### `mcp_refresh_tools` (`mcp_refresh_tools` feature)
 
@@ -2301,7 +2397,7 @@ or task command is returned.
 
 | request | params | order (descending) |
 |---|---|---|
-| `state_sessions` | optional `project_id`, `status` | `updated_ns`, `session_id` |
+| `state_sessions` | optional `project_id`, `status`, and (with `state_sessions_query_v1`) `query` | `updated_ns`, `session_id` |
 | `state_session` | required `session_id`, `collection` (`agents`, `background_tasks`, or `attention`) | `attention`: `updated_ns`, `attention_id`; otherwise same as the selected list |
 | `state_agents` | optional `session_id`, `status` | `started_ns` (null last), `run_id` |
 | `state_background_tasks` | optional `session_id`, `status` | `started_ns` (null last), `task_id` |
@@ -2325,6 +2421,18 @@ nanoseconds; missing times are null.
   `attention_open` (open action-required items), and `bytes` (top-level transcript size, read from file metadata).
   With the `session_in_scope` feature they also contain `in_scope`, as in
   `list_sessions`: `true`, `false`, or `null` when serve cannot tell.
+  With the `state_sessions_query_v1` feature (`state_read_v1` required),
+  `state_sessions` rows also contain `preview` (at most 160 Unicode code points,
+  sanitized to one line from the same bounded first-user-message prefix that
+  `list_sessions` reads, or `""` when none) and `cwd`, and `state_sessions`
+  accepts an optional nullable `query` string (1–200 characters; rejected with
+  `-32602` `invalid_params` when empty, longer than 200 characters, or sent
+  without `state_sessions_query_v1`). `query` matches case-insensitively when
+  it is a substring of `title`, `preview`, or `cwd`, or a prefix of
+  `session_id`; it combines with `project_id` and `status`, and is bound to
+  `cursor` (passing a cursor from another query or without a matching query
+  returns `-32602` `invalid_params`). `zeta session list --query <text>` uses
+  the same reader.
   `attention_open` counts only `decision` and `deferred` items owned by that
   top-level session and matching its project (including null for an unassigned
   session). It is not a project-wide total. It excludes resolved, FYI (`answer`
@@ -4292,6 +4400,30 @@ Errors:
   update): `{"code":-32000,"message":"unexpected server or storage failure"}`;
   the reply never carries a path or the underlying error text
 
+With `home_settings_model_v1` (requires `home_settings_v1`), `home_settings_get`
+and `home_settings_update` add `settings.model` (`{"default": str|null, "class":
+str|null, "classes": [str]}`), where `classes` lists the configured and packaged
+model class names. `home_settings_update` also accepts
+`{"key":"model.default","value":str|null}` (validated against the model catalog;
+`null` removes top-level `model`) and `{"key":"model.class","value":str|null}`
+(validated as a known model class; `null` removes top-level `model_class`). Both
+edits use the same CAS and byte-preserving top-level edit as `approval.default`,
+affect new sessions only, and report `restart: {"serve":false,"sessions":[],"complete":true}`.
+In the TUI and `slash_run`, `/model default <name>` and `/model default --class <class>`
+edit the same home keys.
+
+With `home_settings_rules_v1` (requires `home_settings_v1`), `home_settings_get`
+and `home_settings_update` add `settings.approval.rules` (`{"allow":[str],"ask":[str],"deny":[str]}`).
+`home_settings_update` also accepts `{"key":"approval.rules.<list>","value":[str]}`
+for `<list>` in `allow`, `ask`, `deny` (replacing the whole list; at most 200
+rules, each at most 512 characters and parsed by the approval-rule parser). A
+bad or overlong rule returns `-32602` with
+`data: {"code":"invalid_params","reason":"invalid_rule","index":<0-based index>}`.
+The edit preserves unrelated `settings.toml` bytes, affects new sessions only,
+and reports `restart: {"serve":false,"sessions":[],"complete":true}`. In the
+local TUI, `/permissions` shows the durable home rules and
+`/permissions allow|ask|deny add|remove <rule>` edits the same home lists.
+
 ### agent run catalog (`agent_run_catalog_v1` feature)
 
 `agent_run_catalog` works without an attached session. All fields are optional:
@@ -5289,7 +5421,7 @@ at the storage epoch that has the pool. One row per subscription account
 
 ### remote login (`account_login_remote_v1` feature)
 
-A controller on another device (a paired phone) finishes a subscription login
+A controller on another device (a phone on the tailnet) finishes a subscription login
 that runs on the serve host. The feature needs `account_list_idle_v1` and
 `login_callback_submit_v1`, and is offered only on a home at the account-pool
 storage epoch. Every login this serve starts, remote or not, runs in one host
@@ -5322,6 +5454,33 @@ same step, which clears the account's pool `login_since` flag.
   (`succeeded`, `failed`, or `cancelled`) for status and cancel until its TTL,
   and `login_complete` on it returns `login_not_pending`.
 - after success the account pool shows `login_since: null` for the account.
+
+### add account (`account_add_v1` feature)
+
+Requires `account_list_idle_v1`. Extends controller-only `login_start` to accept
+`{provider, account, new: true}` (and with `remote: true` when
+`account_login_remote_v1` is also negotiated), registering a new named account
+with label `account` (1–32 characters matching `[a-z0-9_-]`) through the host
+login broker (`new_account=True`). `provider` is `claude` or `codex` (or
+`openai` without `remote: true`, with optional `profile`). If the label already
+exists for that provider, `login_start` returns `-32602` with
+`data: {"code":"invalid_params","reason":"account_exists"}`. No account
+identity, token, or secret is included in any reply, event, or log.
+
+### set default account (`account_default_v1` feature)
+
+Enables controller-only `account_set_default {account}` (`provider:name` of an
+existing account, reusing the same owner behind `zeta accounts default`). The
+result is `{"account":"<provider:name>","revision":"<64 lowercase hex digits>"}`
+where `revision` is the `account_list` catalog revision. Errors: `-32602`
+(`invalid_params`) for a malformed or unknown account, `-32005`
+(`state_unavailable`) when account or settings storage is unavailable, and
+`-32008` (`account_lock_timeout`) when another process holds the account
+registry lock past the deadline. If settings storage fails after the default
+commits, `account_set_default` may reply `-32005` even though the default
+changed; retrying is idempotent. Observers receive `-32008`
+`observer_read_only`. In the TUI and `slash_run`, `/accounts default <id>` runs
+the same owner.
 
 ### local upgrade (`upgrade_v1` feature)
 
@@ -5458,57 +5617,47 @@ A client that negotiates `operator_notification_v1` gets one
 - The same moment runs the `notification` hook (`hooks.toml`,
   `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
 
-### web-device pairing (`web_devices_v1` feature)
+### web devices (`web_devices_v2` feature)
 
 | method | since | feature | access |
 | --- | --- | --- | --- |
-| `device_pair_complete` | `1.1` | `web_devices_v1` | pairing connection only |
-| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write`, not device-authenticated |
-| `device_list` | `1.1` | `web_devices_v1` | `controller_read` |
-| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` |
+| `device_list` | `1.1` | `web_devices_v2` | `controller_read` |
+| `device_revoke` | `1.1` | `web_devices_v2` | `controller_write` |
+| `device_allow` | `1.1` | `web_devices_v2` | `controller_write` |
 
-A phone pairs once and then reconnects with no pasted credential, also after a
-serve restart. The host mints a one-time pairing code (`device_pair_start`,
-`zeta serve devices pair`, or TUI `/devices pair`): 8 characters from
-`ABCDEFGHJKMNPQRSTUVWXYZ23456789`, shown as `XXXX-XXXX`, accepted with or
-without the dash in any case, valid for 10 minutes, single use, at most 4
-pending. The client connects with subprotocols `["zeta.v1", "zeta.pair.<code>"]`;
-that connection may send only `hello` and `device_pair_complete {label}`
-(any other method returns `-32001` `unauthorized`). `device_pair_complete`
-consumes the code and returns `{device_id, device_token}`, the only time the
-token is sent. Later connections use `["zeta.v1", "zeta.device.<device_token>"]`
-and get the controller role. Five failed pairing handshakes within 10 minutes
-void every pending code.
+A browser device is a tailnet node; no code or token is ever pasted. On each
+tailnet admission of the hosted web app, serve resolves the last
+`X-Forwarded-For` address with `tailscale whois --json` (cached 5 minutes per
+address): `Node.StableID` is the `device_id`, `Node.ComputedName` the `label`
+(cut to 64 UTF-8 bytes), and `UserProfile.LoginName` must equal the admitted
+`Tailscale-User-Login`. A failed lookup or a different login refuses the
+request. Serve records every node it admits; a node the owner signed out is
+refused, and its entry page says "This device was signed out on `<host>`.
+Ask the owner to allow it again." This Mac (local admission) is the synthetic
+row `device_id` `local`: never stored, never signed out.
 
-| subprotocols | result |
-| --- | --- |
-| `zeta.v1`, `zeta.bearer.<token>` | unchanged |
-| `zeta.v1`, `zeta.device.<device_token>` | controller, bound to that device |
-| `zeta.v1`, `zeta.pair.<code>` | pairing role |
-| more than one credential kind, or an empty value | HTTP 401 |
-| unknown token, expired or used code, home below the epoch | HTTP 401 `Unauthorized` |
+- `device_list {}` returns `{devices: [{device_id, label, login, first_seen_at,
+  last_seen_at, blocked, current}]}`: `local` first (`login`, `first_seen_at`,
+  `last_seen_at` null), then recorded devices, most recently seen first.
+  `current` marks the calling app socket's device. `last_seen_at` moves at most
+  once per 10 minutes.
+- `device_revoke {device_id}` returns `{revoked}` (false: no such recorded
+  device). It blocks the device, and its live app sockets close with WebSocket
+  code `4401` reason `device_revoked`, also when the sign-out comes from
+  `zeta serve devices revoke <id>` or TUI `/devices revoke <id>` (serve polls
+  the devices file each second). `local` returns `-32602` `cannot_revoke_local`.
+- `device_allow {device_id}` returns `{allowed}` (false: no such recorded
+  device) and lets the device in again.
 
-The `Origin` check applies to all of them; for `zeta.device.` and `zeta.pair.`
-it runs before the credential check. The `token` query parameter stays
-controller-credential only. `hello` offers `web_devices_v1` only on a home
-whose storage epoch includes `web_devices`.
-
-- `label`: 1–64 UTF-8 bytes of printable text; otherwise `-32602` `invalid_params`.
-- `device_list` returns `{devices: [{device_id, label, created_at, last_seen_at, current}]}`;
-  `current` marks the calling device. `last_seen_at` updates at most once per 10 minutes.
-- `device_revoke {device_id}` or `{all: true}` returns `{revoked}`. Live connections of
-  a revoked device close with WebSocket code `4401` reason `device_revoked`, also when the
-  revoke comes from the CLI or TUI (serve polls the devices file).
-- a device-authenticated connection gets `-32001` `device_cannot_pair` from `device_pair_start`.
-
-Errors: `-32005` `pairing_code_consumed` (the code was used or expired since the
-handshake), `-32005` `device_limit` (32 devices), `-32004` `device_not_found`,
-`-32005` `web_devices_unavailable` (home below the epoch, or the devices file is
-refused). The devices file `$ZETA_HOME/run/web-devices.json` (mode `0600`)
-holds only sha256 hashes of tokens and codes. A malformed, oversized, or unsafe
-file is refused with one warning that names no content; device auth stays off
-until `zeta serve devices revoke --all` resets it. Tokens and codes never appear
-in URLs, events, logs, telemetry, or transcripts.
+Errors: `-32602` `invalid_params` (not a device id), `-32005`
+`web_devices_unavailable` (home below the epoch, or the devices file is
+refused). The devices file `$ZETA_HOME/run/web-devices.json` (mode `0600`) is
+`{"version": 2, "devices": [{device_id, label, login, first_seen_at,
+last_seen_at, blocked}]}`, at most 256 devices; when full, the allowed device
+seen longest ago is forgotten, never a signed-out one. A version-1 file (the
+retired pairing tokens) reads as empty and is replaced on the first write. A
+malformed, oversized, or unsafe file is refused with one warning that names no
+content; no tailnet device is admitted until it is fixed or removed.
 
 ## errors
 
@@ -5593,6 +5742,9 @@ Error descriptors are:
 | `session_id_ambiguous` | `-32602` | `session_id_ambiguous` | the session id prefix matches more than one session |
 | `session_mismatch` | `-32003` | `session_mismatch` | the requested session is not the attached session |
 | `mcp_tool_refresh_failed` | `-32005` | `mcp_tool_refresh_failed` | an MCP tools/list refresh failed |
+| `profile_not_found` | `-32602` | `profile_not_found` | the requested agent profile does not exist |
+| `invalid_profile` | `-32602` | `invalid_profile` | the requested agent profile cannot be used for a root session |
+| `model_class_not_found` | `-32602` | `model_class_not_found` | the requested model class does not exist |
 | `invalid_telemetry_params` | `-32602` | `invalid_params` | telemetry read parameters or cursor are invalid |
 | `invalid_state_params` | `-32602` | `invalid_params` | state read parameters or cursor are invalid |
 | `state_read_unavailable` | `-32005` | `state_unavailable` | stored state is not available to read |
@@ -5623,12 +5775,9 @@ Error descriptors are:
 | `fleet_spool_full` | `-32005` | `fleet_spool_full` | fleet send spool capacity reached |
 | `fleet_remote_root` | `-32602` | `fleet_remote_root` | the fleet root is on another machine; read it through that machine's serve |
 | `model_unavailable` | `-32005` | `model_unavailable` | the serving account's current model list does not include the requested model |
-| `unauthorized` | `-32001` | `unauthorized` | the method is not allowed for this connection's role |
-| `device_cannot_pair` | `-32001` | `device_cannot_pair` | a device-authenticated connection cannot mint pairing codes |
-| `pairing_code_consumed` | `-32005` | `pairing_code_consumed` | the pairing code was already used or expired |
-| `device_limit` | `-32005` | `device_limit` | 32 devices are already paired |
-| `device_not_found` | `-32004` | `device_not_found` | no paired device has this id |
 | `web_devices_unavailable` | `-32005` | `web_devices_unavailable` | the home is below the web-devices storage epoch, or its devices file is refused |
+| `session_busy` | `-32004` | `session_busy` | session has active work; pass stop_work: true to close it |
+| `session_not_owned` | `-32003` | `session_not_owned` | the session is not attached to or parked by this connection |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -6505,6 +6654,22 @@ completion behavior. The request returns `-32003` when `session_id` is not the a
 session, `-32602` for invalid parameters, and `-32601` when the feature was not
 negotiated. It emits no event and is not available to observer connections.
 
+### Home folder completion (`folder_complete_v1` feature)
+
+With `folder_complete_v1` negotiated, `folder_complete` accepts `{ "text": "..." }`
+without requiring an attached session. `text` must be an absolute path or `~`/`~/...`
+under the serve user's home directory, valid UTF-8, at most 4,096 UTF-8 bytes, and
+contain no NUL byte.
+
+The request completes directories only, reusing the hidden-file rule, sorting, and
+bounded scan limits of `path_complete`, and runs off the event loop. It returns
+`{ "entries": [{ "text", "display" }], "truncated": bool }`, where `text` is the
+resolved absolute path with a trailing `/` and `display` is the last path component.
+Files and symlinks whose resolved target escapes the home directory are excluded.
+Relative paths, NUL bytes, inputs over 4,096 UTF-8 bytes, and paths resolving outside
+the home directory return `-32602`. It emits no event and is unavailable to observer
+connections (`-32008`).
+
 ### Slash commands (ZETA-130)
 
 Protocol 1.1 exposes the shared slash dispatcher without forking a second
@@ -6724,6 +6889,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_tree_budget_windows_v1` | `session_tree_budget_v1` | none | Configure UTC-day windows and observe committed budget changes (protocol 1.2). |
 | `session_tree_budget_set_v1` | `session_tree_budget_v1` | none | Replace or clear an existing root session-tree budget idempotently with `session_tree_budget_set` (protocol 1.2). |
 | `new_session_settings` | none | none | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
+| `new_session_profile_v1` | none | none | `new_session` accepts optional `profile` (agent profile name) and `model_class` (configured or packaged class); explicit `model` wins over both |
 | `user_message_event` | none | none | `send`, `steer`, and `send_images` emit `user_message` |
 | `user_message_delivery_id` | none | none | with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events and `session_history` user rows |
 | `send_images_delivery_id` | none | none | with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history rows use `user_message_delivery_id` |
@@ -6768,7 +6934,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resume_attach` | none | none | `resume` of the active session during a busy turn attaches without a swap: it keeps the turn, approvals, and children, re-supplies `mcp_bindings` and `host_commands`, and returns `attached: "live_turn"` |
 | `turn_reconnect` | `approval_reconnect` | none | a controller disconnect keeps a running turn for the reconnect grace instead of cancelling it, a reclaiming controller's `hello` takes it over, and expiry cancels it with reason `disconnect` (see "reconnecting sessions and background completions") |
 | `in_flight_replay` | `session_replay_seq` | none | a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |
-| `session_park` | `resume_attach` | none | `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
+| `session_park` | `resume_attach` | none | `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (auto-closing the least recently used idle parked session before refusing with `-32004` `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
 | `tool_approval_origin` | none | none | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
 | `tool_timing_v1` | none | none | adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live `tool_end` and history rows (needs an advanced storage epoch) |
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
@@ -6817,8 +6983,17 @@ negotiate a feature sees the behavior from before the feature existed.
 | `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
 | `account_failover_v1` | none | none | adds the live `account_failover` event: a child continued on another account or model of its class; see [account failover](#account-failover-account_failover_v1-feature) |
 | `account_login_remote_v1` | `account_list_idle_v1`, `login_callback_submit_v1` | none | enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): `login_start {account, remote: true}` and `login_complete` by `login_id` |
-| `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
+| `web_devices_v2` | none | none | enables [web devices](#web-devices-web_devices_v2-feature): the `device_list`, `device_revoke`, and `device_allow` methods over the tailnet devices that opened the hosted web app |
+| `web_identity_v1` | none | none | adds `web_identity` `{kind, login?}` (kind `tailnet` or `local`) to the `hello` result of a hosted web app socket (see [Packaged web client](#packaged-web-client)) |
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
+| `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |
+| `state_sessions_query_v1` | `state_read_v1` | none | `state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and session rows add `preview` (at most 160 code points) and `cwd` |
+| `session_close_v1` | none | none | protocol 1.2: adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature) |
+| `account_add_v1` | `account_list_idle_v1` | none | `login_start` accepts `{provider, account, new: true}` (and with `remote: true` when `account_login_remote_v1` is negotiated) to register a new named account label (`[a-z0-9_-]{1,32}`); an existing label returns `-32602` with `data.reason: "account_exists"` |
+| `account_default_v1` | none | none | enables controller-only `account_set_default {account}` to set the provider default account and return `{account, revision}` |
+| `home_settings_model_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.model {default, class, classes}`, and `home_settings_update` accepts `model.default` and `model.class` (new sessions only) |
+| `home_settings_rules_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.approval.rules {allow, ask, deny}`, and `home_settings_update` accepts `approval.rules.allow`, `approval.rules.ask`, and `approval.rules.deny` (whole list, up to 200 rules of up to 512 chars; bad rules return `-32602` with `data.reason: "invalid_rule"` and `data.index`) |
+| `folder_complete_v1` | none | none | adds sessionless controller-only `folder_complete {text}` to complete directories under the serve user's home directory; see [home folder completion](#home-folder-completion-folder_complete_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

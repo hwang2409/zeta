@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 
 from .. import attention_records
 from ..attention_decisions import session_attention_counts
+from ..core.checkpoints import ConversationIntegrityError
 from ..core.child_runs import (
     child_run_directories,
     read_child_run_metadata,
@@ -27,7 +28,9 @@ from ..core.session_files import (
     child_directory,
     session_root,
 )
+from ..core.store.preview import first_user_message_at
 from ..read_page import InvalidParams, Key, page_result, page_room, resume
+from ..session_display import preview_codepoints
 from .protocol import ErrorDescriptor, ProtocolError
 from .read_catalog import validated_state_read
 from .session_visibility import ListedSessions, require_visible
@@ -41,6 +44,30 @@ _COLLECTIONS = {
     "attention": ("updated_ns", "attention_id"),
 }
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+QUERY_MAX_CHARS = 200
+PREVIEW_MAX_CODEPOINTS = 160
+
+
+def read_session_preview(directory_fd: int) -> str:
+    """Bounded single-line first-user-message preview (<= 160 code points)."""
+    try:
+        raw = first_user_message_at(directory_fd)
+    except (OSError, SessionError, ConversationIntegrityError):
+        return ""
+    return preview_codepoints(raw, limit=PREVIEW_MAX_CODEPOINTS)
+
+
+def _matches_query(metadata, needle: str, preview: str) -> bool:
+    return (
+        metadata.session_id.casefold().startswith(needle)
+        or (bool(metadata.name) and needle in metadata.name.casefold())
+        or (bool(metadata.cwd) and needle in metadata.cwd.casefold())
+        or needle in preview.casefold()
+    )
+
+
+def _valid_query(query: object) -> bool:
+    return query is None or (type(query) is str and 1 <= len(query) <= QUERY_MAX_CHARS)
 
 
 def _ns(value):
@@ -73,18 +100,22 @@ def _session_status(session_id, fd, active):
     return "unknown" if owner[0] in {"serve", "tui"} else "running"
 
 
-def _session_row(metadata, fd, status, updated_ns, root, epoch, listed=None):
+def _session_row(
+    metadata, fd, status, updated_ns, root, epoch, listed=None, *,
+    preview=None, include_query_fields=False,
+):
     """``listed``: the list's ``ListedSessions`` when the row carries ``in_scope``."""
     session_id = metadata.session_id
     stored, action_required = session_attention_counts(root, metadata, epoch)
     return {
         "session_id": session_id, "project_id": metadata.project_id,
-        "title": metadata.name or None, "profile": None, "model": metadata.model or None,
+        "title": metadata.name or None, "profile": metadata.profile, "model": metadata.model or None,
         "created_ns": _ns(metadata.created_at) or 0, "updated_ns": updated_ns,
         "status": status, "child_count": len(child_run_directories(fd)),
         "background_count": len(read_background_task_records(fd)), "bytes": _size(fd),
         "attention_count": stored, "attention_open": action_required,
         **({"in_scope": listed.in_scope(metadata)} if listed is not None else {}),
+        **({"preview": preview or "", "cwd": metadata.cwd} if include_query_fields else {}),
     }
 
 
@@ -124,20 +155,23 @@ def _task_rows(fd, session_id, active):
         }
 
 
-def _parse(method, params, collection, detail):
+def _parse(method, params, collection, detail, *, session_query=False):
     sessions = collection is None and not detail
     if detail:
         collection = params.get("collection")
     selection = "project_id" if sessions else "session_id"
     select = params.get(selection)
     status = params.get("status")
+    allow_query = sessions and session_query
+    query = params.get("query") if allow_query else None
     limit = params.get("limit", 200 if detail else 50)
-    allowed = {selection, "limit", "cursor", "collection" if detail else "status"}
+    allowed = {selection, "limit", "cursor", "collection" if detail else "status"} | ({"query"} if allow_query else set())
     states = _SESSION_STATES if sessions else (_AGENT_STATES if collection == "agents" else _TASK_STATES)
     if (
         params.keys() - allowed or type(limit) is not int or not 1 <= limit <= 200
         or (select is not None and (type(select) is not str or not select))
         or (status is not None and (type(status) is not str or status not in states))
+        or not _valid_query(query)
         or (detail and (select is None or type(collection) is not str or collection not in _COLLECTIONS))
     ):
         raise InvalidParams("invalid session state params")
@@ -148,17 +182,24 @@ def _parse(method, params, collection, detail):
             raise InvalidParams("invalid session id") from None
     fields = ("updated_ns", "session_id") if sessions else _COLLECTIONS[collection]
     order = (Key(fields[0], int, descending=True), Key(fields[1], str, descending=True))
-    start = resume(params.get("cursor"), (method.wire, select, collection if detail else status), (), order)
-    return collection, select, status, fields, start, limit
+    cursor_scope = (
+        (method.wire, select, status, query)
+        if sessions
+        else (method.wire, select, collection if detail else status)
+    )
+    start = resume(params.get("cursor"), cursor_scope, (), order)
+    return collection, select, status, query, fields, start, limit
 
 
 def read_session_page(
     home, method, params, fits, active, *, collection=None, detail=False, read_scope=None, registry=None, in_scope=False,
-    attention_card=False,
+    attention_card=False, session_query=False,
 ):
     """Resolve visibility only after parsing. ``in_scope`` adds a scope flag to each session row."""
     sessions = collection is None and not detail
-    collection, select, status, (stamp, identity), start, limit = _parse(method, params, collection, detail)
+    collection, select, status, query, (stamp, identity), start, limit = _parse(
+        method, params, collection, detail, session_query=session_query,
+    )
     by_id = not sessions and select is not None
     scope = read_scope() if read_scope is not None and (in_scope or by_id) else None
     if by_id and scope is None:
@@ -189,6 +230,7 @@ def read_session_page(
         return result
 
     def read_sessions(epoch):
+        needle = query.casefold() if query is not None else None
         candidates = []
         for item in list_session_metadata_read_only(root):
             if listed is not None and select is not None and listed.filter_project(item) != select:
@@ -202,15 +244,21 @@ def read_session_page(
         if candidates:
             with session_root(root) as root_fd:
                 for (updated, sid), item in candidates:
-                    if status is None and len(rows) == room:
+                    if status is None and needle is None and len(rows) == room:
                         return None, rows, True
                     with child_directory(root_fd, sid) as fd:
                         item_status = _session_status(sid, fd, active)
                         if status is not None and item_status != status:
                             continue
+                        preview = read_session_preview(fd) if session_query else None
+                        if needle is not None and not _matches_query(item, needle, preview or ""):
+                            continue
                         if len(rows) == room:
                             return None, rows, True
-                        rows.append(_session_row(item, fd, item_status, updated - 1, root, epoch, annotated))
+                        rows.append(_session_row(
+                            item, fd, item_status, updated - 1, root, epoch, annotated,
+                            preview=preview, include_query_fields=session_query,
+                        ))
         return None, rows, False
 
     def detail_shape(session, items, cursor):

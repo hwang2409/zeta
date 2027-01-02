@@ -13,6 +13,7 @@ import math
 
 from ..accounts import (
     AccountError,
+    AccountExistsError,
     AccountId,
     AccountLockBusyError,
     AccountRegistryBrokenError,
@@ -75,7 +76,9 @@ class Logins:
         if self.broker.closed:
             raise ProtocolError(ErrorDescriptor.OPERATION_BUSY, "server is closing")
 
-    async def login_start(self, params: dict, *, named_accounts: bool = False) -> dict:
+    async def login_start(
+        self, params: dict, *, named_accounts: bool = False, new_account: bool = False,
+    ) -> dict:
         try:
             provider = self._provider(params, openai_allowed=named_accounts)
         except ProtocolError:
@@ -83,7 +86,13 @@ class Logins:
                 raise invalid_resource_params() from None
             raise
         account, profile = "default", None
-        if provider == "openai":
+        if new_account:
+            account = await self._require_new_account(provider, params.get("account"))
+            if provider == "openai" and "profile" in params:
+                profile = params["profile"]
+                if type(profile) is not str or not ENDPOINT_SLUG.fullmatch(profile):
+                    raise invalid_resource_params()
+        elif provider == "openai":
             raw_account = params.get("account", account)
             if (type(raw_account) is not str or not 1 <= len(raw_account) <= 32
                     or not raw_account.isascii()):
@@ -100,31 +109,51 @@ class Logins:
             account = await self._resolve_account(provider, params["account"])
         self._open()
         try:
-            attempt = await self.broker.start(_login_provider(provider), account, profile=profile, owner=self)
+            attempt = await self.broker.start(
+                _login_provider(provider), account, profile=profile, owner=self,
+                new_account=new_account,
+            )
         except AccountLockBusyError:
             if named_accounts:
                 raise _in_progress() from None
             return failure("login_failed", "Could not complete sign-in. Please try again.")
+        except AccountExistsError:
+            raise invalid_resource_params(reason="account_exists") from None
+        except (AccountRegistryBrokenError, AccountRegistryMissingError) as exc:
+            raise closed_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from exc
         self.attempts[provider] = attempt
         if attempt.pending:
             return {"state": "pending", "authorization_url": attempt.authorize_url}
         return attempt.status()
 
-    async def login_start_remote(self, params: dict) -> dict:
+    async def login_start_remote(self, params: dict, *, new_account: bool = False) -> dict:
         """``{account, remote: true}``: a host login finished from another device by ``login_id``."""
-        reference = params["account"]
-        if not isinstance(reference, str) or ":" not in reference:
-            raise invalid_resource_params()
-        canonical = reference.split(":", 1)[0]
-        provider = "claude" if canonical == "anthropic" else canonical
-        if provider not in _SUBSCRIPTION_PROVIDERS or params.get("provider", provider) != provider:
-            raise invalid_resource_params()
-        account = await self._resolve_account(provider, reference)
+        if new_account:
+            provider = params.get("provider")
+            if provider not in _SUBSCRIPTION_PROVIDERS:
+                raise invalid_resource_params()
+            canonical = _login_provider(provider)
+            account = await self._require_new_account(provider, params.get("account"))
+        else:
+            reference = params["account"]
+            if not isinstance(reference, str) or ":" not in reference:
+                raise invalid_resource_params()
+            canonical = reference.split(":", 1)[0]
+            provider = "claude" if canonical == "anthropic" else canonical
+            if provider not in _SUBSCRIPTION_PROVIDERS or params.get("provider", provider) != provider:
+                raise invalid_resource_params()
+            account = await self._resolve_account(provider, reference)
         self._open()
         try:
-            attempt = await self.broker.start(canonical, account, remote=True, owner=self)
+            attempt = await self.broker.start(
+                canonical, account, remote=True, owner=self, new_account=new_account,
+            )
         except AccountLockBusyError:
             raise _in_progress() from None
+        except AccountExistsError:
+            raise invalid_resource_params(reason="account_exists") from None
+        except (AccountRegistryBrokenError, AccountRegistryMissingError) as exc:
+            raise closed_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from exc
         if not attempt.pending:
             return attempt.status()
         reply = {
@@ -182,6 +211,21 @@ class Logins:
     async def login_cancel(self, params: dict, *, openai_allowed: bool = False, remote: bool = False) -> dict:
         attempt = self._attempt(params, openai_allowed=openai_allowed, remote=remote)
         return {"state": "idle"} if attempt is None else await self.broker.cancel(attempt)
+
+    async def _require_new_account(self, provider: str, raw_account: object) -> str:
+        if type(raw_account) is not str or not ENDPOINT_SLUG.fullmatch(raw_account):
+            raise invalid_resource_params()
+        canonical = _login_provider(provider)
+        try:
+            existing = await asyncio.to_thread(self.broker.registered_account, canonical, raw_account)
+        except (
+            AccountRegistryBrokenError, AccountRegistryMissingError, OSError,
+            RecursionError, StorageFormatError, ValueError,
+        ) as exc:
+            raise closed_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from exc
+        if existing is not None:
+            raise invalid_resource_params(reason="account_exists")
+        return raw_account
 
     async def _resolve_account(self, provider: str, reference: object) -> str:
         canonical = _login_provider(provider)

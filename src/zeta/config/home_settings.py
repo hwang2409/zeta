@@ -18,17 +18,20 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import tomlkit
 from tomlkit.exceptions import ParseError, TOMLKitError
+from tomlkit.items import InlineTable
 
 from .._unix_permissions import Absent, private_dir
+from ..core.approval import parse_approval_rule
 from ..core.session_files import (
     SessionError,
     flock_with_deadline,
@@ -37,6 +40,8 @@ from ..core.session_files import (
     require_off_loop_lock,
     write_session_file,
 )
+from ..models.catalog import OpenAIModelName, is_routable_model, known_model_names
+from ..models.classes import PACKAGED_MODEL_CLASSES, is_valid_model_class_name
 from ..telemetry import OTLP_URL
 from .settings import (
     CODEX_PROXY_VERSION,
@@ -49,6 +54,10 @@ from .settings import (
 
 LOCK_NAME = f"{SETTINGS_FILENAME}.lock"
 LOCK_SECONDS = 0.25
+MAX_APPROVAL_RULES = 200
+MAX_APPROVAL_RULE_CHARS = 512
+APPROVAL_RULE_LISTS = ("allow", "ask", "deny")
+_APPROVAL_RULE_KEYS = frozenset(f"approval.rules.{name}" for name in APPROVAL_RULE_LISTS)
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _HEADER = re.compile(rb"[ \t]*\[")  # a table or array-of-tables header line
 _OTEL_HEADER = re.compile(rb"""[ \t]*\[[ \t]*(?:otel|"otel"|'otel')[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?\n?\Z""")
@@ -70,23 +79,40 @@ class HomeSettingsError(Exception):
         self.data = data
 
 
-def get(home: Path) -> dict[str, Any]:
+def get(home: Path, *, include_model: bool = False, include_rules: bool = False) -> dict[str, Any]:
     """The safe projection of ``home``'s settings and their revision."""
     raw = _read_home(home)
     try:
-        settings, home_yolo = _project(raw, home)
+        settings, home_yolo, _ = _project(raw, home, include_model=include_model, include_rules=include_rules)
     except HomeSettingsError:
+        approval: dict[str, Any] = {"default": "unknown"}
+        if include_rules:
+            approval["rules"] = {"allow": [], "ask": [], "deny": []}
         settings = {
             "telemetry": {"source": "unknown", "editable": False},
-            "approval": {"default": "unknown"},
+            "approval": approval,
         }
+        if include_model:
+            settings["model"] = {"default": None, "class": None, "classes": []}
         return {"revision": _revision(raw), "settings": settings, "settings_malformed": True}
     return {"revision": _revision(raw), "settings": settings, "settings_malformed": False, "home_yolo": home_yolo}
 
 
-def update(home: Path, expected_revision: object, changes: object) -> dict[str, Any]:
+def update(
+    home: Path,
+    expected_revision: object,
+    changes: object,
+    *,
+    allow_model: bool = True,
+    allow_rules: bool = True,
+    include_model: bool = False,
+    include_rules: bool = False,
+) -> dict[str, Any]:
     """Apply ``changes`` if the file still has ``expected_revision``."""
-    key, value = _parse_changes(expected_revision, changes, allow_provider=True)
+    key, value = _parse_changes(
+        expected_revision, changes,
+        allow_provider=True, allow_model=allow_model, allow_rules=allow_rules,
+    )
     if key == "telemetry.enabled" and value:
         _require_telemetry_can_start()
     require_off_loop_lock("home settings")
@@ -103,7 +129,9 @@ def update(home: Path, expected_revision: object, changes: object) -> dict[str, 
             if _revision(raw) != expected_revision:
                 raise HomeSettingsError("stale_revision", current_revision=_revision(raw))
             try:
-                current, home_yolo = _project(raw, home)
+                current, home_yolo, current_settings = _project(
+                    raw, home, include_model=include_model, include_rules=include_rules,
+                )
             except HomeSettingsError:
                 if key == "approval.default" and _duplicate_yolo(raw):
                     raise HomeSettingsError("custom_home_setting") from None
@@ -113,6 +141,20 @@ def update(home: Path, expected_revision: object, changes: object) -> dict[str, 
             elif key == "provider":
                 assert isinstance(value, str)
                 candidate = _with_provider(raw, value)
+            elif key == "model.default":
+                if value is not None:
+                    assert isinstance(value, str)
+                    _require_catalog_model(value, current_settings)
+                candidate = _with_top_string(raw, "model", value)
+            elif key == "model.class":
+                if value is not None:
+                    assert isinstance(value, str)
+                    if value not in _known_model_classes(current_settings):
+                        raise HomeSettingsError("invalid_params")
+                candidate = _with_top_string(raw, "model_class", value)
+            elif key in _APPROVAL_RULE_KEYS:
+                assert isinstance(value, list)
+                candidate = _with_approval_rules(raw, key.rsplit(".", 1)[1], value)
             else:
                 telemetry = current["telemetry"]
                 if telemetry["source"] == "custom":
@@ -120,9 +162,19 @@ def update(home: Path, expected_revision: object, changes: object) -> dict[str, 
                 candidate = raw if telemetry["enabled"] == value else _with_telemetry(raw, value is True)
             changed = candidate != raw
             if changed:
-                current, home_yolo = _project(candidate, home)
+                current, home_yolo, updated_settings = _project(
+                    candidate, home, include_model=include_model, include_rules=include_rules,
+                )
                 if key == "approval.default" and current["approval"]["default"] != value:
                     raise HomeSettingsError("custom_home_setting")
+                if key == "model.default" and updated_settings.model != value:
+                    raise HomeSettingsError("custom_home_setting")
+                if key == "model.class" and updated_settings.model_class != value:
+                    raise HomeSettingsError("custom_home_setting")
+                if key in _APPROVAL_RULE_KEYS:
+                    list_name = key.rsplit(".", 1)[1]
+                    if getattr(updated_settings, f"approval_{list_name}") != tuple(value):
+                        raise HomeSettingsError("custom_home_setting")
                 write_session_file(home_fd, SETTINGS_FILENAME, candidate)
         finally:
             os.close(lock_fd)  # closing the descriptor releases the lock
@@ -144,12 +196,28 @@ def _require_telemetry_can_start() -> None:
         raise HomeSettingsError("telemetry_unavailable", detail=str(exc)) from None
 
 
-def parse_changes(expected_revision: object, changes: object) -> tuple[str, bool | str]:
-    """Validate the home-settings v1 wire allowlist (not onboarding's CAS)."""
-    return _parse_changes(expected_revision, changes, allow_provider=False)
+def parse_changes(
+    expected_revision: object,
+    changes: object,
+    *,
+    allow_model: bool = False,
+    allow_rules: bool = False,
+) -> tuple[str, Any]:
+    """Validate the home-settings wire allowlist (not onboarding's CAS)."""
+    return _parse_changes(
+        expected_revision, changes,
+        allow_provider=False, allow_model=allow_model, allow_rules=allow_rules,
+    )
 
 
-def _parse_changes(expected_revision: object, changes: object, *, allow_provider: bool) -> tuple[str, bool | str]:
+def _parse_changes(
+    expected_revision: object,
+    changes: object,
+    *,
+    allow_provider: bool,
+    allow_model: bool = False,
+    allow_rules: bool = False,
+) -> tuple[str, Any]:
     if type(expected_revision) is not str or _REVISION.fullmatch(expected_revision) is None:
         raise HomeSettingsError("invalid_params")
     if type(changes) is not list or len(changes) != 1:
@@ -164,7 +232,62 @@ def _parse_changes(expected_revision: object, changes: object, *, allow_provider
         return key, value
     if allow_provider and key == "provider" and type(value) is str and value in ("claude", "codex", "ollama"):
         return key, value
+    if allow_model and key == "model.default":
+        if value is None:
+            return key, None
+        if type(value) is str and _is_catalog_model_candidate(value):
+            return key, value
+    if allow_model and key == "model.class" and (
+        value is None or (type(value) is str and is_valid_model_class_name(value))
+    ):
+        return key, value
+    if allow_rules and key in _APPROVAL_RULE_KEYS:
+        if type(value) is not list or len(value) > MAX_APPROVAL_RULES:
+            raise HomeSettingsError("invalid_params")
+        for index, item in enumerate(value):
+            if type(item) is not str:
+                raise HomeSettingsError("invalid_params")
+            if len(item) > MAX_APPROVAL_RULE_CHARS:
+                raise HomeSettingsError("invalid_params", reason="invalid_rule", index=index)
+            try:
+                parse_approval_rule(item)
+            except ValueError:
+                raise HomeSettingsError("invalid_params", reason="invalid_rule", index=index) from None
+        return key, list(value)
     raise HomeSettingsError("invalid_params")
+
+
+def _is_catalog_model_candidate(value: str) -> bool:
+    if value.startswith("openai:"):
+        if len(value) > 600:
+            return False
+        try:
+            OpenAIModelName.parse(value)
+        except ValueError:
+            return False
+        return True
+    return is_routable_model(value)
+
+
+def _require_catalog_model(value: str, settings: Settings) -> None:
+    if value.startswith("openai:"):
+        try:
+            parsed = OpenAIModelName.parse(value)
+        except ValueError:
+            raise HomeSettingsError("invalid_params") from None
+        endpoint = settings.openai_endpoints.get(parsed.profile)
+        if endpoint is None or (
+            value not in known_model_names(include_openai=True)
+            and parsed.remote_id not in endpoint.models
+        ):
+            raise HomeSettingsError("invalid_params")
+        return
+    if not is_routable_model(value):
+        raise HomeSettingsError("invalid_params")
+
+
+def _known_model_classes(settings: Settings) -> list[str]:
+    return list(dict.fromkeys((*(settings.model_classes or {}), *PACKAGED_MODEL_CLASSES)))
 
 
 def _revision(raw: bytes) -> str:
@@ -212,15 +335,31 @@ def load_launch_settings(home: Path, project_dir: Path) -> LoadedSettings:
     return load_settings(home=home, project_dir=project_dir, home_bytes=_read_home(home))
 
 
-def _project(raw: bytes, home: Path) -> tuple[dict[str, Any], bool | None]:
+def _project(
+    raw: bytes, home: Path, *, include_model: bool = False, include_rules: bool = False,
+) -> tuple[dict[str, Any], bool | None, Settings]:
     try:
         settings = validate_home_settings(raw, home)
     except (ValueError, TypeError):
         raise HomeSettingsError("settings_malformed") from None
-    return {
+    approval: dict[str, Any] = {"default": "allow" if settings.yolo else "ask"}
+    if include_rules:
+        approval["rules"] = {
+            "allow": list(settings.approval_allow),
+            "ask": list(settings.approval_ask),
+            "deny": list(settings.approval_deny),
+        }
+    projected: dict[str, Any] = {
         "telemetry": telemetry_projection(settings),
-        "approval": {"default": "allow" if settings.yolo else "ask"},
-    }, settings.yolo
+        "approval": approval,
+    }
+    if include_model:
+        projected["model"] = {
+            "default": settings.model,
+            "class": settings.model_class,
+            "classes": _known_model_classes(settings),
+        }
+    return projected, settings.yolo, settings
 
 
 def _known_provider(raw: bytes, home: Path) -> str | None:
@@ -276,6 +415,102 @@ def _with_yolo(raw: bytes, enabled: bool) -> bytes:
         lines.insert(first_table, assignment)
     candidate = b"".join(lines)
     expected["yolo"] = enabled
+    try:
+        if _document(candidate) == expected:
+            return candidate
+    except HomeSettingsError:
+        pass
+    raise HomeSettingsError("custom_home_setting")
+
+
+def _with_top_string(raw: bytes, key: str, value: str | None) -> bytes:
+    """Set or remove one ordinary top-level string key; every other byte stays as it was."""
+    expected = _document(raw)
+    newline = b"\r\n" if b"\r\n" in raw else b"\n"
+    unterminated = bool(raw) and not raw.endswith(b"\n")
+    lines = (raw + newline if unterminated else raw).splitlines(keepends=True)
+    first_table = _first_table(lines, 0)
+    pattern = re.compile(
+        rb"[ \t]*" + key.encode() + rb"""[ \t]*=[ \t]*("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')[ \t]*(?:#[^\r\n]*)?\r?\n?\Z"""
+    )
+    matches = [(i, m) for i, line in enumerate(lines[:first_table]) if (m := pattern.fullmatch(line))]
+    if value is None:
+        if key not in expected:
+            return raw
+        if len(matches) != 1 or type(expected[key]) is not str:
+            raise HomeSettingsError("custom_home_setting")
+        del lines[matches[0][0]]
+        expected.pop(key)
+    else:
+        encoded = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        if key in expected:
+            if expected[key] == value:
+                return raw
+            if len(matches) != 1 or type(expected[key]) is not str:
+                raise HomeSettingsError("custom_home_setting")
+            i, match = matches[0]
+            lines[i] = lines[i][: match.start(1)] + encoded + lines[i][match.end(1) :]
+        else:
+            if matches:
+                raise HomeSettingsError("custom_home_setting")
+            lines.insert(first_table, key.encode() + b" = " + encoded + newline)
+        expected[key] = value
+    candidate = b"".join(lines)
+    if unterminated and candidate.endswith(newline):
+        candidate = candidate[: -len(newline)]
+    try:
+        if _document(candidate) == expected:
+            return candidate
+    except HomeSettingsError:
+        pass
+    raise HomeSettingsError("custom_home_setting")
+
+
+def _with_approval_rules(raw: bytes, list_name: str, rules: list[str]) -> bytes:
+    """Replace one ``[approval].<list_name>`` array while preserving unrelated bytes."""
+    expected = _document(raw)
+    existing_table = expected.get("approval")
+    if existing_table is not None and not isinstance(existing_table, dict):
+        raise HomeSettingsError("custom_home_setting")
+    if not rules and (existing_table is None or list_name not in existing_table):
+        return raw
+    if isinstance(existing_table, dict) and existing_table.get(list_name) == rules:
+        return raw
+    newline = "\r\n" if b"\r\n" in raw else "\n"
+    try:
+        doc = tomlkit.parse(raw.decode("utf-8"))
+    except (TOMLKitError, UnicodeDecodeError):
+        raise HomeSettingsError("settings_malformed") from None
+    arr = tomlkit.array()
+    for rule in rules:
+        arr.append(rule)
+    if "approval" not in doc:
+        snippet_doc = tomlkit.document()
+        table = tomlkit.table()
+        table[list_name] = arr
+        snippet_doc["approval"] = table
+        snippet = snippet_doc.as_string()
+        if newline == "\r\n":
+            snippet = snippet.replace("\r\n", "\n").replace("\n", "\r\n")
+        if not raw:
+            candidate = snippet.encode("utf-8")
+        else:
+            sep = "" if raw.endswith(b"\n") else newline
+            candidate = raw + (sep + snippet).encode("utf-8")
+            if not raw.endswith(b"\n") and candidate.endswith(newline.encode("utf-8")):
+                candidate = candidate[: -len(newline.encode("utf-8"))]
+    else:
+        table = doc["approval"]
+        if not isinstance(table, Mapping):
+            raise HomeSettingsError("custom_home_setting")
+        if not isinstance(table, InlineTable) and list_name not in table:
+            arr.trivia.trail = newline
+        try:
+            table[list_name] = arr
+            candidate = doc.as_string().encode("utf-8")
+        except (TOMLKitError, TypeError):
+            raise HomeSettingsError("custom_home_setting") from None
+    expected.setdefault("approval", {})[list_name] = list(rules)
     try:
         if _document(candidate) == expected:
             return candidate
