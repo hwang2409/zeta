@@ -33,6 +33,7 @@ from zeta.core.context_parts.admission import RequestBudgetExceeded
 from zeta.context_accounting import compact_json_length
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.core.store import ConversationEntry, ConversationStore
+from zeta.runtime.backend_state import PreparedBackendState
 from zeta.runtime.loop.agent import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.providers.anthropic import build_messages_payload
@@ -1279,6 +1280,150 @@ def test_context_calibration_matches_previous_budgets(context_root: Path) -> Non
     assert assembler.calibration_ratio == pytest.approx(1.4)
     assert assembler.trigger_token_budget == 90_000
     assert assembler.estimator_token_budget == 71_428
+
+
+@pytest.mark.asyncio
+async def test_context_calibration_allows_below_one_with_floor_and_guards(
+    tmp_path: Path,
+) -> None:
+    with ConversationStore(tmp_path) as store:
+        store.append_message(
+            with_message_origin(text(MessageRole.USER, "work"), MessageOrigin.USER)
+        )
+        assembler = ContextAssembler(
+            store,
+            token_budget=400_000,
+            retained_tail=1,
+            token_counter=lambda _message: 200_000,
+            safety_margin=0.1,
+        )
+        await assembler.assemble()
+        assembler.begin_provider_attempt([], estimated_tokens=100_000)
+        assembler.record_usage({"input_tokens": 45_000})
+
+        assert assembler.calibration_ratio == pytest.approx(0.45)
+        assert assembler.request_context_tokens == 90_000
+        assert assembler.estimator_token_budget == 888_888
+
+        store.append_message(
+            Message(
+                MessageRole.ASSISTANT,
+                [TextContent("completed")],
+                metadata=assembler.completion_metadata(),
+            )
+        )
+        session_id = store.session_id
+
+        # Repeated low outliers cannot push calibration below the 0.3 floor.
+        for _ in range(20):
+            assembler.begin_provider_attempt([], estimated_tokens=100_000)
+            assembler.record_usage({"input_tokens": 1_000})
+        assert assembler.calibration_ratio >= 0.3
+        assert assembler.calibration_ratio == pytest.approx(0.3, abs=1e-4)
+        assert assembler.estimator_token_budget <= 1_333_333
+
+        # A request reporting more tokens moves the ratio upward and keeps the
+        # exact provider total as the immediate floor.
+        assembler.begin_provider_attempt([], estimated_tokens=200_000)
+        assembler.record_usage({"input_tokens": 200_000})
+        assert assembler.calibration_ratio == pytest.approx(0.65, abs=1e-4)
+        assert assembler.request_context_tokens == 200_000
+
+    # Persisted ratio below 1.0 reloads cleanly, and overflow guards tighten
+    # immediately for both counted and uncounted overflows.
+    with ConversationStore(tmp_path, session_id=session_id) as reopened_store:
+        reopened = ContextAssembler(reopened_store, token_budget=400_000)
+        assert reopened.calibration_ratio == pytest.approx(0.45)
+
+        reopened.begin_provider_attempt([], estimated_tokens=800_000)
+        reopened.record_context_overflow(420_000)
+        assert reopened.calibration_ratio == pytest.approx(0.525)
+        assert reopened.estimator_token_budget == 761_904
+
+        # A counted overflow with a lower observed ratio never loosens calibration.
+        reopened.begin_provider_attempt([], estimated_tokens=800_000)
+        reopened.record_context_overflow(400_000)
+        assert reopened.calibration_ratio == pytest.approx(0.525)
+        assert reopened.estimator_token_budget == 761_904
+
+        reopened.begin_provider_attempt([], estimated_tokens=800_000)
+        reopened.record_context_overflow(None)
+        assert reopened.calibration_ratio == pytest.approx(1.0)
+        assert reopened.estimator_token_budget == 400_000
+
+
+class _ProviderBackend(CompletionBackend):
+    def __init__(self, provider: str) -> None:
+        self.provider = provider
+        self.model = f"{provider}-model"
+
+    def complete(self, messages, tool_schemas, *, control):
+        raise AssertionError("unexpected completion")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "opened_on", "switched_to", "bound_ratio", "observed_ratio"),
+    [
+        # live cross-provider switch: the codex ratio does not transfer
+        pytest.param((0.45, "codex"), "codex", "claude", 1.0, 1.2, id="live-cross-provider"),
+        # account switch on the same provider keeps the measured ratio
+        pytest.param((0.45, "codex"), "codex", "codex", 0.45, 0.825, id="live-same-provider"),
+        # resume on another provider (--force-provider builds the loop on it)
+        pytest.param((0.45, "codex"), "claude", None, 1.0, 1.2, id="resume-cross-provider"),
+        pytest.param((0.45, "codex"), "codex", None, 0.45, 0.825, id="resume-same-provider"),
+        # records written before calibration stored its provider
+        pytest.param((1.3, None), "claude", None, 1.3, 1.25, id="legacy-at-least-one"),
+        pytest.param((0.45, None), "claude", None, 1.0, 1.2, id="legacy-below-one"),
+    ],
+)
+async def test_context_calibration_belongs_to_the_provider_it_was_measured_on(
+    tmp_path: Path,
+    stored: tuple[float, str | None],
+    opened_on: str,
+    switched_to: str | None,
+    bound_ratio: float,
+    observed_ratio: float,
+) -> None:
+    ratio, provider = stored
+    metadata: dict[str, object] = {"context_calibration_ratio": ratio}
+    if provider is not None:
+        metadata["context_calibration_provider"] = provider
+    with ConversationStore(tmp_path) as store:
+        store.append_message(
+            with_message_origin(text(MessageRole.USER, "work"), MessageOrigin.USER)
+        )
+        store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent("done")], metadata=metadata)
+        )
+        session_id = store.session_id
+
+    with ConversationStore(tmp_path, session_id=session_id) as reopened:
+        loop = AgentLoop(
+            _ProviderBackend(opened_on),
+            reopened,
+            token_budget=400_000,
+            skill_catalog=SkillCatalog.empty(),
+        )
+        try:
+            assembler = loop.context_assembler
+            if switched_to is not None:
+                assert assembler.calibration_ratio == pytest.approx(ratio)
+                loop.apply_backend_state(
+                    PreparedBackendState(_ProviderBackend(switched_to), 400_000)
+                )
+            assert assembler.calibration_ratio == pytest.approx(bound_ratio)
+
+            # after a reset the first observation replaces the ratio; a kept
+            # measurement blends with it
+            assembler.begin_provider_attempt([], estimated_tokens=100_000)
+            assembler.record_usage({"input_tokens": 120_000})
+            assert assembler.calibration_ratio == pytest.approx(observed_ratio)
+            assert assembler.completion_metadata()["context_calibration_provider"] == (
+                switched_to or opened_on
+            )
+        finally:
+            await await_or_fail(loop.close(), what="close calibration loop")
 
 
 @pytest.mark.asyncio

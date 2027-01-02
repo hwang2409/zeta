@@ -105,8 +105,9 @@ class HistoryIndex:
     PAGE_LIMIT = 128
     PAGE_BYTES = 1024 * 1024
     # Version 15 writers could stamp current transcript facts on stale rows (16);
-    # 17 rebuilds derived groups to include committed watch receipts.
-    SCHEMA_VERSION = 17
+    # 17 rebuilds derived groups to include committed watch receipts; 18 adds
+    # the calibration provider to warm message facts.
+    SCHEMA_VERSION = 18
     _NAME = "history-index.sqlite3"
     _STAGING_NAME = "history-index.sqlite3.rebuild"
 
