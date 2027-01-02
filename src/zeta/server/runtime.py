@@ -96,7 +96,7 @@ from ..tools._shared.run_work import background_task_row
 from ..upgrade.reopen import claims_root, verify_opened_root
 from ..watch.host_authority import DeploymentGate, host_watch_effects, host_watch_notice
 from .protocol import EventDescriptor
-from .session_visibility import ReadScope
+from .session_visibility import ReadScope, validate_read_scope_mode
 
 BackendFactory = Callable[[str, str | None, Path], tuple[CompletionBackend, str]]
 SessionEventSink = Callable[[str, StreamEvent], None]
@@ -255,6 +255,7 @@ class ServerRuntime:
 
     # one shared object: sibling() copies the reference
     _launch_scope: ReadScope | _LaunchScopeState = _LaunchScopeState.NOT_CAPTURED
+    _read_scope_mode: Literal["launch", "home"] = "launch"
     opening_session_id: str | None = None
 
     def __init__(
@@ -273,7 +274,9 @@ class ServerRuntime:
         max_turns: int | None = None,
         backend_factory: BackendFactory | None = None,
         unix_listener_only: bool = False,
+        read_scope: Literal["launch", "home"] = "launch",
     ) -> None:
+        self._read_scope_mode = validate_read_scope_mode(read_scope)
         self.home = Path(home).expanduser()
         self.account_homes = AccountHomes()
         self.cwd = Path(cwd or Path.cwd()).expanduser().resolve()
@@ -403,7 +406,7 @@ class ServerRuntime:
             "_auto_memory", "cli_yolo", "_max_turns", "_test_scripted_provider",
             "enforce_approvals",
             "backend_factory", "manager", "watch_notice", "retention_event_sink", "retention_wake", "_launch_scope",
-            "role_host",
+            "_read_scope_mode", "role_host",
         ):
             if hasattr(self, name):
                 setattr(runtime, name, getattr(self, name))
@@ -598,9 +601,13 @@ class ServerRuntime:
 
     def _resolve_launch_scope(self) -> ReadScope | _LaunchScopeState:
         """The project identity only: project memory health does not change it."""
+        mode = self._read_scope_mode
+        fallback: ReadScope | _LaunchScopeState = (
+            ReadScope.home(launch_cwd=str(self.cwd)) if mode == "home" else _LaunchScopeState.UNAVAILABLE
+        )
         registry = self.manager.project_registry
         if registry is None:
-            return _LaunchScopeState.UNAVAILABLE
+            return fallback
         try:
             try:
                 registry.root.lstat()
@@ -608,9 +615,12 @@ class ServerRuntime:
                 projects = ()  # no projects/ at all: no project exists, the launch is project-less
             else:
                 projects = registry.list_projects_read_only()
-            return ReadScope.at_launch(projects, self.cwd)
+            scope = ReadScope.at_launch(projects, self.cwd)
+            if mode == "home":
+                scope.mode = "home"
+            return scope
         except (ProjectRegistryError, OSError, ValueError, StorageFormatError):
-            return _LaunchScopeState.UNAVAILABLE
+            return fallback
 
     @property
     def launch_scope(self) -> ReadScope:

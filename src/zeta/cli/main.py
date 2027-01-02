@@ -464,6 +464,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--model", dest="serve_model")
     serve_parser.add_argument("--cwd", help="working directory for new sessions")
     serve_parser.add_argument(
+        "--read-scope",
+        choices=("launch", "home"),
+        default="launch",
+        help="stored-session read scope: launch project only (default) or every session in the home",
+    )
+    serve_parser.add_argument(
         "--approval-reconnect-grace",
         type=int,
         default=90,
@@ -1410,6 +1416,7 @@ def _main(
                 cli_yolo=args.yolo,
                 max_turns=args.max_turns,
                 approval_reconnect_grace=args.approval_reconnect_grace,
+                read_scope=args.read_scope,
             )
             asyncio.run(run_server(server))
             park_finished(command=(entrypoint, *original_argv))
