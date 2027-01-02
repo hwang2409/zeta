@@ -2694,6 +2694,9 @@ def test_codex_cache_affinity_falls_back_without_developer_head() -> None:
         payload = {"model": "gpt-6.2-sol", "instructions": DEVELOPER_SYSTEM_STUB, "input": input_items}
         affinity = json.loads(_cache_affinity_json(payload, [], "gpt-6.2-sol"))
         assert affinity["instructions"] == DEVELOPER_SYSTEM_STUB
+    dev = {"role": "developer", "content": [{"type": "input_text", "text": "dev text"}]}
+    non_gpt6 = {"model": "gpt-5.6-luna", "instructions": "system text", "input": [dev]}
+    assert json.loads(_cache_affinity_json(non_gpt6, [], "gpt-5.6-luna"))["instructions"] == "system text"
 
 
 def test_codex_notification_system_message_is_conversational_history() -> None:

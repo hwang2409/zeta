@@ -342,7 +342,7 @@ def _cache_affinity_json(
     """Build a canonical cache key without changing the request payload."""
 
     static = {key: value for key, value in payload.items() if key != "input"}
-    if static.get("instructions") == DEVELOPER_SYSTEM_STUB:
+    if model.startswith(_DEVELOPER_SYSTEM_PREFIXES):
         # Route by the system text itself, as when it was in `instructions`.
         developer_text = _developer_system_text(payload)
         if developer_text is not None:
