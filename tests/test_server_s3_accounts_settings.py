@@ -98,6 +98,7 @@ def fake_oauth(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     )
     monkeypatch.setattr(provider_login, "ANTHROPIC_REDIRECT_URI", "http://localhost:0/callback")
     monkeypatch.setattr(provider_login, "DEFAULT_CODEX_REDIRECT_URI", "http://localhost:0/auth/callback")
+    # test-contract: seam keep the real macOS keychain out of the login under test
     monkeypatch.setattr(anthropic, "_keychain_claude_tokens", lambda: None)
     return exchanges
 
@@ -266,6 +267,7 @@ async def test_account_set_default_success_and_error_table(
 ) -> None:
     home = await asyncio.to_thread(_setup_home, tmp_path, monkeypatch)
     await asyncio.to_thread(_seed_accounts, home)
+    # test-contract: seam shorten the registry lock wait so timeout is tested without a 1s stall
     monkeypatch.setattr(account_list_resource, "_ACCOUNT_DEFAULT_LOCK_SECONDS", 0.05)
 
     server, reader, writer, hello = await _serve_tcp(home, DEFAULT_FEATURES)
