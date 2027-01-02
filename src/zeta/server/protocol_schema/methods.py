@@ -1197,18 +1197,12 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
         }),
         "result": _object({"lane": _LANE_ROW}, closed=True),
     },
-    "device_pair_complete": {
-        "params": _params({"label": STRING}),
-        "result": _object({"device_id": STRING, "device_token": STRING}, closed=True),
-    },
-    "device_pair_start": {"params": _params(), "result": _object({"code": STRING, "expires_at": STRING}, closed=True)},
     "device_list": {"params": _params(), "result": _object({"devices": _array(_object({
-        "device_id": STRING, "label": STRING, "created_at": STRING, "last_seen_at": STRING, "current": BOOLEAN,
+        "device_id": STRING, "label": STRING, "login": _nullable(STRING), "first_seen_at": _nullable(STRING),
+        "last_seen_at": _nullable(STRING), "blocked": BOOLEAN, "current": BOOLEAN,
     }, closed=True))}, closed=True)},
-    "device_revoke": {
-        "params": {"oneOf": [_params({"device_id": STRING}), _params({"all": {"const": True}})]},
-        "result": _object({"revoked": INTEGER}, closed=True),
-    },
+    "device_revoke": {"params": _params({"device_id": STRING}), "result": _object({"revoked": BOOLEAN}, closed=True)},
+    "device_allow": {"params": _params({"device_id": STRING}), "result": _object({"allowed": BOOLEAN}, closed=True)},
     "upgrade_plan": {"params": _params(), "result": _UPGRADE_PLAN},
     "upgrade_status": {"params": _params(), "result": _UPGRADE_STATUS},
     "upgrade_apply": {

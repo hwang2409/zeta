@@ -225,9 +225,9 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'visible session or for the stored roots in the connection\'s read scope (never the whole home); '
         'no account attribution'
     ),
-    FeatureDescriptor.WEB_DEVICES_V1: (
-        'enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and '
-        '`zeta.device.` WebSocket auth and the `device_*` methods'
+    FeatureDescriptor.WEB_DEVICES_V2: (
+        'enables [web devices](#web-devices-web_devices_v2-feature): the `device_list`, `device_revoke`, '
+        'and `device_allow` methods over the tailnet devices that opened the hosted web app'
     ),
     FeatureDescriptor.WEB_IDENTITY_V1: (
         'adds `web_identity` `{kind, login?}` (kind `tailnet` or `local`) to the `hello` result of a '
