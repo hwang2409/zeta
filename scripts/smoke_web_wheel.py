@@ -1853,6 +1853,10 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         page.set_viewport_size({"width": 844, "height": 200})
         page.wait_for_function("() => innerHeight === 200", timeout=5000)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "M3: horizontal overflow at 844x200"
+        # The app sizes itself to the visual viewport on its resize event (the iOS keyboard case).
+        page.wait_for_function(
+            "() => document.getElementById('composer').getBoundingClientRect().bottom <= innerHeight + .5", timeout=5000
+        )
         kbd_composer = page.locator("#composer").bounding_box()
         kbd_send = page.locator("#send").bounding_box()
         assert kbd_composer and kbd_composer["y"] >= 0 and kbd_composer["y"] + kbd_composer["height"] <= 200.5, (
@@ -2134,7 +2138,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
                 frame = json.loads(raw)
                 if frame.get("method") == "session_history_and_subscribe":
                     join_ids.add(frame["id"])
-                if frame.get("method") == "list_sessions" and drop_from_catalog["name"]:
+                if frame.get("method") in ("list_sessions", "state_sessions") and drop_from_catalog["name"]:
                     list_ids.add(frame["id"])
                 upstream.send(raw)
 
@@ -2148,11 +2152,18 @@ def check_followups(browser, base, tokens, home, release, artifacts):
                     return
                 if fid in list_ids and "result" in frame and drop_from_catalog["name"]:
                     list_ids.discard(fid)
-                    frame["result"]["sessions"] = [
-                        row for row in frame["result"].get("sessions", [])
-                        if row.get("name") != drop_from_catalog["name"]
-                    ]
-                    frame["result"]["next_offset"] = None
+                    # The list reads `state_sessions` (items, title); residency comes from `list_sessions`.
+                    if "items" in frame["result"]:
+                        frame["result"]["items"] = [
+                            row for row in frame["result"]["items"] if row.get("title") != drop_from_catalog["name"]
+                        ]
+                        frame["result"]["next_cursor"] = None
+                    else:
+                        frame["result"]["sessions"] = [
+                            row for row in frame["result"].get("sessions", [])
+                            if row.get("name") != drop_from_catalog["name"]
+                        ]
+                        frame["result"]["next_offset"] = None
                     client.send(json.dumps(frame))
                     return
                 client.send(raw)

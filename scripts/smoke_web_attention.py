@@ -113,15 +113,15 @@ def check_queue(page, project, root, owner_id, ids, writes, home, artifacts, pag
     expect(first_meta.locator("time")).to_be_visible()
     assert not _HEX32.search(first_meta.inner_text()), f"raw id in action row meta: {first_meta.inner_text()!r}"
     # m2 + m3 + m4 + Nit 3: truncated note sits right after cut why, options/rec are capped, Escape closes.
-    # m-1: opening an inbox reply form must keep the desktop sidebar width stable.
-    before_sidebar = page.locator("#catalog").bounding_box()
+    # m-1: opening an inbox reply form must keep the inbox view width stable.
+    before_sidebar = page.locator("#project-inbox").bounding_box()
     long_btn = page.get_by_role("button", name="Review actions: Long why decision")
     long_li = rows.locator("> li", has=long_btn)
     long_btn.click()
     expect(long_li.locator("#inbox-compose")).to_be_visible()
-    after_sidebar = page.locator("#catalog").bounding_box()
+    after_sidebar = page.locator("#project-inbox").bounding_box()
     assert before_sidebar and after_sidebar and abs(after_sidebar["width"] - before_sidebar["width"]) <= 1.0, (
-        f"m-1: sidebar widened on inbox reply form open: {before_sidebar['width']:.1f} -> {after_sidebar['width']:.1f}"
+        f"m-1: inbox widened on reply form open: {before_sidebar['width']:.1f} -> {after_sidebar['width']:.1f}"
     )
     long_question = long_li.locator("#inbox-question")
     expect(long_question.locator(".question-why")).to_have_text(_LONG_WHY)
@@ -246,7 +246,7 @@ def check_queue(page, project, root, owner_id, ids, writes, home, artifacts, pag
     # m-2: confirmation stays inside the visible viewport after acting on a lower row.
     fb_vis = page.evaluate("""() => {
       const fb = document.getElementById('inbox-feedback');
-      const cat = document.getElementById('catalog');
+      const cat = document.getElementById('project-inbox');
       if (!fb || !cat) return null;
       const r = fb.getBoundingClientRect();
       const c = cat.getBoundingClientRect();
@@ -652,6 +652,8 @@ def check_background_work(browser):
                     expect(poll_page.locator("#session-status")).to_have_text(
                         "Ready · 1 background task running", timeout=10000
                     )
+                    # The inbox view reloads its list when it opens again; review the same item.
+                    poll_page.get_by_role("button", name="Review actions: Background FYI").click()
                     expect(poll_page.get_by_role("button", name="Reply and close")).to_be_disabled()
                     polls_before = poll_state["agent_polls"]
                     poll_state["wake_events"].clear()
@@ -937,8 +939,13 @@ def check_attention(browser, base, tokens, home, artifacts):
 
         check_card_switch_no_detail_rpc(context, base, tokens, project)
         check_unknown_session_fallback(context, base, tokens, project)
+        live_id = owner.locator("#session-meta").inner_text().split(" · ")[0]
         check_queue(owner, project, root, owner_id, ids, writes, home, artifacts, page_errors)
         check_missing_card_feature(context, base, tokens, project)
+        # The inbox is its own view now: return to the session view before writing.
+        owner.get_by_role("navigation", name="App").get_by_role("link", name="Sessions").click()
+        owner.locator(f'.session-select[data-session="{live_id}"]').click()
+        expect(owner.locator("#access")).to_have_text("Live · owner", timeout=15000)
         # A detached control retained across selection must not send to the old
         # root or to a newly opened one, regardless of its disabled DOM state.
         draft.fill("Fixture approval")

@@ -130,7 +130,7 @@ const work = workspace((reload, method) => {
 });
 
 // The list reads `state_sessions`; residency and ownership come from `list_sessions` rows.
-async function listed(rows, {complete, startedAt}) {
+async function listed(rows, {complete, seenIds, startedAt}) {
   rememberCatalogRows(rows);
   resume.rerender();
   inbox.rememberSessions(rows);
@@ -149,7 +149,9 @@ async function listed(rows, {complete, startedAt}) {
     if (row) fresh.push(row);
   }
   rememberCatalogRows(fresh);
-  const presentIds = complete ? new Set(rows.map((row) => row.session_id)) : null;
+  // A stored-state read can lag a session opened a moment ago: a session that `list_sessions` still
+  // returns is present, so its saved reading position and ownership stay.
+  const presentIds = complete ? new Set([...seenIds, ...fresh.map((row) => row?.session_id)]) : null;
   work.syncRows(fresh, {presentIds, listed: rows.length > 0, startedAt});
 }
 
@@ -215,7 +217,10 @@ async function applyRoute(rawRoute, {replaceOnMissing = false, projectHint = nul
   }
   let row = null;
   if (route.session && work.id !== route.session) {
-    row = await findSessionRow(state, route.session, projectHint ?? knownSessions.get(route.session)?.project_id);
+    // A row the last list read returned opens at once; a deep link or an older row reads a fresh one.
+    const known = knownSessions.get(route.session);
+    row = typeof known?.resident === "boolean" ? known :
+      await findSessionRow(state, route.session, projectHint ?? known?.project_id);
     if (stale()) return null;
     if (!row) {
       $("list-status").textContent = "Session from link was not found on this server.";
@@ -326,7 +331,8 @@ function offline(message = "", {transient = false, retry = false, countdown = ""
   knownSessions.clear();
   inbox.attach(null);
   resume.attach(null);
-  notify.attach(null);
+  // A short outage keeps the alert controls and recent notices in place; the next hello re-reads them.
+  if (!transient) notify.attach(null);
   work.offline();
   setConnection("Offline", "offline");
   if (transient && signedInAs) renderIdentity(true);

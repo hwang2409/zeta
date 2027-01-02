@@ -69,6 +69,8 @@ export function sessionsList({onOpen, onRows, emptyHint}) {
   const projectNames = new Map();
   let state = null;
   let rows = [];
+  // Every id the last full read returned, including rows hidden as outside the launch scope.
+  let seenIds = new Set();
   let next = null;
   let pages = 1;
   let query = "";
@@ -232,6 +234,7 @@ export function sessionsList({onOpen, onRows, emptyHint}) {
         await loadProjects(target).catch(() => {});
       }
       const collected = append ? [...rows] : [];
+      const seen = new Set(append ? seenIds : []);
       let cursor = append ? next : null;
       const count = append ? 1 : pages;
       let loaded = 0;
@@ -244,6 +247,7 @@ export function sessionsList({onOpen, onRows, emptyHint}) {
         if (!Array.isArray(result?.items)) throw new Error("Invalid session page");
         for (const item of result.items) {
           if (typeof item?.session_id !== "string") continue;
+          seen.add(item.session_id);
           const row = catalogRow(item);
           if (target.readScope === "launch" && row.in_scope === false) continue;
           collected.push(row);
@@ -253,12 +257,13 @@ export function sessionsList({onOpen, onRows, emptyHint}) {
         if (!cursor) break;
       }
       rows = collected;
+      seenIds = seen;
       next = cursor;
       pages = append ? pages + 1 : Math.max(1, loaded);
       delete groupsRoot.dataset.stale;
       showScope(rows);
       render();
-      onRows(rows, {complete: !next && !query, startedAt});
+      onRows(rows, {complete: !next && !query, seenIds: seen, startedAt});
     } catch {
       if (state !== target || mine !== seq) return;
       if (rows.length) {

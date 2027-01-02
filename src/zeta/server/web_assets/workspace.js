@@ -323,7 +323,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       return;
     }
     const count = fulfilled.reduce((sum, r) => sum + (Array.isArray(r.value?.items) ? r.value.items.length : 0), 0);
-    const inboxOpen = Boolean($("project-inbox")?.open);
+    const inboxOpen = $("project-inbox")?.hidden === false;
     const capped = count > 0 && bgPolls >= bgMaxPolls;
     s.unloadWork = capped ? 0 : count;
     if (s.turn === "idle" && (!fromTimer || inboxOpen)) {
