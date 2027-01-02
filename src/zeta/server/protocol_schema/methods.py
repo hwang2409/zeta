@@ -1337,6 +1337,19 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             closed=True,
         ),
     },
+    "session_close": {
+        "params": _params({"session_id": _TEXT}, {"stop_work": BOOLEAN}),
+        "result": _object({
+            "session_id": STRING,
+            "stopped": _object(
+                {
+                    "children": {"type": "integer", "minimum": 0},
+                    "tasks": {"type": "integer", "minimum": 0},
+                },
+                closed=True,
+            ),
+        }),
+    },
     **{name: {"params": params, "result": result} for name, (params, result) in {
         **_STATE, **_TELEMETRY, **_SESSION,
     }.items()},

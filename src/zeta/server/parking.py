@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .connections import last_turn_outcome
 from .protocol import EventDescriptor
@@ -116,17 +117,74 @@ class ParkedPairs:
 
     def close(
         self, control: ServeControl, settlement_timeout: float | None = None
-    ) -> None:
+    ) -> asyncio.Task[None] | None:
         """Close a parked pair now; its turn ends ``disconnect``."""
-        if control in self._controllers.parked_controls():
-            session_id = control.runtime.session_id
-            task = self._controllers.retire(self._controllers.record_for(control), settlement_timeout)
-            # The close releases the resident slot even when cleanup fails.
-            self._publish(
-                control,
-                {"session_id": session_id, "state": "closed", "pending_approvals": 0},
-                after=task,
+        if control not in self._controllers.parked_controls():
+            return None
+        session_id = control.runtime.session_id
+        task = self._controllers.retire(self._controllers.record_for(control), settlement_timeout)
+        # The close releases the resident slot even when cleanup fails.
+        self._publish(
+            control,
+            {"session_id": session_id, "state": "closed", "pending_approvals": 0},
+            after=task,
+        )
+        return task
+
+    async def make_room_for(
+        self,
+        client: Any,
+        target: SessionController | None = None,
+        *,
+        target_id: str | None = None,
+    ) -> None:
+        """Before a swap that parks ``client``'s current session would exceed
+        the parked limit, verify outgoing park preconditions and auto-close
+        its least recently used idle parked session."""
+        if "session_park" not in client.features:
+            return
+        controllers = self._controllers
+        multi = controllers.controller_mode == "multi"
+        current = controllers.session_of(client) if multi else controllers.attached()
+        if current is None or current is target or current.runtime.opened is None:
+            return
+        resolved_target_id = (
+            target_id
+            if target_id is not None
+            else (
+                target.runtime.session_id
+                if target is not None and target.runtime.opened is not None
+                else None
             )
+        )
+        if current.runtime.session_id == resolved_target_id:
+            return
+        if multi:
+            controllers.require_lifecycle_idle(current)
+            if current.control.unhealthy():
+                return
+        if not keeps_resident(current.control):
+            return
+        await self.make_room(client, target=target)
+
+    async def make_room(
+        self, connection: object, *, target: SessionController | None = None
+    ) -> None:
+        """Before ``connection`` would exceed its parked limit, auto-close its
+        least recently used idle parked session (never one with running work)."""
+        while True:
+            idle = self._controllers.next_evictable_parked(
+                connection,
+                target=target,
+                is_idle=lambda record: not record.control.holds_work() and not keeps_lanes(record.control),
+            )
+            if idle is None:
+                return
+            task = self.close(idle.control)
+            if task is None:
+                return
+            with contextlib.suppress(Exception):  # _report_close logs it; finally already freed the slot
+                await asyncio.shield(task)
 
     async def claim(
         self, keep: bool, *, reconnect: bool, require_host_binding: bool

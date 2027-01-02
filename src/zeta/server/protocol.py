@@ -304,6 +304,8 @@ class ErrorDescriptor(Enum):
     WEB_DEVICES_UNAVAILABLE = (
         -32005, "web_devices_unavailable", "the home is below the web-devices storage epoch, or its devices file is refused",
     )
+    SESSION_BUSY = (-32004, "session_busy", "session has active work; pass stop_work: true to close it")
+    SESSION_NOT_OWNED = (-32003, "session_not_owned", "the session is not attached to or parked by this connection")
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -469,6 +471,7 @@ class FeatureDescriptor(StrEnum):
     UPGRADE_V1 = "upgrade_v1"
     HOME_READ_SCOPE_V1 = "home_read_scope_v1"
     STATE_SESSIONS_QUERY_V1 = "state_sessions_query_v1", ("state_read_v1",)
+    SESSION_CLOSE_V1 = "session_close_v1"
     ACCOUNT_ADD_V1 = "account_add_v1", ("account_list_idle_v1",)
     ACCOUNT_DEFAULT_V1 = "account_default_v1"
     HOME_SETTINGS_MODEL_V1 = "home_settings_model_v1", ("home_settings_v1",)
