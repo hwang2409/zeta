@@ -7,13 +7,15 @@ owner and the observers faster than one loop turn can write them.
 from __future__ import annotations
 
 import asyncio
+import functools
+import socket
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from tests.support.fake_backend import PerActorFakeBackend, ScriptedTurn
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.replay_transport import (
     ReplayClient,
     Transport,
@@ -23,12 +25,24 @@ from tests.support.replay_transport import (
 from tests.support.sockets import short_socket_path
 from zeta.protocol.types import TextContent, ToolCall
 from zeta.server import ZetaServer, session_replay
+from zeta.server import transport as serve_transport
+from zeta.server.protocol import EventDescriptor
 from zeta.server.server import _Client
+from zeta.server.session_replay import output as replay_output
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
 TRANSPORTS: tuple[Transport, ...] = ("unix", "websocket")
 FEATURES = ("session_replay_seq", "child_runs", "child_run_events", "child_recovery")
+
+
+@pytest.fixture(autouse=True)
+def _keepalive_pings_without_a_pong_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These clients share serve's loop, so the kernel buffers a whole burst ahead of them and
+    a pong waits behind it. On a slow runner that lag passes the 20 s pong deadline and serve
+    closes a fast reader mid-burst, which is not the eviction under test (ZETA-657)."""
+    # test-contract: seam serve still pings; an in-process client's pong lag is serve's own load
+    monkeypatch.setattr(serve_transport, "serve", functools.partial(serve_transport.serve, ping_timeout=None))
 
 
 def _server(tmp_path: Path, transport: Transport, width: int) -> ZetaServer:
@@ -212,6 +226,83 @@ async def test_a_stuck_observer_is_still_evicted_within_the_record_cap(
         await server.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", TRANSPORTS)
+async def test_a_write_older_than_the_stall_time_keeps_up_while_its_peer_reads(
+    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy loop or host makes a fast peer's write wait past the stall time; only a
+    peer that reads none of its backlog for that long has stopped (ZETA-657)."""
+    # test-contract: seam a short stall time stands in for a slow runner
+    monkeypatch.setattr(replay_output, "WRITER_STALL_SECONDS", 0.05)
+    server = _server(tmp_path, transport, 1)
+    await server.start()
+    clients: list[ReplayClient] = []
+    try:
+        owner = await connect_replay(server, transport)
+        clients.append(owner)
+        await negotiate(owner, extra=FEATURES, protocol_version="1.2")
+        created = await owner.request(2, "new_session", {"provider": "codex"})
+        session_id = created["result"]["session"]["session_id"]
+        assert "error" not in await owner.request(3, "session_history_and_subscribe", {"session_id": session_id})
+        observer = await _joined(server, transport, session_id, observer=True)
+        clients.append(observer)
+        connections = server.connections
+        state = next(state for state in connections._connections.values() if state.role == "observer")
+        output, stream = state.output, connections.replay.stream_id(state.connection)
+        assert output is not None and stream is not None
+        transport_buffer = state.connection.writer.transport
+        # test-contract: seam a write waits until its peer read the whole backlog, so one read cannot end it
+        transport_buffer.set_write_buffer_limits(high=512_000, low=0)
+        peer_socket = observer.writer.transport
+
+        def pending() -> bool:
+            return output.current_write is not None and not output.current_write.done()
+
+        # small fixed kernel buffers on both ends: the kernel fills with a few KB of the backlog at
+        # once, so the server transport's own buffer passes its high mark and stops moving while
+        # the peer is paused, on any kernel (Linux TCP loopback autotunes them to MBs, which hid
+        # every write from the peer)
+        peer_socket.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        transport_buffer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        # the observer's socket reads nothing while frames arrive, so one write waits on its peer
+        peer_socket.pause_reading()
+        # publish until a write waits, at most 8 MB: far past the 512 KB high mark plus the
+        # kernel buffers
+        for published in range(48_000, 8_000_000, 48_000):
+            connections.publish_connection(
+                state.connection, EventDescriptor.ASSISTANT_DELTA, session_id, delta="x" * 48_000,
+            )
+            await asyncio.sleep(0)
+            if pending():
+                break
+        assert pending(), (
+            f"no write waited on the peer after {published} bytes: "
+            f"transport holds {transport_buffer.get_write_buffer_size()}"
+        )
+        # test-contract: latency the stall rule ages a pending write on the loop clock
+        await asyncio.sleep(0.1)
+        assert not connections._stream_keeps_up(stream), "a peer that read nothing keeps up"
+        unread = transport_buffer.get_write_buffer_size()
+        # the peer reads again, and stops once the server's backlog moved
+        peer_socket.resume_reading()
+        try:
+            # the kernel's window update or retransmit takes real time: wait on bytes, not turns
+            async with asyncio.timeout(hang_guard(10)):
+                while transport_buffer.get_write_buffer_size() >= unread:
+                    await asyncio.sleep(0)
+        except TimeoutError:
+            pass
+        peer_socket.pause_reading()
+        assert transport_buffer.get_write_buffer_size() < unread, "the peer's read moved no bytes"
+        assert pending(), "the write finished: the peer read its whole backlog"
+        assert connections._stream_keeps_up(stream), "a peer that reads its backlog was called stalled"
+    finally:
+        for client in clients:
+            await client.close()
+        await server.close()
+
+
 def test_burst_room_spares_only_a_fast_largest_holder(monkeypatch: pytest.MonkeyPatch) -> None:
     """Past the normal global record cap the largest holder is the victim, as on main,
     unless it is a stream that keeps up: burst room is not a new global order."""
@@ -264,3 +355,22 @@ def test_a_scope_charge_without_a_stalled_stream_never_ends_itself(monkeypatch: 
     scope = session_replay.ReplayScopeId.top("scope")
     assert replay.reserve(scope, 1, keeps_up) is None, "a scope charge ended the session's streams"
     assert replay.reserve("slow-join", 1, keeps_up) == "slow-join", "a slow join past the normal cap did not end itself"
+
+
+@pytest.mark.asyncio
+async def test_the_websocket_replay_client_answers_a_serve_keepalive_ping(tmp_path: Path) -> None:
+    """Serve pings an idle websocket after 20 s; a slow run must read on past it."""
+    server = _server(tmp_path, "websocket", 1)
+    await server.start()
+    client = await connect_replay(server, "websocket")
+    try:
+        await negotiate(client)
+        assert server._websocket is not None and server._websocket.server is not None
+        (connection,) = server._websocket.server.connections
+        # the library keepalive writes this same frame once a connection is open ping_interval seconds
+        pong = await connection.ping(b"keepalive")
+        assert "result" in await client.request(2, "status", {})
+        await await_or_fail(pong, what="the replay client answers the ping")
+    finally:
+        await client.close()
+        await server.close()
