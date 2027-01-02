@@ -436,7 +436,9 @@ export function sessionsList({onOpen, onRows, emptyHint}) {
     group.loadingMore = true;
     render();
     try {
-      await fetchGroupPage(target, group, morePageSize);
+      // The first page starts at the group's newest row, so it also covers the rows already shown.
+      const limit = group.cursor === undefined ? Math.min(200, group.rows.length + morePageSize) : morePageSize;
+      await fetchGroupPage(target, group, limit);
       rememberRows(target);
     } catch {
       if (state === target) status.textContent = `Could not load more sessions of ${group.label}. Try again.`;
