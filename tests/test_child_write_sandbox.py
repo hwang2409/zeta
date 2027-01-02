@@ -157,6 +157,7 @@ def test_user_git_config_entries_are_kept_and_children_off_still_get_the_git_env
     [result] = run(layout, off, work, "env; git config user.name")
     stdout = result["structuredContent"]["stdout"]
     assert "GIT_CONFIG_COUNT=4\n" in stdout and "GIT_CONFIG_KEY_3=maintenance.auto\n" in stdout
+    assert "GIT_OPTIONAL_LOCKS=0\n" in stdout
     assert stdout.endswith("kept\n")
     assert result["structuredContent"]["sandbox"] == {"state": "off", "reason": None}
     assert "zeta sandbox: off; writes are not restricted." in result["content"][0]["text"]
@@ -619,3 +620,15 @@ def test_child_bash_inside_code_enforces_the_write_sandbox(layout: Layout) -> No
     }
     assert (work / "ok").exists()
     assert not (layout.checkout / "x").exists()
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt profile")
+def test_child_runs_readonly_setuid_ps_under_seatbelt(layout: Layout) -> None:
+    """S5: read-only setuid /bin/ps runs under the Seatbelt profile."""
+    work = layout.t / "fake" / "work"
+    work.mkdir()
+    scope = enforced(layout.scope(work))
+    [result] = run(layout, scope, work, f"/bin/ps -p {os.getpid()} -o pid=")
+    assert code(result) == 0, stderr(result)
+    assert result["structuredContent"]["stdout"].strip() == str(os.getpid())

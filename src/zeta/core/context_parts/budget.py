@@ -19,6 +19,7 @@ class ContextRequestBudget:
         self,
         records: Sequence[ContextCalibrationRecord],
         *,
+        backend: object,
         provider_limit: int,
         safety_margin: float,
         normal_target_ratio: float,
@@ -32,6 +33,7 @@ class ContextRequestBudget:
             normal_target_ratio=normal_target_ratio,
             emergency_target_ratio=emergency_target_ratio,
         )
+        self.bind_backend(backend)
         self.provider_budgets = self.calibration.provider_budgets
         self.provider_attempt_estimate: int | None = None
         # set by a too-long request until the next dispatch: the one overflow
@@ -54,6 +56,9 @@ class ContextRequestBudget:
     def update_provider_limit(self, provider_limit: int) -> None:
         self.calibration.update_provider_limit(provider_limit)
         self.provider_budgets = self.calibration.provider_budgets
+
+    def bind_backend(self, backend: object) -> None:
+        self.calibration.bind_provider(getattr(backend, "provider", None))
 
     def count_messages(self, messages: Sequence[Message]) -> int:
         return sum(self._token_counter(message) for message in messages)
@@ -111,13 +116,12 @@ class ContextRequestBudget:
         if estimate is None:
             return
         # the rejected request proves only that the real limit is lower, not
-        # by how much (the window or the clamped calibration can overstate it):
-        # the one retry evicts to the floor
+        # by how much (the window can overstate it, or a low calibration ratio
+        # can understate the token count): the one retry evicts to the floor
         self._overflow_retry = True
-        if provider_prompt_tokens:
-            self.provider_budgets = self.calibration.calibrate(
-                estimate, provider_prompt_tokens
-            )
+        self.provider_budgets = self.calibration.calibrate_overflow(
+            estimate, provider_prompt_tokens
+        )
 
     def completion_metadata(self, usage: Mapping[str, Any]) -> dict[str, Any]:
         return self.calibration.completion_metadata(
