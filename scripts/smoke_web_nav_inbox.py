@@ -249,6 +249,9 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
         page.go_back()
         expect(page.locator("#connection")).to_have_text("Connected")
         expect(page.locator("#approval-panel")).to_be_hidden()
+        # At 390 px Approvals with nothing pending sits under More.
+        expect(open_approvals).to_be_hidden()
+        page.locator("#head-toggle").click()
         expect(open_approvals).to_be_visible()
         assert _hash_params(page.url).get("session") == [stored_sid]
         assert "panel" not in _hash_params(page.url)
