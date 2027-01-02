@@ -95,6 +95,7 @@ _MODULES = {
     "zeta.subscription_proxy.codex_child": PTY,
     "zeta.server.server": SOCKETS,
     "zeta.server.transport": SOCKETS,
+    "zeta.server.web.access": SOCKETS,
     "zeta.remote.bridge": SOCKETS,
     "zeta.remote.host": SOCKETS,
     "zeta.locking": FILE_LOCKS,
