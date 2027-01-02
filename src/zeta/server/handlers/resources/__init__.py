@@ -12,6 +12,7 @@ from .. import (
     session_takeover,
     upgrade,
     watch,
+    web_push,
 )
 from . import (
     account_list,
@@ -91,4 +92,5 @@ FAMILIES = (
     upgrade,
     session_close,
     session_takeover,
+    web_push,
 )

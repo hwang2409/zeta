@@ -710,6 +710,11 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
 | `session_close` | `1.2` | `session_close_v1` | `controller_write` | no |
 | `session_takeover` | `1.2` | `session_takeover_v1` | `controller_write` | no |
+| `web_push_config` | `1.1` | `web_push_v1` | `controller_read` | no |
+| `web_push_subscribe` | `1.1` | `web_push_v1` | `controller_write` | no |
+| `web_push_unsubscribe` | `1.1` | `web_push_v1` | `controller_write` | no |
+| `web_push_test` | `1.1` | `web_push_v1` | `controller_write` | no |
+| `web_presence` | `1.1` | `web_push_v1` | `controller_read` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -5703,6 +5708,66 @@ retired pairing tokens) reads as empty and is replaced on the first write. A
 malformed, oversized, or unsafe file is refused with one warning that names no
 content; no tailnet device is admitted until it is fixed or removed.
 
+### web push (`web_push_v1` feature)
+
+| method | since | feature | access |
+| --- | --- | --- | --- |
+| `web_push_config` | `1.1` | `web_push_v1` | `controller_read` |
+| `web_push_subscribe` | `1.1` | `web_push_v1` | `controller_write` |
+| `web_push_unsubscribe` | `1.1` | `web_push_v1` | `controller_write` |
+| `web_push_test` | `1.1` | `web_push_v1` | `controller_write` |
+| `web_presence` | `1.1` | `web_push_v1` | `controller_read` |
+
+A serve that hosts the web app (`--web`) on a home at the `web_devices_v2`
+epoch sends Web Push (RFC 8030) to the browsers the owner subscribed, so an
+alert reaches a phone or desktop with no tab open. The methods work only on
+the hosted app's socket; any other transport gets `-32005`
+`web_push_unavailable`. Each subscription is bound to the socket's device
+(`local` for This Mac).
+
+- `web_push_config {}` returns `{public_key, subscriptions: [{subscription_id,
+  device_id, push_host, kinds, created_at, last_ok_at}]}`. `public_key` is the
+  VAPID application server key (base64url P-256 point) for
+  `PushManager.subscribe`. A listing shows the push service host only, never
+  an endpoint or key.
+- `web_push_subscribe {endpoint, keys: {p256dh, auth}, kinds}` returns
+  `{subscription_id}`. `endpoint` is a public `https` URL of at most 2048
+  characters (no credentials, fragment, loopback, private, or link-local
+  host); `p256dh` a base64url P-256 uncompressed point; `auth` a base64url
+  16-byte secret; `kinds` a non-empty subset of `attention` (decision and
+  deferred items), `fyi` (answer and decided notes), `completion`, `error`,
+  `approval`. The same endpoint again replaces its keys, kinds, and device.
+  Errors: `-32602` with `data.reason` `invalid_endpoint`, `invalid_keys`,
+  `invalid_kinds`, or `subscription_limit` (64 stored).
+- `web_push_unsubscribe {subscription_id}` returns `{removed}`.
+- `web_push_test {subscription_id}` sends one test message and returns
+  `{sent, status}`: `status` is the push service's HTTP status (`0`: not
+  reachable). An unknown id is `-32602` `unknown_subscription`.
+- `web_presence {visible}` returns `{}`. It is connection-local: while a
+  socket reported `visible: true` in the last 30 seconds, its device gets no
+  push, because the visible tab alerts through `operator_notification`.
+
+What is sent: each `operator_notification` of a root this serve holds
+(`completion`, `error`, `approval`), and each new attention item in the home
+(`attention` or `fyi`), found by a `state_attention` scan every 15 seconds
+past a stored `created_ns` watermark, so a restart neither repeats nor drops
+an item and two serves on one home never both send it. The first scan on a
+home sets the watermark and sends no backlog. The message is `aes128gcm`
+(RFC 8291) with a VAPID (RFC 8292) `Authorization` header, `TTL: 3600`; its
+plaintext is `{kind, session_id?, attention_id?, title}` (`title` at most 80
+characters: the session name or the attention item title; `kind` `test` for
+`web_push_test`). The service worker `/sw.js` shows fixed text per kind and
+opens `/#session=<id>` or `/#attention=<id>`. A `404` or `410` answer deletes
+the subscription; a signed-out device's subscriptions are deleted by
+`device_revoke`, or at the next send after a CLI or TUI sign-out.
+
+Storage: `$ZETA_HOME/run/web-push-vapid.pem` (the VAPID private key, made on
+first use) and `$ZETA_HOME/run/web-push.json` (`{"version": 1,
+"subscriptions": [...], "attention_ns"}`), both `0600`, written under
+`run/web-push.lock`. A linked, shared, foreign, malformed, or oversized file
+is refused and push stays off (`web_push_unavailable`) until it is fixed or
+removed. The TUI has no push; it alerts with OSC 9 and BEL.
+
 ## errors
 
 Error responses use standard JSON-RPC codes where applicable. Each emitted variant selects one registered descriptor.
@@ -5820,6 +5885,7 @@ Error descriptors are:
 | `fleet_remote_root` | `-32602` | `fleet_remote_root` | the fleet root is on another machine; read it through that machine's serve |
 | `model_unavailable` | `-32005` | `model_unavailable` | the serving account's current model list does not include the requested model |
 | `web_devices_unavailable` | `-32005` | `web_devices_unavailable` | the home is below the web-devices storage epoch, or its devices file is refused |
+| `web_push_unavailable` | `-32005` | `web_push_unavailable` | push needs the hosted web app's socket, a home at the web-devices storage epoch, and unrefused push files |
 | `session_busy` | `-32004` | `session_busy` | session has active work; pass stop_work: true to close it |
 | `session_not_owned` | `-32003` | `session_not_owned` | the session is not attached to or parked by this connection |
 | `holder_unreachable` | `-32004` | `holder_unreachable` | the session's holder cannot be asked to release it |
@@ -7032,6 +7098,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `account_login_remote_v1` | `account_list_idle_v1`, `login_callback_submit_v1` | none | enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): `login_start {account, remote: true}` and `login_complete` by `login_id` |
 | `web_devices_v2` | none | none | enables [web devices](#web-devices-web_devices_v2-feature): the `device_list`, `device_revoke`, and `device_allow` methods over the tailnet devices that opened the hosted web app |
 | `web_identity_v1` | none | none | adds `web_identity` `{kind, login?}` (kind `tailnet` or `local`) to the `hello` result of a hosted web app socket (see [Packaged web client](#packaged-web-client)) |
+| `web_push_v1` | none | none | enables [web push](#web-push-web_push_v1-feature): `web_push_config`, `web_push_subscribe`, `web_push_unsubscribe`, `web_push_test`, and `web_presence` on the hosted web app socket, and Web Push for operator notices and new attention items |
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 | `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |
 | `state_sessions_query_v1` | `state_read_v1` | none | `state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and session rows add `preview` (at most 160 code points) and `cwd` |

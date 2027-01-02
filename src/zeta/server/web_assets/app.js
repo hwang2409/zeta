@@ -6,9 +6,10 @@ import {resumeView, resumeFeatures} from "./resume.js";
 import {childrenView} from "./children.js";
 import {notifyView, notifyFeatures} from "./notify.js";
 import {devicesView, devicesFeatures} from "./devices.js";
+import {pushView, pushFeatures} from "./push.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["web_identity_v1", "multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures, ...devicesFeatures];
+const features = ["web_identity_v1", "multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures, ...devicesFeatures, ...pushFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 const sessionIdPattern = /^[a-f0-9]{32}$/;
@@ -100,6 +101,7 @@ const notify = notifyView(
   (sessionId) => Boolean(work.viewingSession && work.id === sessionId && !children.isOpen()),
 );
 const devices = devicesView();
+const push = pushView();
 const work = workspace((reload, method) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
@@ -372,6 +374,7 @@ function offline(message = "", keepRows = false, {transient = false, retry = fal
   resume.attach(null);
   notify.attach(null);
   devices.attach(null);
+  push.attach(null);
   work.offline();
   setConnection("Offline", "offline");
   if (transient && signedInAs) renderIdentity(true);
@@ -655,6 +658,7 @@ async function negotiate(state, restoring = false) {
     inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role: "controller"});
     notify.attach({features: state.features});
     devices.attach(state);
+    push.attach(state);
     setConnection("Connected", "online");
     const identity = result?.web_identity;
     signedInKind = identity?.kind === "tailnet" && typeof identity.login === "string" ? "tailnet" : "local";
