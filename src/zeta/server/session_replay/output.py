@@ -41,14 +41,14 @@ if TYPE_CHECKING:
 # a peer that has read none of its pending write's bytes for this long has stopped reading
 WRITER_STALL_SECONDS = 1.0
 
+logger = logging.getLogger(__name__)
+
 
 def unread_bytes(connection: Any) -> int:
     """Bytes the connection's transport still holds for its peer (0 if it cannot say)."""
     transport = getattr(getattr(connection, "writer", None), "transport", None)
     size = getattr(transport, "get_write_buffer_size", None)
     return size() if callable(size) else 0
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass

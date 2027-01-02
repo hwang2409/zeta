@@ -7,6 +7,7 @@ owner and the observers faster than one loop turn can write them.
 from __future__ import annotations
 
 import asyncio
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -247,16 +248,24 @@ async def test_a_write_older_than_the_stall_time_keeps_up_while_its_peer_reads(
         def pending() -> bool:
             return output.current_write is not None and not output.current_write.done()
 
+        # small kernel buffers on both ends: the kernel can hold only a few KB of the backlog, so
+        # the server transport's own buffer passes its high mark on any kernel (Linux TCP loopback
+        # autotunes these to MBs, which hid every write from the peer)
+        peer_socket.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        transport_buffer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         # the observer's socket reads nothing while frames arrive, so one write waits on its peer
         peer_socket.pause_reading()
-        for _ in range(64):
+        published = 0
+        while not pending() and published < 8_000_000:
             connections.publish_connection(
                 state.connection, EventDescriptor.ASSISTANT_DELTA, session_id, delta="x" * 48_000,
             )
+            published += 48_000
             await asyncio.sleep(0)
-            if pending():
-                break
-        assert pending(), "no write waited on the peer"
+        assert pending(), (
+            f"no write waited on the peer after {published} bytes: "
+            f"transport holds {transport_buffer.get_write_buffer_size()}"
+        )
         # test-contract: latency the stall rule ages a pending write on the loop clock
         await asyncio.sleep(0.1)
         assert not connections._stream_keeps_up(stream), "a peer that read nothing keeps up"
