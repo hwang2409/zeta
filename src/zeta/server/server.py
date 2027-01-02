@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import Any
+from typing import Any, Literal
 
 from .._unix_permissions import prepare_socket_directory
 from ..accounts.home import keep_request_admission
@@ -55,7 +55,6 @@ from .attention_forms import (
 from .connections import Admission, ConnectionRegistry
 from .control import ServeControl
 from .diagnostics import capture_peer_identity, log_stuck_holder
-from .handlers.devices import pairing_hello
 from .handlers.hello import HelloNegotiation, hello_reply, negotiate_hello
 from .handlers.projects import ProjectRequests
 from .handlers.registry import dispatch as _dispatch_request
@@ -89,6 +88,7 @@ from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
 from .web import configure_web
+from .web.access import WebIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +150,7 @@ class ZetaServer:
         max_role: str = "controller",
         prebound_socket: socket.socket | None = None,
         telemetry: Telemetry | None = None,
+        read_scope: Literal["launch", "home"] = "launch",
     ) -> None:
         # Unix-socket-only serve: no TCP or WebSocket port.
         unix_only = port is None and ws_port is None and (prebound_socket is None or prebound_socket.family == socket.AF_UNIX)
@@ -157,7 +158,8 @@ class ZetaServer:
             raise ValueError("choose socket_path or port, not both")
         if port is not None and not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
-        ws_port, web_app = configure_web(ws_port, web, web_origin)
+        self.home = Path(home).expanduser() if home is not None else env_home()
+        ws_port, web_app = configure_web(ws_port, web, web_origin, self.home)
         if ws_port is None and ws_origins:
             raise ValueError("ws_origins requires ws_port")
         if ws_port is None and ws_discovery is not None:
@@ -166,7 +168,6 @@ class ZetaServer:
             ws_discovery = Path(ws_discovery).expanduser()
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
-        self.home = Path(home).expanduser() if home is not None else env_home()
         # set by a signal or an upgrade drain; `run_server` then takes the ordinary close
         self.stop_requested = asyncio.Event()
         self.socket_path = (
@@ -205,6 +206,7 @@ class ZetaServer:
             max_turns=max_turns,
             backend_factory=backend_factory,
             unix_listener_only=unix_only,
+            read_scope=read_scope,
         )
         self._enforce_approvals = runtime.enforce_approvals
         self._home_approval = HomeApproval(runtime.cli_yolo, runtime.enforce_approvals)
@@ -231,7 +233,7 @@ class ZetaServer:
                 and resolved_discovery.name.startswith("serve.tcp.")
             ):
                 raise ValueError("WebSocket discovery must not use a reserved TCP discovery path")
-        # None below WEB_DEVICES' epoch: device and pairing handshakes are then refused
+        # None below WEB_DEVICES' epoch: the device_* methods then report web_devices_unavailable
         self.web_devices = (
             WebDevices(self.home)
             if feature_enabled(runtime.manager._storage_lease.observed_epoch, StorageFeature.WEB_DEVICES)
@@ -247,7 +249,6 @@ class ZetaServer:
                 secure_parent=ws_discovery is None,
                 accept=self._accept,
                 instance_id=self.instance_id,
-                devices=self.web_devices,
             )
             if ws_port is not None
             else None
@@ -472,8 +473,14 @@ class ZetaServer:
         assert self.connections is not None
         return await self._home_approval.commit(self.connections, call)
 
-    async def refresh_home_settings(self) -> dict[str, Any]:
-        return await self.commit_home_settings(lambda: home_settings.get(self.home))
+    async def refresh_home_settings(
+        self, *, include_model: bool = False, include_rules: bool = False,
+    ) -> dict[str, Any]:
+        return await self.commit_home_settings(
+            lambda: home_settings.get(
+                self.home, include_model=include_model, include_rules=include_rules,
+            )
+        )
 
     async def start(self) -> None:
         if self.port is None and self._prebound_socket is None:
@@ -729,9 +736,8 @@ class _Client:
         self._attached = False
         self.role: str | None = None
         self.max_role = getattr(reader, "max_role", server._max_role)
-        # web_devices_v1: the paired device of a zeta.device. connection, the code hash of a zeta.pair. one
-        self.device_id: str | None = getattr(reader, "device_id", None)
-        self.pairing_code: str | None = getattr(reader, "pairing_code", None)
+        # web_identity_v1: how the hosted web app's socket was admitted; None on other transports
+        self.web_identity: WebIdentity | None = getattr(reader, "web_identity", None)
         self.protocol_version = "1.0"
         self.features: frozenset[str] = frozenset()
         self._write_lock = asyncio.Lock()
@@ -1311,8 +1317,6 @@ class _Client:
                 raise first
 
     async def _route_hello(self, params: dict[str, Any]) -> tuple[bool, object]:
-        if self.max_role == "pairing":
-            return True, pairing_hello(self, params)
         hello = negotiate_hello(self, params)
         deadline = control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS
         if hello.role == "controller":

@@ -17,39 +17,38 @@
         <span class="masthead-meta" id="masthead-meta" hidden>
           <span class="masthead-endpoint" id="masthead-endpoint"></span>
           <span class="masthead-sep" aria-hidden="true">·</span>
-          <span class="masthead-role" id="masthead-role"></span>
+          <span class="masthead-identity"><span class="masthead-signed-in-label">Signed in as </span><span class="masthead-signed-in" id="masthead-signed-in"></span></span>
+          <button type="button" id="open-devices" class="masthead-devices" aria-haspopup="dialog" hidden>Devices</button>
         </span>
         <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
         <span class="alerts-control" id="alerts-control" hidden>
           <button type="button" id="enable-alerts" class="masthead-alerts">Enable alerts</button>
         </span>
-        <button type="button" id="masthead-disconnect" class="masthead-disconnect" hidden>Disconnect</button>
       </span>
     </div>
+    <div id="connection-banner" class="connection-banner" hidden>
+      <p id="connection-error" class="connection-notice" role="status"></p>
+      <button type="button" id="reconnect" class="masthead-retry" hidden>Retry now</button>
+    </div>
     <p id="alerts-status" class="help masthead-alerts-status" role="status" hidden></p>
+    <noscript><p class="help masthead-alerts-status">Enable JavaScript to connect and list sessions.</p></noscript>
   </header>
+  <section id="refused" class="refused" role="alert" aria-labelledby="refused-title" hidden>
+    <h1 id="refused-title">Access limited</h1>
+    <p id="refused-text">This web app is open only on this Mac and to the allowed tailnet logins.</p>
+    <p id="refused-login" class="refused-detail"></p>
+    <button type="button" class="primary" id="refused-retry">Retry</button>
+  </section>
+  <dialog id="devices" class="devices" aria-labelledby="devices-title">
+    <div class="devices-head">
+      <h2 id="devices-title">Devices</h2>
+      <button type="button" id="devices-close">Close</button>
+    </div>
+    <p class="help">This Mac and every tailnet device that opened this app. A signed-out device is refused until it is allowed again.</p>
+    <p id="devices-status" class="help" role="status"></p>
+    <ul id="devices-rows" class="devices-rows" aria-label="Devices"></ul>
+  </dialog>
   <main class="layout">
-    <section class="rail" aria-labelledby="connection-title">
-      <h2 id="connection-title">Connection</h2>
-      <dl class="identity">
-        <div><dt>Endpoint</dt><dd id="endpoint">This server</dd></div>
-        <div><dt>Role</dt><dd id="role">Not connected</dd></div>
-      </dl>
-      <form id="connect-form" method="post" autocomplete="off">
-        <fieldset id="credentials" disabled>
-          <label for="token">Serve token</label>
-          <input id="token" type="password" autocomplete="off" spellcheck="false"
-                 autocapitalize="off" maxlength="128" aria-describedby="token-help" required>
-          <p class="help" id="token-help">Paste <code>controller_token</code>, or <code>observer_token</code> for read-only, from the credentials file printed by <code>zeta serve --web</code>. It is not saved.</p>
-          <label for="requested-role">Connect as</label>
-          <select id="requested-role"><option value="controller">Controller</option><option value="observer">Observer (read-only)</option></select>
-          <button class="primary" type="submit">Connect</button>
-        </fieldset>
-      </form>
-      <button type="button" id="disconnect" hidden>Disconnect</button>
-      <p role="alert" class="error" id="connection-error"></p>
-      <noscript>Enable JavaScript to connect and list sessions.</noscript>
-    </section>
     <section class="catalog" id="catalog" tabindex="-1" aria-labelledby="catalog-title">
       <div class="catalog-heading">
         <h1 id="catalog-title" tabindex="-1">Sessions</h1>

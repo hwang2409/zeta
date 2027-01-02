@@ -723,9 +723,73 @@
             },
             "effective_default": {
               "type": "string"
+            },
+            "rules": {
+              "properties": {
+                "allow": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "ask": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "deny": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "allow",
+                "ask",
+                "deny"
+              ],
+              "type": "object"
             }
           },
           "required": [
+            "default"
+          ],
+          "type": "object"
+        },
+        "model": {
+          "properties": {
+            "class": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "classes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "default": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "class",
+            "classes",
             "default"
           ],
           "type": "object"
@@ -1654,6 +1718,9 @@
         "model": {
           "type": "string"
         },
+        "model_class": {
+          "type": "string"
+        },
         "name": {
           "type": "string"
         },
@@ -1681,6 +1748,9 @@
         },
         "plan_mode": {
           "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
         },
         "project_id": {
           "anyOf": [
@@ -6160,54 +6230,6 @@
       "data_code": null,
       "meaning": "invalid delivery_tool_policy"
     },
-    "device_cannot_pair": {
-      "code": -32001,
-      "data": {
-        "properties": {
-          "code": {
-            "const": "device_cannot_pair"
-          }
-        },
-        "required": [
-          "code"
-        ],
-        "type": "object"
-      },
-      "data_code": "device_cannot_pair",
-      "meaning": "a device-authenticated connection cannot mint pairing codes"
-    },
-    "device_limit": {
-      "code": -32005,
-      "data": {
-        "properties": {
-          "code": {
-            "const": "device_limit"
-          }
-        },
-        "required": [
-          "code"
-        ],
-        "type": "object"
-      },
-      "data_code": "device_limit",
-      "meaning": "32 devices are already paired"
-    },
-    "device_not_found": {
-      "code": -32004,
-      "data": {
-        "properties": {
-          "code": {
-            "const": "device_not_found"
-          }
-        },
-        "required": [
-          "code"
-        ],
-        "type": "object"
-      },
-      "data_code": "device_not_found",
-      "meaning": "no paired device has this id"
-    },
     "fleet_operation_conflict": {
       "code": -32005,
       "data": {
@@ -6613,6 +6635,26 @@
       "data_code": null,
       "meaning": "params have the wrong shape, value, or negotiated capability"
     },
+    "invalid_profile": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "invalid_profile"
+          },
+          "reason": {
+            "const": "invalid_profile"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "invalid_profile",
+      "meaning": "the requested agent profile cannot be used for a root session"
+    },
     "invalid_request": {
       "code": -32600,
       "data": {
@@ -6815,6 +6857,26 @@
       },
       "data_code": null,
       "meaning": "method or negotiated feature is not supported"
+    },
+    "model_class_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "model_class_not_found"
+          },
+          "reason": {
+            "const": "model_class_not_found"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "model_class_not_found",
+      "meaning": "the requested model class does not exist"
     },
     "model_unavailable": {
       "code": -32005,
@@ -7153,22 +7215,6 @@
       "data_code": null,
       "meaning": "operation is blocked by active turn, tool, or background-agent work"
     },
-    "pairing_code_consumed": {
-      "code": -32005,
-      "data": {
-        "properties": {
-          "code": {
-            "const": "pairing_code_consumed"
-          }
-        },
-        "required": [
-          "code"
-        ],
-        "type": "object"
-      },
-      "data_code": "pairing_code_consumed",
-      "meaning": "the pairing code was already used or expired"
-    },
     "parse_error": {
       "code": -32700,
       "data": {
@@ -7176,6 +7222,26 @@
       },
       "data_code": null,
       "meaning": "invalid JSON or invalid UTF-8 frame"
+    },
+    "profile_not_found": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "profile_not_found"
+          },
+          "reason": {
+            "const": "profile_not_found"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "profile_not_found",
+      "meaning": "the requested agent profile does not exist"
     },
     "project_not_found": {
       "code": -32602,
@@ -7330,6 +7396,50 @@
       "data_code": "secret_detected",
       "meaning": "document looks like it contains a secret"
     },
+    "session_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_busy"
+          },
+          "work": {
+            "additionalProperties": false,
+            "properties": {
+              "approvals": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "children": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tasks": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "turn": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "approvals",
+              "children",
+              "tasks",
+              "turn"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "code",
+          "work"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_busy",
+      "meaning": "session has active work; pass stop_work: true to close it"
+    },
     "session_controlled": {
       "code": -32014,
       "data": {
@@ -7458,6 +7568,25 @@
       },
       "data_code": "session_not_found",
       "meaning": "the requested session does not exist"
+    },
+    "session_not_owned": {
+      "code": -32003,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_not_owned"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_not_owned",
+      "meaning": "the session is not attached to or parked by this connection"
     },
     "session_out_of_scope": {
       "code": -32602,
@@ -8293,22 +8422,6 @@
       },
       "data_code": "unattached_idle_timeout",
       "meaning": "the connection never claimed a session, role, or subscription and was idle past the deadline"
-    },
-    "unauthorized": {
-      "code": -32001,
-      "data": {
-        "properties": {
-          "code": {
-            "const": "unauthorized"
-          }
-        },
-        "required": [
-          "code"
-        ],
-        "type": "object"
-      },
-      "data_code": "unauthorized",
-      "meaning": "the method is not allowed for this connection's role"
     },
     "watch_access_refused": {
       "code": -32012,
@@ -12257,6 +12370,16 @@
       "implies": [],
       "requires": []
     },
+    "account_add_v1": {
+      "implies": [],
+      "requires": [
+        "account_list_idle_v1"
+      ]
+    },
+    "account_default_v1": {
+      "implies": [],
+      "requires": []
+    },
     "account_failover_v1": {
       "implies": [],
       "requires": []
@@ -12372,10 +12495,30 @@
       "implies": [],
       "requires": []
     },
+    "folder_complete_v1": {
+      "implies": [],
+      "requires": []
+    },
     "home_instruction_v1": {
       "implies": [],
       "requires": [
         "live_config_changed"
+      ]
+    },
+    "home_read_scope_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "home_settings_model_v1": {
+      "implies": [],
+      "requires": [
+        "home_settings_v1"
+      ]
+    },
+    "home_settings_rules_v1": {
+      "implies": [],
+      "requires": [
+        "home_settings_v1"
       ]
     },
     "home_settings_v1": {
@@ -12471,6 +12614,10 @@
       "requires": []
     },
     "multi_controller": {
+      "implies": [],
+      "requires": []
+    },
+    "new_session_profile_v1": {
       "implies": [],
       "requires": []
     },
@@ -12588,6 +12735,10 @@
       "implies": [],
       "requires": []
     },
+    "session_close_v1": {
+      "implies": [],
+      "requires": []
+    },
     "session_compact_v1": {
       "implies": [],
       "requires": []
@@ -12669,6 +12820,12 @@
       "implies": [],
       "requires": []
     },
+    "state_sessions_query_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1"
+      ]
+    },
     "telemetry_content_v1": {
       "implies": [],
       "requires": [
@@ -12715,7 +12872,11 @@
         "child_runs"
       ]
     },
-    "web_devices_v1": {
+    "web_devices_v2": {
+      "implies": [],
+      "requires": []
+    },
+    "web_identity_v1": {
       "implies": [],
       "requires": []
     },
@@ -12780,6 +12941,12 @@
               },
               "type": "array"
             },
+            "read_scope": {
+              "enum": [
+                "home",
+                "launch"
+              ]
+            },
             "requests": {
               "items": {
                 "type": "string"
@@ -12840,6 +13007,23 @@
             "home_epoch",
             "target_epoch",
             "unavailable_features"
+          ],
+          "type": "object"
+        },
+        "web_identity": {
+          "properties": {
+            "kind": {
+              "enum": [
+                "tailnet",
+                "local"
+              ]
+            },
+            "login": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         }
@@ -13672,6 +13856,39 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "account_set_default": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "account_default_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
     },
     "account_switch": {
       "access": "controller_write",
@@ -14904,10 +15121,40 @@
       },
       "since": "1.0"
     },
+    "device_allow": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "web_devices_v2",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "allowed"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
     "device_list": {
       "access": "controller_read",
       "control_lane": false,
-      "feature": "web_devices_v1",
+      "feature": "web_devices_v2",
       "params": {
         "additionalProperties": false,
         "type": "object"
@@ -14919,8 +15166,8 @@
             "items": {
               "additionalProperties": false,
               "properties": {
-                "created_at": {
-                  "type": "string"
+                "blocked": {
+                  "type": "boolean"
                 },
                 "current": {
                   "type": "boolean"
@@ -14928,19 +15175,48 @@
                 "device_id": {
                   "type": "string"
                 },
+                "first_seen_at": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "label": {
                   "type": "string"
                 },
                 "last_seen_at": {
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "login": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
-                "created_at",
+                "blocked",
                 "current",
                 "device_id",
+                "first_seen_at",
                 "label",
-                "last_seen_at"
+                "last_seen_at",
+                "login"
               ],
               "type": "object"
             },
@@ -14954,103 +15230,27 @@
       },
       "since": "1.1"
     },
-    "device_pair_complete": {
-      "access": "controller_read",
+    "device_revoke": {
+      "access": "controller_write",
       "control_lane": false,
-      "feature": "web_devices_v1",
+      "feature": "web_devices_v2",
       "params": {
-        "additionalProperties": false,
-        "properties": {
-          "label": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "label"
-        ],
-        "type": "object"
-      },
-      "result": {
         "additionalProperties": false,
         "properties": {
           "device_id": {
             "type": "string"
-          },
-          "device_token": {
-            "type": "string"
           }
         },
         "required": [
-          "device_id",
-          "device_token"
+          "device_id"
         ],
         "type": "object"
-      },
-      "since": "1.1"
-    },
-    "device_pair_start": {
-      "access": "controller_write",
-      "control_lane": false,
-      "feature": "web_devices_v1",
-      "params": {
-        "additionalProperties": false,
-        "type": "object"
-      },
-      "result": {
-        "additionalProperties": false,
-        "properties": {
-          "code": {
-            "type": "string"
-          },
-          "expires_at": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "code",
-          "expires_at"
-        ],
-        "type": "object"
-      },
-      "since": "1.1"
-    },
-    "device_revoke": {
-      "access": "controller_write",
-      "control_lane": false,
-      "feature": "web_devices_v1",
-      "params": {
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "device_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "device_id"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "all": {
-                "const": true
-              }
-            },
-            "required": [
-              "all"
-            ],
-            "type": "object"
-          }
-        ]
       },
       "result": {
         "additionalProperties": false,
         "properties": {
           "revoked": {
-            "type": "integer"
+            "type": "boolean"
           }
         },
         "required": [
@@ -15876,6 +16076,56 @@
       },
       "since": "1.1"
     },
+    "folder_complete": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "folder_complete_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "entries": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "display": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "display",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entries",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
     "fork_message": {
       "access": "session_mutation",
       "control_lane": false,
@@ -16115,6 +16365,77 @@
                         "ask",
                         "allow"
                       ]
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "const": "model.default"
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "const": "model.class"
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "enum": [
+                        "approval.rules.allow",
+                        "approval.rules.ask",
+                        "approval.rules.deny"
+                      ]
+                    },
+                    "value": {
+                      "items": {
+                        "maxLength": 512,
+                        "type": "string"
+                      },
+                      "maxItems": 200,
+                      "type": "array"
                     }
                   },
                   "required": [
@@ -16487,6 +16808,9 @@
                     "model": {
                       "type": "string"
                     },
+                    "model_class": {
+                      "type": "string"
+                    },
                     "name": {
                       "type": "string"
                     },
@@ -16514,6 +16838,9 @@
                     },
                     "plan_mode": {
                       "type": "boolean"
+                    },
+                    "profile": {
+                      "type": "string"
                     },
                     "project_id": {
                       "anyOf": [
@@ -16848,6 +17175,9 @@
         "properties": {
           "account": {
             "type": "string"
+          },
+          "new": {
+            "const": true
           },
           "profile": {
             "type": "string"
@@ -17764,11 +18094,33 @@
               }
             ]
           },
+          "model_class": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "operation_id": {
             "description": "At most 128 strict UTF-8 bytes.",
             "maxLength": 128,
             "minLength": 1,
             "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "provider": {
             "anyOf": [
@@ -19430,6 +19782,58 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "session_close": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "session_close_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "stop_work": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "stopped": {
+            "additionalProperties": false,
+            "properties": {
+              "children": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tasks": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "children",
+              "tasks"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "session_id",
+          "stopped"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "session_compact": {
       "access": "session_mutation",
@@ -21514,6 +21918,18 @@
           "project_id": {
             "anyOf": [
               {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "query": {
+            "anyOf": [
+              {
+                "maxLength": 200,
                 "minLength": 1,
                 "type": "string"
               },

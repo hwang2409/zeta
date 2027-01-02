@@ -386,10 +386,10 @@ def test_account_selection_cas_retry_keeps_the_winner(launch: LaunchInput, monke
     winner_committed = threading.Event()
     set_default = store.set_default
 
-    def ordered_default(account):
+    def ordered_default(account, *, timeout=None):
         if account == b:
             assert winner_default.wait(timeout=hang_guard())
-        set_default(account)
+        set_default(account, timeout=timeout)
         if account == a:
             winner_default.set()
 

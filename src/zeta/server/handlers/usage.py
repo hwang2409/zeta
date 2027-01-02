@@ -71,13 +71,16 @@ def scoped_usage(
     An unreadable registry or unresolved scope fails closed (``state_unavailable``).
     Return the result and whether any root was withheld for unknown authorization.
     """
-    try:
-        if registry is None:
-            raise ProjectRegistryError("no project registry")
-        projects = registry.list_projects_read_only()
-        scope.resolve(projects)
-    except (ProjectRegistryError, OSError, ValueError):
-        raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+    if scope.is_home:
+        projects: list[Any] | None = None
+    else:
+        try:
+            if registry is None:
+                raise ProjectRegistryError("no project registry")
+            projects = registry.list_projects_read_only()
+            scope.resolve(projects)
+        except (ProjectRegistryError, OSError, ValueError):
+            raise resource_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
     stored = home / "sessions"
     try:
         entries = {name for name in os.listdir(stored) if not name.startswith(".")}
@@ -129,7 +132,7 @@ async def usage_query(client, request_id, params, controller):
     server = client.server
     scope = server.read_scope()  # unresolved launch scope: state_unavailable, before any read
     cursor = params.get("cursor")
-    scope_key = "" if scope.project_id is None else scope.project_id
+    scope_key = "home" if scope.is_home else ("" if scope.project_id is None else scope.project_id)
 
     def run() -> dict[str, Any]:
         try:

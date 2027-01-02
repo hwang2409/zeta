@@ -308,6 +308,8 @@ DEFS: dict[str, dict[str, object]] = {
             "native_context_boundaries": OBJECT,
         },
         {
+            "profile": STRING,
+            "model_class": STRING,
             "relay_address": {**STRING, "description": "relay address `<slug>/<project_id>/<name>`"},
             "tool_allow_layers": {"type": "array", "items": STRINGS},
             # list_sessions rows only; in_scope only with session_in_scope
@@ -660,11 +662,29 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "SETTINGS_BUSY": _RETRYABLE,
     "OBSERVER_READ_ONLY": ({"method": STRING}, {"reason": {"const": "observer_read_only"}}),
     "PROJECT_NOT_FOUND": ({"project_id": STRING}, {}),
+    "PROFILE_NOT_FOUND": ({"reason": {"const": "profile_not_found"}}, {}),
+    "INVALID_PROFILE": ({"reason": {"const": "invalid_profile"}}, {}),
+    "MODEL_CLASS_NOT_FOUND": ({"reason": {"const": "model_class_not_found"}}, {}),
     "SESSION_GRANT_NOT_FOUND": ({"grant": STRING}, {}),
     "SESSION_ID_AMBIGUOUS": ({"session_id": STRING, "candidates": STRINGS}, {}),
     "SESSION_MISMATCH": ({}, {"attached_session_id": _nullable(STRING), "session_id": STRING}),
     # session_id from resume and session visibility, id from the state_session selector
     "SESSION_NOT_FOUND": ({}, {"session_id": STRING, "id": STRING}),
+    "SESSION_NOT_OWNED": ({}, {"session_id": STRING}),
+    "SESSION_BUSY": (
+        {
+            "work": _object(
+                {
+                    "turn": BOOLEAN,
+                    "approvals": _NONNEGATIVE,
+                    "children": _NONNEGATIVE,
+                    "tasks": _NONNEGATIVE,
+                },
+                closed=True,
+            )
+        },
+        {},
+    ),
     "SESSION_OUT_OF_SCOPE": ({"reason": STRING, "session_id": STRING, "scope_project_id": _nullable(STRING)}, {}),
     "MCP_TOOL_REFRESH_FAILED": ({"session_id": STRING, "reason": STRING}, {"server": STRING}),
     "CORRUPT_STATE": ({"resource": STRING}, {}),
@@ -707,7 +727,7 @@ HELLO_RESULT = _object(
         "server": {"const": "zeta"},
         "capabilities": _object(
             {"requests": STRINGS, "notifications": {"type": "array", "items": {"const": "event"}}},
-            {"features": STRINGS},
+            {"features": STRINGS, "read_scope": _enum("home", "launch")},
         ),
         "instance_id": STRING,
         "enforce_approvals": BOOLEAN,
@@ -716,6 +736,8 @@ HELLO_RESULT = _object(
     },
     {
         "notices": STRINGS,
+        # web_identity_v1: how the hosted web app's socket was admitted
+        "web_identity": _object({"kind": _enum("tailnet", "local")}, {"login": STRING}),
         # the home is below this server's storage epoch, so these features stay off
         "storage_upgrade": _object({
             "home_epoch": INTEGER,

@@ -1,8 +1,9 @@
-// One same-origin socket. Requests are bounded; credentials never enter RPC frames.
-export function openSocket(token, onClose, onEvent) {
+// One same-origin socket. Requests are bounded. Serve admits the socket by its origin and
+// browser identity (this Mac's user, or an allowed tailnet login), so it carries no credential.
+export function openSocket(onClose, onEvent) {
   const url = new URL("/web/socket", location.origin);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  const socket = new WebSocket(url, ["zeta.v1", `zeta.bearer.${token}`]);
+  const socket = new WebSocket(url, ["zeta.v1"]);
   const pending = new Map();
   const timeout = 10000;
   const listReadTimeout = 30000;
@@ -49,7 +50,9 @@ export function openSocket(token, onClose, onEvent) {
     if (response.error) entry.reject({code: response.error.code, reason: response.error.data?.code, data: response.error.data});
     else entry.resolve(response.result);
   });
-  socket.addEventListener("close", () => {
+  socket.addEventListener("close", (event) => {
+    // 4401 device_revoked: the owner signed this device out; the app stops and never retries
+    if (event.code === 4401) window.dispatchEvent(new CustomEvent("zeta-device-revoked"));
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(new Error("Connection closed"));

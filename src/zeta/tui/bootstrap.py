@@ -55,6 +55,7 @@ from ..runtime.backend_state import PreparedBackendState, prepare_session_budget
 from ..runtime.project_registry_state import load_project_registry
 from ..runtime.prompt_resume import resume_prompt
 from ..runtime.role_resume import close_opened
+from ..runtime.root_profile import RootProfileError, apply_profile_prompt
 from ..runtime.update_notice import subscribe_tui_update_notice
 from ..skills import (
     discover_session_skills,
@@ -261,6 +262,7 @@ def create_app(
     launch = LaunchInput(
         home=home, account_home=account_home(home), cwd=Path.cwd(), user_home=session_paths.login_home(),
         cli_provider=getattr(args, "provider", None), cli_model=getattr(args, "model", None),
+        cli_profile=getattr(args, "profile", None), cli_model_class=getattr(args, "model_class", None),
         cli_yolo=getattr(args, "yolo", None), cli_token_budget=getattr(args, "token_budget", None),
         cli_tools=getattr(args, "tools", None), cli_disallowed_tools=getattr(args, "disallowed_tools", None),
         cli_allow_hooks=getattr(args, "allow_hooks", None), cli_auto_memory=getattr(args, "auto_memory", None),
@@ -343,7 +345,7 @@ def _ready(launch: LaunchInput, guide: Callable[[LaunchInput, NeedsSetup], Ready
         if guide is not None:
             return guide(launch, result)
         raise SetupRequired(result)
-    except SettingsError as exc:
+    except (SettingsError, RootProfileError) as exc:
         raise SessionError(str(exc)) from exc
 
 
@@ -548,6 +550,8 @@ def _create_app_with_root(
                 project_projection=current_projection,
             ),
         )
+        if ready.profile_preset is not None:
+            project_context = apply_profile_prompt(project_context, ready.profile_preset)
     recency: _SessionRecency | None = None
     pending_override = None
     # the stored model at startup: a model the session moved to since then stands over the override
@@ -699,6 +703,12 @@ def _create_app_with_root(
         auto_project=not ephemeral,
         project_discovery=discovery,
         telemetry=telemetry,
+        profile=(
+            ready.profile_preset.name
+            if not resuming and ready.profile_preset is not None
+            else None
+        ),
+        session_model_class=None if resuming else ready.session_model_class,
     )
     if opened is None:
         cleanup.enter_context(composition.opened.store)

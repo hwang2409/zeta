@@ -43,6 +43,22 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     ("/methods/telemetry_overview/params", {"start_ns": None, "end_ns": None, "bucket": "hour", "limit": 200,
                                             "cursor": None}),
     ("/methods/state_sessions/params", {"limit": 50, "cursor": None}),
+    ("/methods/state_sessions/params", {"limit": 50, "cursor": None, "query": "search"}),
+    ("/methods/state_sessions/params", {"query": None}),
+    ("/hello/result", {
+        "protocol_version": "1.2",
+        "server": "zeta",
+        "capabilities": {
+            "requests": ["state_sessions"],
+            "notifications": ["event"],
+            "features": ["home_read_scope_v1", "state_read_v1", "state_sessions_query_v1"],
+            "read_scope": "home",
+        },
+        "instance_id": _HEX,
+        "enforce_approvals": False,
+        "default_approval_mode": "ask",
+        "persistent_approval_grants_allowed": True,
+    }),
     ("/methods/session_history_read/params", {"session_id": "s", "cursor": None}),
     # runtime/loop/relay.py relay status notice
     ("/events/sub_agent_receipt/params", {"event": "sub_agent_receipt", "session_id": "s", "data": {
@@ -321,6 +337,45 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     ("/errors/fleet_target_offline/data", {"code": "fleet_target_offline"}),
     ("/errors/fleet_operation_conflict/data", {"code": "fleet_operation_conflict"}),
     ("/errors/fleet_spool_full/data", {"code": "fleet_spool_full"}),
+    ("/methods/session_close/params", {"session_id": _HEX}),
+    ("/methods/session_close/params", {"session_id": _HEX, "stop_work": True}),
+    ("/methods/session_close/params", {"session_id": _HEX, "stop_work": False}),
+    ("/methods/session_close/result", {"session_id": _HEX, "stopped": {"children": 0, "tasks": 0}}),
+    ("/methods/session_close/result", {"session_id": _HEX, "stopped": {"children": 2, "tasks": 1}}),
+    ("/errors/session_busy/data", {
+        "code": "session_busy",
+        "work": {"turn": True, "approvals": 1, "children": 0, "tasks": 2},
+    }),
+    ("/errors/session_not_owned/data", {"code": "session_not_owned", "session_id": _HEX}),
+    # ZETA-659 S3-serve: account_add_v1, account_default_v1, home_settings_model_v1, home_settings_rules_v1
+    ("/methods/login_start/params", {"provider": "codex", "account": "work_1", "new": True}),
+    ("/methods/login_start/params", {"provider": "claude", "account": "work_1", "new": True, "remote": True}),
+    ("/methods/account_set_default/params", {"account": "codex:work"}),
+    ("/methods/account_set_default/result", {"account": "codex:work", "revision": "a" * 64}),
+    ("/methods/home_settings_get/result", {
+        "revision": "sha256:" + "a" * 64,
+        "settings": {
+            "telemetry": {"enabled": False, "source": "off", "editable": True},
+            "approval": {
+                "default": "ask", "effective_default": "ask",
+                "rules": {"allow": ["bash(git status*)"], "ask": [], "deny": ["bash(rm *)"]},
+            },
+            "model": {"default": "claude-sonnet-4-6", "class": "default", "classes": ["default"]},
+        },
+        "settings_malformed": False,
+    }),
+    ("/methods/home_settings_update/params", {
+        "expected_revision": "sha256:" + "a" * 64,
+        "changes": [{"key": "model.default", "value": "claude-sonnet-4-6"}],
+    }),
+    ("/methods/home_settings_update/params", {
+        "expected_revision": "sha256:" + "a" * 64,
+        "changes": [{"key": "model.class", "value": None}],
+    }),
+    ("/methods/home_settings_update/params", {
+        "expected_revision": "sha256:" + "a" * 64,
+        "changes": [{"key": "approval.rules.allow", "value": ["bash(git status*)", "read"]}],
+    }),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema
@@ -470,6 +525,50 @@ def test_idempotent_child_run_spawn_schema_rejects_invalid_params(
     ("/errors/fleet_spool_full/data", {"code": "fleet_spool_full", "extra": "bad"}),
 ])
 def test_fleet_send_schema_rejects_invalid_params_and_open_error_data(
+    pointer: str, value: dict[str, object],
+) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(value, pointer)
+
+
+@pytest.mark.parametrize(("pointer", "value"), [
+    ("/methods/state_sessions/params", {"query": ""}),
+    ("/methods/state_sessions/params", {"query": "x" * 201}),
+    ("/methods/state_sessions/params", {"query": 123}),
+    ("/methods/state_sessions/params", {"extra": True}),
+    ("/hello/result", {
+        "protocol_version": "1.2",
+        "server": "zeta",
+        "capabilities": {"requests": [], "notifications": ["event"], "read_scope": "all"},
+        "instance_id": _HEX,
+        "enforce_approvals": False,
+        "default_approval_mode": "ask",
+        "persistent_approval_grants_allowed": True,
+    }),
+])
+def test_s2a_serve_schema_rejects_invalid_params_and_read_scope(
+    pointer: str, value: dict[str, object],
+) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(value, pointer)
+
+
+@pytest.mark.parametrize(("pointer", "value"), [
+    ("/methods/session_close/params", {}),
+    ("/methods/session_close/params", {"session_id": ""}),
+    ("/methods/session_close/params", {"session_id": _HEX, "stop_work": "yes"}),
+    ("/methods/session_close/params", {"session_id": _HEX, "extra": 1}),
+    ("/methods/session_close/result", {"session_id": _HEX, "stopped": {"children": -1, "tasks": 0}}),
+    ("/errors/session_busy/data", {"code": "session_busy"}),
+    ("/errors/session_busy/data", {
+        "code": "session_busy", "work": {"turn": True, "approvals": 0, "children": 0},
+    }),
+])
+def test_session_close_schema_rejects_invalid_payloads(
     pointer: str, value: dict[str, object],
 ) -> None:
     from tests.support.serve_contract import check_schema

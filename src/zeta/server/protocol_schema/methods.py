@@ -173,7 +173,19 @@ DEFS: dict[str, dict[str, object]] = {
     }}),
     "HomeSettings": _object({
         "telemetry": _object({"source": STRING, "editable": BOOLEAN}, {"enabled": BOOLEAN}),
-        "approval": _object({"default": _enum("ask", "allow", "unknown")}, {"effective_default": STRING}),
+        "approval": _object(
+            {"default": _enum("ask", "allow", "unknown")},
+            {
+                "effective_default": STRING,
+                "rules": _object({"allow": STRINGS, "ask": STRINGS, "deny": STRINGS}),
+            },
+        ),
+    }, {
+        "model": _object({
+            "default": _nullable(STRING),
+            "class": _nullable(STRING),
+            "classes": STRINGS,
+        }),
     }),
     "NotificationContextClaim": _params({"items": {
         "type": "array", "minItems": 1, "maxItems": 256,
@@ -271,9 +283,14 @@ def _page(items: dict[str, object] = _ROWS, **extra: object) -> dict[str, object
     return _object({"items": items, "next_cursor": _CURSOR, **extra})
 
 
-def _state_list(states: object, selector: str) -> tuple[dict[str, object], dict[str, object]]:
+def _state_list(
+    states: object, selector: str, extra: dict[str, object] | None = None,
+) -> tuple[dict[str, object], dict[str, object]]:
     return (
-        _params(optional={selector: _nullable(_TEXT), "status": _nullable(_enum(*sorted(states))), "limit": _PAGE, "cursor": _CURSOR}),
+        _params(optional={
+            selector: _nullable(_TEXT), "status": _nullable(_enum(*sorted(states))),
+            "limit": _PAGE, "cursor": _CURSOR, **(extra or {}),
+        }),
         _page(as_of_ns=INTEGER),
     )
 
@@ -310,7 +327,9 @@ def _home_page(*collections: str) -> tuple[dict[str, object], dict[str, object]]
 
 
 _STATE = {
-    "state_sessions": _state_list(_SESSION_STATES, "project_id"),
+    "state_sessions": _state_list(_SESSION_STATES, "project_id", {
+        "query": _nullable({"type": "string", "minLength": 1, "maxLength": 200}),
+    }),
     "state_agents": _state_list(_AGENT_STATES, "session_id"),
     "state_background_tasks": _state_list(_TASK_STATES, "session_id"),
     "state_session": (
@@ -697,7 +716,8 @@ _SESSION = {
     "new_session": (
         {**_SESSION_START, "properties": {
             **_SESSION_START["properties"], "provider": _nullable(_TEXT), "model": _nullable(_TEXT), "cwd": _TEXT,
-            "approval_mode": _nullable(_TEXT), "operation_id": _OPERATION_ID,
+            "approval_mode": _nullable(_TEXT), "profile": _nullable(_TEXT), "model_class": _nullable(_TEXT),
+            "operation_id": _OPERATION_ID,
         }},
         {"oneOf": [{**_BUDGET_RESULT, "not": {"required": ["duplicate"]}}, _OPERATION_RESULT]},
     ),
@@ -871,7 +891,10 @@ _SESSION = {
         _object({"account": STRING, "replay": BOOLEAN, "account_state": STRING}),
     ),
     "login_start": (
-        _object(optional={"provider": STRING, "account": STRING, "profile": STRING, "remote": {"const": True}}),
+        _object(optional={
+            "provider": STRING, "account": STRING, "profile": STRING,
+            "remote": {"const": True}, "new": {"const": True},
+        }),
         {"anyOf": [_LOGIN, _object(
             {"login_id": STRING, "authorize_url": STRING, "expires_at": INTEGER}, {"user_code": STRING},
         )]},
@@ -929,6 +952,12 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "changes": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"oneOf": [
                 _params({"key": {"const": "telemetry.enabled"}, "value": BOOLEAN}),
                 _params({"key": {"const": "approval.default"}, "value": _enum("ask", "allow")}),
+                _params({"key": {"const": "model.default"}, "value": _nullable(STRING)}),
+                _params({"key": {"const": "model.class"}, "value": _nullable(STRING)}),
+                _params({
+                    "key": _enum("approval.rules.allow", "approval.rules.ask", "approval.rules.deny"),
+                    "value": {"type": "array", "maxItems": 200, "items": {"type": "string", "maxLength": 512}},
+                }),
             ]}},
         }),
         "result": _object({"revision": STRING, "settings": _ref("HomeSettings"), "restart": _RESTART}),
@@ -1106,12 +1135,23 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "classes": _array(_object({"name": STRING, "models": _array(STRING)}, closed=True)),
         }, closed=True),
     },
+    "account_set_default": {
+        "params": _params({"account": STRING}),
+        "result": _object({"account": STRING, "revision": STRING}),
+    },
     "resume_candidates": {
         "params": _params(),
         "result": _object({"sessions": _array(_object({
             "session_id": STRING, "name": STRING, "updated_at": STRING,
             "unfinished_children": INTEGER, "latest_child": STRING,
         }, closed=True)), "complete": BOOLEAN}, closed=True),
+    },
+    "folder_complete": {
+        "params": _params({"text": STRING}),
+        "result": _object({
+            "entries": _array(_object({"text": STRING, "display": STRING}, closed=True)),
+            "truncated": BOOLEAN,
+        }, closed=True),
     },
     "session_compact": {
         "params": _params({"session_id": STRING}),
@@ -1155,18 +1195,12 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
         }),
         "result": _object({"lane": _LANE_ROW}, closed=True),
     },
-    "device_pair_complete": {
-        "params": _params({"label": STRING}),
-        "result": _object({"device_id": STRING, "device_token": STRING}, closed=True),
-    },
-    "device_pair_start": {"params": _params(), "result": _object({"code": STRING, "expires_at": STRING}, closed=True)},
     "device_list": {"params": _params(), "result": _object({"devices": _array(_object({
-        "device_id": STRING, "label": STRING, "created_at": STRING, "last_seen_at": STRING, "current": BOOLEAN,
+        "device_id": STRING, "label": STRING, "login": _nullable(STRING), "first_seen_at": _nullable(STRING),
+        "last_seen_at": _nullable(STRING), "blocked": BOOLEAN, "current": BOOLEAN,
     }, closed=True))}, closed=True)},
-    "device_revoke": {
-        "params": {"oneOf": [_params({"device_id": STRING}), _params({"all": {"const": True}})]},
-        "result": _object({"revoked": INTEGER}, closed=True),
-    },
+    "device_revoke": {"params": _params({"device_id": STRING}), "result": _object({"revoked": BOOLEAN}, closed=True)},
+    "device_allow": {"params": _params({"device_id": STRING}), "result": _object({"allowed": BOOLEAN}, closed=True)},
     "upgrade_plan": {"params": _params(), "result": _UPGRADE_PLAN},
     "upgrade_status": {"params": _params(), "result": _UPGRADE_STATUS},
     "upgrade_apply": {
@@ -1309,6 +1343,19 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             },
             closed=True,
         ),
+    },
+    "session_close": {
+        "params": _params({"session_id": _TEXT}, {"stop_work": BOOLEAN}),
+        "result": _object({
+            "session_id": STRING,
+            "stopped": _object(
+                {
+                    "children": {"type": "integer", "minimum": 0},
+                    "tasks": {"type": "integer", "minimum": 0},
+                },
+                closed=True,
+            ),
+        }),
     },
     **{name: {"params": params, "result": result} for name, (params, result) in {
         **_STATE, **_TELEMETRY, **_SESSION,

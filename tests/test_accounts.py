@@ -3048,9 +3048,9 @@ def test_migrate_never_sweeps_registered_account_during_login(
     real_registry_guard = AccountStore._registry_guard
 
     @contextmanager
-    def observed_registry_guard(store, home_fd):  # type: ignore[no-untyped-def]
+    def observed_registry_guard(store, home_fd, *, timeout=None):  # type: ignore[no-untyped-def]
         migration_waiting.set()
-        with real_registry_guard(store, home_fd):
+        with real_registry_guard(store, home_fd, timeout=timeout):
             yield
 
     # test-contract: seam observe migration waiting behind live account ownership.

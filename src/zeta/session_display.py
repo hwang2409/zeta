@@ -45,7 +45,7 @@ def normalize_session_name(value: str) -> str:
     return cleaned
 
 
-def preview_text(value: str, *, limit: int = 80) -> str:
+def clean_preview_text(value: str) -> str:
     clean = _ANSI_SEQUENCE.sub("", value)
     clean = "".join(
         character
@@ -56,7 +56,21 @@ def preview_text(value: str, *, limit: int = 80) -> str:
         )
     )
     clean = clean[:_PREVIEW_CODEPOINT_LIMIT]
-    clean = " ".join(clean.split())
+    return " ".join(clean.split())
+
+
+def preview_codepoints(value: str, *, limit: int = 160) -> str:
+    """Return a single-line sanitized preview bounded to at most ``limit`` code points."""
+    clean = clean_preview_text(value)
+    if len(clean) <= limit:
+        return clean
+    if limit <= 3:
+        return clean[: max(0, limit)]
+    return clean[: limit - 3] + "..."
+
+
+def preview_text(value: str, *, limit: int = 80) -> str:
+    clean = clean_preview_text(value)
     if cell_len(clean) <= limit:
         return clean
     suffix = "..."

@@ -5,14 +5,25 @@ import {inboxView, inboxFeatures} from "./inbox.js";
 import {resumeView, resumeFeatures} from "./resume.js";
 import {childrenView} from "./children.js";
 import {notifyView, notifyFeatures} from "./notify.js";
+import {devicesView, devicesFeatures} from "./devices.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures];
+const features = ["web_identity_v1", "multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures, ...devicesFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 const sessionIdPattern = /^[a-f0-9]{32}$/;
 const validPanels = new Set(["approvals", "children", "inbox"]);
 let current;
+// Reconnect backoff: cap at 5 s while visible so serve restarts recover quickly,
+// and up to 30 s while backgrounded.
+const visibleRetryDelays = [1000, 2000, 3000, 5000];
+const hiddenRetryDelays = [1000, 2000, 4000, 8000, 15000, 30000];
+let retryTimer = null;
+let retryTick = null;
+let retryCount = 0;
+let everConnected = false;
+let signedInAs = "";
+let signedInKind = "";
 
 function normalizeRoute(route) {
   const session = typeof route?.session === "string" && sessionIdPattern.test(route.session) ? route.session : null;
@@ -88,6 +99,7 @@ const notify = notifyView(
   (sessionId) => openSessionRoute(sessionId),
   (sessionId) => Boolean(work.viewingSession && work.id === sessionId && !children.isOpen()),
 );
+const devices = devicesView();
 const work = workspace((reload, method) => {
   for (const button of $("rows").querySelectorAll(".session-select")) {
     button.setAttribute("aria-current", String(button.dataset.session === work.id));
@@ -304,7 +316,54 @@ function setConnection(text, state) {
   $("connection").dataset.state = state;
 }
 
-function offline(message = "", focus = false, keepRows = false) {
+function renderIdentity(reconnecting = false) {
+  if (!signedInAs) {
+    $("masthead-signed-in").textContent = "";
+    $("masthead-signed-in").removeAttribute("title");
+    $("masthead-meta").hidden = true;
+    return;
+  }
+  $("masthead-signed-in").textContent = reconnecting ? `${signedInAs} · reconnecting` : signedInAs;
+  $("masthead-signed-in").title = signedInAs;
+  $("masthead-meta").hidden = false;
+}
+
+function focusQuietly(target) {
+  if (!target) return;
+  target.dataset.programmaticFocus = "true";
+  target.addEventListener("blur", () => { delete target.dataset.programmaticFocus; }, {once: true});
+  target.focus();
+}
+
+function showBanner(message, {severity = "transient", retry = false, attempting = false} = {}) {
+  const banner = $("connection-banner");
+  const button = $("reconnect");
+  if (!message && !retry) {
+    if (document.activeElement === button) {
+      focusQuietly($("rows").querySelector(".session-select") ?? $("catalog-title"));
+    }
+    banner.hidden = true;
+    delete banner.dataset.severity;
+    $("connection-error").textContent = "";
+    button.hidden = true;
+    button.setAttribute("aria-disabled", "false");
+    return;
+  }
+  banner.dataset.severity = severity;
+  $("connection-error").textContent = message;
+  banner.hidden = false;
+  button.hidden = !retry;
+  button.setAttribute("aria-disabled", String(retry && attempting));
+}
+
+function clearRetryTimers() {
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  clearInterval(retryTick);
+  retryTick = null;
+}
+
+function offline(message = "", keepRows = false, {transient = false, retry = false} = {}) {
   const previous = current;
   current = undefined;
   previous?.rpc.close();
@@ -312,17 +371,13 @@ function offline(message = "", focus = false, keepRows = false) {
   inbox.attach(null);
   resume.attach(null);
   notify.attach(null);
+  devices.attach(null);
   work.offline();
   setConnection("Offline", "offline");
-  $("role").textContent = "Not connected";
-  $("masthead-role").textContent = "";
-  $("masthead-meta").hidden = true;
-  $("connection-error").textContent = message;
-  $("connect-form").hidden = false;
-  $("credentials").disabled = false;
+  if (transient && signedInAs) renderIdentity(true);
+  else if (!signedInAs) renderIdentity(false);
+  showBanner(message, {severity: transient ? "transient" : "error", retry});
   delete document.body.dataset.connected;
-  $("disconnect").hidden = true;
-  $("masthead-disconnect").hidden = true;
   $("refresh").disabled = true;
   hideRetry();
   $("catalog-filters").hidden = true;
@@ -341,9 +396,9 @@ function offline(message = "", focus = false, keepRows = false) {
     $("rows").replaceChildren();
     $("rows").hidden = true;
     $("scope-legend").hidden = true;
-    $("list-status").textContent = "Connect to load sessions.";
+    $("list-status").textContent = transient ? "Offline · waiting to reconnect." :
+      message ? "Offline." : "Connecting to load sessions.";
   }
-  if (focus) $("token").focus();
 }
 
 function hidePagination() {
@@ -472,19 +527,14 @@ function capabilities(target, result) {
   target.instance = result?.instance_id;
 }
 
-// The pasted bearer is kept only by this page's socket factory, never in RPC or storage.
-function startConnection() {
-  const token = $("token").value.trim();
-  $("token").value = "";
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(token)) {
-    offline("Paste just the serve token, without quotes or other text.", true);
-    return;
-  }
-  const role = $("requested-role").value;
-  const state = {offsets: [0], next: null, projectOffset: 0, project: "", role};
-  state.open = (onClose, onEvent, sessionId, socketRole = role, extra) => {
+// The hosted app needs no credential: serve admits this browser by who it is.
+function connect({restoring = everConnected} = {}) {
+  clearRetryTimers();
+  if (current) return;
+  const state = {offsets: [0], next: null, projectOffset: 0, project: "", role: "controller"};
+  state.open = (onClose, onEvent, sessionId, socketRole = "controller", extra) => {
     const target = {};
-    target.rpc = openSocket(token, () => onClose(target), (frame) => onEvent(frame, target));
+    target.rpc = openSocket(() => onClose(target), (frame) => onEvent(frame, target));
     target.ready = target.rpc.ready.then(async () => {
       const result = await target.rpc.call("hello", hello(socketRole, sessionId, extra));
       capabilities(target, result);
@@ -493,72 +543,124 @@ function startConnection() {
     return target;
   };
   function openCatalog() {
-    const rpc = openSocket(token, () => {
+    const rpc = openSocket(() => {
       if (current !== state || state.rpc !== rpc || !state.connected) return;
       state.connected = false;
       inbox.attach(null);
       resume.attach(null);
       setConnection("Reconnecting…", "pending");
+      renderIdentity(true);
       $("refresh").disabled = true;
       if ($("rows").childElementCount) {
         $("rows").dataset.stale = "true";
         $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
+      } else {
+        $("list-status").textContent = "Reconnecting to load sessions…";
       }
-      try {
-        state.rpc = openCatalog();
-        void negotiate(state, role, true);
-      } catch {
-        offline(
-          "The server closed the connection. If you restarted zeta serve, open the new URL it printed and paste its new token.",
-          document.activeElement !== document.body,
-          true,
-        );
-      }
+      state.rpc = openCatalog();
+      void negotiate(state, true);
     });
     return rpc;
   }
-  try { state.rpc = openCatalog(); }
-  catch {
-    offline("Could not open a connection. Reload the page and try again.", true);
-    return;
-  }
+  state.rpc = openCatalog();
   current = state;
-  void negotiate(state, role);
+  void negotiate(state, restoring);
 }
 
-async function negotiate(state, role, restoring = false) {
+function retryLater(message) {
+  clearRetryTimers();
+  const delays = document.visibilityState === "hidden" ? hiddenRetryDelays : visibleRetryDelays;
+  const delay = delays[Math.min(retryCount, delays.length - 1)];
+  retryCount++;
+  const deadline = Date.now() + delay;
+  let shownSeconds = Math.max(1, Math.ceil(delay / 1000));
+  const countdownText = (seconds) => `${message} Retrying in ${seconds} s.`;
+  offline(countdownText(shownSeconds), everConnected, {transient: true, retry: true});
+  retryTick = setInterval(() => {
+    const remaining = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+    if (remaining !== shownSeconds) {
+      shownSeconds = remaining;
+      $("connection-error").textContent = countdownText(remaining);
+    }
+  }, 250);
+  retryTimer = setTimeout(() => connect(), delay);
+}
+
+// The socket upgrade hides its HTTP status; the entry page answers with the same admission.
+// Returns null (admitted or unreachable), "device_revoked", or "access_limited".
+async function refused() {
+  try {
+    const response = await fetch("/", {cache: "no-store"});
+    if (response.status !== 403) return null;
+    const page = await response.text();
+    return page.includes('data-reason="device_revoked"') ? "device_revoked" : "access_limited";
+  } catch {
+    return null;
+  }
+}
+
+function showRefused(reason = "access_limited") {
+  clearRetryTimers();
+  offline();
+  const signedOut = reason === "device_revoked";
+  const host = location.hostname.split(".")[0] || location.hostname;
+  $("refused-title").textContent = signedOut ? "Signed out" : "Access limited";
+  $("refused-text").textContent = signedOut ?
+    `This device was signed out on ${host}. Ask the owner to allow it again.` :
+    "This web app is open only on this Mac and to the allowed tailnet logins.";
+  if (signedOut) {
+    $("refused-login").textContent = signedInAs ? `Last signed in as ${signedInAs}.` : "";
+  } else if (signedInKind === "tailnet" && signedInAs) {
+    $("refused-login").textContent =
+      `Last signed in as ${signedInAs}. Ask the owner to add ${signedInAs} to [web] allowed_logins and restart zeta serve.`;
+  } else {
+    $("refused-login").textContent = signedInAs ? `Last signed in as ${signedInAs}.` : "";
+  }
+  $("refused").hidden = false;
+  document.body.dataset.refused = "true";
+  $("refused-retry").focus();
+}
+
+async function negotiate(state, restoring = false) {
   setConnection(restoring ? "Reconnecting…" : "Connecting…", "pending");
-  $("connection-error").textContent = "";
+  if (restoring && signedInAs) renderIdentity(true);
+  // Keep Retry now visible and aria-disabled during the attempt so keyboard focus never drops to <body>.
+  if (!$("connection-banner").hidden) {
+    showBanner(restoring ? "Reconnecting…" : "Connecting…", {
+      severity: "transient", retry: !$("reconnect").hidden, attempting: true,
+    });
+  }
   if ($("rows").dataset.stale) $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
-  document.body.dataset.connected = "true";
-  $("disconnect").hidden = false;
-  $("masthead-disconnect").hidden = false;
-  if (!restoring) ($("disconnect").offsetParent ? $("disconnect") : $("masthead-disconnect")).focus();
-  $("connect-form").hidden = true;
+  else $("list-status").textContent = restoring ? "Reconnecting to load sessions…" : "Connecting to load sessions.";
   let stage = "upgrade";
   try {
     await state.rpc.ready;
     if (current !== state) return;
     stage = "hello";
     setConnection("Negotiating…", "pending");
-    const result = await state.rpc.call("hello", hello(role));
+    const result = await state.rpc.call("hello", hello("controller"));
     if (current !== state) return;
     capabilities(state, result);
     const {features: accepted, requests} = state;
     if (!accepted.includes("list_sessions_paging") || !requests.includes("list_sessions") ||
-        (role === "controller" && !accepted.includes("multi_controller"))) {
-      offline("This server did not negotiate the required capabilities. Update zeta and reload.", true);
+        !accepted.includes("multi_controller")) {
+      offline("This server did not negotiate the required capabilities. Update zeta and reload.");
       return;
     }
     state.connected = true;
+    everConnected = true;
+    retryCount = 0;
+    document.body.dataset.connected = "true";
     work.attach(state);
-    inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role});
+    inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role: "controller"});
     notify.attach({features: state.features});
+    devices.attach(state);
     setConnection("Connected", "online");
-    const roleLabel = role === "observer" ? "Observer · read-only" : "Controller";
-    $("role").textContent = roleLabel;
-    $("masthead-role").textContent = roleLabel;
-    $("masthead-meta").hidden = false;
+    const identity = result?.web_identity;
+    signedInKind = identity?.kind === "tailnet" && typeof identity.login === "string" ? "tailnet" : "local";
+    signedInAs = signedInKind === "tailnet" ? identity.login : "This Mac";
+    renderIdentity(false);
+    showBanner("");
     $("refresh").disabled = false;
     $("catalog-filters").hidden = false;
     await loadSessions(state, [0]);
@@ -577,39 +679,53 @@ async function negotiate(state, role, restoring = false) {
           openedDeepLink = Boolean(shown.session);
         }
       }
-      if (!openedDeepLink && state === current &&
-          (document.activeElement === $("disconnect") ||
-           document.activeElement === $("masthead-disconnect") ||
-           document.activeElement === document.body)) {
-        ($("rows").querySelector(".session-select") ?? $("catalog-title")).focus();
+      if (!openedDeepLink && state === current && document.activeElement === document.body) {
+        focusQuietly($("rows").querySelector(".session-select") ?? $("catalog-title"));
       }
-      if (state === current && role === "controller" && requests.includes("list_projects")) {
-        loadProjects(state);
-      }
+    }
+    // A fresh state has not listed projects yet; a socket reopened on the same state keeps its list.
+    if (state === current && state.projectOffset === 0 && requests.includes("list_projects")) {
+      loadProjects(state);
     }
   } catch (error) {
     if (current !== state) return;
-    const recovery = stage === "upgrade" ?
-      (restoring ?
-        "The server closed the connection. If you restarted zeta serve, open the new URL it printed and paste its new token." :
-        "Could not connect. Check the URL and paste a current token.") :
-      error.code === -32602 && role === "controller" ? "This token may be observer-only. Select Observer or paste a controller token." :
-      error.code === -32001 ? "No slot available for this role. Try again when a slot is free." :
-      "Could not negotiate a connection. Check that this server is current and reconnect.";
-    offline(recovery, !restoring || document.activeElement !== document.body, restoring);
+    const refusal = stage === "upgrade" ? await refused() : null;
+    if (refusal) {
+      if (current === state) showRefused(refusal);
+      return;
+    }
+    if (current !== state) return;
+    retryLater(
+      stage === "upgrade" ? "Could not reach zeta serve." :
+      error.code === -32001 ? "No controller slot is free on this server." :
+      "Could not negotiate a connection.",
+    );
   }
 }
 
-$("endpoint").textContent = location.host;
+function retryNow() {
+  if (current || document.body.dataset.refused || !retryTimer) return;
+  retryCount = 0;
+  connect();
+}
+
 $("masthead-endpoint").textContent = location.host;
 $("masthead-endpoint").title = location.host;
-$("credentials").disabled = false;
-$("connect-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  if (!current) startConnection();
+$("reconnect").addEventListener("click", () => {
+  if (current || $("reconnect").getAttribute("aria-disabled") === "true") return;
+  retryCount = 0;
+  connect();
 });
-$("disconnect").addEventListener("click", () => offline("", true));
-$("masthead-disconnect").addEventListener("click", () => offline("", true));
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") retryNow();
+});
+window.addEventListener("online", retryNow);
+window.addEventListener("focus", retryNow);
+$("refused-retry").addEventListener("click", () => location.reload());
+window.addEventListener("zeta-device-revoked", () => {
+  if (document.body.dataset.refused) return;
+  showRefused("device_revoked");
+});
 $("session-filter").addEventListener("input", () => {
   if (current && !current.loading) renderLoadedRows(current);
 });
@@ -632,6 +748,10 @@ window.addEventListener("popstate", (event) => {
   void applyRoute(route);
 });
 window.addEventListener("pagehide", () => {
-  $("token").value = "";
+  clearRetryTimers();
   offline();
 });
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && !current && !document.body.dataset.refused) connect();
+});
+connect();

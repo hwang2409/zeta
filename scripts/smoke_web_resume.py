@@ -129,31 +129,12 @@ def check_resume(endpoint: str, artifacts: Path) -> None:
                 tokens = _discovery(zeta_home / "run/serve.ws.json", server)
                 base = f"http://127.0.0.1:{tokens['port']}/"
                 with sync_playwright() as playwright, playwright.chromium.launch() as browser:
-                    # 1. Observer gets no Resume panel.
-                    with browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="light") as ctx:
-                        page = ctx.new_page()
-                        errors = []
-                        page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
-                        page.goto(base)
-                        page.get_by_label("Connect as").select_option("observer")
-                        token = page.get_by_label("Serve token")
-                        token.fill(tokens["observer_token"])
-                        token.press("Enter")
-                        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
-                        expect(page.locator("#role")).to_have_text("Observer · read-only")
-                        expect(page.locator("#rows .session-select")).to_have_count(1, timeout=15000)
-                        expect(page.locator("#resume-panel")).to_be_hidden()
-                        assert not errors, errors
-
-                    # 2. Controller sees the parked root row in Resume panel (dark narrow snapshot too).
+                    # 1. Controller sees the parked root row in Resume panel (dark narrow snapshot too).
                     with browser.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark") as ctx:
                         page = ctx.new_page()
                         errors = []
                         page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
                         page.goto(base)
-                        token = page.get_by_label("Serve token")
-                        token.fill(tokens["controller_token"])
-                        token.press("Enter")
                         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
                         panel = page.locator("#resume-panel")
                         expect(panel).to_be_visible(timeout=15000)
@@ -162,15 +143,12 @@ def check_resume(endpoint: str, artifacts: Path) -> None:
                         page.screenshot(path=shots / "resume-panel-390-dark.png")
                         assert not errors, errors
 
-                    # 3. Controller sees one row, verifies module edge cases, and Resume opens the session.
+                    # 2. Controller sees one row, verifies module edge cases, and Resume opens the session.
                     with browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="light") as ctx:
                         page = ctx.new_page()
                         errors = []
                         page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
                         page.goto(base)
-                        token = page.get_by_label("Serve token")
-                        token.fill(tokens["controller_token"])
-                        token.press("Enter")
                         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
                         panel = page.locator("#resume-panel")
                         expect(panel).to_be_visible(timeout=15000)
@@ -260,15 +238,12 @@ def check_resume(endpoint: str, artifacts: Path) -> None:
                         page.screenshot(path=shots / "resume-opened-1280-light.png")
                         assert not errors, errors
 
-                    # 4. Ownership rule: a fresh controller tab sees the now-resident session as read-only, not auto-reclaimed.
+                    # 3. Ownership rule: a fresh controller tab sees the now-resident session as read-only, not auto-reclaimed.
                     with browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="light") as ctx:
                         page = ctx.new_page()
                         errors = []
                         page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
                         page.goto(base)
-                        token = page.get_by_label("Serve token")
-                        token.fill(tokens["controller_token"])
-                        token.press("Enter")
                         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
                         expect(page.locator("#resume-panel")).to_be_hidden()
                         page.locator(f'.session-select[data-session="{sid}"]').click()
@@ -281,4 +256,4 @@ def check_resume(endpoint: str, artifacts: Path) -> None:
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait(timeout=5)
-    print("R1 resume smoke: parked root row, Resume open, observer hidden, and edge cases passed")
+    print("R1 resume smoke: parked root row, Resume open, and edge cases passed")

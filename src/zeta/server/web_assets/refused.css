@@ -1,0 +1,45 @@
+:root {
+  color-scheme: light dark;
+  --canvas: #f4f3ed;
+  --surface: #fffcf4;
+  --ink: #252923;
+  --muted: #525b50;
+  --line: #b9bcb0;
+  --accent: #245b46;
+  --accent-ink: #fffdf6;
+  --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font: 100%/1.5 system-ui, -apple-system, sans-serif;
+  background: var(--canvas);
+  color: var(--ink);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #181b18;
+    --surface: #202520;
+    --ink: #eeeede;
+    --muted: #aeb7a8;
+    --line: #505a4e;
+    --accent: #a6d8b9;
+    --accent-ink: #152a1e;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; padding: 1.5rem; }
+main {
+  max-width: 36rem; margin: 14vh auto 0; padding: 1.5rem;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 4px;
+}
+h1 { margin: 0 0 .75rem; font-size: 1.25rem; line-height: 1.2; letter-spacing: -.02em; }
+p { margin: 0 0 .75rem; }
+p.detail { color: var(--muted); font-size: .9375rem; }
+p.actions { margin: 1.1rem 0 0; }
+code { font-family: var(--mono); font-size: .9em; overflow-wrap: anywhere; }
+a { color: var(--accent); }
+a.button {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 2.25rem; padding: .4rem .9rem; border-radius: 3px;
+  background: var(--accent); color: var(--accent-ink); border: 1px solid var(--accent);
+  font-size: .875rem; font-weight: 650; text-decoration: none;
+}
+a.button:hover { text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }

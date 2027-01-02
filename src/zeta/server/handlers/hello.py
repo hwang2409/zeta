@@ -18,7 +18,7 @@ from ..protocol import (
     storage_gated_off,
     storage_upgrade_signal,
 )
-from .devices import PAIR_COMPLETE
+from ..session_visibility import list_scope
 from .registry import state_read_available
 
 if TYPE_CHECKING:
@@ -61,6 +61,7 @@ def negotiate_hello(client: _Client, params: dict[str, Any]) -> HelloNegotiation
         offered = {item for item in offered if not item.startswith("projects")}
     if client.server._borrowed:
         offered.discard("session_park")
+        offered.discard("session_close_v1")
     offered.difference_update(storage_gated_off(client.server.manager.observed_storage_epoch))
     if protocol_version == "1.1":
         offered.discard(FeatureDescriptor.NOTIFICATION_CONTEXT_V1)
@@ -90,14 +91,16 @@ def hello_reply(
     requests = MethodDescriptor.advertised(
         hello.protocol_version, client.features, role
     )
-    if role != "pairing":  # only a zeta.pair. connection may complete a pairing
-        requests = [method for method in requests if method != PAIR_COMPLETE]
     capabilities: dict[str, object] = {
         "requests": requests,
         "notifications": ["event"],
     }
     if hello.extended and hello.requested_features:
         capabilities["features"] = list(hello.features)
+    if FeatureDescriptor.HOME_READ_SCOPE_V1 in hello.features:
+        scope = list_scope(client.server)
+        # home mode always resolves a scope; only launch mode can be unresolved (unreadable registry)
+        capabilities["read_scope"] = scope.mode if scope is not None else "launch"
     unavailable = client.server.manager.project_registry_unavailable
     result = hello_result(
         hello.protocol_version,
@@ -117,6 +120,8 @@ def hello_reply(
         *client.server.role_hosting.notices(),
     ]
     upgrade = storage_upgrade(client.server.manager.observed_storage_epoch)
+    if client.web_identity is not None and FeatureDescriptor.WEB_IDENTITY_V1 in client.features:
+        result["web_identity"] = client.web_identity.wire()
     if upgrade is not None:
         result["storage_upgrade"] = storage_upgrade_signal(upgrade)
         startup_notices.append(upgrade.notice())

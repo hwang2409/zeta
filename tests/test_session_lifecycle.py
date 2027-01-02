@@ -138,7 +138,7 @@ def test_slash_new_requests_restart_only_when_idle(
 
     assert create_slash_registry(skill_catalog=SkillCatalog.empty()).dispatch(
         app, "/new arg"
-    ) == ("new unchanged: /new does not accept arguments")
+    ) == ("new unchanged: usage: /new [--profile <name>] [--class <name>]")
     assert app.new_session_requested is False
 
     result = create_slash_registry(skill_catalog=SkillCatalog.empty()).dispatch(

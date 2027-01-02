@@ -26,15 +26,13 @@ def _discovery(path: Path, server: subprocess.Popen) -> dict:
     raise TimeoutError("setup smoke serve did not publish discovery")
 
 
-def open_setup(page, base: str, tokens: dict, shot: Path) -> None:
-    """Connect as controller on an empty home, click New session, wait for the reply, take a screenshot."""
+def open_setup(page, base: str, shot: Path) -> None:
+    """Open the app on an empty home, click New session, wait for the reply, take a screenshot."""
     from playwright.sync_api import expect
 
     page.goto(base)
-    token = page.get_by_label("Serve token")
-    token.fill(tokens["controller_token"])
-    token.press("Enter")
-    expect(page.locator("#role")).to_have_text("Controller")
+    expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+    expect(page.locator("#masthead-signed-in")).to_have_text("This Mac")
     # A list load that lands after the card would hide it (a list with sessions replaces the card).
     expect(page.locator("#list-status")).not_to_have_text("Loading sessions…")
     expect(page.get_by_role("button", name="New session")).to_be_visible()
@@ -43,10 +41,10 @@ def open_setup(page, base: str, tokens: dict, shot: Path) -> None:
     page.screenshot(path=shot, full_page=True)
 
 
-def check_setup_page(page, base: str, tokens: dict, shot: Path, *, empty: bool) -> None:
+def check_setup_page(page, base: str, shot: Path, *, empty: bool) -> None:
     from playwright.sync_api import expect
 
-    open_setup(page, base, tokens, shot)
+    open_setup(page, base, shot)
     card = page.get_by_role("region", name="Set up a provider to start a session")
     expect(card).to_be_visible()
     expect(card).to_contain_text("No provider is set up on this server.")
@@ -79,7 +77,7 @@ def check_setup_page(page, base: str, tokens: dict, shot: Path, *, empty: bool) 
     page.screenshot(path=shot.with_name(shot.stem + "-started.png"), full_page=True)
 
 
-def check_setup_guard(browser, base: str, tokens: dict, shot: Path) -> None:
+def check_setup_guard(browser, base: str, shot: Path) -> None:
     """Server data can name only the `provider` parameter: a `serve` step for any other field is text, not a button."""
     from playwright.sync_api import expect
 
@@ -104,7 +102,7 @@ def check_setup_guard(browser, base: str, tokens: dict, shot: Path) -> None:
     with browser.new_context(viewport={"width": 1440, "height": 900}) as context:
         page = context.new_page()
         page.route_web_socket("**/web/socket", route)
-        open_setup(page, base, tokens, shot)
+        open_setup(page, base, shot)
         card = page.get_by_role("region", name="Set up a provider to start a session")
         expect(card).to_be_visible()
         expect(card.get_by_role("button", name=re.compile("^Start with"))).to_have_count(0)
@@ -147,9 +145,9 @@ def check_setup(browser, artifacts: Path) -> None:
                         page = context.new_page()
                         errors = []
                         page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
-                        check_setup_page(page, base, tokens, shots / f"{name}-setup.png", empty=index == 0)
+                        check_setup_page(page, base, shots / f"{name}-setup.png", empty=index == 0)
                         assert not errors, errors
-                check_setup_guard(browser, base, tokens, shots / "guard-setup.png")
+                check_setup_guard(browser, base, shots / "guard-setup.png")
                 log_text = (home / "serve.log").read_text()
                 if any(tokens[key] in log_text for key in ("controller_token", "observer_token")):
                     raise AssertionError("setup smoke serve printed a credential")

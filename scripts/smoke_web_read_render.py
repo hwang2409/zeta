@@ -71,13 +71,10 @@ def _seed_read_render(zeta_home: Path, user_home: Path) -> None:
     render_sess.store.close()
 
 
-def _connect(page, base: str, token: str) -> None:
+def _connect(page, base: str) -> None:
     from playwright.sync_api import expect
 
     page.goto(base)
-    tok = page.get_by_label("Serve token")
-    tok.fill(token)
-    tok.press("Enter")
     expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
 
@@ -91,7 +88,7 @@ def check_read_render(browser, base: str, tokens: dict, home: Path) -> None:
         page = ctx.new_page()
         page_errors = []
         page.on("pageerror", lambda err: page_errors.append(str(err)))
-        _connect(page, base, tokens["controller_token"])
+        _connect(page, base)
 
         # Step 1 (M4): Markdown elements render (strong, code, pre), raw HTML stays text,
         # user messages stay plain text, proportional prose vs mono code, and huge-text cap holds.

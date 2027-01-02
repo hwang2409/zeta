@@ -60,6 +60,7 @@ async def _session_read(client, request_id, params, method, *, collection=None, 
     snapshot = server.session_statuses()
     # by-id reads check visibility; the session list only flags each row's scope
     in_scope = collection is None and not detail and "session_in_scope" in client.features
+    session_query = collection is None and not detail and "state_sessions_query_v1" in client.features
     read_scope = (lambda: list_scope(server)) if in_scope else server.read_scope
 
     try:
@@ -67,7 +68,7 @@ async def _session_read(client, request_id, params, method, *, collection=None, 
             server.home, method, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
             collection=collection, detail=detail, read_scope=read_scope,
             registry=server.manager.project_registry, in_scope=in_scope,
-            attention_card=_attention_card(client),
+            attention_card=_attention_card(client), session_query=session_query,
         ))
     except InvalidParams:
         raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None

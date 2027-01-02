@@ -5,8 +5,11 @@ from types import SimpleNamespace
 from ...resource_protocol import Access, ResourceMethod
 
 FEATURE = "account_list_idle_v1"
+# login_start {provider, account, new: true} (with or without remote: true)
+ADD_FEATURE = "account_add_v1"
 # login_start {account, remote: true} and login_complete/status/cancel by login_id
 REMOTE_FEATURE = "account_login_remote_v1"
+_ACCOUNT_DEFAULT_LOCK_SECONDS = 1.0
 
 
 async def account_list(client, request_id, params, controller):
@@ -21,11 +24,21 @@ async def login_start(client, request_id, params, controller):
     from ...protocol import invalid_resource_params
     from ...resource_protocol import require_params
 
+    new_account = "new" in params
+    if new_account and (ADD_FEATURE not in client.features or params["new"] is not True):
+        raise invalid_resource_params()
     if "remote" in params:
-        require_params(params, "account", "remote", optional=("provider",))
         if REMOTE_FEATURE not in client.features or params["remote"] is not True:
             raise invalid_resource_params()
+        if new_account:
+            require_params(params, "provider", "account", "new", "remote")
+            return await client.logins.login_start_remote(params, new_account=True)
+        require_params(params, "account", "remote", optional=("provider",))
         return await client.logins.login_start_remote(params)
+    if new_account:
+        optional = ("profile",) if params.get("provider") == "openai" else ()
+        require_params(params, "provider", "account", "new", optional=optional)
+        return await client.logins.login_start(params, named_accounts=True, new_account=True)
     optional = ("account", "profile") if params.get("provider") == "openai" else ("account",)
     require_params(params, "provider", optional=optional)
     return await client.logins.login_start(params, named_accounts=True)
@@ -88,4 +101,53 @@ async def account_pool_status(client, request_id, params, controller):
 pool = SimpleNamespace(
     FEATURE="account_pool_v1",
     METHODS=(ResourceMethod("account_pool_status", Access.CONTROLLER_READ, account_pool_status),),
+)
+
+
+async def account_set_default(client, request_id, params, controller):
+    from ....accounts import (
+        AccountCredentialLockTimeoutError,
+        AccountError,
+        AccountRegistryBrokenError,
+        AccountRegistryMissingError,
+        AccountStore,
+    )
+    from ....accounts.selection import set_default_account
+    from ....config.home_settings import HomeSettingsError
+    from ....core.session import account_home
+    from ....storage_format import StorageFormatError
+    from ...protocol import ErrorDescriptor, closed_error, invalid_resource_params
+    from ...resource_protocol import require_params
+
+    require_params(params, "account")
+    raw = params["account"]
+    if type(raw) is not str or ":" not in raw or not 1 <= len(raw) <= 80:
+        raise invalid_resource_params()
+    home = client.server.home
+
+    def commit():
+        store = AccountStore(account_home(home))
+        account, _ = set_default_account(
+            store, home, raw, refuse_orphans=True, timeout=_ACCOUNT_DEFAULT_LOCK_SECONDS,
+        )
+        revision, _, _ = store.catalog_snapshot(timeout=_ACCOUNT_DEFAULT_LOCK_SECONDS)
+        return {"account": str(account), "revision": revision}
+
+    try:
+        return await client.connections.run_blocking(commit)
+    except AccountCredentialLockTimeoutError:
+        raise closed_error(ErrorDescriptor.ACCOUNT_LOCK_TIMEOUT) from None
+    except (
+        AccountRegistryBrokenError, AccountRegistryMissingError, HomeSettingsError,
+        OSError, RecursionError, StorageFormatError,
+    ):
+        raise closed_error(ErrorDescriptor.STATE_READ_UNAVAILABLE) from None
+    except (ValueError, AccountError):
+        raise invalid_resource_params() from None
+
+
+# account_default_v1: another account family in this module (keeps resources/ within its file cap)
+default = SimpleNamespace(
+    FEATURE="account_default_v1",
+    METHODS=(ResourceMethod("account_set_default", Access.CONTROLLER_WRITE, account_set_default),),
 )
