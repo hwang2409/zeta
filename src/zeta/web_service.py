@@ -49,6 +49,8 @@ class System(Protocol):
 
     def port_pids(self, port: int) -> tuple[bool, tuple[int, ...]]: ...
 
+    def socket_pids(self, path: Path) -> tuple[bool, tuple[int, ...]]: ...
+
     def answers(self, port: int) -> bool: ...
 
     def sleep(self, seconds: float) -> None: ...
@@ -80,6 +82,19 @@ class HostSystem:
             return True, ()
         _, out = self.run(["lsof", "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"])
         return True, tuple(int(line) for line in out.split() if line.isdigit())
+
+    def socket_pids(self, path: Path) -> tuple[bool, tuple[int, ...]]:
+        from .server.transport import _UnixSocketListener
+
+        if not _UnixSocketListener.is_listening(path):
+            return False, ()
+        if shutil.which("lsof") is None:
+            return True, ()
+        targets = [str(candidate) for candidate in (path, Path(f"{path}.lock")) if candidate.exists()]
+        if not targets:
+            return True, ()
+        _, out = self.run(["lsof", "-nP", "-t", "--", *targets])
+        return True, tuple(dict.fromkeys(int(line) for line in out.split() if line.isdigit()))
 
     def answers(self, port: int) -> bool:
         try:
@@ -129,9 +144,9 @@ class _Manager(Protocol):
 
     def loaded(self) -> bool: ...
 
-    def last_exit(self) -> str | None: ...
+    def runtime(self) -> tuple[int | None, str | None]: ...
 
-    def start(self, *, changed: bool) -> None: ...
+    def start(self, *, changed: bool, say: Callable[[str], None] = print) -> None: ...
 
     def stop(self) -> None: ...
 
@@ -177,18 +192,18 @@ class _Launchd:
                 fields[key] = value
         return fields
 
-    def pid(self) -> int | None:
+    def runtime(self) -> tuple[int | None, str | None]:
         fields = self._print() or {}
         value = fields.get("pid", "")
-        return int(value) if value.isdigit() else None
+        return (int(value) if value.isdigit() else None), fields.get("last exit code")
+
+    def pid(self) -> int | None:
+        return self.runtime()[0]
 
     def loaded(self) -> bool:
         return self._print() is not None
 
-    def last_exit(self) -> str | None:
-        return (self._print() or {}).get("last exit code")
-
-    def start(self, *, changed: bool) -> None:
+    def start(self, *, changed: bool, say: Callable[[str], None] = print) -> None:
         if self.loaded():
             if not changed:
                 self._system.run(["launchctl", "kickstart", self._target])
@@ -216,7 +231,8 @@ class _Systemd:
 
     def render(self, unit: Unit) -> bytes:
         def quote(value: str) -> str:
-            return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+            return f'"{escaped}"'
 
         return "\n".join((
             "[Unit]",
@@ -245,7 +261,8 @@ class _Systemd:
         for line in text.splitlines():
             if line.startswith("ExecStart="):
                 try:
-                    return shlex.split(line.removeprefix("ExecStart="))
+                    return [arg.replace("%%", "%").replace("$$", "$")
+                            for arg in shlex.split(line.removeprefix("ExecStart="))]
                 except ValueError:
                     return None
         return None
@@ -261,17 +278,17 @@ class _Systemd:
     def loaded(self) -> bool:
         return self._show("ActiveState") in {"active", "activating", "reloading"}
 
-    def last_exit(self) -> str | None:
-        return self._show("ExecMainStatus") or None
+    def runtime(self) -> tuple[int | None, str | None]:
+        return self.pid(), self._show("ExecMainStatus") or None
 
-    def start(self, *, changed: bool) -> None:
+    def start(self, *, changed: bool, say: Callable[[str], None] = print) -> None:
         for argv in (["daemon-reload"], ["enable", self.name], ["restart" if changed else "start", self.name]):
             rc, out = self._system.run(["systemctl", "--user", *argv])
             if rc != 0:
                 raise WebServiceError(f"systemctl --user {' '.join(argv)} failed: {out.strip()}")
         rc, out = self._system.run(["loginctl", "show-user", str(self._system.uid), "-p", "Linger", "--value"])
         if rc == 0 and out.strip() == "no":
-            print("zeta web: lingering is off; run `loginctl enable-linger` so the service survives logout and reboot")
+            say("zeta web: lingering is off; run `loginctl enable-linger` so the service survives logout and reboot")
 
     def stop(self) -> None:
         self._system.run(["systemctl", "--user", "disable", "--now", self.name])
@@ -297,6 +314,14 @@ class _Tailnet:
         return f"https://{self.dns_name}:{self.https_port}"
 
 
+def _mapping(config: object, dns: str, port: int) -> str | None:
+    if not isinstance(config, dict) or str(port) not in (config.get("TCP") or {}):
+        return None
+    handlers = ((config.get("Web") or {}).get(f"{dns}:{port}") or {}).get("Handlers") or {}
+    proxy = (handlers.get("/") or {}).get("Proxy") if len(handlers) == 1 else None
+    return proxy if isinstance(proxy, str) else ""
+
+
 def _tailnet(system: System, https_port: int) -> _Tailnet | None:
     binary = system.tailscale()
     if binary is None:
@@ -315,14 +340,7 @@ def _tailnet(system: System, https_port: int) -> _Tailnet | None:
         config = json.loads(out) if rc == 0 and out.strip() else {}
     except ValueError:
         config = {}
-    if not isinstance(config, dict):
-        config = {}
-    mapped: str | None = None
-    if str(https_port) in (config.get("TCP") or {}):
-        handlers = ((config.get("Web") or {}).get(f"{dns_name}:{https_port}") or {}).get("Handlers") or {}
-        proxy = (handlers.get("/") or {}).get("Proxy") if len(handlers) == 1 else None
-        mapped = proxy if isinstance(proxy, str) else ""
-    return _Tailnet(binary, dns_name, https_port, mapped)
+    return _Tailnet(binary, dns_name, https_port, _mapping(config, dns_name, https_port))
 
 
 def _program(argv0: str) -> str:
@@ -340,12 +358,13 @@ def _local_url(port: int) -> str:
     return f"http://127.0.0.1:{port}/"
 
 
-def _urls(argv: Sequence[str]) -> tuple[int | None, list[str]]:
-    def after(flag: str) -> str | None:
-        return argv[argv.index(flag) + 1] if flag in argv[:-1] else None
+def _flag(argv: Sequence[str], flag: str) -> str | None:
+    return argv[argv.index(flag) + 1] if flag in argv[:-1] else None
 
-    port = after("--ws")
-    origin = after("--web-origin")
+
+def _urls(argv: Sequence[str]) -> tuple[int | None, list[str]]:
+    port = _flag(argv, "--ws")
+    origin = _flag(argv, "--web-origin")
     if port is None or not port.isdigit():
         return None, []
     return int(port), ([f"{origin}/"] if origin else []) + [_local_url(int(port))]
@@ -361,18 +380,29 @@ def install(*, home: Path, port: int, https_port: int, argv0: str, system: Syste
         raise WebServiceError(
             f"tailscale serve https:{https_port} already maps to {tailnet.mapped or 'a non-proxy entry'}; "
             f"set [web] https_port to a free port or remove that mapping")
-    unit = Unit(_program(argv0), home, port, None if tailnet is None else tailnet.origin, path_env)
+    kept_origin = None if tailnet is not None else _flag(manager.installed_argv() or (), "--web-origin")
+    origin = tailnet.origin if tailnet is not None else kept_origin
+    unit = Unit(_program(argv0), home, port, origin, path_env)
     content = manager.render(unit)
     try:
         current = manager.path.read_bytes()
     except OSError:
         current = None
     running = manager.pid()
+    sock = home / "run" / "serve.sock"
+    sock_held, sock_holders = system.socket_pids(sock)
+    if sock_held and (running is None or (sock_holders and running not in sock_holders)):
+        who = f" (pid {', '.join(map(str, sock_holders))})" if sock_holders else ""
+        raise WebServiceError(
+            f"another zeta serve{who} is already listening on {sock}; "
+            "stop it, then run zeta web install again")
     held, holders = system.port_pids(port)
     if held and (running is None or (holders and running not in holders)):
         who = f"pid {', '.join(map(str, holders))}" if holders else "another process"
         raise WebServiceError(
             f"port {port} is held by {who}, not this service; stop it or set [web] port to a free port")
+    if kept_origin is not None:
+        say(f"zeta web: tailscale not running; kept {kept_origin}")
     changed = current != content
     if changed:
         try:
@@ -382,7 +412,7 @@ def install(*, home: Path, port: int, https_port: int, argv0: str, system: Syste
         except OSError as exc:
             raise WebServiceError(f"cannot write {manager.path}: {exc.strerror}") from None
     if changed or running is None:
-        manager.start(changed=changed)
+        manager.start(changed=changed, say=say)
         say(f"zeta web: {'installed' if changed else 'started'} {manager.name} ({manager.path})")
     else:
         say(f"zeta web: {manager.name} unchanged and running (pid {running})")
@@ -415,8 +445,9 @@ def status(*, home: Path, system: System, user_home: Path) -> Status:
     manager = _manager(system, user_home, home)
     argv = manager.installed_argv()
     port, urls = _urls(argv or [])
-    return Status(argv is not None, manager.name, manager.path, manager.pid(), port, urls,
-                  home / "logs" / LOG_NAME, manager.last_exit())
+    pid, last_exit = manager.runtime()
+    return Status(argv is not None, manager.name, manager.path, pid, port, urls,
+                  home / "logs" / LOG_NAME, last_exit)
 
 
 def uninstall(*, home: Path, https_port: int, tailscale: bool, system: System, user_home: Path,
