@@ -1855,6 +1855,12 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"the home is below the web-devices storage epoch, or its devices file is refused","data":{"code":"web_devices_unavailable","reason":"web_devices_unavailable"}}}\n',
     ),
     (
+        ErrorDescriptor.WEB_PUSH_UNAVAILABLE,
+        "push is unavailable",
+        {"reason": "web_push_unavailable"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"push is unavailable","data":{"code":"web_push_unavailable","reason":"web_push_unavailable"}}}\n',
+    ),
+    (
         ErrorDescriptor.CHILD_RUN_SPAWN_OPERATION_CONFLICT,
         "child spawn operation request differs",
         None,
@@ -2178,7 +2184,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "watch_v1",
         "account_failover_v1",
         "account_login_remote_v1", "account_pool_v1",
-        "web_devices_v2",
+        "web_devices_v2", "web_push_v1",
     } == set(storage_upgrade_signal(upgrade_20)["unavailable_features"])
     upgrade_21 = storage_upgrade(21)
     assert upgrade_21 is not None
@@ -2191,7 +2197,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "watch_v1",
         "account_failover_v1",
         "account_login_remote_v1", "account_pool_v1",
-        "web_devices_v2",
+        "web_devices_v2", "web_push_v1",
     }
     upgrade_22 = storage_upgrade(22)
     assert upgrade_22 is not None
@@ -2203,7 +2209,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         "resident_budget_ceiling_v1",
         "session_tree_budget_set_v1",
         "watch_v1",
-        "web_devices_v2",
+        "web_devices_v2", "web_push_v1",
     ]
     W, P = StorageFeature.WATCH_INPUT, StorageFeature.CHILD_PARK
     upgrade_23 = storage_upgrade(23)
@@ -2225,7 +2231,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     )
     # zlib eviction views change no serve method or field; openai_accounts gates openai_account_import_v1.
     assert storage_upgrade_signal(upgrade_23)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     assert STORAGE_GATED_FEATURES[FeatureDescriptor.OPENAI_ACCOUNT_IMPORT_V1] is StorageFeature.OPENAI_ACCOUNTS
     assert STORAGE_GATED_FEATURES[FeatureDescriptor.FLEET_SEND_V1] is StorageFeature.FLEET_DELIVERY
@@ -2260,7 +2266,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_24)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "openai_account_import_v1", "resident_budget_ceiling_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     upgrade_25 = storage_upgrade(25)
     assert upgrade_25 is not None
@@ -2280,7 +2286,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_25)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "resident_budget_ceiling_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "resident_budget_ceiling_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     upgrade_26 = storage_upgrade(26)
     assert upgrade_26 is not None
@@ -2293,7 +2299,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_26)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     upgrade_27 = storage_upgrade(27)
     assert upgrade_27 is not None
@@ -2307,7 +2313,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
     )
     # a home below 28 stores no cause; inbox_reply_cause_v1 then has no rows to project
     assert storage_upgrade_signal(upgrade_27)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     # the attention default changes no negotiated feature: attention_card_v1 reports null below it
     upgrade_28 = storage_upgrade(28)
@@ -2319,7 +2325,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_28)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     # catalog_login_id and model_listing change no serve method or field.
     upgrade_29 = storage_upgrade(29)
@@ -2331,7 +2337,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_29)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     # inbox retirement changes no negotiated feature: maintenance is a CLI command
     upgrade_30 = storage_upgrade(30)
@@ -2342,7 +2348,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_30)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     # a home at 32 upgrades to fleet delivery (epoch 33), child notice disposition (epoch 34),
     # the child cancel reason (epoch 35), compact completion mirrors (epoch 36), account autopilot (epoch 37),
@@ -2355,7 +2361,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_32)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "fleet_send_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     # child notice disposition (epoch 34) changes stored notification rows only, no serve method or field.
     upgrade_33 = storage_upgrade(33)
@@ -2366,7 +2372,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_33)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     # the cancel reason changes no negotiated feature: older rows omit cancel_reason, head, and dirty
     upgrade_34 = storage_upgrade(34)
@@ -2375,7 +2381,7 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_34)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     # compact completion mirrors (epoch 36) change stored notification rows only, no serve method or field.
     upgrade_35 = storage_upgrade(35)
@@ -2384,14 +2390,14 @@ def test_idempotent_child_run_spawn_feature_requires_control_and_is_epoch_21_gat
         StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_35)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     upgrade_36 = storage_upgrade(36)
     assert upgrade_36 is not None and upgrade_36.features == (
         W, P, StorageFeature.WEB_DEVICES, StorageFeature.ACCOUNT_POOL, StorageFeature.ACCOUNT_FAILOVER,
     )
     assert storage_upgrade_signal(upgrade_36)["unavailable_features"] == [
-        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "watch_v1", "web_devices_v2",
+        "account_failover_v1", "account_login_remote_v1", "account_pool_v1", "watch_v1", "web_devices_v2", "web_push_v1",
     ]
     upgrade_37 = storage_upgrade(37)
     assert upgrade_37 is not None and upgrade_37.features == (W, P)
