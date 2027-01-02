@@ -195,9 +195,13 @@ def test_seatbelt_profile_allows_readonly_setuid_tools(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_setuid_sandbox_hint(tmp_path: Path) -> None:
-    suid = tmp_path / "suid"
-    suid.write_bytes(b"")
-    suid.chmod(0o4755)
+    # a real setuid file: a sandboxed test process cannot set the bit itself (the kernel strips it)
+    suid = next(
+        (Path(p) for p in ("/bin/ps", "/usr/bin/passwd", "/usr/bin/su", "/bin/su") if os.path.exists(p) and os.stat(p).st_mode & 0o6000),
+        None,
+    )
+    if suid is None:
+        pytest.skip("no setuid program on this host")
     plain = tmp_path / "plain"
     plain.write_bytes(b"")
     plain.chmod(0o755)

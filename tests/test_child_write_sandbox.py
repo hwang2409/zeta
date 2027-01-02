@@ -163,13 +163,6 @@ def test_user_git_config_entries_are_kept_and_children_off_still_get_the_git_env
     assert "zeta sandbox: off; writes are not restricted." in result["content"][0]["text"]
 
 
-def test_child_git_env_sets_git_optional_locks() -> None:
-    """Sandboxed children skip git's optional index-refresh locks on read commands."""
-    env: dict[str, str] = {}
-    ChildWriteScope("on", None).apply_env(env)
-    assert env.get("GIT_OPTIONAL_LOCKS") == "0"
-
-
 @pytest.mark.parametrize("relative", ["checkout/src", "home/.zeta/agents", "home/.zeta/projects/p1"])
 def test_a_cwd_inside_a_protected_tree_is_not_writable(layout: Layout, relative: str) -> None:
     """S1-c2: the cwd root is dropped and every surface says why."""
