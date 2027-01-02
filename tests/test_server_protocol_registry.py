@@ -1945,6 +1945,18 @@ STRUCTURED_ERROR_FIXTURES = (
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"the fleet root is on another machine; read it through that machine\'s serve","data":{"code":"fleet_remote_root"}}}\n',
     ),
+    (
+        ErrorDescriptor.PROFILE_NOT_FOUND,
+        "unknown profile 'missing'",
+        {"reason": "profile_not_found"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"unknown profile \'missing\'","data":{"code":"profile_not_found","reason":"profile_not_found"}}}\n',
+    ),
+    (
+        ErrorDescriptor.MODEL_CLASS_NOT_FOUND,
+        "unknown model class 'missing'",
+        {"reason": "model_class_not_found"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"unknown model class \'missing\'","data":{"code":"model_class_not_found","reason":"model_class_not_found"}}}\n',
+    ),
 )
 
 

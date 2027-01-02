@@ -153,6 +153,8 @@ def compose_runtime(
     defer_account_context: bool = False,
     child_recovery_sources: tuple[SourceRecovery, ...] = (),
     prepared_account: AccountId | None = None,
+    profile: str | None = None,
+    session_model_class: str | None = None,
 ) -> RuntimeComposition:
     """Build one session, policy, loop, and tool registry for any frontend."""
 
@@ -233,6 +235,8 @@ def compose_runtime(
                 tool_allow=config.tool_allow,
                 tool_deny=config.tool_deny,
                 tool_allow_layers=config.tool_allow_layers,
+                profile=profile,
+                model_class=session_model_class,
             )
             cleanup.enter_context(opened.store)
         metadata = opened.metadata
@@ -491,6 +495,9 @@ def compose_runtime(
             register_lane(loop.tool_registry, loop)
         loop._child_recovery_sources = tuple(sorted(child_recovery_sources, key=lambda ctx: ctx.source.root_id))
         if account_context is not None:
+            effective_model_class = (
+                metadata.model_class if metadata.model_class is not None else config.model_class
+            )
             loop.root_failover = RootFailover(
                 loop,
                 build_backend=functools.partial(
@@ -499,7 +506,7 @@ def compose_runtime(
                     stall_retries=config.stream_stall_retries,
                 ),
                 approval_default=lambda: policy.default.value,
-                model_class=config.model_class,
+                model_class=effective_model_class,
                 model_classes=config.model_classes,
             )
         if resuming:

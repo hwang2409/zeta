@@ -19,6 +19,7 @@ from ..accounts.inspection import (
 )
 from ..accounts.registry import AccountId
 from ..accounts.session import account_provider, api_key_mode
+from ..agent.presets import AgentPreset
 from ..config import home_settings
 from ..config.settings import (
     LoadedSettings,
@@ -29,7 +30,12 @@ from ..config.settings import (
 )
 from ..core.project_context import ProjectDiscovery, discover_project
 from ..core.session_files import SessionError
-from ..models.catalog import validate_provider
+from ..models.catalog import provider_for_model, validate_provider
+from ..runtime.root_profile import (
+    RootProfileSelection,
+    apply_profile_tools,
+    resolve_root_profile,
+)
 
 SetupReason = Literal[
     "provider_missing", "login_required", "account_default_missing", "account_unavailable",
@@ -58,6 +64,10 @@ class LaunchInput:
     user_home: Path | None = None
     cli_provider: str | None = None
     cli_model: str | None = None
+    default_provider: str | None = None
+    default_model: str | None = None
+    cli_profile: str | None = None
+    cli_model_class: str | None = None
     cli_yolo: bool | None = None
     enforce_approvals: bool | None = None
     require_account: bool = True
@@ -78,6 +88,8 @@ class Ready:
     provider_model_override: bool
     # the account a serve launch preflight selected and admitted; construction pins it
     account: AccountId | None = None
+    profile_preset: AgentPreset | None = None
+    session_model_class: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +148,8 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
         raise SessionError("--force-provider requires --continue or --resume")
     if launch.force_provider and launch.cli_model is None:
         raise SessionError("--force-provider requires --model")
+    if resume is not None and (launch.cli_profile is not None or launch.cli_model_class is not None):
+        raise SessionError("--profile and --model-class apply only to a new session")
     if resume is None:
         homes: tuple[tuple[HomeRole, Path], ...] = (("zeta", launch.home), ("account", launch.account_home))
         for role, path in homes:
@@ -166,10 +180,47 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
     if resume is not None:
         # settings.toml provider and model choose a new session's model; a resumed session keeps its own
         settings = replace(settings, provider=None, model=None)
+    selection = RootProfileSelection()
+    if resume is None and (launch.cli_profile is not None or launch.cli_model_class is not None):
+        def _pick_ready(models: tuple[str, ...]) -> str | None:
+            if not launch.require_account:
+                return models[0] if models else None
+            for candidate in models:
+                try:
+                    cand_provider = provider_for_model(candidate)
+                except ValueError:
+                    continue
+                if cand_provider not in ("claude", "codex") or api_key_mode(cand_provider):
+                    return candidate
+                account_prov: AccountProvider = "claude" if cand_provider == "claude" else "codex"
+                if _check_accounts(launch.account_home, account_prov) is None:
+                    return candidate
+            return models[0] if models else None
+
+        selection = resolve_root_profile(
+            profile=launch.cli_profile,
+            model_class=launch.cli_model_class,
+            explicit_model=launch.cli_model,
+            explicit_provider=launch.cli_provider,
+            settings=settings,
+            home=launch.home,
+            repo_root=settings_root,
+            select_class_model=_pick_ready,
+        )
+    effective_model = (
+        launch.cli_model
+        if launch.cli_model is not None
+        else (selection.model if selection.model is not None else launch.default_model)
+    )
+    effective_provider = (
+        launch.cli_provider
+        if launch.cli_provider is not None
+        else (selection.provider if selection.provider is not None else launch.default_provider)
+    )
     try:
         config = resolve(
             settings,
-            cli_provider=launch.cli_provider, cli_model=launch.cli_model,
+            cli_provider=effective_provider, cli_model=effective_model,
             cli_yolo=launch.cli_yolo, cli_token_budget=launch.cli_token_budget,
             cli_tools=launch.cli_tools, cli_disallowed_tools=launch.cli_disallowed_tools,
             cli_allow_hooks=launch.cli_allow_hooks, cli_auto_memory=launch.cli_auto_memory,
@@ -179,6 +230,12 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
         setup = _check_accounts(launch.account_home, None)
         assert setup is not None
         return setup
+    if selection.preset is not None:
+        config = apply_profile_tools(config, selection.preset)
+    if selection.model_class_override:
+        config = replace(config, model_class=selection.model_class)
+    if launch.cli_model is None and selection.model is not None:
+        config = replace(config, model_explicit=False)
     validate_provider(config.provider)
     override = False
     if resume is not None:
@@ -190,7 +247,14 @@ def check(launch: LaunchInput) -> Ready | NeedsSetup:
         setup = _check_accounts(launch.account_home, "claude" if provider == "claude" else "codex")
         if setup is not None:
             return setup
-    return Ready(config, loaded, discovery, override)
+    return Ready(
+        config,
+        loaded,
+        discovery,
+        override,
+        profile_preset=selection.preset,
+        session_model_class=selection.model_class if selection.model_class_override else None,
+    )
 
 
 def _resolve_resume(

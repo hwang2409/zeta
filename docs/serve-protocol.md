@@ -1035,6 +1035,20 @@ not know it cannot silently ignore it. When enforcement is on, the presence
 of `approval_mode` is rejected with `-32602` even when negotiated; callers
 can still send `model` alone.
 
+With the `new_session_profile_v1` feature, `new_session` also accepts optional
+`profile` (an agent profile name, as listed by `state_catalog {kind:"profiles"}`)
+and `model_class` (a configured or packaged model class). `profile` applies the
+profile's model, model class, tools, and prompt to the root session the same way
+a child preset does, and records `profile` in session metadata (reported by
+`state_sessions` and `session` snapshots). `model_class` selects the root
+session's initial model from the class and makes the root fail over through the
+class like settings `model_class`, persisting across resume. An explicit `model`
+wins over both `profile` and `model_class`. Passing `profile` or `model_class`
+without negotiating `new_session_profile_v1` returns `-32602`. An unknown
+profile returns `-32602` with `data.reason: "profile_not_found"`; an unknown
+model class returns `-32602` with `data.reason: "model_class_not_found"`.
+Existing `model_unavailable` and `setup_required` error shapes are kept.
+
 #### Recovering an uncertain `new_session` reply
 
 Request `idempotent_new_session_v1` in `hello.features` on protocol 1.1 or
@@ -5593,6 +5607,8 @@ Error descriptors are:
 | `session_id_ambiguous` | `-32602` | `session_id_ambiguous` | the session id prefix matches more than one session |
 | `session_mismatch` | `-32003` | `session_mismatch` | the requested session is not the attached session |
 | `mcp_tool_refresh_failed` | `-32005` | `mcp_tool_refresh_failed` | an MCP tools/list refresh failed |
+| `profile_not_found` | `-32602` | `profile_not_found` | the requested agent profile does not exist |
+| `model_class_not_found` | `-32602` | `model_class_not_found` | the requested model class does not exist |
 | `invalid_telemetry_params` | `-32602` | `invalid_params` | telemetry read parameters or cursor are invalid |
 | `invalid_state_params` | `-32602` | `invalid_params` | state read parameters or cursor are invalid |
 | `state_read_unavailable` | `-32005` | `state_unavailable` | stored state is not available to read |
@@ -6726,6 +6742,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_tree_budget_windows_v1` | `session_tree_budget_v1` | none | Configure UTC-day windows and observe committed budget changes (protocol 1.2). |
 | `session_tree_budget_set_v1` | `session_tree_budget_v1` | none | Replace or clear an existing root session-tree budget idempotently with `session_tree_budget_set` (protocol 1.2). |
 | `new_session_settings` | none | none | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
+| `new_session_profile_v1` | none | none | `new_session` accepts optional `profile` (agent profile name) and `model_class` (configured or packaged class); explicit `model` wins over both |
 | `user_message_event` | none | none | `send`, `steer`, and `send_images` emit `user_message` |
 | `user_message_delivery_id` | none | none | with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events and `session_history` user rows |
 | `send_images_delivery_id` | none | none | with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history rows use `user_message_delivery_id` |

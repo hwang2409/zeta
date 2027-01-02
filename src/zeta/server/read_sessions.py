@@ -79,7 +79,7 @@ def _session_row(metadata, fd, status, updated_ns, root, epoch, listed=None):
     stored, action_required = session_attention_counts(root, metadata, epoch)
     return {
         "session_id": session_id, "project_id": metadata.project_id,
-        "title": metadata.name or None, "profile": None, "model": metadata.model or None,
+        "title": metadata.name or None, "profile": metadata.profile, "model": metadata.model or None,
         "created_ns": _ns(metadata.created_at) or 0, "updated_ns": updated_ns,
         "status": status, "child_count": len(child_run_directories(fd)),
         "background_count": len(read_background_task_records(fd)), "bytes": _size(fd),
