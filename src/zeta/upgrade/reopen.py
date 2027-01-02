@@ -15,6 +15,8 @@ from . import lifecycle
 class _Opening:
     home: Path
     claim: lifecycle.ReopenClaim
+    # Instead of raising: the host continues its ordinary open of the root (TUI).
+    fall_back: Callable[[lifecycle.RecoveryRequired], None] | None = None
 
 
 _opening: ContextVar[_Opening | None] = ContextVar("upgrade_root_opening", default=None)
@@ -37,15 +39,20 @@ def verify_opened_root(*, home: Path, session_id: str) -> None:
         return  # not the claimed root, for example a child the root's startup opens
     root = opening.claim.root
     if home.resolve() != opening.home.resolve() or not root.is_current(home):
-        raise _failed(root)
+        if opening.fall_back is None:
+            raise _failed(root)
+        opening.fall_back(_failed(root))
 
 
 @contextmanager
-def opening_root(*, home: Path, claim: lifecycle.ReopenClaim) -> Iterator[None]:
+def opening_root(
+    *, home: Path, claim: lifecycle.ReopenClaim,
+    fall_back: Callable[[lifecycle.RecoveryRequired], None] | None = None,
+) -> Iterator[None]:
     # Also reject a missing/replaced root before even attempting a writer open.
     if not claim.root.is_current(home):
         raise _failed(claim.root)
-    token = _opening.set(_Opening(home, claim))
+    token = _opening.set(_Opening(home, claim, fall_back))
     try:
         yield
     finally:

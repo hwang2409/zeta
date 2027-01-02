@@ -5337,10 +5337,14 @@ and whether it is `idle`, the backup size against `free_bytes` and the 20 GiB
 `state` (`none`, `draining`, `committing`, `done`, `aborted`,
 `recovery_required`, or `interrupted`), `running`, and recovery `steps`. The
 attempt names its `backup`, the `parked` host PIDs that closed for it and the
-`reopened` ones that came back, and the detached coordinator's `log` file.
+`reopened` ones that came back, the `recreated` ones among them that had exited
+and were started again in their recorded tmux slot, `failed` (one line for each
+host whose reopen fell back to an ordinary launch, with the step and the error),
+and the detached coordinator's `log` file.
 Both replies are cut to the connection's read scope: `hosts` lists only hosts
 with a root the scope may read (and this server itself), each with only those
-roots; `parked` and `reopened` list only those hosts; and a blocker or attempt
+roots; `parked`, `reopened`, and `recreated` list only those hosts; `failed`
+drops lines about any other host or root; and a blocker or attempt
 `error` that names any other host or root is replaced by
 `a host outside this connection's read scope`. `up_to_date` is `false` while
 any SHA or epoch is unknown (`null`).
