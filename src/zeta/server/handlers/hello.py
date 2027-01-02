@@ -101,9 +101,8 @@ def hello_reply(
         capabilities["features"] = list(hello.features)
     if FeatureDescriptor.HOME_READ_SCOPE_V1 in hello.features:
         scope = list_scope(client.server)
-        capabilities["read_scope"] = (
-            scope.mode if scope is not None else client.server.controllers.attached().runtime._read_scope_mode
-        )
+        # home mode always resolves a scope; only launch mode can be unresolved (unreadable registry)
+        capabilities["read_scope"] = scope.mode if scope is not None else "launch"
     unavailable = client.server.manager.project_registry_unavailable
     result = hello_result(
         hello.protocol_version,
