@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import errno
 import importlib.util
 import json
@@ -128,6 +129,29 @@ def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
     )
     python.chmod(0o755)
     return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+
+def assert_not_running(pid: int) -> None:
+    """The runner killed pid. On Darwin the killed orphan's parent is launchd, which
+    reaps it asynchronously, so it may still be a zombie that kill(pid, 0) accepts."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    if sys.platform == "linux":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+        except FileNotFoundError:
+            return
+        state = stat.rpartition(b")")[2].split()[0]
+        assert state in (b"Z", b"X"), f"pid {pid} still runs (state {state!r})"
+        return
+    # proc_pidinfo(PROC_PIDTBSDINFO) fails with ESRCH once a process has exited,
+    # zombie or not; a running process returns its struct proc_bsdinfo (136 bytes).
+    libc = ctypes.CDLL(None, use_errno=True)
+    info = ctypes.create_string_buffer(136)
+    size = libc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, len(info))
+    assert size <= 0 and ctypes.get_errno() == errno.ESRCH, f"pid {pid} still runs"
 
 
 def run_with_default_record(tmp_path: Path, worktree: Path, home: Path, override: Path | None = None):
@@ -874,8 +898,7 @@ def test_runner_owns_lifecycle(
         assert proc.returncode == expected, (stdout, stderr)
         escaped_pid = int(escaped.read_text())
         unrelated_pid = int(unrelated_file.read_text())
-        with pytest.raises(ProcessLookupError):
-            os.kill(escaped_pid, 0)
+        assert_not_running(escaped_pid)
         if stage != "sync-failure":
             assert not Path(scratch_file.read_text().strip()).parents[1].exists()
         if stage == "exec-failure":
@@ -908,8 +931,7 @@ def test_runner_owns_lifecycle(
             result = run_runner(runner_repo, env, record, target)
             assert result.returncode == 0, result.stdout + result.stderr
             assert record.read_text().count("pytest exit 0") == 1
-            with pytest.raises(ProcessLookupError):
-                os.kill(int(escaped.read_text()), 0)
+            assert_not_running(int(escaped.read_text()))
             assert not Path(scratch_file.read_text().strip()).parents[1].exists()
         # The caller started this child before exec, in the public runner's
         # own group. It has no ownership relationship with the test worker.
