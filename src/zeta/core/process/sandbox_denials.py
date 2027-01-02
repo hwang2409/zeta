@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -51,6 +52,12 @@ _NESTED_STDERR = ("sandbox_apply: Operation not permitted", "sandbox initializat
 NESTED_SANDBOX_HINT = (
     "a program that applies its own macOS sandbox cannot run inside the child sandbox; use its "
     "no-sandbox option (Chromium: --no-sandbox; SwiftPM: --disable-sandbox)."
+)
+_SETUID_STDERR = "Cannot run while sandboxed"
+_SETUID_EPERM = re.compile(r"(?:^|\s)(/[^\s:'\"]+): Operation not permitted")
+SETUID_SANDBOX_HINT = (
+    "setuid programs (sudo, login, su) and `log` cannot run inside the child sandbox; "
+    "ps and top work; ask the parent to run the command if you need it."
 )
 Source = Literal["kernel", "stderr"]
 
@@ -148,6 +155,34 @@ def nested_sandbox(exit_code: int, stderr: str) -> bool:
     """A program that applies its own macOS sandbox failed inside the child sandbox (M1)."""
 
     return exit_code in _NESTED_EXIT_CODES or any(text in stderr for text in _NESTED_STDERR)
+
+
+def _is_setuid_file(path: str) -> bool:
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    return stat.S_ISREG(mode) and bool(mode & (stat.S_ISUID | stat.S_ISGID))
+
+
+def setuid_sandbox(stderr: str) -> bool:
+    """A setuid/setgid program or ``log`` failed inside the child Seatbelt sandbox. Blocking (stat)."""
+
+    if _SETUID_STDERR in stderr:
+        return True
+    paths = dict.fromkeys(match[1] for match in _SETUID_EPERM.finditer(stderr))
+    return any(_is_setuid_file(path) for path in paths)
+
+
+def sandbox_hints(exit_code: int, stderr: str) -> tuple[str, ...]:
+    """Model-facing hints for a Seatbelt run (nested sandbox, setuid/log). Blocking (stat)."""
+
+    hints = []
+    if nested_sandbox(exit_code, stderr):
+        hints.append(NESTED_SANDBOX_HINT)
+    if setuid_sandbox(stderr):
+        hints.append(SETUID_SANDBOX_HINT)
+    return tuple(hints)
 
 
 class _Timer(Protocol):

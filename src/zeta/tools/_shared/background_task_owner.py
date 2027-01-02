@@ -264,7 +264,7 @@ class _BackgroundTaskOwner:
         if run is None:
             return
         output = bytes(self.record.output or b"").decode(errors="replace")
-        denials, _nested = await run.finish(output, self.sandbox_cwd, exit_code)
+        denials, _hints = await run.finish(output, self.sandbox_cwd, exit_code)
         if lines := denials.log_lines():
             chunk = ("" if output.endswith("\n") or not output else "\n") + "\n".join(lines) + "\n"
             data = chunk.encode()
