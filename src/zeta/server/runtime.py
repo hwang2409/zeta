@@ -96,7 +96,7 @@ from ..tools._shared.run_work import background_task_row
 from ..upgrade.reopen import claims_root, verify_opened_root
 from ..watch.host_authority import DeploymentGate, host_watch_effects, host_watch_notice
 from .protocol import EventDescriptor
-from .session_visibility import ReadScope
+from .session_visibility import ReadScope, validate_read_scope_mode
 
 BackendFactory = Callable[[str, str | None, Path], tuple[CompletionBackend, str]]
 SessionEventSink = Callable[[str, StreamEvent], None]
@@ -276,9 +276,7 @@ class ServerRuntime:
         unix_listener_only: bool = False,
         read_scope: Literal["launch", "home"] = "launch",
     ) -> None:
-        if read_scope not in ("launch", "home"):
-            raise ValueError("read_scope must be 'launch' or 'home'")
-        self._read_scope_mode = read_scope
+        self._read_scope_mode = validate_read_scope_mode(read_scope)
         self.home = Path(home).expanduser()
         self.account_homes = AccountHomes()
         self.cwd = Path(cwd or Path.cwd()).expanduser().resolve()
@@ -603,11 +601,13 @@ class ServerRuntime:
 
     def _resolve_launch_scope(self) -> ReadScope | _LaunchScopeState:
         """The project identity only: project memory health does not change it."""
-        if self._read_scope_mode == "home":
-            return ReadScope.home(launch_cwd=str(self.cwd))
+        mode = self._read_scope_mode
+        fallback: ReadScope | _LaunchScopeState = (
+            ReadScope.home(launch_cwd=str(self.cwd)) if mode == "home" else _LaunchScopeState.UNAVAILABLE
+        )
         registry = self.manager.project_registry
         if registry is None:
-            return _LaunchScopeState.UNAVAILABLE
+            return fallback
         try:
             try:
                 registry.root.lstat()
@@ -615,9 +615,12 @@ class ServerRuntime:
                 projects = ()  # no projects/ at all: no project exists, the launch is project-less
             else:
                 projects = registry.list_projects_read_only()
-            return ReadScope.at_launch(projects, self.cwd)
+            scope = ReadScope.at_launch(projects, self.cwd)
+            if mode == "home":
+                scope.mode = "home"
+            return scope
         except (ProjectRegistryError, OSError, ValueError, StorageFormatError):
-            return _LaunchScopeState.UNAVAILABLE
+            return fallback
 
     @property
     def launch_scope(self) -> ReadScope:

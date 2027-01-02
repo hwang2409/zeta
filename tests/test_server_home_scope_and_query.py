@@ -17,6 +17,8 @@ from tests.support.sockets import short_socket_path
 from zeta.cli import session as cli_session
 from zeta.cli.main import build_parser
 from zeta.core.session import SessionManager
+from zeta.durable_roles import claim_role
+from zeta.durable_roles import host as role_host
 from zeta.project_registry import ProjectRegistry
 from zeta.protocol.types import (
     Message,
@@ -26,6 +28,7 @@ from zeta.protocol.types import (
     with_message_origin,
 )
 from zeta.server import ZetaServer
+from zeta.server.runtime import ServerRuntime
 
 
 def _append_user(store: Any, text: str) -> None:
@@ -85,16 +88,27 @@ async def test_read_scope_public_handlers_table(
     server = ZetaServer(**kwargs)
     (server.home / "settings.toml").write_text("[retention]\ndays = 0\n")
 
+    role_id = "a" * 32
+
     def seed() -> tuple[str, str, str, str]:
-        registry = ProjectRegistry(server.home / "projects")
+        manager = server.manager
+        registry = manager.project_registry
+        assert registry is not None
         proj_a = registry.create_project("alpha", "repo", str(launch_cwd.resolve())).project_id
         proj_b = registry.create_project("beta", "repo", str(other_cwd.resolve())).project_id
-        manager = server.manager
         s_same = manager.create(
             provider="codex", model="offline", cwd=launch_cwd, project_id=proj_a, auto_project=False,
         )
         _append_user(s_same.store, "alpha prompt")
         s_same.store.close()
+        with claim_role(registry, proj_a, role_id) as claim:
+            claim.switch(
+                expected=None,
+                switch_id="b" * 32,
+                new_root=s_same.metadata.session_id,
+                refs=(),
+                permit=role_host.host_permit,
+            )
         s_other = manager.create(
             provider="codex", model="offline", cwd=other_cwd, project_id=proj_b, auto_project=False,
         )
@@ -114,6 +128,7 @@ async def test_read_scope_public_handlers_table(
         "session_history_read_v1",
         "state_read_v1",
         "home_read_scope_v1",
+        "durable_roles_v1",
     ]
     try:
         await server.start()
@@ -121,6 +136,17 @@ async def test_read_scope_public_handlers_table(
         caps = hello["capabilities"]
         assert "home_read_scope_v1" in caps["features"]
         assert caps["read_scope"] == expected_scope
+
+        # Durable roles stay bound to the launch project in both launch and home modes.
+        roles_reply = await client.request("roles", "state_roles", {})
+        assert "result" in roles_reply, (mode, roles_reply)
+        [role_row] = roles_reply["result"]["roles"]
+        assert (role_row["role_id"], role_row["current_root"], role_row["generation"]) == (role_id, same_id, 1)
+        role_open_reply = await client.request("role-open", "role_open", {"role_id": role_id})
+        assert "result" in role_open_reply, (mode, role_open_reply)
+        assert (role_open_reply["result"]["role_id"], role_open_reply["result"]["session"]["session_id"]) == (
+            role_id, same_id,
+        )
 
         # Connection without home_read_scope_v1 does not get capabilities.read_scope,
         # yet still inherits the server's scope enforcement.
@@ -205,6 +231,35 @@ async def test_home_read_scope_works_without_readable_project_registry(tmp_path:
         assert "result" in hist, hist
     finally:
         os.chmod(projects_dir, 0o700)
+        await close_serve(server, *writers)
+
+
+@pytest.mark.asyncio
+async def test_hello_reports_prebuilt_runtime_read_scope(tmp_path: Path) -> None:
+    """hello reads the mode from the runtime's ReadScope rather than a duplicate ZetaServer field."""
+    home = tmp_path / "home"
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    runtime = await asyncio.to_thread(
+        ServerRuntime,
+        home,
+        cwd=cwd,
+        provider="codex",
+        backend_factory=lambda provider, model, _home: (FakeBackend([]), model or "offline"),
+        read_scope="home",
+    )
+    (home / "settings.toml").write_text("[retention]\ndays = 0\n")
+    server = ZetaServer(
+        home=home,
+        socket_path=short_socket_path(tmp_path),
+        runtime=runtime,
+    )
+    writers: list[asyncio.StreamWriter] = []
+    try:
+        await server.start()
+        _client, hello = await _connect(server, writers, features=["home_read_scope_v1"])
+        assert hello["capabilities"]["read_scope"] == "home"
+    finally:
         await close_serve(server, *writers)
 
 

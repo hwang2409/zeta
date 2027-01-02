@@ -52,6 +52,14 @@ if TYPE_CHECKING:
 READ_SCOPE_MODES = ("launch", "home")
 
 
+def validate_read_scope_mode(mode: str) -> Literal["launch", "home"]:
+    if mode == "launch":
+        return "launch"
+    if mode == "home":
+        return "home"
+    raise ValueError("read_scope must be 'launch' or 'home'")
+
+
 class ReadScope:
     """The server's read scope. Every pair shares one object, so a move is seen by all of them."""
 
@@ -63,13 +71,11 @@ class ReadScope:
         launch_cwd: str | None = None,
         mode: Literal["launch", "home"] = "launch",
     ) -> None:
-        if mode not in READ_SCOPE_MODES:
-            raise ValueError(f"invalid read scope mode: {mode!r}")
+        self.mode: Literal["launch", "home"] = validate_read_scope_mode(mode)
         self._project_id = project_id  # None is the project-less scope
-        self._launch = launch if mode == "launch" else None  # set only while a launch scope may still move None -> P
+        self._launch = launch  # set only while a launch scope may still move None -> P
         self._lock = threading.Lock()
         self.launch_cwd = launch_cwd  # serve's launch directory, when it was captured
-        self.mode: Literal["launch", "home"] = mode
 
     @classmethod
     def at_launch(cls, projects: Sequence[Project], cwd: str | Path) -> ReadScope:

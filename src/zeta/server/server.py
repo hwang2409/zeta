@@ -152,9 +152,6 @@ class ZetaServer:
         telemetry: Telemetry | None = None,
         read_scope: Literal["launch", "home"] = "launch",
     ) -> None:
-        if read_scope not in ("launch", "home"):
-            raise ValueError("read_scope must be 'launch' or 'home'")
-        self.read_scope_mode: Literal["launch", "home"] = read_scope
         # Unix-socket-only serve: no TCP or WebSocket port.
         unix_only = port is None and ws_port is None and (prebound_socket is None or prebound_socket.family == socket.AF_UNIX)
         if socket_path is not None and port is not None:

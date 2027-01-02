@@ -135,6 +135,25 @@ def run(
     return 2
 
 
+def _print_session_rows(
+    rows: list[tuple[str, str, str | None, str, bool, int | None]],
+    out: IO[str],
+) -> None:
+    print(f"{'ID':10}  {'AGE':>10}  {'NAME':20}  PREVIEW", file=out)
+    for session_id, updated_at, raw_name, preview_text, in_use, owner_pid in rows:
+        age = format_relative_age(updated_at)
+        name = (raw_name or "-")[:20]
+        # Server preview is now the literal first user message with no
+        # placeholder text — mirror the TUI/frontend client empty-state label here so
+        # a session that has not sent its first turn still renders as
+        # something readable, not a blank column (ZETA-134 review r2).
+        text = preview_text or "(no user message)"
+        usage = ""
+        if in_use:
+            usage = f" [in use, pid {owner_pid}]" if owner_pid else " [in use]"
+        print(f"{session_id[:8]:10}  {age:>10}  {name:20}{usage}  {text}", file=out)
+
+
 def _run_list(
     manager: SessionManager,
     out: IO[str],
@@ -148,28 +167,38 @@ def _run_list(
     if not previews:
         print("no stored zeta sessions", file=out)
         return 0
-    header = f"{'ID':10}  {'AGE':>10}  {'NAME':20}  PREVIEW"
-    print(header, file=out)
-    for preview in previews:
-        age = format_relative_age(preview.updated_at)
-        name = (preview.name or "-")[:20]
-        # Server preview is now the literal first user message with no
-        # placeholder text — mirror the TUI/frontend client empty-state label here so
-        # a session that has not sent its first turn still renders as
-        # something readable, not a blank column (ZETA-134 review r2).
-        text = preview.preview or "(no user message)"
-        usage = ""
-        if preview.in_use:
-            usage = (
-                f" [in use, pid {preview.owner_pid}]"
-                if preview.owner_pid
-                else " [in use]"
-            )
-        print(
-            f"{preview.session_id[:8]:10}  {age:>10}  {name:20}{usage}  {text}",
-            file=out,
-        )
+    _print_session_rows(
+        [
+            (p.session_id, p.updated_at, p.name, p.preview, p.in_use, p.owner_pid)
+            for p in previews
+        ],
+        out,
+    )
     return 0
+
+
+def _query_row_tuple(
+    manager: SessionManager, row: dict[str, object],
+) -> tuple[str, str, str | None, str, bool, int | None]:
+    from datetime import UTC, datetime
+
+    sid = str(row["session_id"])
+    updated_ns = int(row["updated_ns"])  # type: ignore[arg-type]
+    updated_at = datetime.fromtimestamp(updated_ns / 1_000_000_000, tz=UTC).isoformat()
+    title = row["title"]
+    preview = row["preview"]
+    try:
+        in_use, owner_pid = manager.session_owner_status(sid)
+    except SessionError:
+        in_use, owner_pid = False, None
+    return (
+        sid,
+        updated_at,
+        str(title) if title else None,
+        str(preview) if preview else "",
+        in_use,
+        owner_pid,
+    )
 
 
 def _run_query_list(
@@ -178,8 +207,6 @@ def _run_query_list(
     out: IO[str],
     err: IO[str],
 ) -> int:
-    from datetime import UTC, datetime
-
     from ..read_page import InvalidParams
     from ..server.protocol import MethodDescriptor, ProtocolError
     from ..server.read_sessions import QUERY_MAX_CHARS, read_session_page
@@ -216,25 +243,7 @@ def _run_query_list(
     if not rows:
         print("no matching stored zeta sessions", file=out)
         return 0
-    header = f"{'ID':10}  {'AGE':>10}  {'NAME':20}  PREVIEW"
-    print(header, file=out)
-    for row in rows:
-        sid = str(row["session_id"])
-        updated_ns = int(row["updated_ns"])  # type: ignore[arg-type]
-        updated_at = datetime.fromtimestamp(updated_ns / 1_000_000_000, tz=UTC).isoformat()
-        age = format_relative_age(updated_at)
-        title = row["title"]
-        name = (str(title) if title else "-")[:20]
-        preview = row["preview"]
-        text = str(preview) if preview else "(no user message)"
-        try:
-            in_use, owner_pid = manager.session_owner_status(sid)
-        except SessionError:
-            in_use, owner_pid = False, None
-        usage = ""
-        if in_use:
-            usage = f" [in use, pid {owner_pid}]" if owner_pid else " [in use]"
-        print(f"{sid[:8]:10}  {age:>10}  {name:20}{usage}  {text}", file=out)
+    _print_session_rows([_query_row_tuple(manager, row) for row in rows], out)
     return 0
 
 

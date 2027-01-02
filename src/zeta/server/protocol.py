@@ -488,7 +488,10 @@ class FeatureDescriptor(StrEnum):
 
 
 FEATURES = tuple(item.value for item in FeatureDescriptor)
-FLEET_FEATURES = frozenset({FeatureDescriptor.FLEET_READ_V1.value, FeatureDescriptor.FLEET_SEND_V1.value})
+FLEET_FEATURES = frozenset({
+    FeatureDescriptor.FLEET_READ_V1.value,
+    FeatureDescriptor.FLEET_SEND_V1.value,
+})
 FLEET_CONTROLLER_FEATURES = FLEET_FEATURES | frozenset({FeatureDescriptor.PING.value})
 if any(not item.requires | item.implies <= set(FEATURES) for item in FeatureDescriptor):
     raise RuntimeError("feature requirements and implications must name declared features")

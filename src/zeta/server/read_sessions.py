@@ -57,14 +57,17 @@ def read_session_preview(directory_fd: int) -> str:
     return preview_codepoints(raw, limit=PREVIEW_MAX_CODEPOINTS)
 
 
-def _matches_query(metadata, needle: str, preview: str | None = None) -> bool:
-    if metadata.session_id.casefold().startswith(needle):
-        return True
-    if metadata.name and needle in metadata.name.casefold():
-        return True
-    if metadata.cwd and needle in metadata.cwd.casefold():
-        return True
-    return preview is not None and needle in preview.casefold()
+def _matches_query(metadata, needle: str, preview: str) -> bool:
+    return (
+        metadata.session_id.casefold().startswith(needle)
+        or (bool(metadata.name) and needle in metadata.name.casefold())
+        or (bool(metadata.cwd) and needle in metadata.cwd.casefold())
+        or needle in preview.casefold()
+    )
+
+
+def _valid_query(query: object) -> bool:
+    return query is None or (type(query) is str and 1 <= len(query) <= QUERY_MAX_CHARS)
 
 
 def _ns(value):
@@ -159,17 +162,16 @@ def _parse(method, params, collection, detail, *, session_query=False):
     selection = "project_id" if sessions else "session_id"
     select = params.get(selection)
     status = params.get("status")
-    query = params.get("query") if sessions and session_query else None
+    allow_query = sessions and session_query
+    query = params.get("query") if allow_query else None
     limit = params.get("limit", 200 if detail else 50)
-    allowed = {selection, "limit", "cursor", "collection" if detail else "status"}
-    if sessions and session_query:
-        allowed.add("query")
+    allowed = {selection, "limit", "cursor", "collection" if detail else "status"} | ({"query"} if allow_query else set())
     states = _SESSION_STATES if sessions else (_AGENT_STATES if collection == "agents" else _TASK_STATES)
     if (
         params.keys() - allowed or type(limit) is not int or not 1 <= limit <= 200
         or (select is not None and (type(select) is not str or not select))
         or (status is not None and (type(status) is not str or status not in states))
-        or (query is not None and (type(query) is not str or not 1 <= len(query) <= QUERY_MAX_CHARS))
+        or not _valid_query(query)
         or (detail and (select is None or type(collection) is not str or collection not in _COLLECTIONS))
     ):
         raise InvalidParams("invalid session state params")
@@ -248,15 +250,11 @@ def read_session_page(
                         item_status = _session_status(sid, fd, active)
                         if status is not None and item_status != status:
                             continue
-                        preview = None
-                        if needle is not None and not _matches_query(item, needle):
-                            preview = read_session_preview(fd)
-                            if not _matches_query(item, needle, preview):
-                                continue
+                        preview = read_session_preview(fd) if session_query else None
+                        if needle is not None and not _matches_query(item, needle, preview or ""):
+                            continue
                         if len(rows) == room:
                             return None, rows, True
-                        if session_query and preview is None:
-                            preview = read_session_preview(fd)
                         rows.append(_session_row(
                             item, fd, item_status, updated - 1, root, epoch, annotated,
                             preview=preview, include_query_fields=session_query,

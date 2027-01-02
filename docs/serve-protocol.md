@@ -1188,9 +1188,9 @@ choose or widen it. With the `home_read_scope_v1` feature negotiated on
 reports the active mode in `capabilities.read_scope` (`"home"` or `"launch"`).
 
 In `home` mode (`zeta serve --read-scope home`), every stored session of the
-home is in scope for every connection of that serve: covered by-id reads,
-`resume`, and writes (`session_history_read`, `rename_session`,
-`delete_session`, `repair_transcript`, `state_session`, etc.) admit sessions
+home is in scope for every connection of that serve: covered by-id reads
+(`session_history_read`, `state_session`, etc.), `resume`, and writes
+(`rename_session`, `delete_session`, `repair_transcript`) admit sessions
 from any project rather than refusing with `session_out_of_scope`, and
 `list_sessions` and `state_sessions` report `in_scope: true` on every row.
 
