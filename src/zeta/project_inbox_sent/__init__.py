@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .. import host_wake
 from ..core.session_files import (
     SessionError,
     atomic_publish_file,
@@ -312,7 +313,7 @@ class SentMessageTracker:
             self._pending.add(message_id)
             self._prune()
             try:
-                return self._persist(
+                outcome = self._persist(
                     (record,), self._deleted_ids, _storage_lease=_storage_lease
                 )
             except Exception:
@@ -321,6 +322,11 @@ class SentMessageTracker:
                 if isinstance(stored.get("body"), dict) and "sha256" in stored["body"]:
                     self._delete_spill(message_id)
                 raise
+        # After the intent write returned: the sender's poller retries a pending
+        # intent, so wake it (inside the inbox lock's batch, sent at its release).
+        if outcome.health.state != "broken":
+            host_wake.mark(self.sessions_root.parent, host_wake.WakeTopic.INBOX)
+        return outcome
 
     def _mark_published(
         self,

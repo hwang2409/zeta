@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+from .. import host_wake
 from ..core.session_files import (
     atomic_publish_file,
     child_directory,
@@ -28,12 +29,18 @@ class InboxGeneration:
         self.enabled = enabled
 
     def advance(self, inbox_fd: int) -> None:
-        """Bump the generation before a scanner-visible mutation.
+        """Bump the generation before a scanner-visible mutation and mark an INBOX wake.
 
-        Below the durable-intent epoch no generation file exists and the scanner
-        still uses directory stat fingerprints, so this is a no-op.
+        Callers hold ``ProjectInbox._lock(exclusive=True)``, whose batch sends
+        the wake after the lock is released. Below the durable-intent epoch no
+        generation file exists and the scanner still uses directory stat
+        fingerprints, so only the wake is marked.
         """
+        home = self._registry.root.parent
         if not self.enabled:
+            # No generation write exists below the epoch: announce the mutation
+            # that follows; a failed one costs one paced rescan.
+            host_wake.mark(home, host_wake.WakeTopic.INBOX)
             return
         atomic_publish_file(
             inbox_fd,
@@ -41,6 +48,8 @@ class InboxGeneration:
             str(self.read(inbox_fd) + 1).encode("ascii"),
             sync_directory=True,
         )
+        # Only after the write returned: a failed generation write wakes nobody.
+        host_wake.mark(home, host_wake.WakeTopic.INBOX)
 
     @staticmethod
     def read(inbox_fd: int) -> int:

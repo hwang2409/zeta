@@ -54,7 +54,7 @@ def _install_poll_watcher(app) -> tuple[list[int], asyncio.Event]:
 
     # test-contract: seam count the supervisor's wake-driven inbox poll
     app.loop._poll_project_inbox_once = record_poll
-    # a real owner is mid-turn when the publication arrives, so the 2-second
+    # a real owner is mid-turn when the publication arrives, so the
     # idle tick is suppressed and only the wake polls; the count then fails if
     # the wake is removed and never flakes from a stray tick.
     app.loop._turn_active = True
@@ -117,6 +117,7 @@ async def _make_app(
     if app.loop._project_inbox_publication_event is None:
         app.loop._project_inbox_owner_loop = asyncio.get_running_loop()
         app.loop._project_inbox_publication_event = asyncio.Event()
+        await app.loop._subscribe_project_inbox_wake()
         watcher = asyncio.create_task(app.loop._project_inbox_supervisor())
         app.loop._tracked_tasks.add(watcher)
         watcher.add_done_callback(app.loop._tracked_tasks.discard)

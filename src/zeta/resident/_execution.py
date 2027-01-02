@@ -27,6 +27,7 @@ from ..core.session_tree_budget import (
 )
 from ..core.thread_call import run_must_complete_thread_call
 from ..fleet.provenance import FLEET_NOTIFICATION_KIND
+from ..host_wake import PollPace
 from ..project_errors import ProjectRegistryError
 from ..project_inbox import (
     RELAY_ORIGIN,
@@ -440,15 +441,13 @@ def _inspect_inbox_records_sync(
 class ResidentExecutionOwner:
     """Internal coordinator for trusted-assignment admission, start barrier, and reconciliation."""
 
-    def __init__(
-        self,
-        session: ResidentSession,
-        *,
-        poll_interval: float = _POLL_INTERVAL_SECONDS,
-    ) -> None:
+    def __init__(self, session: ResidentSession) -> None:
         self._session = session
-        self._poll_interval = poll_interval
         self._wake_event = asyncio.Event()
+        # The resident keeps its period; the pace only adds the cooldown after a
+        # degraded pass, so its own failing writes cannot wake it in a loop.
+        self._pace = PollPace(_POLL_INTERVAL_SECONDS)
+        self._pass_degraded = False
         self._idle_event = asyncio.Event()
         self._idle_event.set()
         self._supervisor_task: asyncio.Task[None] | None = None
@@ -714,10 +713,15 @@ class ResidentExecutionOwner:
                     while True:
                         self._wake_event.clear()
                         self._idle_event.clear()
+                        self._pass_degraded = False
                         progressed, fatal = await self._run_pass_guarded()
                         if fatal or self._stopping():
                             return
-                        if not progressed and not self._wake_event.is_set():
+                        # A degraded pass never re-runs at once, even when woken
+                        # (its own inbox writes may have woken it): cool down.
+                        if not progressed and (
+                            self._pass_degraded or not self._wake_event.is_set()
+                        ):
                             break
                 await self._wait_for_wake()
         finally:
@@ -739,9 +743,9 @@ class ResidentExecutionOwner:
             return False, False
 
     async def _wait_for_wake(self) -> None:
+        self._pace.passed(found=False, retry=False, failed=self._pass_degraded)
         self._idle_event.set()
-        with suppress(TimeoutError):
-            await asyncio.wait_for(self._wake_event.wait(), timeout=self._poll_interval)
+        await self._pace.wait(self._wake_event, None)
 
     async def _run_pass(self) -> bool:
         if self._stopping():
@@ -1438,6 +1442,7 @@ class ResidentExecutionOwner:
             raise
 
     def _mark_inbox_degraded(self) -> None:
+        self._pass_degraded = True
         self._session.loop._project_inbox_health_state = "degraded"
         if self._session._inbox_reason is None:
             self._session._inbox_reason = "project_inbox_error"

@@ -37,12 +37,15 @@ from zeta.tools.list_attention import register as register_list_attention
 from zeta.tools.registry import ToolRegistry
 
 
-def _start_publication_watcher(loop, *, turn_active: bool = False) -> asyncio.Task[None]:
+async def _start_publication_watcher(loop, *, turn_active: bool = False) -> asyncio.Task[None]:
     loop._project_inbox_owner_loop = asyncio.get_running_loop()
     loop._project_inbox_publication_event = asyncio.Event()
+    # Subscribe before the supervisor starts, as activation does: the inbox
+    # write's wake is then the only way a publication reaches the poller.
+    await loop._subscribe_project_inbox_wake()
     # test-contract: a real owner is mid-turn when an in-process publication
-    # arrives, so the supervisor's 2-second idle tick is suppressed; only the
-    # wake delivers. this lets the wake tests fail if the wake is removed.
+    # arrives, so the supervisor's idle tick is suppressed; only the wake
+    # delivers. this lets the wake tests fail if the wake is removed.
     loop._turn_active = turn_active
     return asyncio.create_task(loop._project_inbox_supervisor())
 
@@ -416,7 +419,7 @@ async def test_serve_decisions_batch_is_one_message_per_item_and_rejects_conflic
 
         # test-contract: seam seal a second journal immediately before serve dismiss locks
         monkeypatch.setattr(AttentionReplies, "dismiss", dismiss_after_concurrent_seal)
-        watcher = _start_publication_watcher(loop, turn_active=True)
+        watcher = await _start_publication_watcher(loop, turn_active=True)
         dismissed = (
             await _request(
                 reader,
@@ -622,7 +625,7 @@ async def test_serve_checks_recovery_outcome_before_unexpected_operation_error(
 
         # test-contract: seam fail after recovery publishes but before the action completes
         monkeypatch.setattr(AttentionReplies, "_record", fail_target)
-        watcher = _start_publication_watcher(loop, turn_active=True)
+        watcher = await _start_publication_watcher(loop, turn_active=True)
         error = (
             await _request(
                 reader,
@@ -688,7 +691,7 @@ async def test_cancelled_serve_adapter_still_checks_late_publication(
 
         # test-contract: seam hold the real serve worker before durable publication
         monkeypatch.setattr(ProjectInbox, "send", blocked_send)
-        watcher = _start_publication_watcher(loop, turn_active=True)
+        watcher = await _start_publication_watcher(loop, turn_active=True)
         adapter = ServerSlashSession(server.controllers.attached().runtime)
         replies = adapter._attention_replies(session_id)
         task = asyncio.create_task(
@@ -722,7 +725,7 @@ async def test_cancelled_serve_adapter_still_checks_late_publication(
 
 
 @pytest.mark.asyncio
-async def test_cross_process_style_send_uses_existing_two_second_poll(
+async def test_a_separate_inbox_send_reaches_the_supervisor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = _seed_slash_fixtures(tmp_path)
@@ -737,7 +740,7 @@ async def test_cross_process_style_send_uses_existing_two_second_poll(
             await asyncio.to_thread(registry.create_project, "poll send", "test")
         ).project_id
         loop.tool_registry.project_id = project_id
-        watcher = _start_publication_watcher(loop)
+        watcher = await _start_publication_watcher(loop)
         separate_inbox = ProjectInbox(
             registry, sessions_root=tmp_path / "home" / "sessions"
         )
@@ -751,10 +754,10 @@ async def test_cross_process_style_send_uses_existing_two_second_poll(
             title="cross-process style",
             body="no in-process callback",
         )
-        # no in-process callback fires, so only the supervisor's 2-second timeout
-        # poll finds the cross-process message and delivers it.
+        # no caller wakes the supervisor by hand: the send's inbox write wakes
+        # every subscriber of this home, and the supervisor delivers it.
         notices = await _await_inbox_notice(
-            loop.store, what="two-second inbox poll"
+            loop.store, what="woken inbox poll"
         )
         assert any(seeded in notice.data["message_ids"] for notice in notices)
     finally:

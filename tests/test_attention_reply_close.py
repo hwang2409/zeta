@@ -21,7 +21,7 @@ import pytest
 
 from tests.support.owned import await_or_fail, hang_guard
 from tests.support.serve_close import close_serve
-from zeta import storage_format
+from zeta import host_wake, storage_format
 from zeta.attention_decisions import format_open_decisions, open_decisions
 from zeta.attention_records import (
     AttentionRecord,
@@ -513,7 +513,13 @@ def test_the_owner_waits_for_a_journal_that_holds_the_lock_at_epoch_19(
             polls[0].start()
             assert waiting.wait(hang_guard()), "the owner poll neither waited nor finished"
 
-        AttentionReplies(env.home, env.sid("B"), on_inbox_visible=poll_now).reply(item, "journal answer", env.sid("A"))
+        def wake_then_poll(home: Path | str, topics: host_wake.WakeTopic) -> None:
+            if topics & host_wake.WakeTopic.INBOX and not polls:
+                poll_now()
+
+        # test-contract: seam the owner's poll runs at the reply's inbox wake
+        monkeypatch.setattr(host_wake, "wake_hosts", wake_then_poll)
+        AttentionReplies(env.home, env.sid("B")).reply(item, "journal answer", env.sid("A"))
         polls[0].join(hang_guard())
         assert not polls[0].is_alive()
 

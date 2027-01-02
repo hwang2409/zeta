@@ -63,6 +63,9 @@ class ProjectInboxScanner:
         # A transient hook failure forces one rescan even when nothing moved;
         # if that rescan fails again, the next try waits for a generation move.
         self.rescan_pending = False
+        # The last poll scanned because an inbox generation or fingerprint moved
+        # (new durable input may be first seen), not only for a forced rescan.
+        self.moved = False
 
     @property
     def recovery_warning(self) -> str | None:
@@ -72,6 +75,7 @@ class ProjectInboxScanner:
     def poll(self) -> _Poll:
         """Return one incoming, sent, and reply-notice snapshot for a supervisor."""
         self._recovery_warning = None
+        self.moved = False
         if self.tracker is not None and self.inbox.generation_enabled:
             # Retry every poll, not only the first: a live-session publish that
             # failed leaves a durable intent that a later poll must still
@@ -94,6 +98,7 @@ class ProjectInboxScanner:
         signature = self._generation_signature()
         if self._signature is not None and signature == self._signature and not self.rescan_pending:
             return None, (), ()
+        self.moved = signature != self._signature
         snapshot = self._snapshot()
         sent = self.scan_sent()
         # Commit the pre-scan generation; a mutation during the scan only causes
@@ -137,6 +142,7 @@ class ProjectInboxScanner:
         current = self._directory_fingerprint()
         if self._fingerprint is not None and current == self._fingerprint and not self.rescan_pending:
             return None
+        self.moved = current != self._fingerprint
         snapshot = self._snapshot()
         self._fingerprint = (
             current
