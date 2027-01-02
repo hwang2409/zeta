@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import errno
 import importlib.util
 import json
@@ -132,16 +133,21 @@ def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
 
 def assert_not_running(pid: int) -> None:
     """The runner killed pid. On Darwin the killed orphan's parent is launchd, which
-    reaps it asynchronously, so it may still be a zombie (kill(pid, 0) succeeds)."""
+    reaps it asynchronously, so it may still be a zombie that kill(pid, 0) accepts."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return
-    state = subprocess.run(
-        ["ps", "-o", "state=", "-p", str(pid)],
-        capture_output=True, text=True, timeout=hang_guard(10), check=False,
-    ).stdout.strip()
-    assert not state or state.startswith("Z"), f"pid {pid} still runs (state {state!r})"
+    if sys.platform == "linux":
+        state = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()[0]
+        assert state in (b"Z", b"X"), f"pid {pid} still runs (state {state!r})"
+        return
+    # proc_pidinfo(PROC_PIDTBSDINFO) fails with ESRCH once a process has exited,
+    # zombie or not; a running process returns its struct proc_bsdinfo (136 bytes).
+    libc = ctypes.CDLL(None, use_errno=True)
+    info = ctypes.create_string_buffer(136)
+    size = libc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, len(info))
+    assert size <= 0 and ctypes.get_errno() == errno.ESRCH, f"pid {pid} still runs"
 
 
 def run_with_default_record(tmp_path: Path, worktree: Path, home: Path, override: Path | None = None):
