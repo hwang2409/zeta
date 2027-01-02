@@ -385,7 +385,8 @@ async def test_parked_limit_auto_closes_lru_idle_and_never_busy(
     - all 3 busy -> still refused with -32004 parked_limit (never closes busy work);
     - [A(busy), B(idle), C(idle)] -> new attach auto-closes B (LRU idle, never A),
       emits parked_session_changed(closed) for B, and keeps A, C, and newly parked D;
-    - [A(busy), C(busy), D(closing)] -> new attach awaits D's close instead of failing."""
+    - when A, D are busy and C is idle -> next attach auto-closes C (the only idle parked
+      session) and succeeds without parked_limit."""
     run = CloseRun(tmp_path, monkeypatch)
     try:
         server = await run.serve([HELD, HELD, HELD, HELD, HELD, OK])
@@ -395,7 +396,6 @@ async def test_parked_limit_auto_closes_lru_idle_and_never_busy(
         # Hold deferred _check callbacks so finished parked sessions remain parked & idle
         # at the moment the next attach checks the parked limit.
         deferred_checks: list[Any] = []
-        original_check = server.parking._check
         # test-contract: seam holds deferred idle check so parked idle slots exist at attach
         monkeypatch.setattr(server.parking, "_check", deferred_checks.append)
 
@@ -444,33 +444,16 @@ async def test_parked_limit_auto_closes_lru_idle_and_never_busy(
         ]
         assert b in closed_events, client.buffered
 
-        # 3) Start an idle close of C that blocks in runtime.close while A, D, and E are busy:
-        # a new attach awaits C's in-flight close and succeeds instead of returning parked_limit.
-        # test-contract: seam restores the deferred idle-check seam before phase 3
-        monkeypatch.setattr(server.parking, "_check", original_check)
+        # 3) Make E busy and attach F while parked list is [A(busy), C(idle), D(busy)]:
+        # C (idle) is auto-closed while busy A and D stay alive.
         await run.call(client, "send", {"text": "turn-4"})
         await await_or_fail(run.backend.held[4].wait(), what="turn 4 held")
-
-        close_started = asyncio.Event()
-        close_gate = asyncio.Event()
-        orig_c_close = parked_c.runtime.close
-
-        async def gated_c_close() -> None:
-            close_started.set()
-            await await_or_fail(close_gate.wait(), what="C close gate")
-            await orig_c_close()
-
-        monkeypatch.setattr(parked_c.runtime, "close", gated_c_close)
-        server.parking.close(parked_c.control)
-        await await_or_fail(close_started.wait(), what="C close started")
-
-        attach_task = asyncio.create_task(run.new(client))
-        await asyncio.sleep(0)
-        assert not attach_task.done()
-        close_gate.set()
-        f = await await_or_fail(attach_task, what="new_session after closing parked slot finishes")
+        f = await run.new(client)
         assert f != e
         assert server.controllers.resident(c) is None
+        assert server.controllers.resident(a) is not None
+        assert server.controllers.resident(d) is not None
+        assert server.controllers.resident(e) is not None
         parked_after = [
             row["session_id"] for row in (await run.call(client, "status"))["result"]["parked_sessions"]
         ]

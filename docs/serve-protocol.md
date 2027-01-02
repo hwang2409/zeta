@@ -397,8 +397,8 @@ The limits are fixed, not settings:
 - Three parked or closing sessions per connection: only a swap that parks the
   outgoing session counts. Before exceeding three, the server auto-closes the
   least recently used idle parked session of that connection (never one with
-  running work) or finishes an already-closing parked slot; only when all three
-  parked sessions still hold running work does the swap return `-32004` with
+  running work); only when no idle parked session can be closed does the swap
+  return `-32004` with
   `data.reason: "parked_limit"`. A swap that closes the outgoing session, or
   switches to one of the connection's parked sessions, never gets this error.
   Its `data.parked` list contains only sessions charged to that connection.
@@ -1448,8 +1448,8 @@ the swap is the same as without the feature.
   limit of 3, the server auto-closes the least recently used idle parked session
   of that connection (never one with running work: an active turn, pending
   approval, running child, running background task, pending task exit delivery,
-  or live role lanes) or awaits an already-closing parked slot so the new attach
-  succeeds. Only when all 3 parked sessions still hold running work does a swap
+  or live role lanes) so the new attach succeeds. Only when no idle parked
+  session can be closed does a swap
   that would park a fourth return `-32004` with
   `data: {"reason": "parked_limit", "parked": [session ids]}`, listing the
   parked and closing sessions. A swap that closes an idle outgoing session never

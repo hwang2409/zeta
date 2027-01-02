@@ -1004,37 +1004,33 @@ class SessionControllers:
         *,
         target: SessionController | None = None,
         is_idle: Callable[[SessionController], bool],
-    ) -> tuple[SessionController | None, asyncio.Task[None] | None]:
-        """When ``connection`` is at ``MAX_PARKED_RECORDS``, return either its
-        least recently used idle parked record to close, or an already-closing
-        parked record's close task to await; ``(None, None)`` otherwise."""
+    ) -> SessionController | None:
+        """When ``connection`` is at ``MAX_PARKED_RECORDS``, return its least
+        recently used idle parked record to auto-close; ``None`` otherwise."""
         if self._frozen:
-            return None, None
+            return None
         if self._controller_mode == "multi":
-            held = [
-                record for record in self._records.values()
+            held_count = sum(
+                1 for record in self._records.values()
                 if record.parked_by is connection and record is not target
-            ]
+            )
         else:
-            held = [
-                record for record in self._records.values()
+            held_count = sum(
+                1 for record in self._records.values()
                 if (
                     record in self._parked.values()
                     or (record.closing and record is not self._attached and record.closing_session_id)
                 )
                 and record is not target
-            ]
-        if len(held) < MAX_PARKED_RECORDS:
-            return None, None
+            )
+        if held_count < MAX_PARKED_RECORDS:
+            return None
         for record in self.parked_records(connection):
             if record is target or record.closing:
                 continue
             if self.parked_can_retire(record.control) and is_idle(record):
-                return record, None
-        for record in held:
-            if record.closing and record.close_task is not None:
-                return None, record.close_task
-        return None, None
+                return record
+        return None
 
     def closing_session_ids(self) -> list[str]:
         """The sessions of detached records still closing."""

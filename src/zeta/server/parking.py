@@ -135,21 +135,17 @@ class ParkedPairs:
         self, connection: object, *, target: SessionController | None = None
     ) -> None:
         """Before ``connection`` would exceed its parked limit, auto-close its
-        least recently used idle parked session (never one with running work)
-        or finish an already-closing parked slot."""
+        least recently used idle parked session (never one with running work)."""
         while True:
-            idle, closing_task = self._controllers.next_evictable_parked(
+            idle = self._controllers.next_evictable_parked(
                 connection,
                 target=target,
                 is_idle=lambda record: not record.control.holds_work() and not keeps_lanes(record.control),
             )
-            if idle is not None:
-                task = self.close(idle.control)
-                if task is None:
-                    return
-            elif closing_task is not None:
-                task = closing_task
-            else:
+            if idle is None:
+                return
+            task = self.close(idle.control)
+            if task is None:
                 return
             with contextlib.suppress(Exception):  # _report_close logs it; finally already freed the slot
                 await asyncio.shield(task)
