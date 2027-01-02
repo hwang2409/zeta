@@ -225,6 +225,37 @@ async def test_setuid_sandbox_hint(tmp_path: Path) -> None:
     assert hints == ()
 
 
+@pytest.mark.asyncio
+async def test_incomplete_empty_kernel_result_falls_back_to_stderr_classifier(tmp_path: Path) -> None:
+    class FakeMonitor:
+        dead = False
+
+        def __init__(self, result: SandboxDenials) -> None:
+            self.result = result
+
+        async def finish(self, _payload: object, _watch: object) -> SandboxDenials:
+            return self.result
+
+    scope = ChildWriteScope("on", None)
+    payload = SeatbeltSandbox((), str(tmp_path))
+    output = "zeta-bash: line 1: /outside/path: Operation not permitted"
+
+    empty_run = SandboxRun(scope, payload, FakeMonitor(SandboxDenials("kernel", complete=False)), object())
+    denials, _hints = await empty_run.finish(output, str(tmp_path), 1)
+    assert denials.source == "stderr"
+    assert len(denials.denials) == 1
+    assert denials.denials[0]["path"] == "/outside/path"
+    assert "zeta sandbox probably denied 1 write" in (scope.model_line(denials) or "")
+
+    kernel_item = {"op": "file-write-create", "path": "/k/x", "process": "touch", "count": 1}
+    kept_run = SandboxRun(
+        scope, payload, FakeMonitor(SandboxDenials("kernel", (kernel_item,), complete=False)), object(),
+    )
+    kept, _hints = await kept_run.finish(output, str(tmp_path), 1)
+    assert kept.source == "kernel"
+    assert kept.denials == (kernel_item,)
+
+
 @pytest.mark.parametrize(
     ("sandbox", "line"),
     [

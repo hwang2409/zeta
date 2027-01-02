@@ -272,8 +272,8 @@ class SandboxRun:
         if self.monitor is not None and self.watch is not None:
             denials = await self.monitor.finish(self.payload, self.watch)
             self.watch = None
-            if not denials.complete and self.monitor.dead:
-                denials = None  # the stream died during the command
+            if not denials.complete and (self.monitor.dead or not denials.denials):
+                denials = None  # the stream died, or missed the fence with no denials
         if denials is None:
             allows = self.scope.allows_write
             denials = await asyncio.to_thread(classify_stderr, output, cwd, lambda path: not allows(path))
