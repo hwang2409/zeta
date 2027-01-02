@@ -498,7 +498,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const canCopy = Boolean(value && controller() && !value.pending);
     view.update(s.older ?? s.transcript, emptyText, reset, anchor, {canCopy, hasEarlier: hasOlder, canLoadEarlier: canOlder});
   }
-  let selectedAt = -Infinity; // when the current selection began; an older list read cannot reset it
+  let selectedAt = -Infinity; // when the selection began or gained access; an older list read cannot reset it
   function initialize(row, note, {focus = true, reclaiming = false} = {}) {
     selectedAt = performance.now();
     hideSetup();
@@ -1045,6 +1045,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       paint();
       try {
         await connect(s, kind, method, reclaim, {restore: !method, params});
+        if (active(s)) selectedAt = performance.now(); // rows read before this access are older than it
         if (focusComposer && active(s) && s.authority && !$("composer").hidden) {
           $("draft").focus();
         }
@@ -1435,7 +1436,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       }
       paint();
     },
-    syncRows(rows, {presentIds = null, listed = false, startedAt = -Infinity} = {}) {
+    syncRows(rows, {presentIds = null, listed = false, startedAt = -Infinity, rowsAt = startedAt} = {}) {
       if (!catalog || busy || !Array.isArray(rows)) return;
       // A list read after the setup card appeared, and with sessions, replaces that stale card.
       if (listed && startedAt > setupShownAt) hideSetup();
@@ -1449,7 +1450,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           if (!presentIds.has(id)) dropSavedSession(id);
         }
       }
-      if (!selected?.session_id || startedAt < selectedAt) return;
+      // Rows requested before the current selection began (a new session opening) cannot reset it.
+      if (!selected?.session_id || rowsAt < selectedAt) return;
       const fresh = rows.find((row) => row.session_id === selected.session_id);
       if (!fresh) {
         if (presentIds && !presentIds.has(selected.session_id)) dropSavedSession(selected.session_id);

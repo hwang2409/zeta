@@ -141,6 +141,7 @@ async function listed(rows, {complete, seenIds, startedAt, query}) {
   // A search changes only which rows show; residency is re-read on home loads, not on each keystroke.
   if (!state?.connected || query) return;
   let fresh = [];
+  const rowsAt = performance.now();
   try {
     const page = await state.rpc.call("list_sessions", {offset: 0, limit: 50});
     if (Array.isArray(page?.sessions)) fresh = page.sessions;
@@ -156,7 +157,7 @@ async function listed(rows, {complete, seenIds, startedAt, query}) {
   // A stored-state read can lag a session opened a moment ago: a session that `list_sessions` still
   // returns is present, so its saved reading position and ownership stay.
   const presentIds = complete ? new Set([...seenIds, ...fresh.map((row) => row?.session_id)]) : null;
-  work.syncRows(fresh, {presentIds, listed: rows.length > 0, startedAt});
+  work.syncRows(fresh, {presentIds, listed: rows.length > 0, startedAt, rowsAt});
 }
 
 // Reads one fresh `list_sessions` row; a project hint narrows the scan to that project's sessions.
