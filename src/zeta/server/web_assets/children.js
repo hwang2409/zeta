@@ -308,7 +308,6 @@ export function childrenView(onNavChange = null) {
   function writeScope(s, row) {
     if (storedRoot()) return ""; // the replay status already says the transcript is read-only
     if (!scope?.listed || !s?.live || !root.catalog?.connected) return "Live child access is required to send.";
-    if (root.catalog.role === "observer") return "Observer · read-only. Only the parent owner can send to this child.";
     if (root.authority === "participant") return "Participant · read-only for child follow-ups. Root writes remain available in the parent transcript.";
     if (!has(root.owner, "child_run_send", "child_runs")) return "Only the live parent owner can send follow-ups.";
     if (isTerminal(row?.status) && s.draft.notice === deliveredNotice) return "";

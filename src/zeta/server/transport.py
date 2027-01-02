@@ -38,6 +38,7 @@ from ..runtime.offload import await_joined_offload
 from ..web_devices import WebDevices, WebDevicesError
 from .protocol import MAX_FRAME_BYTES, ErrorDescriptor, ProtocolError
 from .web import SOCKET_PATH, WebApp, WebConnection
+from .web.access import local_origins
 
 if TYPE_CHECKING:
     from .server import ZetaServer, _Client
@@ -384,6 +385,8 @@ class WebSocketServer:
         self._lock_fd = await asyncio.to_thread(
             acquire_connection_lock, self.lock_path, self.secure_parent
         )
+        if self.web:
+            await self.web.access.start()
         self.controller_token = new_token()
         self.observer_token = new_token()
         self.token = self.controller_token
@@ -438,10 +441,9 @@ class WebSocketServer:
         )
 
         if self.web:
-            print(f"zeta serve: web app: {self.web.local_origin(self.port)}/", file=sys.stderr)
+            print(f"zeta serve: web app: {local_origins(self.port)[0]}/", file=sys.stderr)
             if self.web.proxy_origin:
                 print(f"zeta serve: web proxy URL: {self.web.proxy_origin}/", file=sys.stderr)
-            print(f"zeta serve: web credentials file: {self.path}", file=sys.stderr)
 
     def _authorize_bearer(
         self, connection: ServerConnection, bearer: str | None
@@ -457,27 +459,35 @@ class WebSocketServer:
     async def _authorize_app(
         self, connection: ServerConnection, request: Request
     ) -> Response | None:
+        """The hosted app's socket: admitted by who the browser is, never by a token."""
         assert self.web is not None
-        if not self.web.browser_origin(request, self.port, required=True):
+        identity = await self.web.access.admit(request, connection.remote_address, self.port, socket=True)
+        if identity is None:
             return connection.respond(HTTPStatus.FORBIDDEN, "Forbidden\n")
-        auth_kind, bearer = _parse_subprotocol_auth(
+        auth_kind, credential = _parse_subprotocol_auth(
             request.headers.get_all("Sec-WebSocket-Protocol")
         )
         if auth_kind in {"device", "pair"}:
-            # the hosted app's origin is already checked; a paired device signs in like a bearer
-            return await self._authorize_device(connection, auth_kind, bearer)
-        if auth_kind != "bearer":
-            return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
-        return self._authorize_bearer(connection, bearer)
+            response = await self._authorize_device(connection, auth_kind, credential)
+        elif auth_kind != "none":  # a serve token belongs on the native socket at `/`
+            response = connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        else:
+            response = None
+            connection.max_role = "controller"
+        if response is None:
+            connection.web_identity = identity
+        return response
 
     async def _authorize(
         self, connection: ServerConnection, request: Request
     ) -> Response | None:
         if self.web:
             assert isinstance(connection, WebConnection)
-            response = self.web.http_response(connection, request, self.port)
-            if response is not None:
-                return response
+            if self.web.serves_http(connection, request):
+                identity = await self.web.access.admit(
+                    request, connection.remote_address, self.port, socket=False,
+                )
+                return self.web.http_response(connection, request, identity, port=self.port)
         if self.web and request.path == SOCKET_PATH:
             return await self._authorize_app(connection, request)
         auth_kind, bearer = _parse_subprotocol_auth(
@@ -627,6 +637,8 @@ class WebSocketConnection:
         self.max_role = getattr(connection, "max_role", "controller")
         self.device_id = getattr(connection, "device_id", None)
         self.pairing_code = getattr(connection, "pairing_code", None)
+        # web_identity_v1: how the hosted app's socket was admitted (None elsewhere)
+        self.web_identity = getattr(connection, "web_identity", None)
         # Diagnostics captured once at accept (no behavior change): the remote
         # address and the request User-Agent, so a refusal log can name the page.
         request = getattr(connection, "request", None)

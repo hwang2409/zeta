@@ -123,6 +123,8 @@ def hello_reply(
         *client.server.role_hosting.notices(),
     ]
     upgrade = storage_upgrade(client.server.manager.observed_storage_epoch)
+    if client.web_identity is not None and FeatureDescriptor.WEB_IDENTITY_V1 in client.features:
+        result["web_identity"] = client.web_identity.wire()
     if upgrade is not None:
         result["storage_upgrade"] = storage_upgrade_signal(upgrade)
         startup_notices.append(upgrade.notice())

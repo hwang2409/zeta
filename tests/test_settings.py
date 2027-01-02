@@ -971,3 +971,19 @@ def test_tool_policy_normalization_keeps_first_occurrence_and_case(tmp_path: Pat
     settings = load_settings(home=tmp_path).settings
     assert settings.tool_allow == ("read*", "fetch(list)", "Read*")
     assert settings.tool_deny == ("fetch(write)", "read[ab]")
+
+
+def test_web_table_combines_ports_and_allowed_logins_and_is_global_only(tmp_path: Path) -> None:
+    home, project = tmp_path / "home", tmp_path / "repo" / ".zeta"
+    defaults = load_settings(home=home).settings
+    assert (defaults.web_port, defaults.web_https_port, defaults.web_allowed_logins) == (8790, 9443, None)
+
+    _write(home, '[web]\nport = 8801\nhttps_port = 9451\nallowed_logins = ["alice@example.com"]\n')
+    loaded = load_settings(home=home).settings
+    assert (loaded.web_port, loaded.web_https_port, loaded.web_allowed_logins) == (
+        8801, 9451, ("alice@example.com",),
+    )
+
+    _write(project, "[web]\nport = 8802\n")
+    with pytest.raises(SettingsError, match=r"\[web\] is global-only"):
+        load_settings(home=home, project_dir=project)

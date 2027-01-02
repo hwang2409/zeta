@@ -468,11 +468,11 @@ class FeatureDescriptor(StrEnum):
     FLEET_SEND_V1 = "fleet_send_v1"
     USAGE_READ_V1 = "usage_read_v1"
     DURABLE_ROLES_V1 = "durable_roles_v1"
-    # ZETA-630 account autopilot (feature/account-autopilot)
     ACCOUNT_POOL_V1 = "account_pool_v1"
     ACCOUNT_FAILOVER_V1 = "account_failover_v1"
     ACCOUNT_LOGIN_REMOTE_V1 = "account_login_remote_v1", ("account_list_idle_v1", "login_callback_submit_v1")
     WEB_DEVICES_V1 = "web_devices_v1"
+    WEB_IDENTITY_V1 = "web_identity_v1"
     UPGRADE_V1 = "upgrade_v1"
     HOME_READ_SCOPE_V1 = "home_read_scope_v1"
     STATE_SESSIONS_QUERY_V1 = "state_sessions_query_v1", ("state_read_v1",)

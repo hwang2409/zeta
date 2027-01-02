@@ -7,15 +7,10 @@ import re
 from pathlib import Path
 
 
-def _connect(page, base: str, token: str, *, role: str = "controller") -> None:
+def _connect(page, base: str) -> None:
     from playwright.sync_api import expect
 
     page.goto(base)
-    if role != "controller":
-        page.get_by_label("Connect as").select_option(role)
-    field = page.get_by_label("Serve token")
-    field.fill(token)
-    field.press("Enter")
     expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
 
@@ -57,7 +52,7 @@ def check_m3_reload_steer(
     release.clear()
     with browser.new_context(viewport={"width": 1280, "height": 820}, color_scheme="light") as ctx:
         page = ctx.new_page()
-        _connect(page, base, tokens["controller_token"])
+        _connect(page, base)
         root = _open_as_owner(page, session_id)
 
         draft = page.get_by_role("textbox", name="Message")
@@ -73,10 +68,6 @@ def check_m3_reload_steer(
         expect(draft).to_have_value("")
 
         page.reload()
-        expect(page.locator("#connection")).to_have_text("Offline", timeout=15000)
-        field = page.get_by_label("Serve token")
-        field.fill(tokens["controller_token"])
-        field.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
         page.locator(f'.session-select[data-session="{root}"]').click()
@@ -129,7 +120,7 @@ def check_m5_owner_takeover(
             upstream.on_message(client.send)
 
         a.route_web_socket("**/web/socket", route_a)
-        _connect(a, base, tokens["controller_token"])
+        _connect(a, base)
         root = _open_as_owner(a, session_id)
 
         draft_a = a.get_by_role("textbox", name="Message")
@@ -148,7 +139,7 @@ def check_m5_owner_takeover(
 
         # Tab B opens the resident session during grace as a reader, then takes it explicitly.
         b = ctx_b.new_page()
-        _connect(b, base, tokens["controller_token"])
+        _connect(b, base)
         b.locator(f'.session-select[data-session="{root}"]').click()
         _take_explicitly(b)
         expect(b.locator("#access")).to_have_text("Live · owner", timeout=15000)
@@ -197,14 +188,14 @@ def check_n11_no_reconnecting_for_non_owner(
         browser.new_context(viewport={"width": 1280, "height": 820}, color_scheme="light") as ctx_b,
     ):
         a = ctx_a.new_page()
-        _connect(a, base, tokens["controller_token"])
+        _connect(a, base)
         root = _open_as_owner(a, session_id)
         a.get_by_role("textbox", name="Message").fill("n11 hello")
         a.get_by_role("textbox", name="Message").press("Control+Enter")
         expect(a.locator("#session-status")).to_have_text("Ready", timeout=15000)
 
         b = ctx_b.new_page()
-        _connect(b, base, tokens["controller_token"])
+        _connect(b, base)
         b.evaluate("""() => {
           window.__n11Seq = [];
           const snap = () => {
@@ -254,7 +245,7 @@ def check_n6_approval_race(
         browser.new_context(viewport={"width": 1280, "height": 820}, color_scheme="light") as ctx_b,
     ):
         a = ctx_a.new_page()
-        _connect(a, base, tokens["controller_token"])
+        _connect(a, base)
         root = _open_as_owner(a, session_id)
 
         b = ctx_b.new_page()
@@ -303,7 +294,7 @@ def check_n6_approval_race(
             upstream.on_message(resp)
 
         b.route_web_socket("**/web/socket", route_b)
-        _connect(b, base, tokens["controller_token"])
+        _connect(b, base)
         b.locator(f'.session-select[data-session="{root}"]').click()
         expect(b.locator("#acquire")).to_have_text("Join live work", timeout=15000)
         b.locator("#acquire").click()
@@ -404,7 +395,7 @@ def check_beforeunload_background_work(
         browser.new_context(viewport={"width": 1280, "height": 820}, color_scheme="light") as ctx_peer,
     ):
         owner = ctx_owner.new_page()
-        _connect(owner, base, tokens["controller_token"])
+        _connect(owner, base)
         root = _open_as_owner(owner, session_id)
 
         # Idle owner with no background work must not prevent unload.
@@ -439,7 +430,7 @@ def check_beforeunload_background_work(
 
         # A read-only / participant peer must NOT warn on unload.
         peer = ctx_peer.new_page()
-        _connect(peer, base, tokens["controller_token"])
+        _connect(peer, base)
         peer.locator(f'.session-select[data-session="{root}"]').click()
         expect(peer.locator("#access")).to_have_text("Live · read-only", timeout=15000)
         peer_prevented = peer.evaluate(

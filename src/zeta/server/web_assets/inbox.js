@@ -201,7 +201,7 @@ export function inboxView(onPanelChange = null) {
       question.replaceChildren(text("p", "This server cannot show the question; open it in the zeta TUI."));
       return;
     }
-    if (link.role === "observer" || isReadOnly()) {
+    if (isReadOnly()) {
       question.replaceChildren(text("p", "Question details require controller access."));
       return;
     }
@@ -355,11 +355,6 @@ export function inboxView(onPanelChange = null) {
     detail.tabIndex = -1;
     if (!link?.features.includes("attention_card_v1")) {
       detail.replaceChildren(text("p", "This server cannot show item details; open it in the zeta TUI."));
-      detail.focus();
-      return;
-    }
-    if (link.role === "observer") {
-      detail.replaceChildren(text("p", "Item details require controller access."));
       detail.focus();
       return;
     }

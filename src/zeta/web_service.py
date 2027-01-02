@@ -33,6 +33,11 @@ _ANSWER_SECONDS = 20.0
 LOG_NAME = "web-service.log"
 
 
+def tailscale_cli() -> str | None:
+    """Path to the Tailscale CLI on PATH or inside the macOS app bundle, or None."""
+    return shutil.which("tailscale") or (_TAILSCALE_APP if os.access(_TAILSCALE_APP, os.X_OK) else None)
+
+
 class WebServiceError(Exception):
     """A refusal with a message for the operator; nothing was changed after it."""
 
@@ -69,7 +74,7 @@ class HostSystem:
         return done.returncode, done.stdout + done.stderr
 
     def tailscale(self) -> str | None:
-        return shutil.which("tailscale") or (_TAILSCALE_APP if os.access(_TAILSCALE_APP, os.X_OK) else None)
+        return tailscale_cli()
 
     def port_pids(self, port: int) -> tuple[bool, tuple[int, ...]]:
         with socket.socket() as probe:

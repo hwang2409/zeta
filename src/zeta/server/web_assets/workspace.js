@@ -426,7 +426,6 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       live: Boolean(s?.live),
       writable: actionable,
       readOnly: Boolean(s?.live && !s.authority),
-      observer: catalog?.role === "observer",
       disconnected: Boolean(s?.interrupted && !s?.live),
       inUseElsewhere: Boolean(s && !s.live && !s.interrupted && s.row?.in_use === true),
       pending: showPending ? s.pendingApprovals : null,
