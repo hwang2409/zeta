@@ -412,6 +412,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'enables controller-only `account_set_default {account}` to set the provider default account '
         'and return `{account, revision}`'
     ),
+    FeatureDescriptor.FOLDER_COMPLETE_V1: (
+        'adds sessionless controller-only `folder_complete {text}` to complete directories under the '
+        "serve user's home directory; see [home folder completion](#home-folder-completion-folder_complete_v1-feature)"
+    ),
     FeatureDescriptor.HOME_SETTINGS_MODEL_V1: (
         '`home_settings_get` and `home_settings_update` project `settings.model {default, class, classes}`, '
         'and `home_settings_update` accepts `model.default` and `model.class` (new sessions only)'

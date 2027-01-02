@@ -146,6 +146,7 @@ _EXPECTED_OWNERSHIP = {
         web_devices_v1:device_pair_complete web_devices_v1:device_list
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
         durable_roles_v1:state_roles durable_roles_v1:state_lanes
+        folder_complete_v1:folder_complete
     """,
 }
 
@@ -368,6 +369,7 @@ _OWNER_FAILURE_CASES = {
     "upgrade_plan": ("zeta.upgrade.coordinator.plan", {}),
     "upgrade_status": ("zeta.upgrade.coordinator.status", {}),
     "upgrade_apply": ("zeta.upgrade.coordinator.plan", {"target": "a" * 40}),
+    "folder_complete": ("zeta.core.commands.path_completion.complete_folders", {"text": "~/"}),
     "session_close": ("zeta.server.handlers.session_close.close_owned_session", {"session_id": "test-session"}),
 }
 

@@ -1146,6 +1146,13 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "unfinished_children": INTEGER, "latest_child": STRING,
         }, closed=True)), "complete": BOOLEAN}, closed=True),
     },
+    "folder_complete": {
+        "params": _params({"text": STRING}),
+        "result": _object({
+            "entries": _array(_object({"text": STRING, "display": STRING}, closed=True)),
+            "truncated": BOOLEAN,
+        }, closed=True),
+    },
     "session_compact": {
         "params": _params({"session_id": STRING}),
         "result": {"oneOf": [

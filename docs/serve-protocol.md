@@ -711,6 +711,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
 | `device_list` | `1.1` | `web_devices_v1` | `controller_read` | no |
 | `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` | no |
+| `folder_complete` | `1.0` | `folder_complete_v1` | `controller_read` | no |
 | `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
@@ -6677,6 +6678,22 @@ completion behavior. The request returns `-32003` when `session_id` is not the a
 session, `-32602` for invalid parameters, and `-32601` when the feature was not
 negotiated. It emits no event and is not available to observer connections.
 
+### Home folder completion (`folder_complete_v1` feature)
+
+With `folder_complete_v1` negotiated, `folder_complete` accepts `{ "text": "..." }`
+without requiring an attached session. `text` must be an absolute path or `~`/`~/...`
+under the serve user's home directory, valid UTF-8, at most 4,096 UTF-8 bytes, and
+contain no NUL byte.
+
+The request completes directories only, reusing the hidden-file rule, sorting, and
+bounded scan limits of `path_complete`, and runs off the event loop. It returns
+`{ "entries": [{ "text", "display" }], "truncated": bool }`, where `text` is the
+resolved absolute path with a trailing `/` and `display` is the last path component.
+Files and symlinks whose resolved target escapes the home directory are excluded.
+Relative paths, NUL bytes, inputs over 4,096 UTF-8 bytes, and paths resolving outside
+the home directory return `-32602`. It emits no event and is unavailable to observer
+connections (`-32008`).
+
 ### Slash commands (ZETA-130)
 
 Protocol 1.1 exposes the shared slash dispatcher without forking a second
@@ -7000,6 +7017,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `account_default_v1` | none | none | enables controller-only `account_set_default {account}` to set the provider default account and return `{account, revision}` |
 | `home_settings_model_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.model {default, class, classes}`, and `home_settings_update` accepts `model.default` and `model.class` (new sessions only) |
 | `home_settings_rules_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.approval.rules {allow, ask, deny}`, and `home_settings_update` accepts `approval.rules.allow`, `approval.rules.ask`, and `approval.rules.deny` (whole list, up to 200 rules of up to 512 chars; bad rules return `-32602` with `data.reason: "invalid_rule"` and `data.index`) |
+| `folder_complete_v1` | none | none | adds sessionless controller-only `folder_complete {text}` to complete directories under the serve user's home directory; see [home folder completion](#home-folder-completion-folder_complete_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends
