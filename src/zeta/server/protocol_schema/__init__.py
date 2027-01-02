@@ -426,6 +426,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`approval.rules.deny` (whole list, up to 200 rules of up to 512 chars; bad rules return '
         '`-32602` with `data.reason: "invalid_rule"` and `data.index`)'
     ),
+    FeatureDescriptor.SESSION_TAKEOVER_V1: (
+        'protocol 1.2: adds controller-only `session_takeover {session_id, when}` to ask the TUI or serve that '
+        'holds a session to release it; see [taking over a session](#taking-over-a-session-session_takeover_v1-feature)'
+    ),
 }
 
 

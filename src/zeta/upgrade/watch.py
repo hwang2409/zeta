@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Protocol
 
 from . import _receipt, drain, lifecycle, pane
+from . import release as _release
 
 POLL_SECONDS = 1.0
 HOSTS = "hosts"
@@ -47,11 +48,13 @@ def declined_name(attempt_id: str, pid: int) -> str:
     return f"{attempt_id}.{pid}.declined.json"
 
 
-def _presence(home: Path, surface: lifecycle.Surface, roots: tuple[str, ...], idle: bool) -> None:
+def _presence(home: Path, surface: lifecycle.Surface, roots: tuple[str, ...], idle: bool, release: bool = False) -> None:
     pid, birth = lifecycle.process_identity()
     build = lifecycle._actual_build()
     record = {"pid": pid, "birth": birth, "surface": surface, "build": None if build is None else asdict(build),
               "roots": list(roots), "idle": idle}
+    if release:
+        record["release"] = True  # this host answers a take-over request for one of its roots
     if surface == "tui" and (slot := pane.capture(roots[0] if roots else None)) is not None:
         record["pane"] = slot  # so the coordinator can start it again here if it exits during an upgrade
     with (_receipt.home_dir(home) as (fd, _), _receipt.records(fd, create=True) as records,
@@ -93,25 +96,29 @@ Presence = tuple[tuple[str, ...], bool]
 
 
 async def announce(home: Path, surface: lifecycle.Surface, fence: WatchedFence,
-                   published: Presence | None = None) -> Presence | None:
+                   published: Presence | None = None, *, release: bool = False) -> Presence | None:
     """Publish presence when it changed. A host awaits the first one before it serves, so its
     home writes happen at startup and on host state changes (busy or idle)."""
     await fence.refresh()
     state = (fence.session_ids(), fence.inventory() is not None)
     if state != published:
-        await asyncio.to_thread(_presence, home, surface, *state)
+        await asyncio.to_thread(_presence, home, surface, *state, release)
     return state
 
 
 async def watch(
     *, home: Path, surface: lifecycle.Surface, fence: WatchedFence,
     drain_host: Callable[[Request], Awaitable[bool]], published: Presence | None = None,
+    release: Callable[[_release.Ask], _release.Answer] | None = None,
 ) -> None:
     """Run on the host loop from after startup until close.
 
     Returns when a drain succeeded: the host's ordinary close is under way.
+    `release` (on the loop) answers a take-over request for one root; it is never
+    asked during a drain.
     """
     seen: set[str] = set()
+    responder = None if release is None else _release.Responder(home, release)
     try:
         if published is not None:
             # The startup announce just ran: the first poll waits its turn, or a request in flight during startup
@@ -119,8 +126,10 @@ async def watch(
             await asyncio.sleep(POLL_SECONDS)
         while True:
             try:
-                published = await announce(home, surface, fence, published)
+                published = await announce(home, surface, fence, published, release=responder is not None)
                 request = await asyncio.to_thread(_requests, home, seen)
+                if request is None and responder is not None:
+                    await responder.run(fence.session_ids())
             except lifecycle._INVALID:
                 request = None  # no records yet, or one this build cannot read
             if request is not None:

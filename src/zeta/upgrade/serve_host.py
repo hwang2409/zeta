@@ -14,7 +14,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import drain, hooks, host, lifecycle, watch
+from . import drain, hooks, host, lifecycle, release, watch
 
 if TYPE_CHECKING:
     from ..server.server import ZetaServer
@@ -92,11 +92,40 @@ async def watch_upgrades(server: ZetaServer) -> asyncio.Task[None]:
                                  park_deadline=request.park_deadline)
 
     try:
-        published = await watch.announce(home, "serve", fence)
+        published = await watch.announce(home, "serve", fence, release=True)
     except lifecycle._INVALID:
         published = None  # not an upgradable home (for example a shared one): the watch retries
-    return asyncio.create_task(
-        watch.watch(home=home, surface="serve", fence=fence, drain_host=drain, published=published))
+    return asyncio.create_task(watch.watch(
+        home=home, surface="serve", fence=fence, drain_host=drain, published=published,
+        release=lambda ask: release_root(server, ask.session_id, ask.when)))
+
+
+def release_root(server: ZetaServer, session_id: str, when: release.When) -> release.Answer:
+    """A take-over request for one resident root, on the serve loop.
+
+    A root attached to a live client declines; a parked or grace root with work
+    waits for it (`when: idle`) or declines (`now`); an idle one closes now.
+    """
+    from ..server.handlers.session_close import session_work
+    from ..server.parking import keeps_lanes
+    from ..server.protocol import ProtocolError
+
+    controllers = server.controllers
+    record = controllers.resident(session_id)
+    if record is None or not record.owns_runtime:
+        return release.Answer("released")  # closing already, or never here: the lease tells the requester
+    if controllers.attached_client(record) is not None:
+        return release.Answer("declined", reason="attached")
+    control = record.control
+    if hooks.admission_closed() or control.holds_work() or keeps_lanes(control):
+        work = session_work(control)
+        return release.Answer("waiting", work) if when == "idle" else release.Answer("declined", work, "busy")
+    if server.parking.close(control) is None:
+        try:
+            controllers.retire_owned(record)
+        except ProtocolError:  # a lifecycle change is under way: try again on the next poll
+            return release.Answer("waiting", session_work(control))
+    return release.Answer("released")
 
 
 async def reopen_root(server: ZetaServer, session_id: str) -> None:

@@ -6321,6 +6321,52 @@
       "data_code": "stale_history_snapshot",
       "meaning": "session history snapshot is stale"
     },
+    "holder_unreachable": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "holder_unreachable"
+          },
+          "holder": {
+            "additionalProperties": false,
+            "properties": {
+              "pid": {
+                "type": "integer"
+              },
+              "surface": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "tui",
+                      "serve",
+                      "headless",
+                      "child",
+                      "recovery"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "pid",
+              "surface"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "code",
+          "holder"
+        ],
+        "type": "object"
+      },
+      "data_code": "holder_unreachable",
+      "meaning": "the session's holder cannot be asked to release it"
+    },
     "home_instruction_not_applicable": {
       "code": -32005,
       "data": {
@@ -12790,6 +12836,10 @@
       "requires": []
     },
     "session_retention": {
+      "implies": [],
+      "requires": []
+    },
+    "session_takeover_v1": {
       "implies": [],
       "requires": []
     },
@@ -20249,6 +20299,117 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "session_takeover": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "session_takeover_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "when": {
+            "enum": [
+              "now",
+              "idle"
+            ]
+          }
+        },
+        "required": [
+          "session_id",
+          "when"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "holder": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "pid": {
+                    "type": "integer"
+                  },
+                  "surface": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "tui",
+                          "serve",
+                          "headless",
+                          "child",
+                          "recovery"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "pid",
+                  "surface"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "enum": [
+              "attached",
+              "busy"
+            ]
+          },
+          "state": {
+            "enum": [
+              "released",
+              "waiting",
+              "declined"
+            ]
+          },
+          "work": {
+            "additionalProperties": false,
+            "properties": {
+              "approvals": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "children": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tasks": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "turn": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "approvals",
+              "children",
+              "tasks",
+              "turn"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "holder",
+          "state"
+        ],
+        "type": "object"
+      },
+      "since": "1.2"
     },
     "session_tree": {
       "access": "read",

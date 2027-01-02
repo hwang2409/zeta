@@ -351,6 +351,18 @@ class SessionControllers:
         owner = None if record is None else self.owner_of(record)
         return None if isinstance(owner, _MultiGrace) else owner
 
+    def attached_client(self, record: SessionController) -> object | None:
+        """The live controller that has ``record`` attached or is acquiring it; not one that parked it."""
+        reservation = self._by_session.get(record.runtime.session_id)
+        if isinstance(reservation, SessionAcquisition) and reservation.target is record:
+            return reservation.connection
+        if self._controller_mode == "legacy" and record is self._attached and self._controller_members:
+            return next(iter(self._controller_members))
+        return next((
+            connection for connection, target in self._by_connection.items()
+            if target is record and connection in self._controller_members
+        ), None)
+
     def begin_controller_release(self, connection: object) -> asyncio.Task[None]:
         """Consume committed ownership before freeing the physical slot."""
         charged = self.records_charged_to(connection)
