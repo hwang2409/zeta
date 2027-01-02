@@ -35,13 +35,12 @@ from ...core.process.os_sandbox import (
     process_is_sandboxed,
 )
 from ...core.process.sandbox_denials import (
-    NESTED_SANDBOX_HINT,
     DenialMonitor,
     DenialWatch,
     SandboxDenials,
     classify_stderr,
     denial_monitor,
-    nested_sandbox,
+    sandbox_hints,
 )
 
 if TYPE_CHECKING:
@@ -200,7 +199,9 @@ class ChildWriteScope:
 
         return {"state": self.state, "reason": self.reason, "denials": self.denial_count}
 
-    def model_line(self, denials: SandboxDenials | None = None, *, nested: bool = False) -> str | None:
+    def model_line(
+        self, denials: SandboxDenials | None = None, *, hints: Sequence[str] = ()
+    ) -> str | None:
         """The model-facing lines, when the state or this command's denials are worth telling."""
 
         lines = []
@@ -215,8 +216,7 @@ class ChildWriteScope:
             lines.append(line)
         if denials is not None and denials.denials:
             lines.append(self._denial_line(denials))
-        if nested:
-            lines.append(NESTED_SANDBOX_HINT)
+        lines.extend(hints)
         return " ".join(lines) or None
 
     def _denial_line(self, denials: SandboxDenials) -> str:
@@ -264,8 +264,8 @@ class SandboxRun:
     monitor: DenialMonitor | None
     watch: DenialWatch | None
 
-    async def finish(self, output: str, cwd: str, exit_code: int | None) -> tuple[SandboxDenials, bool]:
-        """This command's denials (kernel reports, else probable ones from ``output``) and the nested hint."""
+    async def finish(self, output: str, cwd: str, exit_code: int | None) -> tuple[SandboxDenials, tuple[str, ...]]:
+        """This command's denials (kernel reports, else probable ones from ``output``) and any hints."""
 
         denials = None
         if self.monitor is not None and self.watch is not None:
@@ -277,8 +277,12 @@ class SandboxRun:
             allows = self.scope.allows_write
             denials = await asyncio.to_thread(classify_stderr, output, cwd, lambda path: not allows(path))
         self.scope._denials[0] += denials.total
-        nested = isinstance(self.payload, SeatbeltSandbox) and nested_sandbox(exit_code or 0, output)
-        return denials, nested
+        hints = (
+            await asyncio.to_thread(sandbox_hints, exit_code or 0, output)
+            if isinstance(self.payload, SeatbeltSandbox)
+            else ()
+        )
+        return denials, hints
 
     def discard(self) -> None:
         """Forget a command that ended without ``finish`` (cancelled, or failed to start)."""

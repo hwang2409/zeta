@@ -27,12 +27,14 @@ from zeta.agent.tool_results import validated_tool_result
 from zeta.core.process import sandbox_denials
 from zeta.core.process.os_sandbox import (
     TOKEN_PREFIX,
+    LandlockSandbox,
     SandboxLayer,
     SeatbeltSandbox,
     process_is_sandboxed,
 )
 from zeta.core.process.sandbox_denials import (
     NESTED_SANDBOX_HINT,
+    SETUID_SANDBOX_HINT,
     DenialMonitor,
     SandboxDenials,
     classify_stderr,
@@ -54,7 +56,7 @@ from zeta.server.protocol import EventDescriptor, FrameCodec
 from zeta.skills import SkillCatalog
 from zeta.tools._shared.background_task_types import TaskExitInput
 from zeta.tools._shared.process import BackgroundTaskRegistry
-from zeta.tools._shared.write_scope import ChildWriteScope
+from zeta.tools._shared.write_scope import ChildWriteScope, SandboxRun
 from zeta.tui.cards.tool import TOOL_CARD_REGISTRY
 from zeta.tui.render import render_event
 
@@ -177,9 +179,50 @@ def test_denials_are_bounded_to_twenty_pairs_plus_a_dropped_count() -> None:
 def test_nested_sandbox_hint(exit_code: int, stderr: str) -> None:
     """S4-g: rc 71, rc 133, and `sandbox initialization failed` give the M1 hint."""
     assert sandbox_denials.nested_sandbox(exit_code, stderr)
+    assert sandbox_denials.sandbox_hints(exit_code, stderr) == (NESTED_SANDBOX_HINT,)
     scope = ChildWriteScope("on", None)
-    assert scope.model_line(SandboxDenials("kernel"), nested=True) == NESTED_SANDBOX_HINT
+    assert scope.model_line(SandboxDenials("kernel"), hints=(NESTED_SANDBOX_HINT,)) == NESTED_SANDBOX_HINT
     assert not sandbox_denials.nested_sandbox(1, "plain failure")
+
+
+def test_seatbelt_profile_allows_readonly_setuid_tools(tmp_path: Path) -> None:
+    payload = SeatbeltSandbox((SandboxLayer(allow=True, subpaths=(str(tmp_path),)),), str(tmp_path))
+    argv, _rules = payload.launch(("/bin/sh", "sh", "-c", "true"))
+    profile = argv[argv.index("-p") + 1]
+    assert '(allow process-exec (literal "/bin/ps") (with no-sandbox))' in profile
+    assert '(allow process-exec (literal "/usr/bin/top") (with no-sandbox))' in profile
+
+
+@pytest.mark.asyncio
+async def test_setuid_sandbox_hint(tmp_path: Path) -> None:
+    suid = tmp_path / "suid"
+    suid.write_bytes(b"")
+    suid.chmod(0o4755)
+    plain = tmp_path / "plain"
+    plain.write_bytes(b"")
+    plain.chmod(0o755)
+
+    assert sandbox_denials.setuid_sandbox(f"{suid}: Operation not permitted")
+    assert sandbox_denials.setuid_sandbox(f"/bin/bash: {suid}: Operation not permitted")
+    assert sandbox_denials.setuid_sandbox("log: Cannot run while sandboxed")
+    assert not sandbox_denials.setuid_sandbox(f"{plain}: Operation not permitted")
+    assert not sandbox_denials.setuid_sandbox(f"{tmp_path / 'missing'}: Operation not permitted")
+    assert not sandbox_denials.setuid_sandbox(f"{tmp_path}: Operation not permitted")
+
+    assert sandbox_denials.sandbox_hints(126, f"{suid}: Operation not permitted") == (SETUID_SANDBOX_HINT,)
+    assert sandbox_denials.sandbox_hints(1, "log: Cannot run while sandboxed") == (SETUID_SANDBOX_HINT,)
+    assert sandbox_denials.sandbox_hints(1, f"{plain}: Operation not permitted") == ()
+
+    scope = ChildWriteScope("on", None)
+    assert scope.model_line(SandboxDenials("kernel"), hints=(SETUID_SANDBOX_HINT,)) == SETUID_SANDBOX_HINT
+
+    seatbelt_run = SandboxRun(scope, SeatbeltSandbox((), str(tmp_path)), None, None)
+    _denials, hints = await seatbelt_run.finish("log: Cannot run while sandboxed", str(tmp_path), 1)
+    assert hints == (SETUID_SANDBOX_HINT,)
+
+    landlock_run = SandboxRun(scope, LandlockSandbox((str(tmp_path),), 0), None, None)
+    _denials, hints = await landlock_run.finish("log: Cannot run while sandboxed", str(tmp_path), 1)
+    assert hints == ()
 
 
 @pytest.mark.parametrize(
@@ -300,7 +343,7 @@ async def test_bounds_fence_time_and_the_loop_stays_free(layout: Layout, monitor
         run = await scope.start_run()
         assert run is not None
         started = time.monotonic()
-        denials, _nested = await run.finish("", str(work), 0)
+        denials, _hints = await run.finish("", str(work), 0)
         fence_seconds = time.monotonic() - started
     finally:
         stop.set()
