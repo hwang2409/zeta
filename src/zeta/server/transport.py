@@ -52,6 +52,15 @@ class ServerAlreadyListeningError(RuntimeError):
         super().__init__(f"a server is already listening on {path}")
 
 
+def _try_flock(fd: int) -> bool:
+    try:
+        with socket_lock():
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
 class _UnixSocketListener:
     def __init__(
         self,
@@ -64,6 +73,30 @@ class _UnixSocketListener:
         self.server = server
         self._lock_fd = lock_fd
         self._identity = identity
+
+    @classmethod
+    def is_listening(cls, path: Path) -> bool:
+        """True if another process holds the listener lock or accepts connections on `path`."""
+        try:
+            lock_fd = os.open(f"{path}.lock", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError:
+            pass
+        else:
+            try:
+                if not _try_flock(lock_fd):
+                    return True
+            finally:
+                os.close(lock_fd)
+        try:
+            path_stat = path.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISSOCK(path_stat.st_mode):
+            return False
+        try:
+            return cls._socket_accepts(path)
+        except RuntimeError:
+            return False
 
     @classmethod
     async def start(
@@ -79,11 +112,8 @@ class _UnixSocketListener:
             0o600,
         )
         try:
-            try:
-                with socket_lock():
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise ServerAlreadyListeningError(path) from exc
+            if not _try_flock(lock_fd):
+                raise ServerAlreadyListeningError(path)
             cls._prepare_path(path)
             unix_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             identity: tuple[int, int] | None = None
@@ -114,6 +144,21 @@ class _UnixSocketListener:
         finally:
             os.close(self._lock_fd)
 
+    @staticmethod
+    def _socket_accepts(path: Path) -> bool:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.settimeout(0.2)
+            probe.connect(str(path))
+        except OSError as exc:
+            if exc.errno not in {errno.ECONNREFUSED, errno.ENOENT}:
+                raise RuntimeError(f"could not inspect socket: {path}") from exc
+            return False
+        else:
+            return True
+        finally:
+            probe.close()
+
     @classmethod
     def _prepare_path(cls, path: Path) -> None:
         try:
@@ -122,17 +167,8 @@ class _UnixSocketListener:
             return
         if not stat.S_ISSOCK(path_stat.st_mode):
             raise RuntimeError(f"refusing to replace non-socket path: {path}")
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            probe.settimeout(0.2)
-            probe.connect(str(path))
-        except OSError as exc:
-            if exc.errno not in {errno.ECONNREFUSED, errno.ENOENT}:
-                raise RuntimeError(f"could not inspect socket: {path}") from exc
-        else:
+        if cls._socket_accepts(path):
             raise ServerAlreadyListeningError(path)
-        finally:
-            probe.close()
         cls._unlink_if_owned(path, (path_stat.st_dev, path_stat.st_ino))
 
     @staticmethod
