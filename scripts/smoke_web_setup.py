@@ -124,7 +124,7 @@ def check_setup_list_race(browser, base: str) -> None:
 
         def request(raw):
             frame = json.loads(raw)
-            if frame.get("method") == "state_sessions" and armed["first_list"]:
+            if frame.get("method") == "state_session_groups" and armed["first_list"]:
                 armed["first_list"] = False
                 holding.add(frame["id"])
             upstream.send(raw)

@@ -342,7 +342,7 @@ def check_slow_refresh_stale(browser, base: str, tokens: dict) -> None:
             def request(raw):
                 nonlocal fail_next
                 frame = json.loads(raw)
-                if fail_next and frame.get("method") == "state_sessions":
+                if fail_next and frame.get("method") == "state_session_groups":
                     fail_next = False
                     fail_ids.add(frame["id"])
                     client.send(json.dumps({

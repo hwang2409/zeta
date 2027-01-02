@@ -2138,7 +2138,8 @@ def check_followups(browser, base, tokens, home, release, artifacts):
                 frame = json.loads(raw)
                 if frame.get("method") == "session_history_and_subscribe":
                     join_ids.add(frame["id"])
-                if frame.get("method") in ("list_sessions", "state_sessions") and drop_from_catalog["name"]:
+                if (frame.get("method") in ("list_sessions", "state_sessions", "state_session_groups")
+                        and drop_from_catalog["name"]):
                     list_ids.add(frame["id"])
                 upstream.send(raw)
 
@@ -2152,8 +2153,16 @@ def check_followups(browser, base, tokens, home, release, artifacts):
                     return
                 if fid in list_ids and "result" in frame and drop_from_catalog["name"]:
                     list_ids.discard(fid)
-                    # The list reads `state_sessions` (items, title); residency comes from `list_sessions`.
-                    if "items" in frame["result"]:
+                    # The home reads `state_session_groups` (groups of session rows) and pages a group with
+                    # `state_sessions` (items, title); residency comes from `list_sessions`.
+                    items = frame["result"].get("items")
+                    if items and "sessions" in items[0]:
+                        for group in items:
+                            kept = [row for row in group["sessions"] if row.get("title") != drop_from_catalog["name"]]
+                            group["session_count"] -= len(group["sessions"]) - len(kept)
+                            group["sessions"] = kept
+                        frame["result"]["items"] = [group for group in items if group["session_count"] > 0]
+                    elif "items" in frame["result"]:
                         frame["result"]["items"] = [
                             row for row in frame["result"]["items"] if row.get("title") != drop_from_catalog["name"]
                         ]
