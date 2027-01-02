@@ -347,6 +347,35 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
         "work": {"turn": True, "approvals": 1, "children": 0, "tasks": 2},
     }),
     ("/errors/session_not_owned/data", {"code": "session_not_owned", "session_id": _HEX}),
+    # ZETA-659 S3-serve: account_add_v1, account_default_v1, home_settings_model_v1, home_settings_rules_v1
+    ("/methods/login_start/params", {"provider": "codex", "account": "work_1", "new": True}),
+    ("/methods/login_start/params", {"provider": "claude", "account": "work_1", "new": True, "remote": True}),
+    ("/methods/account_set_default/params", {"account": "codex:work"}),
+    ("/methods/account_set_default/result", {"account": "codex:work", "revision": "a" * 64}),
+    ("/methods/home_settings_get/result", {
+        "revision": "sha256:" + "a" * 64,
+        "settings": {
+            "telemetry": {"enabled": False, "source": "off", "editable": True},
+            "approval": {
+                "default": "ask", "effective_default": "ask",
+                "rules": {"allow": ["bash(git status*)"], "ask": [], "deny": ["bash(rm *)"]},
+            },
+            "model": {"default": "claude-sonnet-4-6", "class": "default", "classes": ["default"]},
+        },
+        "settings_malformed": False,
+    }),
+    ("/methods/home_settings_update/params", {
+        "expected_revision": "sha256:" + "a" * 64,
+        "changes": [{"key": "model.default", "value": "claude-sonnet-4-6"}],
+    }),
+    ("/methods/home_settings_update/params", {
+        "expected_revision": "sha256:" + "a" * 64,
+        "changes": [{"key": "model.class", "value": None}],
+    }),
+    ("/methods/home_settings_update/params", {
+        "expected_revision": "sha256:" + "a" * 64,
+        "changes": [{"key": "approval.rules.allow", "value": ["bash(git status*)", "read"]}],
+    }),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema

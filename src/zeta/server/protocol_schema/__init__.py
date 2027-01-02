@@ -51,6 +51,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     ),
     FeatureDescriptor.SESSION_CWD: '`new_session` accepts `cwd`',
     FeatureDescriptor.NEW_SESSION_SETTINGS: '`new_session` accepts `approval_mode` (with `model`) as an initial setting',
+    FeatureDescriptor.NEW_SESSION_PROFILE_V1: (
+        '`new_session` accepts optional `profile` (agent profile name) and `model_class` '
+        '(configured or packaged class); explicit `model` wins over both'
+    ),
     FeatureDescriptor.USER_MESSAGE_EVENT: '`send`, `steer`, and `send_images` emit `user_message`',
     FeatureDescriptor.USER_MESSAGE_DELIVERY_ID: (
         'with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events '
@@ -394,6 +398,25 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.SESSION_CLOSE_V1: (
         'protocol 1.2: adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked '
         'session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature)'
+    ),
+    FeatureDescriptor.ACCOUNT_ADD_V1: (
+        '`login_start` accepts `{provider, account, new: true}` (and with `remote: true` when '
+        '`account_login_remote_v1` is negotiated) to register a new named account label (`[a-z0-9_-]{1,32}`); '
+        'an existing label returns `-32602` with `data.reason: "account_exists"`'
+    ),
+    FeatureDescriptor.ACCOUNT_DEFAULT_V1: (
+        'enables controller-only `account_set_default {account}` to set the provider default account '
+        'and return `{account, revision}`'
+    ),
+    FeatureDescriptor.HOME_SETTINGS_MODEL_V1: (
+        '`home_settings_get` and `home_settings_update` project `settings.model {default, class, classes}`, '
+        'and `home_settings_update` accepts `model.default` and `model.class` (new sessions only)'
+    ),
+    FeatureDescriptor.HOME_SETTINGS_RULES_V1: (
+        '`home_settings_get` and `home_settings_update` project `settings.approval.rules {allow, ask, deny}`, '
+        'and `home_settings_update` accepts `approval.rules.allow`, `approval.rules.ask`, and '
+        '`approval.rules.deny` (whole list, up to 200 rules of up to 512 chars; bad rules return '
+        '`-32602` with `data.reason: "invalid_rule"` and `data.index`)'
     ),
 }
 

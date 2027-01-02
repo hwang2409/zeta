@@ -533,6 +533,8 @@ class SlashStatus:
     tokens_in_current_context: int | None
     compaction_marker_count: int
     pending_approvals: tuple[str, ...]
+    profile: str | None = None
+    model_class: str | None = None
     checkpoint_count: int = 0
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
@@ -935,6 +937,8 @@ def _format_status(status: SlashStatus) -> str:
         f"session_id: {status.session_id}",
         f"provider: {status.provider}",
         f"model: {status.model}",
+        *(() if status.profile is None else (f"profile: {status.profile}",)),
+        *(() if status.model_class is None else (f"model_class: {status.model_class}",)),
         f"otel: {status.otel_status}",
         *(() if status.otel_receiver is None else (f"otel receiver: {status.otel_receiver}",)),
         "completion_client_setups: "

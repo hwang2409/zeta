@@ -679,6 +679,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `state_lanes` | `1.2` | `durable_roles_v1` | `read` | no |
 | `lane_mutate` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `account_pool_status` | `1.0` | `account_pool_v1` | `controller_read` | no |
+| `account_set_default` | `1.0` | `account_default_v1` | `controller_write` | no |
 | `device_pair_complete` | `1.1` | `web_devices_v1` | `controller_read` | no |
 | `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
 | `device_list` | `1.1` | `web_devices_v1` | `controller_read` | no |
@@ -1038,6 +1039,21 @@ negotiated feature, `approval_mode` is rejected, so an older server that does
 not know it cannot silently ignore it. When enforcement is on, the presence
 of `approval_mode` is rejected with `-32602` even when negotiated; callers
 can still send `model` alone.
+
+With the `new_session_profile_v1` feature, `new_session` also accepts optional
+`profile` (an agent profile name, as listed by `state_catalog {kind:"profiles"}`)
+and `model_class` (a configured or packaged model class). `profile` applies the
+profile's model, model class, tools, and prompt to the root session the same way
+a child preset does, and records `profile` in session metadata (reported by
+`state_sessions` and `session` snapshots). `model_class` selects the root
+session's initial model from the class and makes the root fail over through the
+class like settings `model_class`, persisting across resume. An explicit `model`
+wins over both `profile` and `model_class`. Passing `profile` or `model_class`
+without negotiating `new_session_profile_v1` returns `-32602`. An unknown
+profile returns `-32602` with `data.reason: "profile_not_found"`; an
+external-harness profile returns `-32602` with `data.reason: "invalid_profile"`;
+an unknown model class returns `-32602` with `data.reason: "model_class_not_found"`.
+Existing `model_unavailable` and `setup_required` error shapes are kept.
 
 #### Recovering an uncertain `new_session` reply
 
@@ -4363,6 +4379,30 @@ Errors:
   update): `{"code":-32000,"message":"unexpected server or storage failure"}`;
   the reply never carries a path or the underlying error text
 
+With `home_settings_model_v1` (requires `home_settings_v1`), `home_settings_get`
+and `home_settings_update` add `settings.model` (`{"default": str|null, "class":
+str|null, "classes": [str]}`), where `classes` lists the configured and packaged
+model class names. `home_settings_update` also accepts
+`{"key":"model.default","value":str|null}` (validated against the model catalog;
+`null` removes top-level `model`) and `{"key":"model.class","value":str|null}`
+(validated as a known model class; `null` removes top-level `model_class`). Both
+edits use the same CAS and byte-preserving top-level edit as `approval.default`,
+affect new sessions only, and report `restart: {"serve":false,"sessions":[],"complete":true}`.
+In the TUI and `slash_run`, `/model default <name>` and `/model default --class <class>`
+edit the same home keys.
+
+With `home_settings_rules_v1` (requires `home_settings_v1`), `home_settings_get`
+and `home_settings_update` add `settings.approval.rules` (`{"allow":[str],"ask":[str],"deny":[str]}`).
+`home_settings_update` also accepts `{"key":"approval.rules.<list>","value":[str]}`
+for `<list>` in `allow`, `ask`, `deny` (replacing the whole list; at most 200
+rules, each at most 512 characters and parsed by the approval-rule parser). A
+bad or overlong rule returns `-32602` with
+`data: {"code":"invalid_params","reason":"invalid_rule","index":<0-based index>}`.
+The edit preserves unrelated `settings.toml` bytes, affects new sessions only,
+and reports `restart: {"serve":false,"sessions":[],"complete":true}`. In the
+local TUI, `/permissions` shows the durable home rules and
+`/permissions allow|ask|deny add|remove <rule>` edits the same home lists.
+
 ### agent run catalog (`agent_run_catalog_v1` feature)
 
 `agent_run_catalog` works without an attached session. All fields are optional:
@@ -5394,6 +5434,33 @@ same step, which clears the account's pool `login_since` flag.
   and `login_complete` on it returns `login_not_pending`.
 - after success the account pool shows `login_since: null` for the account.
 
+### add account (`account_add_v1` feature)
+
+Requires `account_list_idle_v1`. Extends controller-only `login_start` to accept
+`{provider, account, new: true}` (and with `remote: true` when
+`account_login_remote_v1` is also negotiated), registering a new named account
+with label `account` (1–32 characters matching `[a-z0-9_-]`) through the host
+login broker (`new_account=True`). `provider` is `claude` or `codex` (or
+`openai` without `remote: true`, with optional `profile`). If the label already
+exists for that provider, `login_start` returns `-32602` with
+`data: {"code":"invalid_params","reason":"account_exists"}`. No account
+identity, token, or secret is included in any reply, event, or log.
+
+### set default account (`account_default_v1` feature)
+
+Enables controller-only `account_set_default {account}` (`provider:name` of an
+existing account, reusing the same owner behind `zeta accounts default`). The
+result is `{"account":"<provider:name>","revision":"<64 lowercase hex digits>"}`
+where `revision` is the `account_list` catalog revision. Errors: `-32602`
+(`invalid_params`) for a malformed or unknown account, `-32005`
+(`state_unavailable`) when account or settings storage is unavailable, and
+`-32008` (`account_lock_timeout`) when another process holds the account
+registry lock past the deadline. If settings storage fails after the default
+commits, `account_set_default` may reply `-32005` even though the default
+changed; retrying is idempotent. Observers receive `-32008`
+`observer_read_only`. In the TUI and `slash_run`, `/accounts default <id>` runs
+the same owner.
+
 ### local upgrade (`upgrade_v1` feature)
 
 The same coordinator as `zeta upgrade` and `/upgrade`, for this server's home and
@@ -5664,6 +5731,9 @@ Error descriptors are:
 | `session_id_ambiguous` | `-32602` | `session_id_ambiguous` | the session id prefix matches more than one session |
 | `session_mismatch` | `-32003` | `session_mismatch` | the requested session is not the attached session |
 | `mcp_tool_refresh_failed` | `-32005` | `mcp_tool_refresh_failed` | an MCP tools/list refresh failed |
+| `profile_not_found` | `-32602` | `profile_not_found` | the requested agent profile does not exist |
+| `invalid_profile` | `-32602` | `invalid_profile` | the requested agent profile cannot be used for a root session |
+| `model_class_not_found` | `-32602` | `model_class_not_found` | the requested model class does not exist |
 | `invalid_telemetry_params` | `-32602` | `invalid_params` | telemetry read parameters or cursor are invalid |
 | `invalid_state_params` | `-32602` | `invalid_params` | state read parameters or cursor are invalid |
 | `state_read_unavailable` | `-32005` | `state_unavailable` | stored state is not available to read |
@@ -6799,6 +6869,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `session_tree_budget_windows_v1` | `session_tree_budget_v1` | none | Configure UTC-day windows and observe committed budget changes (protocol 1.2). |
 | `session_tree_budget_set_v1` | `session_tree_budget_v1` | none | Replace or clear an existing root session-tree budget idempotently with `session_tree_budget_set` (protocol 1.2). |
 | `new_session_settings` | none | none | `new_session` accepts `approval_mode` (with `model`) as an initial setting |
+| `new_session_profile_v1` | none | none | `new_session` accepts optional `profile` (agent profile name) and `model_class` (configured or packaged class); explicit `model` wins over both |
 | `user_message_event` | none | none | `send`, `steer`, and `send_images` emit `user_message` |
 | `user_message_delivery_id` | none | none | with `user_message_event` and `delivery_id`, adds `delivery_id` to matching `user_message` events and `session_history` user rows |
 | `send_images_delivery_id` | none | none | with `delivery_id`, lets `send_images` accept durable idempotency IDs; matching echoes and history rows use `user_message_delivery_id` |
@@ -6897,6 +6968,10 @@ negotiate a feature sees the behavior from before the feature existed.
 | `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |
 | `state_sessions_query_v1` | `state_read_v1` | none | `state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and session rows add `preview` (at most 160 code points) and `cwd` |
 | `session_close_v1` | none | none | protocol 1.2: adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature) |
+| `account_add_v1` | `account_list_idle_v1` | none | `login_start` accepts `{provider, account, new: true}` (and with `remote: true` when `account_login_remote_v1` is negotiated) to register a new named account label (`[a-z0-9_-]{1,32}`); an existing label returns `-32602` with `data.reason: "account_exists"` |
+| `account_default_v1` | none | none | enables controller-only `account_set_default {account}` to set the provider default account and return `{account, revision}` |
+| `home_settings_model_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.model {default, class, classes}`, and `home_settings_update` accepts `model.default` and `model.class` (new sessions only) |
+| `home_settings_rules_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.approval.rules {allow, ask, deny}`, and `home_settings_update` accepts `approval.rules.allow`, `approval.rules.ask`, and `approval.rules.deny` (whole list, up to 200 rules of up to 512 chars; bad rules return `-32602` with `data.reason: "invalid_rule"` and `data.index`) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

@@ -337,7 +337,7 @@ _EXPLICIT_FINISH_GUIDANCE = (
 )
 
 
-def _compose_child_project_context(
+def compose_child_project_context(
     context: ProjectContext,
     preset: AgentPreset,
     *,
@@ -409,7 +409,7 @@ def _prepare_child_project_context(
         child_registry,
         projection=projection,
     )
-    return _compose_child_project_context(
+    return compose_child_project_context(
         context,
         preset,
         explicit_finish=explicit_finish,
@@ -591,7 +591,7 @@ async def _build_child_loop(
             _child_base_system_prompt, loop, cwd_override, child_registry
         )
         child_scope = None if recovery_source is not None else getattr(loop, "_live_config_scope", None)
-        child_context = _compose_child_project_context(
+        child_context = compose_child_project_context(
             child_context,
             preset,
             explicit_finish=explicit_finish,

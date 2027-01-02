@@ -421,6 +421,7 @@ class TUIApp(
         self._external_tools = external_tools
         self._ephemeral_root = ephemeral_root
         self._new_session_requested = False
+        self._new_session_overrides: tuple[str | None, str | None] = (None, None)
         self.resume_choices = ResumeChoices()
         self._session_name = session_name
         self._on_name_change = on_name_change

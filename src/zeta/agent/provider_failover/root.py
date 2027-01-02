@@ -78,6 +78,10 @@ class RootFailover:
         self._left: dict[AccountId, float] = {}
 
     @property
+    def model_class(self) -> str | None:
+        return self._class
+
+    @property
     def _loop(self) -> AgentLoop:
         loop = self._loop_ref()
         assert loop is not None, "root failover outlived its session loop"

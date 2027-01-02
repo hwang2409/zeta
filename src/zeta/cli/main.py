@@ -180,6 +180,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="completion provider",
     )
     parser.add_argument("--model", help="provider model override")
+    parser.add_argument("--profile", help="agent profile for a new session")
+    parser.add_argument("--model-class", help="model class for a new session")
     session_group = parser.add_mutually_exclusive_group()
     session_group.add_argument(
         "--continue",
@@ -891,11 +893,11 @@ def _run_accounts_action(store: AccountStore, args: argparse.Namespace) -> int:
     if args.action == "default":
         if not args.account:
             raise AccountError("default requires provider:name")
-        from ..accounts.selection import select_account
+        from ..accounts.selection import set_default_account
         from ..config.home_settings import HomeSettingsError
 
         try:
-            result = select_account(store, env_home(), store.resolve_qualified_reference(args.account))
+            _, result = set_default_account(store, env_home(), args.account)
         except HomeSettingsError as exc:
             raise AccountError(f"account default set; could not set global provider ({exc.code})") from exc
         if result.notice:
@@ -1082,6 +1084,9 @@ def _run_tui_lifecycle_captured(
                     app = None
                     args.continue_session = False
                     args.resume = next_app.loop.store.session_id if next_app is not None else None
+                    args.profile, args.model_class = (
+                        (None, None) if next_app is not None else getattr(run_app, "new_session_overrides", (None, None))
+                    )
             except terminal_render_error as exc:
                 _tui_print(f"zeta: {exc}")
                 _print_exit_hint(app)
@@ -1170,6 +1175,7 @@ def _bootstrap_opener(args: argparse.Namespace, target: str) -> Callable[[str], 
     def open_target(value: str) -> object:
         opened = copy.copy(args)
         opened.resume, opened.continue_session, opened.role, opened.new = None, False, None, False
+        opened.profile = opened.model_class = None
         setattr(opened, target, value)
         return create_app(opened)
 
@@ -1194,6 +1200,7 @@ async def _run_tui(app: object, args: argparse.Namespace) -> tuple[bool, bool]:
         fork_args.continue_session = False
         fork_args.prompt = None
         fork_args.no_session = False
+        fork_args.profile = fork_args.model_class = None
         return create_app(fork_args, account_homes=app._account_homes)
 
     async def build_fork(fork_id: str) -> object:
@@ -1449,6 +1456,8 @@ def _main(
         parser.error("--force-provider requires --model")
     if args.new and args.role is None:
         parser.error("--new requires --role")
+    if (args.profile or args.model_class) and (args.continue_session or args.resume is not None or args.role is not None):
+        parser.error("--profile and --model-class apply only to a new session")
     if args.prompt is not None:
         from ..runtime.headless import run_headless
         from .process_name import ensure_darwin_process_name_after_admission
