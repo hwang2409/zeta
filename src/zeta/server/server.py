@@ -474,8 +474,14 @@ class ZetaServer:
         assert self.connections is not None
         return await self._home_approval.commit(self.connections, call)
 
-    async def refresh_home_settings(self) -> dict[str, Any]:
-        return await self.commit_home_settings(lambda: home_settings.get(self.home))
+    async def refresh_home_settings(
+        self, *, include_model: bool = False, include_rules: bool = False,
+    ) -> dict[str, Any]:
+        return await self.commit_home_settings(
+            lambda: home_settings.get(
+                self.home, include_model=include_model, include_rules=include_rules,
+            )
+        )
 
     async def start(self) -> None:
         if self.port is None and self._prebound_socket is None:

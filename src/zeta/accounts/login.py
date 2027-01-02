@@ -27,6 +27,7 @@ from ..providers.login import (
 )
 from ..providers.openrouter_login import BASE_URL
 from ..storage_format import StorageFormatError
+from .registry import AccountExistsError
 from .static import StaticCredentials
 from .store import AccountError, AccountId, AccountStore
 
@@ -83,7 +84,7 @@ def named_login(
                 raise AccountError("the account no longer exists; go back and retry")
             store.refuse_orphaning_registration(account)
         elif not replace_existing:
-            raise AccountError(f"account {account} already exists; use --replace")
+            raise AccountExistsError(f"account {account} already exists; use --replace")
         yield existing or account
 
 

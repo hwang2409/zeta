@@ -49,6 +49,7 @@ from ..storage_format import StorageFormatError
 from .login import oauth_named_account, same_identity_warning
 from .registry import (
     AccountError,
+    AccountExistsError,
     AccountId,
     AccountRegistryBrokenError,
     AccountRegistryMissingError,
@@ -174,6 +175,11 @@ class LoginBroker:
         """An existing account's name for ``reference`` (name or label). Off the event loop."""
         store = AccountStore(account_home(self.home))
         return store.resolve_reference(provider, reference, refuse_orphans=True).name
+
+    def registered_account(self, provider: str, reference: str) -> AccountId | None:
+        """Return the registered account for ``reference`` (name or label), or None. Off the event loop."""
+        store = AccountStore(account_home(self.home))
+        return store.registered_reference(AccountId(provider, reference))
 
     def attempt(self, login_id: str) -> LoginAttempt | None:
         self._prune()
@@ -303,9 +309,13 @@ class LoginBroker:
                 locked = acquisition.exception() is None
                 if cancelled:
                     raise asyncio.CancelledError
-            result = await self._attempt(attempt, url, profile, named)
+            result = await self._attempt(attempt, url, profile, named, new_account)
         except asyncio.CancelledError:
             cancelled = True
+        except (AccountExistsError, AccountRegistryBrokenError, AccountRegistryMissingError):
+            if new_account:
+                raise
+            result = failure("login_failed", "Could not complete sign-in. Please try again.")
         except AccountLockBusyError as exc:
             if not locked:
                 raise
@@ -330,7 +340,8 @@ class LoginBroker:
         return build_login_provider(provider, self.home, account)
 
     async def _attempt(
-        self, attempt: LoginAttempt, url: asyncio.Future[str], profile: str | None, named: bool,
+        self, attempt: LoginAttempt, url: asyncio.Future[str], profile: str | None,
+        named: bool, new_account: bool = False,
     ) -> dict:
         provider = attempt.provider
 
@@ -359,6 +370,11 @@ class LoginBroker:
                     await interactive(login, pkce_values, on_authorization_url=url.set_result)
         except AccountLockBusyError:
             raise
+        except (AccountExistsError, AccountRegistryBrokenError, AccountRegistryMissingError) as exc:
+            if new_account:
+                raise
+            attempt.error = exc
+            return _failure_for(exc, provider)
         except (OSError, RuntimeError, ValueError, StorageFormatError, httpx.HTTPError) as exc:
             attempt.error = exc
             return _failure_for(exc, provider)

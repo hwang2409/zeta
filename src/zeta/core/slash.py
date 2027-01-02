@@ -1229,7 +1229,7 @@ def _register_builtins(
         safe(
             "model",
             delegate("slash_model", strip=True),
-            "pick a model or switch to one: /model [name]",
+            "pick a model, switch to one, or set home default: /model [name | default <name> | default --class <c>]",
             serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args),
             reason=loop_owned,
         )
@@ -1463,7 +1463,7 @@ def _register_builtins(
         safe(
             "accounts",
             delegate("slash_accounts"),
-            "list, switch, or label accounts",
+            "list, switch, set default, or label accounts",
             serve=ServeSlash(mutates=_has_args, runs_while_busy=_no_args),
             reason=native,
         )
@@ -1482,7 +1482,7 @@ def _register_builtins(
             lambda session, args: session.prepare_slash_permissions(args),
             run_permissions,
             lambda session, result: session.publish_slash_permissions(result),
-            "show rules and home default; /permissions default <mode>; /permissions revoke <grant>; /permissions clear",
+            "show rules and home default; /permissions default <mode>; /permissions allow|ask|deny add|remove <rule>; /permissions revoke <grant>; /permissions clear",
         )
     )
 

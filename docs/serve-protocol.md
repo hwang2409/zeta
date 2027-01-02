@@ -676,6 +676,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `state_lanes` | `1.2` | `durable_roles_v1` | `read` | no |
 | `lane_mutate` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `account_pool_status` | `1.0` | `account_pool_v1` | `controller_read` | no |
+| `account_set_default` | `1.0` | `account_default_v1` | `controller_write` | no |
 | `device_pair_complete` | `1.1` | `web_devices_v1` | `controller_read` | no |
 | `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
 | `device_list` | `1.1` | `web_devices_v1` | `controller_read` | no |
@@ -4317,6 +4318,30 @@ Errors:
   update): `{"code":-32000,"message":"unexpected server or storage failure"}`;
   the reply never carries a path or the underlying error text
 
+With `home_settings_model_v1` (requires `home_settings_v1`), `home_settings_get`
+and `home_settings_update` add `settings.model` (`{"default": str|null, "class":
+str|null, "classes": [str]}`), where `classes` lists the configured and packaged
+model class names. `home_settings_update` also accepts
+`{"key":"model.default","value":str|null}` (validated against the model catalog;
+`null` removes top-level `model`) and `{"key":"model.class","value":str|null}`
+(validated as a known model class; `null` removes top-level `model_class`). Both
+edits use the same CAS and byte-preserving top-level edit as `approval.default`,
+affect new sessions only, and report `restart: {"serve":false,"sessions":[],"complete":true}`.
+In the TUI and `slash_run`, `/model default <name>` and `/model default --class <class>`
+edit the same home keys.
+
+With `home_settings_rules_v1` (requires `home_settings_v1`), `home_settings_get`
+and `home_settings_update` add `settings.approval.rules` (`{"allow":[str],"ask":[str],"deny":[str]}`).
+`home_settings_update` also accepts `{"key":"approval.rules.<list>","value":[str]}`
+for `<list>` in `allow`, `ask`, `deny` (replacing the whole list; at most 200
+rules, each at most 512 characters and parsed by the approval-rule parser). A
+bad or overlong rule returns `-32602` with
+`data: {"code":"invalid_params","reason":"invalid_rule","index":<0-based index>}`.
+The edit preserves unrelated `settings.toml` bytes, affects new sessions only,
+and reports `restart: {"serve":false,"sessions":[],"complete":true}`. In the
+local TUI, `/permissions` shows the durable home rules and
+`/permissions allow|ask|deny add|remove <rule>` edits the same home lists.
+
 ### agent run catalog (`agent_run_catalog_v1` feature)
 
 `agent_run_catalog` works without an attached session. All fields are optional:
@@ -5347,6 +5372,31 @@ same step, which clears the account's pool `login_since` flag.
   (`succeeded`, `failed`, or `cancelled`) for status and cancel until its TTL,
   and `login_complete` on it returns `login_not_pending`.
 - after success the account pool shows `login_since: null` for the account.
+
+### add account (`account_add_v1` feature)
+
+Requires `account_list_idle_v1`. Extends controller-only `login_start` to accept
+`{provider, account, new: true}` (and with `remote: true` when
+`account_login_remote_v1` is also negotiated), registering a new named account
+with label `account` (1–32 characters matching `[a-z0-9_-]`) through the host
+login broker (`new_account=True`). `provider` is `claude` or `codex` (or
+`openai` without `remote: true`, with optional `profile`). If the label already
+exists for that provider, `login_start` returns `-32602` with
+`data: {"code":"invalid_params","reason":"account_exists"}`. No account
+identity, token, or secret is included in any reply, event, or log.
+
+### set default account (`account_default_v1` feature)
+
+Enables controller-only `account_set_default {account}` (`provider:name` of an
+existing account, reusing the same owner behind `zeta accounts default`). The
+result is `{"account":"<provider:name>","revision":"<64 lowercase hex digits>"}`
+where `revision` is the `account_list` catalog revision. Errors: `-32602`
+(`invalid_params`) for a malformed or unknown account, `-32005`
+(`state_unavailable`) when account or settings storage is unavailable, and
+`-32008` (`account_lock_timeout`) when another process holds the account
+registry lock past the deadline. Observers receive `-32008`
+`observer_read_only`. In the TUI and `slash_run`, `/accounts default <id>` runs
+the same owner.
 
 ### local upgrade (`upgrade_v1` feature)
 
@@ -6605,7 +6655,7 @@ The shared slash registry has this order and surface availability:
 | `upgrade` | yes | upgrade this home and install to origin/main, reopening every session; /upgrade status |
 | `keys` | no | show keyboard shortcuts |
 | `mcp` | yes | show MCP server status |
-| `model` | yes | pick a model or switch to one: `/model [name]` |
+| `model` | yes | pick a model, switch to one, or set home default: `/model [name | default <name> | default --class <c>]` |
 | `vim` | yes | show or change vim mode |
 | `plan` | yes | show or change plan mode |
 | `implement` | yes | implement the proposed plan |
@@ -6647,9 +6697,9 @@ The shared slash registry has this order and surface availability:
 | `approve` | no | `/approve [key]` |
 | `always` | no | `/always [key]` — allow this tool/action for the running session |
 | `deny` | no | `/deny [key]` |
-| `accounts` | yes | list, switch, or label accounts |
+| `accounts` | yes | list, switch, set default, or label accounts |
 | `restart` | no | restart this session from the local checkout (reinstall after `pyproject` changes) |
-| `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions revoke <grant>`; `/permissions clear` |
+| `permissions` | no | show rules and home default; `/permissions default <mode>`; `/permissions allow|ask|deny add|remove <rule>`; `/permissions revoke <grant>`; `/permissions clear` |
 
 `/brief` is a read-only view of the attached session. It never calls the
 provider or starts a turn, and it runs while a turn is running
@@ -6848,6 +6898,10 @@ negotiate a feature sees the behavior from before the feature existed.
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 | `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |
 | `state_sessions_query_v1` | `state_read_v1` | none | `state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and session rows add `preview` (at most 160 code points) and `cwd` |
+| `account_add_v1` | `account_list_idle_v1` | none | `login_start` accepts `{provider, account, new: true}` (and with `remote: true` when `account_login_remote_v1` is negotiated) to register a new named account label (`[a-z0-9_-]{1,32}`); an existing label returns `-32602` with `data.reason: "account_exists"` |
+| `account_default_v1` | none | none | enables controller-only `account_set_default {account}` to set the provider default account and return `{account, revision}` |
+| `home_settings_model_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.model {default, class, classes}`, and `home_settings_update` accepts `model.default` and `model.class` (new sessions only) |
+| `home_settings_rules_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.approval.rules {allow, ask, deny}`, and `home_settings_update` accepts `approval.rules.allow`, `approval.rules.ask`, and `approval.rules.deny` (whole list, up to 200 rules of up to 512 chars; bad rules return `-32602` with `data.reason: "invalid_rule"` and `data.index`) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

@@ -36,9 +36,11 @@ from ...accounts.login import (
 )
 from ...accounts.model_admission import wake_listing_refresh
 from ...accounts.remote_login import LoginBroker
+from ...accounts.selection import default_account_command
 from ...accounts.store import rename_account_command
 from ...config.settings import load_settings
 from ...core.approval import ApprovalDecision
+from ...core.commands.model_default import run_model_default
 from ...core.commands.permissions import PermissionsInput, PermissionsResult
 from ...core.commands.plan_commands import run_implement_command, run_plan_command
 from ...core.commands.slash_registry import SlashLock, waiting_message
@@ -501,6 +503,10 @@ class SlashHandlerMixin(DevicesPanelMixin):
                 return f"account unchanged: {unavailable}"
             if context is None:
                 return "accounts unavailable for this session"
+            if requested[0] == "default":
+                return await asyncio.to_thread(
+                    default_account_command, context.store, self._zeta_home or env_home(), args
+                )
             return await asyncio.to_thread(rename_account_command, context.store, args)
         if context is None:
             return "accounts unavailable for this session"
@@ -806,6 +812,11 @@ class SlashHandlerMixin(DevicesPanelMixin):
         """Pick a model from a card, or switch straight to a named one."""
 
         requested = args.strip()
+        tokens = requested.split()
+        if tokens[:1] == ["default"]:
+            return await asyncio.to_thread(
+                run_model_default, self._zeta_home or env_home(), tokens[1:]
+            )
         wake_listing_refresh(self.loop.backend)
         busy = bool(self.active or self.pending_approvals)
         if not requested:
