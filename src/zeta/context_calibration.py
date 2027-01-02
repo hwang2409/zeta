@@ -116,12 +116,23 @@ class ContextCalibration:
     def estimator_budget(self, provider_budget: int) -> int:
         return max(1, math.floor(provider_budget / self.ratio))
 
-    def update_provider_limit(self, provider_limit: int) -> None:
-        """Change the current model limit without discarding measured calibration."""
+    def update_provider_limit(
+        self, provider_limit: int, *, provider_changed: bool = False
+    ) -> None:
+        """Change the current model limit, lifting sub-1 calibration on provider switch."""
 
         if provider_limit <= 0:
             raise ValueError("provider limit must be positive")
         self._provider_limit = provider_limit
+        self.provider_token_total = None
+        if provider_changed:
+            self.reset_for_provider_change()
+
+    def reset_for_provider_change(self) -> None:
+        """Lift sub-1 calibration on a cross-provider switch and mark it unmeasured."""
+
+        self.ratio = max(self.ratio, 1.0)
+        self.has_measurement = False
         self.provider_token_total = None
 
     def reset_provider_total(self) -> None:

@@ -51,9 +51,25 @@ class ContextRequestBudget:
     def estimator_budget(self, provider_limit: int) -> int:
         return self.calibration.estimator_budget(provider_limit)
 
-    def update_provider_limit(self, provider_limit: int) -> None:
-        self.calibration.update_provider_limit(provider_limit)
+    def update_provider_limit(
+        self, provider_limit: int, *, provider_changed: bool = False
+    ) -> None:
+        self.calibration.update_provider_limit(
+            provider_limit, provider_changed=provider_changed
+        )
         self.provider_budgets = self.calibration.provider_budgets
+
+    def update_backend(self, previous: object, backend: object) -> None:
+        previous_provider = getattr(previous, "provider", None)
+        next_provider = getattr(backend, "provider", None)
+        if (
+            isinstance(previous_provider, str)
+            and previous_provider
+            and isinstance(next_provider, str)
+            and next_provider
+            and previous_provider != next_provider
+        ):
+            self.calibration.reset_for_provider_change()
 
     def count_messages(self, messages: Sequence[Message]) -> int:
         return sum(self._token_counter(message) for message in messages)
@@ -111,8 +127,8 @@ class ContextRequestBudget:
         if estimate is None:
             return
         # the rejected request proves only that the real limit is lower, not
-        # by how much (the window or the clamped calibration can overstate it):
-        # the one retry evicts to the floor
+        # by how much (the window can overstate it, or a low calibration ratio
+        # can understate the token count): the one retry evicts to the floor
         self._overflow_retry = True
         self.provider_budgets = self.calibration.calibrate_overflow(
             estimate, provider_prompt_tokens

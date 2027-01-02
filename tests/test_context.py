@@ -33,6 +33,7 @@ from zeta.core.context_parts.admission import RequestBudgetExceeded
 from zeta.context_accounting import compact_json_length
 from tests.support.fake_backend import FakeBackend, ScriptedTurn
 from zeta.core.store import ConversationEntry, ConversationStore
+from zeta.runtime.backend_state import PreparedBackendState
 from zeta.runtime.loop.agent import AgentLoop
 from zeta.skills import SkillCatalog
 from zeta.providers.anthropic import build_messages_payload
@@ -1339,10 +1340,65 @@ async def test_context_calibration_allows_below_one_with_floor_and_guards(
         assert reopened.calibration_ratio == pytest.approx(0.525)
         assert reopened.estimator_token_budget == 761_904
 
+        # A counted overflow with a lower observed ratio never loosens calibration.
+        reopened.begin_provider_attempt([], estimated_tokens=800_000)
+        reopened.record_context_overflow(400_000)
+        assert reopened.calibration_ratio == pytest.approx(0.525)
+        assert reopened.estimator_token_budget == 761_904
+
         reopened.begin_provider_attempt([], estimated_tokens=800_000)
         reopened.record_context_overflow(None)
         assert reopened.calibration_ratio == pytest.approx(1.0)
         assert reopened.estimator_token_budget == 400_000
+
+    # Cross-provider switch lifts sub-1 calibration to >= 1.0 and marks it
+    # unmeasured so the first observation on the new provider replaces it;
+    # same-provider switches (e.g. account switches) preserve calibration.
+    class _ProviderBackend(CompletionBackend):
+        def __init__(self, provider: str, model: str) -> None:
+            self.provider = provider
+            self.model = model
+
+        def complete(self, messages, tool_schemas, *, control):
+            raise AssertionError("unexpected completion")
+
+    with ConversationStore(tmp_path, session_id=session_id) as switch_store:
+        codex_a = _ProviderBackend("codex", "gpt-5.6-sol")
+        codex_b = _ProviderBackend("codex", "gpt-5.6-sol")
+        claude = _ProviderBackend("claude", "claude-sonnet-4-6")
+        loop = AgentLoop(
+            codex_a,
+            switch_store,
+            token_budget=400_000,
+            skill_catalog=SkillCatalog.empty(),
+        )
+        try:
+            assert loop.context_assembler.calibration_ratio == pytest.approx(0.45)
+
+            # Same-provider account switch keeps the 0.45 calibration.
+            loop.apply_backend_state(PreparedBackendState(codex_b, 400_000))
+            assert loop.context_assembler.calibration_ratio == pytest.approx(0.45)
+
+            # Cross-provider switch lifts sub-1 ratio to 1.0 and marks unmeasured.
+            loop.apply_backend_state(PreparedBackendState(claude, 400_000))
+            assert loop.context_assembler.calibration_ratio >= 1.0
+            assert loop.context_assembler.calibration_ratio == pytest.approx(1.0)
+            assert loop.context_assembler.estimator_token_budget == 400_000
+
+            # First observation on the new provider replaces (not EMA-blends) it.
+            loop.context_assembler.begin_provider_attempt([], estimated_tokens=100_000)
+            loop.context_assembler.record_usage({"input_tokens": 120_000})
+            assert loop.context_assembler.calibration_ratio == pytest.approx(1.2)
+
+            # Switching back from >1.0 keeps max(ratio, 1.0) until measured,
+            # then the first observation replaces it directly.
+            loop.apply_backend_state(PreparedBackendState(codex_a, 400_000))
+            assert loop.context_assembler.calibration_ratio == pytest.approx(1.2)
+            loop.context_assembler.begin_provider_attempt([], estimated_tokens=100_000)
+            loop.context_assembler.record_usage({"input_tokens": 45_000})
+            assert loop.context_assembler.calibration_ratio == pytest.approx(0.45)
+        finally:
+            await await_or_fail(loop.close(), what="close calibration switch loop")
 
 
 @pytest.mark.asyncio
