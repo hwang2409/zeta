@@ -7,15 +7,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
-def _connect(page, url: str, token: str, *, role: str = "controller") -> None:
+def _connect(page, url: str) -> None:
     from playwright.sync_api import expect
 
     page.goto(url)
-    if role != "controller":
-        page.get_by_label("Connect as").select_option(role)
-    field = page.get_by_label("Serve token")
-    field.fill(token)
-    field.press("Enter")
     expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
 
@@ -131,7 +126,7 @@ def check_notifications(browser, base: str, tokens: dict, artifacts: Path, *, li
         _install_notification_mock(page)
         sock = _intercept_sockets(page)
 
-        _connect(page, base, tokens["controller_token"])
+        _connect(page, base)
 
         assert any("operator_notification_v1" in f for f in sock["requested_features"]), sock["requested_features"]
         assert any("operator_notification_v1" in f for f in sock["accepted_features"]), sock["accepted_features"]
@@ -250,7 +245,7 @@ def check_notifications(browser, base: str, tokens: dict, artifacts: Path, *, li
           Object.defineProperty(window, "isSecureContext", {value: false, configurable: true});
         })();""")
         sock = _intercept_sockets(page)
-        _connect(page, base, tokens["controller_token"])
+        _connect(page, base)
 
         enable_btn = page.locator("#enable-alerts")
         expect(enable_btn).to_be_visible()

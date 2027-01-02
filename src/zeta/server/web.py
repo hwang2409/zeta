@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import html
 import re
 from dataclasses import dataclass
 from http import HTTPStatus
 from importlib.resources import files
 from ipaddress import ip_address, ip_network
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from websockets.asyncio.server import ServerConnection
 from websockets.http11 import Request, Response
+
+from .web_access import WebAccess, WebIdentity
 
 SOCKET_PATH = "/web/socket"
 _ASSETS = {
@@ -44,6 +48,24 @@ _TAILNET = re.compile(rf"(?:{_LABEL}\.)+ts\.net")
 _PRIVATE_NETWORKS = tuple(map(ip_network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
 )))
+
+
+_REFUSED_PAGE = (
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    "<title>Access limited · zeta</title></head><body><main>"
+    "<h1>Access limited</h1>"
+    "<p>This web app is open only on this Mac and to the allowed tailnet logins.</p>"
+    "{login}"
+    '<p><a href="/">Retry</a></p></main></body></html>\n'
+)
+
+
+def _refused_page(request: Request) -> bytes:
+    """The entry page's refusal: a plain notice, with the tailnet login when Tailscale sent one."""
+    logins = request.headers.get_all("Tailscale-User-Login")
+    login = f"<p>You are signed in to the tailnet as {html.escape(logins[0][:254])}.</p>" if len(logins) == 1 else ""
+    return _REFUSED_PAGE.format(login=login).encode()
 
 
 def validate_web_origin(value: str) -> str:
@@ -145,38 +167,35 @@ def _none_match(values: list[str], etag: str) -> bool:
 
 
 class WebApp:
-    def __init__(self, origin: str | None) -> None:
+    def __init__(self, origin: str | None, home: Path) -> None:
         self.proxy_origin = validate_web_origin(origin) if origin is not None else None
+        self.access = WebAccess(home=home, proxy_origin=self.proxy_origin)
         package = files(__package__).joinpath("web_assets")
         self._assets = {
             path: _Asset.load(package.joinpath(name).read_bytes(), mime, revalidate=path != _ENTRY)
             for path, (name, mime) in _ASSETS.items()
         }
 
-    @staticmethod
-    def local_origin(port: int) -> str:
-        return "http://127.0.0.1" if port == 80 else f"http://127.0.0.1:{port}"
+    def serves_http(self, connection: WebConnection, request: Request) -> bool:
+        """True for a plain HTTP request this app answers; False for a WebSocket upgrade."""
+        return connection.head or (request.path in self._assets and "Upgrade" not in request.headers)
 
-    def browser_origin(self, request: Request, port: int, *, required: bool) -> str | None:
-        hosts = request.headers.get_all("Host")
-        if len(hosts) != 1:
-            return None
-        origins = request.headers.get_all("Origin")
-        for origin in (self.local_origin(port), self.proxy_origin):
-            if (
-                origin and hosts[0] == origin.split("://", 1)[1]
-                and (origins == [origin] or (not required and not origins))
-            ):
-                return origin
-        return None
-
-    def http_response(self, connection: WebConnection, request: Request, port: int) -> Response | None:
+    def http_response(
+        self, connection: WebConnection, request: Request, identity: WebIdentity | None,
+    ) -> Response:
         asset = self._assets.get(request.path)
-        if not connection.head and (asset is None or "Upgrade" in request.headers):
-            return None
-        origin = self.browser_origin(request, port, required=False)
         cache = "no-store"
-        if not origin:
+        if identity is None and request.path == _ENTRY:
+            response = connection.respond(HTTPStatus.FORBIDDEN, "")
+            response.body = _refused_page(request)
+            del response.headers["Content-Length"]
+            del response.headers["Content-Type"]
+            response.headers["Content-Length"] = str(len(response.body))
+            response.headers["Content-Type"] = "text/html; charset=utf-8"
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            )
+        elif identity is None:
             response = connection.respond(HTTPStatus.FORBIDDEN, "Forbidden\n")
         elif asset is None:
             response = connection.respond(HTTPStatus.NOT_FOUND, "Not Found\n")
@@ -202,7 +221,7 @@ class WebApp:
             if etag:
                 cache = "no-cache"
                 response.headers["ETag"] = etag
-            ws_origin = origin.replace("http", "ws", 1)
+            ws_origin = identity.origin.replace("http", "ws", 1)
             response.headers["Content-Security-Policy"] = (
                 "default-src 'none'; script-src 'self'; style-src 'self'; "
                 f"connect-src {ws_origin}{SOCKET_PATH}; "
@@ -216,9 +235,11 @@ class WebApp:
         return response
 
 
-def configure_web(port: int | None, enabled: bool, origin: str | None) -> tuple[int | None, WebApp | None]:
+def configure_web(
+    port: int | None, enabled: bool, origin: str | None, home: Path,
+) -> tuple[int | None, WebApp | None]:
     if enabled:
-        return (0 if port is None else port), WebApp(origin)
+        return (0 if port is None else port), WebApp(origin, home)
     if origin is not None:
         raise ValueError("--web-origin requires --web")
     return port, None

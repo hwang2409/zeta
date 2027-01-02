@@ -408,7 +408,7 @@ def retire_resident_sessions(
 
     with ws_connect(
         ws_url,
-        subprotocols=["zeta.v1", f"zeta.bearer.{tokens['controller_token']}"],
+        subprotocols=["zeta.v1"],  # this process runs as serve's own user, so the app socket admits it
         origin=origin,
         open_timeout=15,
         close_timeout=10,
@@ -523,9 +523,6 @@ def check_replay(browser, base, tokens, release, artifacts):
         page.route_web_socket("**/web/socket", route)
         page.clock.install()
         page.goto(base)
-        token = page.get_by_label("Serve token")
-        token.fill(tokens["controller_token"])
-        token.press("Enter")
         expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
@@ -645,9 +642,6 @@ def check_participant_steer(browser, owner_page, base, tokens, root, release):
 
         peer.route_web_socket("**/web/socket", peer_route)
         peer.goto(base)
-        token = peer.get_by_label("Serve token")
-        token.fill(tokens["controller_token"])
-        token.press("Enter")
         peer.locator(f'.session-select[data-session="{root}"]').click()
         peer.get_by_role("button", name="Join live work").click()
         expect(peer.locator("#access")).to_have_text("Live · participant", timeout=15000)
@@ -697,9 +691,6 @@ def check_ux_regressions(browser, base, tokens, release):
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as context:
         page = context.new_page()
         page.goto(base)
-        token = page.get_by_label("Serve token")
-        token.fill(tokens["controller_token"])
-        token.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
         # M3 (stored Older/Newer focus) + M2 (live older history paging).
@@ -856,44 +847,12 @@ def check_ux_regressions(browser, base, tokens, release):
 
             tab2.route_web_socket("**/web/socket", tab2_route)
             tab2.goto(base)
-            tab2_token = tab2.get_by_label("Serve token")
-            tab2_token.fill(tokens["controller_token"])
-            tab2_token.press("Enter")
             expect(tab2.locator("#connection")).to_have_text("Connected", timeout=15000)
             tab2.locator(f'.session-select[data-session="{root}"]').click()
             expect(tab2.locator("#acquire")).to_have_text("Join live work", timeout=15000)
             expect(tab2.locator("#access")).to_have_text("Live · read-only", timeout=15000)
             expect(tab2.locator("#session-status")).to_have_text("Ready", timeout=15000)
             assert root not in tab2_hellos, f"a tab that never owned the session must not reclaim it: {tab2_hellos!r}"
-
-        # Observer-role connection must never try exact-id reclaim on a resident row.
-        with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as obs_ctx:
-            obs = obs_ctx.new_page()
-            obs_hellos = []
-
-            def obs_route(client):
-                upstream = client.connect_to_server()
-
-                def request(raw):
-                    frame = json.loads(raw)
-                    if frame.get("method") == "hello":
-                        obs_hellos.append(frame["params"].get("session_id"))
-                    upstream.send(raw)
-
-                client.on_message(request)
-                upstream.on_message(client.send)
-
-            obs.route_web_socket("**/web/socket", obs_route)
-            obs.goto(base)
-            obs.get_by_label("Connect as").select_option("observer")
-            obs_token = obs.get_by_label("Serve token")
-            obs_token.fill(tokens["observer_token"])
-            obs_token.press("Enter")
-            expect(obs.locator("#connection")).to_have_text("Connected", timeout=15000)
-            obs.locator(f'.session-select[data-session="{root}"]').click()
-            expect(obs.locator("#access")).to_have_text("Live · read-only", timeout=15000)
-            expect(obs.locator("#acquire")).to_be_hidden(timeout=15000)
-            assert all(sid is None for sid in obs_hellos), f"observer must never send session_id in hello: {obs_hellos!r}"
 
         # Tab reload must reclaim directly on selection without offering Join or showing Owner disconnected.
         reload_hellos = []
@@ -928,9 +887,6 @@ def check_ux_regressions(browser, base, tokens, release):
 
         page.route_web_socket("**/web/socket", reload_route)
         page.reload()
-        token = page.get_by_label("Serve token")
-        token.fill(tokens["controller_token"])
-        token.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         assert_direct_reclaim(page, root, "N5 tab-reload")
         assert reload_hellos.count(root) == 1, f"expected one exact-id reclaim on reload selection, got {reload_hellos!r}"
@@ -1037,9 +993,6 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
 
         page.route_web_socket("**/web/socket", route)
         page.goto(base)
-        token = page.get_by_label("Serve token")
-        token.fill(tokens["controller_token"])
-        token.press("Enter")
         expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
@@ -1152,7 +1105,7 @@ def check_children(
             active = page.evaluate("() => document.activeElement?.outerHTML?.slice(0, 120) ?? ''")
             raise AssertionError(f"could not reach target with {key}; active={active!r}")
 
-        def connect(role="controller", observe_owner=False):
+        def connect(observe_owner=False):
             page = context.new_page()
             if observe_owner:
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
@@ -1214,10 +1167,6 @@ def check_children(
 
                 page.route_web_socket("**/web/socket", route)
             page.goto(base)
-            page.get_by_label("Connect as").select_option(role)
-            field = page.get_by_label("Serve token")
-            field.fill(tokens[f"{role}_token"])
-            field.press("Enter")
             expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
             return page
 
@@ -1366,15 +1315,6 @@ def check_children(
         participant.get_by_role("button", name="Send", exact=True).click()
         expect(participant.locator("#entries")).to_contain_text("Participant retained root writes", timeout=15000)
         participant.close()
-
-        observer = connect("observer")
-        observer.locator(f'.session-select[data-session="{root}"]').click()
-        observer.get_by_role("button", name="Child agents").click()
-        observer.get_by_role("button", name="First child fixture", exact=True).click()
-        observer.get_by_role("button", name="Nested child fixture", exact=True).click()
-        expect(observer.locator("#child-send-scope")).to_contain_text("Observer · read-only")
-        expect(observer.locator("#child-entries")).to_contain_text("Nested child transcript fixture")
-        observer.close()
 
         # Re-open child view, release the outer child so its follow-up hits a bash tool approval:
         # child tool card says "Waiting for approval", and root #approval-panel stays the single place to decide.
@@ -1664,18 +1604,23 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         except PlaywrightTimeoutError:
             raise AssertionError(f"{message}: expected {target!r}, got {page.evaluate(top_entry_js)!r}") from None
 
-    def connect(ctx):
+    def connect(ctx, sockets=None):
         page = ctx.new_page()
+        if sockets is not None:
+            # pass every socket through unchanged and keep a handle, so a check can drop them
+            def track(ws):
+                sockets.append(ws)
+                ws.connect_to_server()
+
+            page.route_web_socket("**/web/socket", track)
         page.goto(base)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         return page
 
     # --- Part A: 390x844 phone layout, M1, M2, m1, m2, m4, m5, n6 ---
     with browser.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark") as ctx:
-        page = connect(ctx)
+        part_a_sockets = []
+        page = connect(ctx, part_a_sockets)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         # n-D: new empty live session with no older/newer pages says "No messages yet."
@@ -1838,17 +1783,17 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
         expect_top(page, phone_target, "M1: phone reading position not restored across session switch")
 
-        # n6: Disconnect and reconnect keeps reading position for the same session.
+        # n6: a dropped connection reconnects by itself and keeps reading position for the same session.
         page.locator("#back-sessions").click()
-        page.get_by_role("button", name="Disconnect").click()
-        expect(page.locator("#connection")).to_have_text("Offline", timeout=15000)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
+        dropped = len(part_a_sockets)
+        for ws in part_a_sockets:
+            ws.close()
+        page.get_by_role("button", name="Partial group fixture").wait_for(timeout=15000)
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        assert len(part_a_sockets) > dropped, "n6: the app did not open a new socket after the drop"
         page.get_by_role("button", name="Partial group fixture").click()
         expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
-        expect_top(page, phone_target, "n6: reading position not kept after Disconnect/reconnect")
+        expect_top(page, phone_target, "n6: reading position not kept after a reconnect")
 
         # BLOCKER (item 1): hiding Earlier messages at the start of history moves focus to #transcript-scroll, never BODY.
         page.locator("#back-sessions").click()
@@ -1997,9 +1942,6 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 
         page.route_web_socket("**/web/socket", route_b1)
         page.goto(base)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
@@ -2115,9 +2057,6 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 
         page.route_web_socket("**/web/socket", route_b3)
         page.goto(base)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
         # 7b: stored page with next_cursor != null and no leading unnamed tool makes no name read (workspace.js:371).
@@ -2235,9 +2174,6 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 
         page.route_web_socket("**/web/socket", route_b4)
         page.goto(base)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.get_by_role("button", name="Partial group fixture").click()
         expect(page.locator("#access")).to_have_text(
@@ -2329,9 +2265,6 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 
         page.route_web_socket("**/web/socket", route_b5)
         page.goto(base)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
@@ -2374,9 +2307,6 @@ def check_followups(browser, base, tokens, home, release, artifacts):
 
         page.route_web_socket("**/web/socket", route_b6)
         page.goto(base)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
@@ -2532,9 +2462,6 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
 
         page.route_web_socket("**/web/socket", inspect_hello)
         page.goto(base)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         assert hello_requests, "expected hello request"
         assert all("session_history_fidelity" in feats for feats in hello_requests), hello_requests
@@ -2959,9 +2886,6 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
         page.set_viewport_size({"width": 1440, "height": 900})
         page.emulate_media(color_scheme="light")
         page.reload()
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.locator(f'.session-select[data-session="{root_id}"]').click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
@@ -3067,9 +2991,6 @@ def check_diffs(browser, base, tokens, home, release, artifacts):
 
         page.route_web_socket("**/web/socket", strip_fidelity)
         page.goto(base)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.locator(f'.session-select[data-session="{root_id}"]').click()
         # A new context never owned the resident session: it reads, and takes it explicitly.
@@ -3158,9 +3079,6 @@ def check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
         page_errors = []
         page.on("pageerror", lambda _error: page_errors.append("uncaught page exception"))
         page.goto(base)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
         page.get_by_role("button", name="New session").click()
@@ -3206,10 +3124,6 @@ def check_aborted_stream_replay(browser, base, tokens, home, release, artifacts)
 
         # Reload browser, reconnect, and reopen the aborted session.
         page.reload()
-        expect(page.locator("#connection")).to_have_text("Offline", timeout=15000)
-        tok = page.get_by_label("Serve token")
-        tok.fill(tokens["controller_token"])
-        tok.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.locator(f'.session-select[data-session="{root}"]').click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
@@ -3338,40 +3252,28 @@ def check_browser(
         page = browser.new_page(viewport={"width": 1100, "height": 760}, color_scheme="light")
         page_errors = []
         page.on("pageerror", lambda _error: page_errors.append("uncaught page exception"))
+        # A request that looks proxied but is not from the tailnet gets the plain notice, never the app.
+        page.set_extra_http_headers({"X-Forwarded-For": "192.0.2.1"})
+        refused = page.goto(base)
+        assert refused is not None and refused.status == 403
+        expect(page.get_by_role("heading", name="Access limited")).to_be_visible()
+        expect(page.get_by_role("link", name="Retry")).to_be_visible()
+        assert page.locator("input").count() == 0
+        page.set_extra_http_headers({})
         response = page.goto(base)
         assert response is not None and response.ok
         expect(page.get_by_role("heading", name="Sessions")).to_be_visible()
-        expect(page.locator("#list-status")).to_have_text("Connect to load sessions.")
+        # No token step: opening the URL signs in as this Mac's user.
+        expect(page.locator("#connection")).to_have_text("Connected")
+        expect(page.locator("#masthead-signed-in")).to_have_text("This Mac")
+        expect(page.locator("#list-status")).to_contain_text("No sessions on this server yet.")
+        assert page.locator("input[type=password]").count() == 0
         page.keyboard.press("Tab")
         expect(page.get_by_role("link", name="Skip to sessions")).to_be_focused()
-        page.keyboard.press("Tab")
-        expect(page.get_by_label("Serve token")).to_be_focused()
         page.screenshot(path=artifacts / "01-before-connect.png")
 
-        token = page.get_by_label("Serve token")
-        token.fill("invalid-token")
-        token.press("Enter")
-        expect(page.get_by_role("alert")).to_contain_text("Could not connect")
-        expect(token).to_have_value("")
-        token.fill(tokens["observer_token"])
-        token.press("Enter")
-        expect(page.get_by_role("alert")).to_contain_text("observer-only")
-        page.get_by_label("Connect as").select_option("observer")
-        token.fill(tokens["observer_token"])
-        token.press("Enter")
-        expect(page.locator("#role")).to_have_text("Observer · read-only")
-        expect(page.locator("#list-status")).to_have_text(
-            "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh."
-        )
-        page.get_by_role("button", name="Disconnect").click()
-        expect(token).to_be_focused()
-
         seed(home / "zeta", home)
-        page.get_by_label("Connect as").select_option("controller")
-        token.fill(tokens["controller_token"])
-        token.press("Enter")
-        expect(page.locator("#connection")).to_have_text("Connected")
-        expect(page.locator("#role")).to_have_text("Controller")
+        page.get_by_role("button", name="Refresh").click()
         expect(page.get_by_role("listitem")).to_have_count(20)
         expect(page.get_by_text("Stored", exact=True)).to_have_count(20)
         expect(page.get_by_role("button", name="First line fallback second line trimmed")).to_be_visible()
@@ -3401,14 +3303,12 @@ def check_browser(
         project.select_option(label="smoke")
         expect(page.get_by_role("listitem")).to_have_count(1)
         expect(project).to_be_focused()
-        expect(token).to_have_value("")
         assert page.url == base
         assert not page.evaluate("localStorage.length + sessionStorage.length")
         assert not page.context.cookies()
         assert not page_errors
         page.reload()
-        expect(page.locator("#connection")).to_have_text("Offline")
-        expect(token).to_have_value("")
+        expect(page.locator("#connection")).to_have_text("Connected")
         page.close()
         runpy.run_path(str(Path(__file__).with_name("smoke_web_setup.py")))["check_setup"](browser, artifacts)
         check_replay(browser, base, tokens, release, artifacts)

@@ -74,8 +74,7 @@ code { font-family: var(--mono); }
 .masthead-endpoint {
   max-width: 24rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.masthead-role { white-space: nowrap; }
-.masthead-disconnect { display: none; }
+.masthead-signed-in { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 16rem; }
 .masthead-alerts {
   display: inline-flex; align-items: center; justify-content: center;
   font-size: .75rem; min-height: 2rem; min-width: auto; padding: .2rem .55rem; white-space: nowrap;
@@ -86,10 +85,9 @@ code { font-family: var(--mono); }
 }
 .masthead-alerts-status:empty { display: none; }
 body[data-connected="true"] .rail:not(:has(#connection-error:not(:empty))) { display: none; }
-body[data-connected="true"] .masthead-disconnect {
-  display: inline-flex; align-items: center; justify-content: center;
-  font-size: .75rem; min-height: 2rem; min-width: auto; padding: .2rem .55rem;
-}
+body[data-refused="true"] .masthead, body[data-refused="true"] .layout { display: none; }
+.refused { max-width: 36rem; margin: 18vh auto 0; padding: 1.5rem; }
+.refused h1 { font-size: 1.25rem; }
 body[data-connected="true"] .layout:not(.in-session) { grid-template-columns: minmax(0, 1fr); }
 body[data-connected="true"] .layout.in-session { grid-template-rows: minmax(0, 1fr); }
 body[data-connected="true"] .layout.in-session .catalog { grid-row: 1; }
@@ -106,16 +104,13 @@ body[data-connected="true"] .layout.in-session .transcript { grid-row: 1; }
 .identity div { display: grid; grid-template-columns: 4.25rem minmax(0, 1fr); gap: .5rem; padding-block: .35rem; }
 .identity dt, .help { color: var(--muted); }
 #endpoint { font-family: var(--mono); overflow-wrap: anywhere; }
-fieldset { display: grid; gap: .4rem; min-inline-size: 0; margin: 0; border: 0; padding: 0; }
 label { font-size: .8125rem; font-weight: 650; }
-fieldset label:not(:first-child) { margin-top: .35rem; }
 button, input, select {
   color: var(--ink); background: var(--surface); border: 1px solid var(--muted); border-radius: var(--radius-control);
   font: inherit; min-width: 0; padding: .35rem .65rem;
 }
 button, select { font-size: .8125rem; }
 button { font-weight: 650; min-height: 2rem; touch-action: manipulation; user-select: none; }
-#token { font-family: var(--mono); }
 .primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); margin-top: .4rem; }
 button:not(:disabled, [aria-disabled="true"]):active { border-color: var(--ink); text-decoration: underline; }
 button:disabled, button[aria-disabled="true"], select[aria-disabled="true"] { opacity: .55; }
@@ -182,9 +177,8 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   .rail, .catalog { padding-inline: 1rem; }
   .catalog { padding-top: .85rem; }
   .rail { border-inline-end: 0; border-bottom: 1px solid var(--line); }
-  .masthead-meta { display: none; }
+  .masthead-endpoint, .masthead-sep { display: none; }
   body[data-connected="true"] .rail:not(:has(#connection-error:not(:empty))) { display: none; }
-  body[data-connected="true"] .masthead-disconnect,
   .masthead-alerts {
     display: inline-flex; align-items: center; justify-content: center;
     font-size: .75rem; min-height: 2rem; min-width: auto; padding: .2rem .55rem;
@@ -193,7 +187,6 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   .row-head { flex-wrap: wrap; }
   .session-filter { flex-basis: 100%; }
   #session-filter { max-width: none; }
-  fieldset { max-width: 26rem; }
   button, select, input { min-height: var(--touch-target); }
   button { min-width: var(--touch-target); }
   input, select, textarea { font-size: 1rem; }
@@ -364,13 +357,12 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   .layout.in-session[data-pane="transcript"] .catalog { display: none; }
   .layout.in-session[data-pane="catalog"] .transcript { display: none; }
   .session-select { min-height: var(--touch-target); white-space: normal; }
-  .layout.in-session[data-pane="transcript"] .rail:has(#disconnect:not([hidden])):not(:has(#connection-error:not(:empty))),
-  .layout.in-session:has(#children:not([hidden])) .rail:has(#disconnect:not([hidden])):not(:has(#connection-error:not(:empty))) {
+  body[data-connected="true"] .layout.in-session[data-pane="transcript"] .rail:not(:has(#connection-error:not(:empty))),
+  body[data-connected="true"] .layout.in-session:has(#children:not([hidden])) .rail:not(:has(#connection-error:not(:empty))) {
     display: none;
   }
   .layout.in-session[data-pane="transcript"] .rail { padding-block: .25rem; }
-  .layout.in-session[data-pane="transcript"] .rail:has(#disconnect:not([hidden])) .identity,
-  .layout.in-session[data-pane="transcript"] #disconnect { display: none; }
+  body[data-connected="true"] .layout.in-session[data-pane="transcript"] .rail .identity { display: none; }
   .transcript { flex: 1; min-height: 0; height: auto; }
   .transcript-head, .transcript-nav, .work-status, #composer, .transcript-scroll { padding-inline: .75rem; }
   .transcript-head { padding-block: .3rem .35rem; }
@@ -470,9 +462,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
     min-height: 1.75rem; padding-block: max(.1rem, env(safe-area-inset-top)) .1rem;
   }
   body:has(.layout.in-session[data-pane="transcript"]) .masthead-alerts,
-  body:has(.layout.in-session[data-pane="transcript"]) .masthead-disconnect,
-  body:has(.layout.in-session #children:not([hidden])) .masthead-alerts,
-  body:has(.layout.in-session #children:not([hidden])) .masthead-disconnect {
+  body:has(.layout.in-session #children:not([hidden])) .masthead-alerts {
     min-height: 1.5rem; padding: .1rem .45rem;
   }
   .transcript-head {

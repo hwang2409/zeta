@@ -27,14 +27,12 @@ def _discovery(path: Path, server: subprocess.Popen) -> dict:
 
 
 def open_setup(page, base: str, tokens: dict, shot: Path) -> None:
-    """Connect as controller on an empty home, click New session, wait for the reply, take a screenshot."""
+    """Open the app on an empty home, click New session, wait for the reply, take a screenshot."""
     from playwright.sync_api import expect
 
     page.goto(base)
-    token = page.get_by_label("Serve token")
-    token.fill(tokens["controller_token"])
-    token.press("Enter")
-    expect(page.locator("#role")).to_have_text("Controller")
+    expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+    expect(page.locator("#signed-in")).to_have_text("This Mac")
     # A list load that lands after the card would hide it (a list with sessions replaces the card).
     expect(page.locator("#list-status")).not_to_have_text("Loading sessions…")
     expect(page.get_by_role("button", name="New session")).to_be_visible()

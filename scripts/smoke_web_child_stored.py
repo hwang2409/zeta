@@ -65,9 +65,6 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
             errors = []
             page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
             page.goto(base)
-            field = page.get_by_label("Serve token")
-            field.fill(tokens["controller_token"])
-            field.press("Enter")
             expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
             page.locator(f'.session-select[data-session="{sid}"]').click()
             page.get_by_role("button", name="Child agents").click()
@@ -103,9 +100,6 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
         errors = []
         page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
         page.goto(f"{base}#session={sid}&panel=children&child={sid}:1:1")
-        field = page.get_by_label("Serve token")
-        field.fill(tokens["controller_token"])
-        field.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         expect(page.locator("#child-entries")).to_contain_text("nested child answer", timeout=15000)
         expect(page.locator("#child-replay-status")).to_have_text(STORED_NOTICE)
@@ -131,9 +125,6 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
         errors = []
         page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
         page.goto(base)
-        field = page.get_by_label("Serve token")
-        field.fill(tokens["controller_token"])
-        field.press("Enter")
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.locator(f'.session-select[data-session="{sid}"]').click()
         page.get_by_role("button", name="Child agents").click()
@@ -223,9 +214,6 @@ def _connect(page, base: str, tokens: dict, url: str) -> None:
     from playwright.sync_api import expect
 
     page.goto(url)
-    field = page.get_by_label("Serve token")
-    field.fill(tokens["controller_token"])
-    field.press("Enter")
     expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
 

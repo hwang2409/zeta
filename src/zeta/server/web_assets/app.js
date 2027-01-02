@@ -7,12 +7,18 @@ import {childrenView} from "./children.js";
 import {notifyView, notifyFeatures} from "./notify.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures];
+const features = ["web_identity_v1", "multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures];
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
 const pageSize = 20;
 const sessionIdPattern = /^[a-f0-9]{32}$/;
 const validPanels = new Set(["approvals", "children", "inbox"]);
 let current;
+// Reconnect backoff: the app never needs a user step after serve restarts.
+const retryDelays = [1000, 2000, 4000, 8000, 15000, 30000];
+let retryTimer = null;
+let retryCount = 0;
+let everConnected = false;
+let signedInAs = "";
 
 function normalizeRoute(route) {
   const session = typeof route?.session === "string" && sessionIdPattern.test(route.session) ? route.session : null;
@@ -304,7 +310,7 @@ function setConnection(text, state) {
   $("connection").dataset.state = state;
 }
 
-function offline(message = "", focus = false, keepRows = false) {
+function offline(message = "", keepRows = false) {
   const previous = current;
   current = undefined;
   previous?.rpc.close();
@@ -314,15 +320,12 @@ function offline(message = "", focus = false, keepRows = false) {
   notify.attach(null);
   work.offline();
   setConnection("Offline", "offline");
-  $("role").textContent = "Not connected";
-  $("masthead-role").textContent = "";
+  $("signed-in").textContent = "Not connected";
+  $("masthead-signed-in").textContent = "";
   $("masthead-meta").hidden = true;
   $("connection-error").textContent = message;
-  $("connect-form").hidden = false;
-  $("credentials").disabled = false;
+  $("reconnect").hidden = true;
   delete document.body.dataset.connected;
-  $("disconnect").hidden = true;
-  $("masthead-disconnect").hidden = true;
   $("refresh").disabled = true;
   hideRetry();
   $("catalog-filters").hidden = true;
@@ -341,9 +344,8 @@ function offline(message = "", focus = false, keepRows = false) {
     $("rows").replaceChildren();
     $("rows").hidden = true;
     $("scope-legend").hidden = true;
-    $("list-status").textContent = "Connect to load sessions.";
+    $("list-status").textContent = "Connecting to load sessions.";
   }
-  if (focus) $("token").focus();
 }
 
 function hidePagination() {
@@ -472,19 +474,15 @@ function capabilities(target, result) {
   target.instance = result?.instance_id;
 }
 
-// The pasted bearer is kept only by this page's socket factory, never in RPC or storage.
-function startConnection() {
-  const token = $("token").value.trim();
-  $("token").value = "";
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(token)) {
-    offline("Paste just the serve token, without quotes or other text.", true);
-    return;
-  }
-  const role = $("requested-role").value;
-  const state = {offsets: [0], next: null, projectOffset: 0, project: "", role};
-  state.open = (onClose, onEvent, sessionId, socketRole = role, extra) => {
+// The hosted app needs no credential: serve admits this browser by who it is.
+function connect({restoring = everConnected} = {}) {
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  if (current) return;
+  const state = {offsets: [0], next: null, projectOffset: 0, project: "", role: "controller"};
+  state.open = (onClose, onEvent, sessionId, socketRole = "controller", extra) => {
     const target = {};
-    target.rpc = openSocket(token, () => onClose(target), (frame) => onEvent(frame, target));
+    target.rpc = openSocket(() => onClose(target), (frame) => onEvent(frame, target));
     target.ready = target.rpc.ready.then(async () => {
       const result = await target.rpc.call("hello", hello(socketRole, sessionId, extra));
       capabilities(target, result);
@@ -493,7 +491,7 @@ function startConnection() {
     return target;
   };
   function openCatalog() {
-    const rpc = openSocket(token, () => {
+    const rpc = openSocket(() => {
       if (current !== state || state.rpc !== rpc || !state.connected) return;
       state.connected = false;
       inbox.attach(null);
@@ -504,60 +502,74 @@ function startConnection() {
         $("rows").dataset.stale = "true";
         $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
       }
-      try {
-        state.rpc = openCatalog();
-        void negotiate(state, role, true);
-      } catch {
-        offline(
-          "The server closed the connection. If you restarted zeta serve, open the new URL it printed and paste its new token.",
-          document.activeElement !== document.body,
-          true,
-        );
-      }
+      state.rpc = openCatalog();
+      void negotiate(state, true);
     });
     return rpc;
   }
-  try { state.rpc = openCatalog(); }
-  catch {
-    offline("Could not open a connection. Reload the page and try again.", true);
-    return;
-  }
+  state.rpc = openCatalog();
   current = state;
-  void negotiate(state, role);
+  void negotiate(state, restoring);
 }
 
-async function negotiate(state, role, restoring = false) {
+function retryLater(message) {
+  const delay = retryDelays[Math.min(retryCount, retryDelays.length - 1)];
+  retryCount++;
+  offline(`${message} Retrying in ${Math.round(delay / 1000)} s.`, everConnected);
+  $("reconnect").hidden = false;
+  retryTimer = setTimeout(() => connect(), delay);
+}
+
+// The socket upgrade hides its HTTP status; the entry page answers with the same admission.
+async function refused() {
+  try {
+    const response = await fetch("/", {method: "HEAD", cache: "no-store"});
+    return response.status === 403;
+  } catch {
+    return false;
+  }
+}
+
+function showRefused() {
+  offline();
+  $("refused-login").textContent = signedInAs ? `Last signed in as ${signedInAs}.` : "";
+  $("refused").hidden = false;
+  document.body.dataset.refused = "true";
+  $("refused-retry").focus();
+}
+
+async function negotiate(state, restoring = false) {
   setConnection(restoring ? "Reconnecting…" : "Connecting…", "pending");
   $("connection-error").textContent = "";
+  $("reconnect").hidden = true;
   if ($("rows").dataset.stale) $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
-  document.body.dataset.connected = "true";
-  $("disconnect").hidden = false;
-  $("masthead-disconnect").hidden = false;
-  if (!restoring) ($("disconnect").offsetParent ? $("disconnect") : $("masthead-disconnect")).focus();
-  $("connect-form").hidden = true;
   let stage = "upgrade";
   try {
     await state.rpc.ready;
     if (current !== state) return;
     stage = "hello";
     setConnection("Negotiating…", "pending");
-    const result = await state.rpc.call("hello", hello(role));
+    const result = await state.rpc.call("hello", hello("controller"));
     if (current !== state) return;
     capabilities(state, result);
     const {features: accepted, requests} = state;
     if (!accepted.includes("list_sessions_paging") || !requests.includes("list_sessions") ||
-        (role === "controller" && !accepted.includes("multi_controller"))) {
-      offline("This server did not negotiate the required capabilities. Update zeta and reload.", true);
+        !accepted.includes("multi_controller")) {
+      offline("This server did not negotiate the required capabilities. Update zeta and reload.");
       return;
     }
     state.connected = true;
+    everConnected = true;
+    retryCount = 0;
+    document.body.dataset.connected = "true";
     work.attach(state);
-    inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role});
+    inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role: "controller"});
     notify.attach({features: state.features});
     setConnection("Connected", "online");
-    const roleLabel = role === "observer" ? "Observer · read-only" : "Controller";
-    $("role").textContent = roleLabel;
-    $("masthead-role").textContent = roleLabel;
+    const identity = result?.web_identity;
+    signedInAs = identity?.kind === "tailnet" && typeof identity.login === "string" ? identity.login : "This Mac";
+    $("signed-in").textContent = signedInAs;
+    $("masthead-signed-in").textContent = signedInAs;
     $("masthead-meta").hidden = false;
     $("refresh").disabled = false;
     $("catalog-filters").hidden = false;
@@ -577,39 +589,34 @@ async function negotiate(state, role, restoring = false) {
           openedDeepLink = Boolean(shown.session);
         }
       }
-      if (!openedDeepLink && state === current &&
-          (document.activeElement === $("disconnect") ||
-           document.activeElement === $("masthead-disconnect") ||
-           document.activeElement === document.body)) {
+      if (!openedDeepLink && state === current && document.activeElement === document.body) {
         ($("rows").querySelector(".session-select") ?? $("catalog-title")).focus();
       }
-      if (state === current && role === "controller" && requests.includes("list_projects")) {
-        loadProjects(state);
-      }
+    }
+    // A fresh state has not listed projects yet; a socket reopened on the same state keeps its list.
+    if (state === current && state.projectOffset === 0 && requests.includes("list_projects")) {
+      loadProjects(state);
     }
   } catch (error) {
     if (current !== state) return;
-    const recovery = stage === "upgrade" ?
-      (restoring ?
-        "The server closed the connection. If you restarted zeta serve, open the new URL it printed and paste its new token." :
-        "Could not connect. Check the URL and paste a current token.") :
-      error.code === -32602 && role === "controller" ? "This token may be observer-only. Select Observer or paste a controller token." :
-      error.code === -32001 ? "No slot available for this role. Try again when a slot is free." :
-      "Could not negotiate a connection. Check that this server is current and reconnect.";
-    offline(recovery, !restoring || document.activeElement !== document.body, restoring);
+    if (stage === "upgrade" && await refused()) {
+      if (current === state) showRefused();
+      return;
+    }
+    if (current !== state) return;
+    retryLater(
+      stage === "upgrade" ? "Could not reach zeta serve." :
+      error.code === -32001 ? "No controller slot is free on this server." :
+      "Could not negotiate a connection.",
+    );
   }
 }
 
 $("endpoint").textContent = location.host;
 $("masthead-endpoint").textContent = location.host;
 $("masthead-endpoint").title = location.host;
-$("credentials").disabled = false;
-$("connect-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  if (!current) startConnection();
-});
-$("disconnect").addEventListener("click", () => offline("", true));
-$("masthead-disconnect").addEventListener("click", () => offline("", true));
+$("reconnect").addEventListener("click", () => { if (!current) connect(); });
+$("refused-retry").addEventListener("click", () => location.reload());
 $("session-filter").addEventListener("input", () => {
   if (current && !current.loading) renderLoadedRows(current);
 });
@@ -632,6 +639,11 @@ window.addEventListener("popstate", (event) => {
   void applyRoute(route);
 });
 window.addEventListener("pagehide", () => {
-  $("token").value = "";
+  clearTimeout(retryTimer);
+  retryTimer = null;
   offline();
 });
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && !current && !document.body.dataset.refused) connect();
+});
+connect();

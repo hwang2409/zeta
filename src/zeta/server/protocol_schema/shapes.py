@@ -716,6 +716,8 @@ HELLO_RESULT = _object(
     },
     {
         "notices": STRINGS,
+        # web_identity_v1: how the hosted web app's socket was admitted
+        "web_identity": _object({"kind": _enum("tailnet", "local")}, {"login": STRING}),
         # the home is below this server's storage epoch, so these features stay off
         "storage_upgrade": _object({
             "home_epoch": INTEGER,

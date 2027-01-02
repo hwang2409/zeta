@@ -126,6 +126,8 @@ _TOP_KEYS = frozenset(
         "voice",
         "subscription_proxy",
         "watch",
+        # Global only: [web] allowed_logins, the tailnet logins the hosted web app admits.
+        "web",
         "model_classes",
         # the root session's model class (global only; profiles name their own)
         "model_class",
@@ -150,6 +152,7 @@ _INBOX_KEYS = frozenset({"enabled"})
 _ANTHROPIC_KEYS = frozenset({"oauth_compat"})
 _COMMAND_KEYS = frozenset({"command_niceness"})
 _VOICE_KEYS = frozenset({"engine", "model"})
+_WEB_KEYS = frozenset({"allowed_logins"})
 _AGENTS_KEYS = frozenset({"explicit_finish", "max_depth", "stall_notice_minutes"})
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
 
@@ -393,6 +396,8 @@ class Settings:
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
     redacted_keys: tuple[str, ...] = ()
+    # None: admit only the owner login of this tailnet node
+    web_allowed_logins: tuple[str, ...] | None = None
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
     model_classes: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAPPING)
     model_class: str | None = None
@@ -536,6 +541,8 @@ def _load_layers(
         raise SettingsError("[subscription_proxy] is global-only")
     if "watch" in project_data:
         raise SettingsError("[watch] is global-only")
+    if "web" in project_data:
+        raise SettingsError("[web] is global-only")
     project_data = _strip_unsafe_project_keys(project_data, project_path, warnings)
     global_allow, global_deny = _validate_policy_layer(global_data, global_path)
     project_allow, project_deny = _validate_policy_layer(project_data, project_path)
@@ -902,6 +909,20 @@ def _validated_voice(voice: object) -> tuple[str, str]:
     return voice_engine, voice_model
 
 
+def _validated_web(web: object) -> tuple[str, ...] | None:
+    if not isinstance(web, Mapping) or set(web) - _WEB_KEYS:
+        raise SettingsError("invalid web settings")
+    logins = web.get("allowed_logins")
+    if logins is None:
+        return None
+    if not isinstance(logins, list) or not all(
+        type(login) is str and 0 < len(login) <= 254 and login.isprintable() and not any(c.isspace() for c in login)
+        for login in logins
+    ):
+        raise SettingsError("web.allowed_logins must be a list of tailnet login names")
+    return tuple(dict.fromkeys(logins))
+
+
 def _validate(
     data: Mapping[str, Any], notices: list[str], warnings: list[str]
 ) -> Settings:
@@ -1001,6 +1022,7 @@ def _validate(
         except TelemetryError as exc:
             raise SettingsError(str(exc)) from None
     voice_engine, voice_model = _validated_voice(data.get("voice", {}))
+    web_allowed_logins = _validated_web(data.get("web", {}))
     mcp = data.get("mcp", {})
     mcp_limits = _validated_mcp_limits(mcp)
     mcp = cast(Mapping[str, Any], mcp)
@@ -1062,6 +1084,7 @@ def _validate(
         otel_endpoint=otel_endpoint,
         voice_engine=voice_engine,
         voice_model=voice_model,
+        web_allowed_logins=web_allowed_logins,
         openai_endpoints=_openai_endpoints(data.get("openai", {})),
         model_classes=model_classes,
         model_class=model_class,

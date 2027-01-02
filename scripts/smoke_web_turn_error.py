@@ -29,13 +29,10 @@ def _append_retry_reply(client) -> None:
     upstream.on_message(response)
 
 
-def _connect(page, base: str, token: str) -> None:
+def _connect(page, base: str) -> None:
     from playwright.sync_api import expect
 
     page.goto(base)
-    field = page.get_by_label("Serve token")
-    field.fill(token)
-    field.press("Enter")
     expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
 
@@ -51,7 +48,7 @@ def check_turn_error(browser, base: str, tokens: dict, artifacts: Path, *, live_
     with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
         page = ctx.new_page()
         page.on("pageerror", lambda err: page_errors.append(str(err)))
-        _connect(page, base, tokens["controller_token"])
+        _connect(page, base)
         # Reuse the resident root (serve is near its resident cap): Join, then Reclaim.
         page.locator(f'.session-select[data-session="{live_sid}"]').click()
         acquire = page.locator("#acquire")
@@ -90,7 +87,7 @@ def check_turn_error(browser, base: str, tokens: dict, artifacts: Path, *, live_
         with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="dark") as fresh_ctx:
             fresh = fresh_ctx.new_page()
             fresh.on("pageerror", lambda err: page_errors.append(str(err)))
-            _connect(fresh, base, tokens["controller_token"])
+            _connect(fresh, base)
             fresh.locator(f'.session-select[data-session="{live_sid}"]').click()
             expect(fresh.locator("#access")).to_have_text("Live · read-only", timeout=15000)
             expect(fresh.locator("#entries")).to_contain_text("CHILD_FAILHARD please", timeout=15000)
@@ -123,7 +120,7 @@ def check_turn_error(browser, base: str, tokens: dict, artifacts: Path, *, live_
             retry = retry_ctx.new_page()
             retry.on("pageerror", lambda err: page_errors.append(str(err)))
             retry.route_web_socket("**/web/socket", _append_retry_reply)
-            _connect(retry, base, tokens["controller_token"])
+            _connect(retry, base)
             retry.locator(f'.session-select[data-session="{live_sid}"]').click()
             expect(retry.locator("#entries")).to_contain_text(RETRY_REPLY, timeout=15000)
             retry.evaluate("document.querySelectorAll('#entries > li').forEach((li) => { li.dataset.beforeReload = '1'; })")

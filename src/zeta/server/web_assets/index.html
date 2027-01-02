@@ -17,37 +17,31 @@
         <span class="masthead-meta" id="masthead-meta" hidden>
           <span class="masthead-endpoint" id="masthead-endpoint"></span>
           <span class="masthead-sep" aria-hidden="true">·</span>
-          <span class="masthead-role" id="masthead-role"></span>
+          <span class="masthead-signed-in" id="masthead-signed-in"></span>
         </span>
         <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
         <span class="alerts-control" id="alerts-control" hidden>
           <button type="button" id="enable-alerts" class="masthead-alerts">Enable alerts</button>
         </span>
-        <button type="button" id="masthead-disconnect" class="masthead-disconnect" hidden>Disconnect</button>
       </span>
     </div>
     <p id="alerts-status" class="help masthead-alerts-status" role="status" hidden></p>
   </header>
+  <section id="refused" class="refused" role="alert" aria-labelledby="refused-title" hidden>
+    <h1 id="refused-title">Access limited</h1>
+    <p>This web app is open only on this Mac and to the allowed tailnet logins.</p>
+    <p id="refused-login"></p>
+    <button type="button" class="primary" id="refused-retry">Retry</button>
+  </section>
   <main class="layout">
     <section class="rail" aria-labelledby="connection-title">
       <h2 id="connection-title">Connection</h2>
       <dl class="identity">
         <div><dt>Endpoint</dt><dd id="endpoint">This server</dd></div>
-        <div><dt>Role</dt><dd id="role">Not connected</dd></div>
+        <div><dt>Signed in</dt><dd id="signed-in">Not connected</dd></div>
       </dl>
-      <form id="connect-form" method="post" autocomplete="off">
-        <fieldset id="credentials" disabled>
-          <label for="token">Serve token</label>
-          <input id="token" type="password" autocomplete="off" spellcheck="false"
-                 autocapitalize="off" maxlength="128" aria-describedby="token-help" required>
-          <p class="help" id="token-help">Paste <code>controller_token</code>, or <code>observer_token</code> for read-only, from the credentials file printed by <code>zeta serve --web</code>. It is not saved.</p>
-          <label for="requested-role">Connect as</label>
-          <select id="requested-role"><option value="controller">Controller</option><option value="observer">Observer (read-only)</option></select>
-          <button class="primary" type="submit">Connect</button>
-        </fieldset>
-      </form>
-      <button type="button" id="disconnect" hidden>Disconnect</button>
       <p role="alert" class="error" id="connection-error"></p>
+      <button type="button" id="reconnect" hidden>Retry now</button>
       <noscript>Enable JavaScript to connect and list sessions.</noscript>
     </section>
     <section class="catalog" id="catalog" tabindex="-1" aria-labelledby="catalog-title">

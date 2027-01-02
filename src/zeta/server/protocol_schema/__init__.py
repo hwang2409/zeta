@@ -225,6 +225,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and '
         '`zeta.device.` WebSocket auth and the `device_*` methods'
     ),
+    FeatureDescriptor.WEB_IDENTITY_V1: (
+        'adds `web_identity` `{kind, login?}` (kind `tailnet` or `local`) to the `hello` result of a '
+        'hosted web app socket (see [Packaged web client](#packaged-web-client))'
+    ),
     FeatureDescriptor.STATE_READ_V1: (
         'enables `state_catalog`, `state_projects`, `state_memory`, `state_memory_detail`, `state_inbox`, '
         '`state_inbox_detail`, `state_attention`, `state_sessions`, `state_session`, `state_agents`, '

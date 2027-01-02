@@ -9,15 +9,10 @@ from urllib.parse import parse_qs, urlsplit
 _NOT_FOUND = "Session from link was not found on this server."
 
 
-def _connect(page, url: str, token: str, *, role: str = "controller") -> None:
+def _connect(page, url: str) -> None:
     from playwright.sync_api import expect
 
     page.goto(url)
-    if role != "controller":
-        page.get_by_label("Connect as").select_option(role)
-    field = page.get_by_label("Serve token")
-    field.fill(token)
-    field.press("Enter")
     expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
 
 
@@ -71,7 +66,6 @@ def check_ownership_table(browser, base: str, tokens: dict, live_sid: str) -> No
     """
     from playwright.sync_api import expect
 
-    token = tokens["controller_token"]
     failures: list[str] = []
 
     def row(name: str, page, hellos: list, session_id: str, *, access: str | None, owner_hello: bool,
@@ -96,7 +90,7 @@ def check_ownership_table(browser, base: str, tokens: dict, live_sid: str) -> No
     with browser.new_context(viewport={"width": 1280, "height": 820}) as ctx:
         own = ctx.new_page()
         own_hellos = _socket_log(own)
-        _connect(own, base, token)
+        _connect(own, base)
         stored = own.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope").first
         stored_sid = stored.locator(".session-select").get_attribute("data-session")
         select(own, live_sid)
@@ -111,7 +105,7 @@ def check_ownership_table(browser, base: str, tokens: dict, live_sid: str) -> No
 
         own.reload()
         own_hellos.clear()
-        _connect(own, base, token)
+        _connect(own, base)
         select(own, live_sid)
         row("own session reload", own, own_hellos, live_sid, access="Live · owner", owner_hello=True)
 
@@ -124,7 +118,7 @@ def check_ownership_table(browser, base: str, tokens: dict, live_sid: str) -> No
     with browser.new_context(viewport={"width": 1280, "height": 820}) as ctx:
         page = ctx.new_page()
         hellos = _socket_log(page)
-        _connect(page, base, token)
+        _connect(page, base)
         select(page, live_sid)
         row("fresh tab click on resident session in grace", page, hellos, live_sid,
             access="Live · read-only", acquire="Join live work", owner_hello=False)
@@ -137,7 +131,7 @@ def check_ownership_table(browser, base: str, tokens: dict, live_sid: str) -> No
     with browser.new_context(viewport={"width": 1280, "height": 820}) as ctx:
         page = ctx.new_page()
         hellos = _socket_log(page)
-        _connect(page, f"{base}#session={live_sid}", token)
+        _connect(page, f"{base}#session={live_sid}")
         row("deep link in a fresh tab", page, hellos, live_sid,
             access="Live · read-only", acquire="Join live work", owner_hello=False)
 
@@ -145,7 +139,7 @@ def check_ownership_table(browser, base: str, tokens: dict, live_sid: str) -> No
         page = ctx.new_page()
         hellos = _socket_log(page)
         unknown = "f" * 32
-        _connect(page, f"{base}#session={unknown}", token)
+        _connect(page, f"{base}#session={unknown}")
         row("unknown id", page, hellos, unknown, access=None, owner_hello=False, list_status=_NOT_FOUND)
 
     assert not failures, "ownership table:\n" + "\n".join(failures)
@@ -155,13 +149,12 @@ def check_route_history(browser, base: str, tokens: dict) -> None:
     """Back while a session operation runs, and Back from a deep-linked first entry."""
     from playwright.sync_api import expect
 
-    token = tokens["controller_token"]
     failures: list[str] = []
     with browser.new_context(viewport={"width": 1280, "height": 820}) as ctx:
         page = ctx.new_page()
         hold: dict = {}
         _socket_log(page, hold)
-        _connect(page, base, token)
+        _connect(page, base)
         stored = page.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope")
         first = stored.nth(0).locator(".session-select")
         second = stored.nth(1).locator(".session-select")
@@ -189,7 +182,7 @@ def check_route_history(browser, base: str, tokens: dict) -> None:
 
     with browser.new_context(viewport={"width": 1280, "height": 820}) as ctx:
         page = ctx.new_page()
-        _connect(page, f"{base}#session={first_sid}", token)
+        _connect(page, f"{base}#session={first_sid}")
         expect(page.locator("#session-meta")).to_contain_text(first_sid, timeout=15000)
         page.go_back()
         try:
@@ -217,7 +210,7 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
     with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
         page = ctx.new_page()
         page.on("pageerror", lambda err: page_errors.append(str(err)))
-        _connect(page, base, tokens["controller_token"])
+        _connect(page, base)
 
         # Pick an in-scope stored (non-live) session row.
         stored_row = page.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope").first
@@ -243,7 +236,7 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
         # m14: at 1440 when connected, the connection rail is folded into the masthead.
         expect(page.locator(".rail")).to_be_hidden()
         expect(page.locator("#masthead-meta")).to_be_visible()
-        expect(page.locator("#masthead-disconnect")).to_be_visible()
+        expect(page.locator("#masthead-signed-in")).to_be_visible()
 
         # Also verify n5 button visibility and note at 390px.
         page.set_viewport_size({"width": 390, "height": 844})
@@ -283,7 +276,7 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
     with browser.new_context(viewport={"width": 1280, "height": 820}, color_scheme="light") as ctx:
         page = ctx.new_page()
         page.on("pageerror", lambda err: page_errors.append(str(err)))
-        _connect(page, f"{base}#session={stored_sid}", tokens["controller_token"])
+        _connect(page, f"{base}#session={stored_sid}")
         expect(page.locator("#transcript")).to_be_visible(timeout=15000)
         expect(page.locator("#session-meta")).to_contain_text(stored_sid, timeout=15000)
         assert _hash_params(page.url).get("session") == [stored_sid]
@@ -300,7 +293,7 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
         owner.on("pageerror", lambda err: page_errors.append(str(err)))
         observer.on("pageerror", lambda err: page_errors.append(str(err)))
 
-        _connect(owner, base, tokens["controller_token"])
+        _connect(owner, base)
         # A fresh context never owned this resident session: it reads, then takes it explicitly.
         owner.locator(f'.session-select[data-session="{live_sid}"]').click()
         acquire = owner.locator("#acquire")
@@ -311,7 +304,7 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
         expect(owner.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(owner.locator("#session-meta")).to_contain_text(live_sid, timeout=15000)
 
-        _connect(observer, f"{base}#session={live_sid}", tokens["observer_token"], role="observer")
+        _connect(observer, f"{base}#session={live_sid}")
         expect(observer.locator("#access")).to_have_text("Live · read-only", timeout=15000)
 
         draft = owner.get_by_role("textbox", name="Message")
@@ -363,7 +356,7 @@ def check_slow_refresh_stale(browser, base: str, tokens: dict) -> None:
             upstream.on_message(client.send)
 
         page.route_web_socket("**/web/socket", route)
-        _connect(page, base, tokens["controller_token"])
+        _connect(page, base)
         initial_count = page.locator("#rows > li").count()
         assert initial_count > 0, "expected initial session rows before Refresh"
 
@@ -388,7 +381,7 @@ def check_inbox_list_default(browser, base: str, tokens: dict) -> None:
 
     with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
         page = ctx.new_page()
-        _connect(page, base, tokens["controller_token"])
+        _connect(page, base)
         page.locator("#project-inbox summary").click()
         expect(page.locator("#inbox-project")).not_to_have_value("", timeout=15000)
 
@@ -442,7 +435,7 @@ def check_empty_older_page(browser, base: str, tokens: dict) -> None:
             upstream.on_message(client.send)
 
         page.route_web_socket("**/web/socket", route)
-        _connect(page, base, tokens["controller_token"])
+        _connect(page, base)
         stored_btn = page.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope").first.locator(".session-select")
         sid = stored_btn.get_attribute("data-session")
         assert sid
