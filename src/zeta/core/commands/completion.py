@@ -14,7 +14,7 @@ _zeta() {
     local context state line command_index command_name token
     local -a commands session_verbs project_verbs project_index_verbs mcp_verbs original_words
     typeset -A opt_args
-    commands=(login accounts decisions fleet serve subscription-proxy session project inbox usage mcp otel stalls storage-format upgrade remote relay resident completion)
+    commands=(login accounts decisions fleet web serve subscription-proxy session project inbox usage mcp otel stalls storage-format upgrade remote relay resident completion)
     session_verbs=(list rename delete export stats push pull scrub)
     project_verbs=(create init discover list show memory index)
     project_index_verbs=(status rebuild search)
@@ -92,6 +92,12 @@ _zeta() {
                     case ${original_words[command_index+1]} in
                         watch-ci) _arguments '1:action:(watch-ci)' '--repo=[GitHub repository]:owner/repo:' '--pr=[pull request number]:number:' '--root=[root session ID]:session id:' '--child=[child instance ID]:child id:' '--head=[expected commit SHA]:sha:' '--poll-seconds=[seconds between polls]:seconds:' '--rate-limit-seconds=[minimum rate-limit backoff]:seconds:' '--deadline-minutes=[maximum watch duration]:minutes:' ;;
                         *) _arguments '1:action:(watch-ci)' ;;
+                    esac
+                    ;;
+                web)
+                    case ${original_words[command_index+1]} in
+                        uninstall) _arguments '1:action:(uninstall)' '--tailscale[also remove the tailscale serve mapping]' ;;
+                        *) _arguments '1:action:(install status uninstall)' ;;
                     esac
                     ;;
                 serve)
@@ -250,7 +256,7 @@ def bash_script() -> str:
         verb="${COMP_WORDS[command_index+1]}"
     fi
     local top_flags="-h --help --provider --model --continue -c --resume --role --new --no-session --force-provider --verbose --yolo --no-yolo --auto-memory --no-auto-memory --token-budget --tools --disallowed-tools --require-tools --allow-hooks --max-turns --print -p --format --system-prompt --append-system-prompt"
-    local commands="login accounts decisions fleet serve subscription-proxy session project inbox usage mcp otel stalls storage-format upgrade remote relay resident completion"
+    local commands="login accounts decisions fleet web serve subscription-proxy session project inbox usage mcp otel stalls storage-format upgrade remote relay resident completion"
 
     if (( command_index == 0 )); then
         if [[ "$cur" == -* ]]; then
@@ -276,6 +282,13 @@ def bash_script() -> str:
                 COMPREPLY=( $(compgen -W "watch-ci" -- "$cur") )
             elif [[ "$verb" == watch-ci && "$cur" == -* ]]; then
                 COMPREPLY=( $(compgen -W "--repo --pr --root --child --head --poll-seconds --rate-limit-seconds --deadline-minutes" -- "$cur") )
+            fi
+            ;;
+        web)
+            if (( COMP_CWORD <= command_index + 1 )); then
+                COMPREPLY=( $(compgen -W "install status uninstall" -- "$cur") )
+            elif [[ "$verb" == uninstall && "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--tailscale" -- "$cur") )
             fi
             ;;
         serve)
