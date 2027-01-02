@@ -981,8 +981,8 @@ def _print_exit_hint(app: object) -> None:
     if app.ephemeral_root is not None:
         return
     session_id = app.loop.store.session_id
-    if app.moved_to is not None:
-        _tui_print(f"moved to {app.moved_to}; `zeta --resume {session_id}` takes it back")
+    if (moved_to := getattr(app, "moved_to", None)) is not None:  # set by a take-over release
+        _tui_print(f"moved to {moved_to}; `zeta --resume {session_id}` takes it back")
         return
     _tui_print(f"resume with: zeta --resume {session_id}")
 
