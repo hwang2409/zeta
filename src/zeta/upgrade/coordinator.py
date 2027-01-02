@@ -283,7 +283,7 @@ def _plan(home: Path, install: Install, *, notes: tuple[str, ...] = (), locked: 
         blockers.append(f"the target build writes epoch {target.to_epoch}, older than the home's epoch {from_epoch}")
     hosts = _hosts(home)
     blockers += _host_checks(home, install, hosts, target.from_sha, notes)
-    size, free = _disk_checks(home, blockers)
+    size, free = _disk_checks(home, from_epoch, target.to_epoch, blockers)
     return Plan(str(home), str(install.checkout), target.from_sha, target.to_sha, from_epoch, target.to_epoch,
                 target.dependencies_changed, hosts, size, free, tuple(blockers), tuple(notes))
 
@@ -340,21 +340,36 @@ def _host_checks(home: Path, install: Install, hosts: tuple[Host, ...], from_sha
     return blockers
 
 
-def _disk_checks(home: Path, blockers: list[str]) -> tuple[int, int]:
+def _disk_blocker(free: int, required: int) -> str:
+    gib = 1 << 30
+    return (
+        f"not enough disk: the backup needs {required / gib:.1f} GiB free "
+        f"(it keeps {_FREE_FLOOR >> 30} GiB free after backup and migration); "
+        f"{free / gib:.1f} GiB is free"
+    )
+
+
+def _disk_checks(
+    home: Path, from_epoch: int | None, to_epoch: int | None, blockers: list[str],
+) -> tuple[int, int]:
     # The launch fence imports this module; only a plan needs the backup's walk. It
     # applies the backup's own scope and refusals, so apply refuses before any host drains.
     from . import _backup
 
+    expected = 0 if from_epoch is None else from_epoch
+    target = expected if to_epoch is None or from_epoch is None else to_epoch
     try:
-        size = _backup.inventory_bytes(home)
+        info = _backup.preflight(home, expected_epoch=expected, target_epoch=target)
     except (_backup.BackupError, OSError, ValueError) as exc:
-        size = 0
         blockers.append(f"the backup would refuse this home: {exc}")
-    stat = os.statvfs(home.parent)
-    free = stat.f_bavail * stat.f_frsize
-    if free < _FREE_FLOOR + (0 if sys.platform == "darwin" else size):
-        blockers.append(f"not enough disk: a backup must leave {_FREE_FLOOR >> 30} GiB free")
-    return size, free
+        stat = os.statvfs(home.parent)
+        free = stat.f_bavail * stat.f_frsize
+        if free < _FREE_FLOOR:
+            blockers.append(_disk_blocker(free, _FREE_FLOOR))
+        return 0, free
+    if info.free_bytes < info.required_free_bytes:
+        blockers.append(_disk_blocker(info.free_bytes, info.required_free_bytes))
+    return info.backup_bytes, info.free_bytes
 
 
 def _holders(path: Path) -> set[int] | None:

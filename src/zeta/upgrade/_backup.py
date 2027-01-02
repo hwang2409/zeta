@@ -225,8 +225,35 @@ def _child(
     return entries
 
 
-def inventory_bytes(home: Path) -> int:
-    """Bytes the backup would copy; BackupError for anything it would refuse.
+@dataclass(frozen=True)
+class Preflight:
+    backup_bytes: int
+    free_bytes: int
+    required_free_bytes: int
+
+
+def _required_space(
+    inventory: list[Entry], block: int, expected_epoch: int, target_epoch: int,
+) -> tuple[int, int]:
+    """Required free bytes (before copy, before migration) to retain `_FREE_FLOOR`."""
+    # Both paths need filesystem metadata and inventory overhead. APFS shares
+    # file extents; the full-copy path must allocate even sparse logical bytes.
+    # Reserve CoW/journal slack for each incarnation sidecar and the manifest.
+    block = max(4096, block)
+    migration = 16 * block
+    if storage._needs_incarnations(expected_epoch, target_epoch):
+        migration += 16 * block * sum(
+            item.path[:1] == ('sessions',) and len(item.path) == 2 and item.kind == 'directory'
+            for item in inventory
+        )
+    copy = 8 * block * len(inventory)
+    if sys.platform != 'darwin':
+        copy += sum((item.size + block - 1) // block * block for item in inventory)
+    return _FREE_FLOOR + copy + migration, _FREE_FLOOR + migration
+
+
+def preflight(home: Path, *, expected_epoch: int, target_epoch: int) -> Preflight:
+    """Store size, free bytes, and required free bytes; BackupError for anything the backup would refuse.
 
     Read-only and lock-free, so a plan can run it beside the owners it would drain.
     """
@@ -235,12 +262,18 @@ def inventory_bytes(home: Path) -> int:
         raise BackupError('upgrade requires an existing home')
     with directory:
         entries = _tree(directory.fd, os.fstat(directory.fd).st_dev, source=True, live=True)
-    return sum(entry.size for entry in entries)
+        space = os.fstatvfs(directory.fd)
+    required, _ = _required_space(entries, space.f_frsize, expected_epoch, target_epoch)
+    return Preflight(
+        backup_bytes=sum(entry.size for entry in entries),
+        free_bytes=space.f_bavail * space.f_frsize,
+        required_free_bytes=required,
+    )
 
 
-def _require_space(fd: int, extra: int) -> None:
+def _require_space(fd: int, required: int) -> None:
     space = os.fstatvfs(fd)
-    if space.f_bavail * space.f_frsize < _FREE_FLOOR + extra:
+    if space.f_bavail * space.f_frsize < required:
         raise BackupError('not enough disk space to retain 20 GiB free after backup and migration')
 
 
@@ -254,20 +287,10 @@ def _publish_backup(home: Path, home_fd: int, expected: int, target: int) -> Pat
         if os.fstat(repo).st_dev != device:
             raise BackupError('backup directory is not on the home filesystem')
         inventory = _tree(home_fd, device, source=True)
-        # Both paths need filesystem metadata and inventory overhead. APFS shares
-        # file extents; the full-copy path must allocate even sparse logical bytes.
-        # Reserve CoW/journal slack for each incarnation sidecar and the manifest.
-        block = max(4096, os.fstatvfs(repo).f_frsize)
-        migration = 16 * block
-        if storage._needs_incarnations(expected, target):
-            migration += 16 * block * sum(
-                item.path[:1] == ('sessions',) and len(item.path) == 2 and item.kind == 'directory'
-                for item in inventory
-            )
-        copy = 8 * block * len(inventory)
-        if sys.platform != 'darwin':
-            copy += sum((item.size + block - 1) // block * block for item in inventory)
-        _require_space(repo, copy + migration)
+        before_copy, before_migration = _required_space(
+            inventory, os.fstatvfs(repo).f_frsize, expected, target,
+        )
+        _require_space(repo, before_copy)
         receipt = f'epoch-{expected}-{secrets.token_hex(16)}'
         temporary = f'.{receipt}.tmp'
         os.mkdir(temporary, 0o700, dir_fd=repo)
@@ -288,7 +311,7 @@ def _publish_backup(home: Path, home_fd: int, expected: int, target: int) -> Pat
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.fsync(staging)
-            _require_space(repo, migration)
+            _require_space(repo, before_migration)
             if not os.path.samestat(os.fstat(home_fd), home.lstat()) or not os.path.samestat(
                 os.fstat(repo), sibling.lstat()
             ):
