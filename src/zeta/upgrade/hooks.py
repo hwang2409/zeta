@@ -2,15 +2,17 @@
 
 Keep module import a leaf: no host, runtime, lifecycle, or asyncio imports at import time.
 The gate stays open unless an upgrade drain closes it on the owning loop; while
-open, every hook is a no-op. New work wins over a drain: input, a serve request,
-or a turn that arrives while a drain runs declines that drain at once, reopens
-admission, and proceeds. Only a relaunch restoring its proven roots (or a host
-whose drain already finished) refuses TUI input, keeping its draft, and holds
-other work until it reopens.
+open, every hook is a no-op. New user work wins over a drain: input or a serve
+request that arrives while a drain runs declines that drain at once, reopens
+admission, and proceeds. A runtime turn never declines it: one admitted before the
+fence runs on, and a root wake waits (`when_open`) until admission reopens. Only a
+relaunch restoring its proven roots (or a host whose drain already finished)
+refuses TUI input, keeping its draft, and holds other work until it reopens.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
@@ -24,6 +26,7 @@ HANDOFF_ENV = "_ZETA_UPGRADE_HANDOFF_FD"
 # Marks a parked host's ordinary start after its reopen failed: one that waits on the install lock re-execs once.
 FALLBACK_ENV = "_ZETA_UPGRADE_FALLBACK"
 ReopenRoot = Callable[[str], Awaitable[None]]
+logger = logging.getLogger(__name__)
 
 
 class Startup(Protocol):
@@ -37,7 +40,7 @@ class Startup(Protocol):
 
 
 class _Gate:
-    __slots__ = ("closed", "declined", "draining", "held", "opened")
+    __slots__ = ("closed", "declined", "draining", "held", "on_open", "opened")
 
     def __init__(self) -> None:
         self.closed = False
@@ -45,6 +48,7 @@ class _Gate:
         self.declined: str | None = None
         self.held = 0
         self.opened: asyncio.Event | None = None
+        self.on_open: list[Callable[[], None]] = []
 
 
 _gate = _Gate()
@@ -90,6 +94,34 @@ def reopen_admission() -> None:
     if (opened := _gate.opened) is not None:
         _gate.opened = None
         opened.set()
+    callbacks, _gate.on_open = _gate.on_open, []
+    if not callbacks:
+        return
+    import asyncio
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    for callback in callbacks:
+        # Never inline on a running loop: the reopen runs inside a drain's cleanup and a relaunch's restore.
+        if loop is None:
+            _run_open(callback)
+        else:
+            loop.call_soon(_run_open, callback)
+
+
+def _run_open(callback: Callable[[], None]) -> None:
+    try:
+        callback()
+    except Exception:
+        logger.exception("upgrade reopen callback failed")
+
+
+def when_open(callback: Callable[[], None]) -> None:
+    """Run `callback` once, soon after admission next reopens: a failed drain, or a relaunch's
+    restored roots. Each hold owner registers at most one."""
+    _gate.on_open.append(callback)
 
 
 def admission_closed() -> bool:
@@ -174,7 +206,8 @@ async def serve_request_admission(client: object, *, settles: bool) -> None:
 
 
 async def runtime_admission(loop: object, *, notification_turn: bool) -> None:
-    """Hold a new runtime turn (prompt, wake, retry, or child) while the gate is closed."""
+    """Hold a new runtime turn (prompt, wake, retry, or child) while a relaunch restores its roots
+    or a finished drain closes. A turn admitted during a drain runs: it never declines the drain."""
     del loop, notification_turn
-    if _gate.closed and not _decline("new work started"):
+    if _gate.closed and not _gate.draining:
         await _hold()

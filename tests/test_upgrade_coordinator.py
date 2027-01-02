@@ -16,6 +16,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -25,6 +26,7 @@ from zeta import storage_format
 from zeta.upgrade import _launch, coordinator, watch
 from zeta.upgrade import lifecycle as life
 from zeta.upgrade._install import Install
+from zeta.upgrade.drain import Blocked, Blocker
 from zeta.upgrade.report import render_plan, render_status
 
 pytestmark = pytest.mark.platform
@@ -228,10 +230,9 @@ def test_wrong_target_or_older_epoch_refuses_without_writing(world, tmp_path):
 class Host:
     """This process as one serve host: presence, request intake, finish, and parked proof."""
 
-    def __init__(self, home: Path, repo: Repo, monkeypatch, *, drains: bool = True, declined: str | None = None):
+    def __init__(self, home: Path, repo: Repo, monkeypatch, *, blocked: tuple[str, ...] | None = None):
         self.home = home
-        self.drains = drains
-        self.declined_by = declined
+        self.blocked = blocked  # what keeps this host from draining; None drains
         self.root = life.Root("lead", "1" * 32)
         self.old = life.Build(repo.old, str(repo.root / "src/zeta/__init__.py"), "/fixture/bin/python")
         self.handoffs: list[life.Handoff] = []
@@ -251,7 +252,7 @@ class Host:
         pass
 
     def declined(self):
-        return self.declined_by
+        return None
 
     def session_ids(self):
         return (self.root.session_id,)
@@ -259,9 +260,9 @@ class Host:
     def inventory(self):
         return (life.RootDrain(self.root, True, True, True, ()),)
 
-    async def drain(self, request: watch.Request) -> bool:
-        if not self.drains:
-            return False
+    async def drain(self, request: watch.Request) -> Literal[True] | Blocked:
+        if self.blocked is not None:
+            return Blocked(tuple(map(Blocker, self.blocked)))
         handoff = life.Handoff(request.attempt.attempt_id, "serve", *life.process_identity(), uuid4().hex)
         proof = await life.prove_finish(home=self.home, attempt=request.attempt, handoff=handoff,
                                         roots=self.inventory(), deadline=request.drain_deadline)
@@ -305,15 +306,22 @@ async def test_a_watch_started_after_its_announce_waits_a_poll_before_it_announc
         await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), hang_guard(10))
 
 
-async def run_with_host(host: Host, apply, before=lambda: None):
-    """Run `before` once the host is present, then `apply` while it watches."""
+async def run_with_host(host: Host, apply, before=lambda: None, *, keeps_watching=False):
+    """Run `before` once the host is present, then `apply` while it watches.
+
+    `keeps_watching`: the host did not park, so its watch must still run for the next upgrade.
+    """
     watcher = asyncio.create_task(watch.watch(home=host.home, surface="serve", fence=host, drain_host=host.drain))
     try:
         async with asyncio.timeout(hang_guard(10)):
             while not await asyncio.to_thread(coordinator._hosts, host.home):
                 await asyncio.sleep(0)
         seen = await asyncio.to_thread(before)
-        return seen, await await_or_fail(asyncio.to_thread(apply), timeout=hang_guard(60), what="upgrade apply")
+        applied = await await_or_fail(asyncio.to_thread(apply), timeout=hang_guard(60), what="upgrade apply")
+        if keeps_watching:
+            assert not watcher.done(), "a blocked drain must not end the host's watch"
+            assert await asyncio.to_thread(coordinator._hosts, host.home), "the host stays present"
+        return seen, applied
     finally:
         watcher.cancel()
         await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), hang_guard(10))
@@ -347,17 +355,22 @@ async def test_drained_host_relaunches_its_same_root_on_the_outcome_build(world,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("declined", [None, "new input arrived"])
-async def test_a_host_that_cannot_drain_aborts_without_waiting_or_changing(world, monkeypatch, declined):
+@pytest.mark.parametrize(("blocked", "named"), [
+    ((), "could not drain"),
+    (("new input arrived",), "new input arrived"),
+    (("root lead turn running", "approval pending: bash; rm", "composer draft", "startup replay"),
+     "root lead turn running, approval pending: bash rm, composer draft, +1 more"),
+])
+async def test_an_aborted_drain_names_each_host_and_what_blocked_it(world, monkeypatch, blocked, named):
     home, repo = world
-    host = Host(home, repo, monkeypatch, drains=False, declined=declined)
+    host = Host(home, repo, monkeypatch, blocked=blocked)
     install = FixtureInstall(repo.root)
     slow = coordinator.Timing(drain=hang_guard(60), outcome=hang_guard(60), reopen=0.2, settle=0.2)
     _, journal = await run_with_host(host, lambda: coordinator.apply(home, install=install, target=repo.target,
-                                                                     timing=slow))
-    # New work that won over the drain is named, so the user sees why the upgrade stopped.
+                                                                     timing=slow), keeps_watching=True)
+    # The host says at once what kept it busy, so the user sees why the upgrade stopped.
     assert journal.state == "aborted"
-    assert ("declined: new input arrived" if declined else "could not drain") in journal.error, journal.error
+    assert journal.error == f"serve pid {os.getpid()} (lead): {named}", journal.error
     assert repo.head() == repo.old and epoch(home) == OLD_EPOCH and backups(home) == []
 
 
@@ -620,7 +633,7 @@ async def test_a_host_that_finishes_after_the_last_read_reopens_on_the_old_build
 
     _, journal = await run_with_host(host, lambda: coordinator.apply(
         home, install=FixtureInstall(repo.root), target=repo.target, say=say, timing=quick))
-    assert journal.state == "aborted" and "still busy" in journal.error
+    assert journal.state == "aborted" and journal.error == f"serve pid {os.getpid()} (lead) finished but did not park in time"
     (handoff,) = host.handoffs
     # The parked waiter's read: the abort receipt releases it on the old build with its own proof.
     _, outcome, proof = life._terminal_outcome(home, handoff)
@@ -655,7 +668,7 @@ def test_plan_names_a_process_that_runs_the_install_but_cannot_drain(world, monk
 @pytest.mark.asyncio
 async def test_status_counts_only_hosts_that_closed(world, monkeypatch):
     home, repo = world
-    host = Host(home, repo, monkeypatch, drains=False)
+    host = Host(home, repo, monkeypatch, blocked=("root lead turn running",))
     slow = coordinator.Timing(drain=hang_guard(60), outcome=hang_guard(60), reopen=0.2, settle=0.2)
     _, journal = await run_with_host(host, lambda: coordinator.apply(
         home, install=FixtureInstall(repo.root), target=repo.target, timing=slow))
@@ -1074,7 +1087,8 @@ async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope
             [{"pid": partial, "surface": "tui", "roots": [mine, other], "idle": True, "sha": "1" * 40},
              {"pid": foreign, "surface": "tui", "roots": [hidden], "idle": True, "sha": "1" * 40, "recreated": True}],
             step="aborted", parked=[partial, foreign], reopened=[foreign],
-            error=f"tui pid {partial} ({mine}, {other}) was still busy; tui pid {foreign} ({hidden}) could not drain"))
+            error=f"tui pid {partial} ({mine}, {other}): root {other[:8]} turn running; "
+                  f"tui pid {foreign} ({hidden}): root {hidden[:8]} approval pending: bash"))
         for pid, message in ((partial, mine), (foreign, "x")):
             _publish_record(home, f"{'b' * 32}.unknown-{pid}.failed.json",
                             {"pid": pid, "stage": "waiter", "error": "ValueError", "message": message})
@@ -1098,6 +1112,8 @@ async def test_serve_plan_and_status_show_only_hosts_and_roots_in_the_read_scope
         assert OUT_OF_SCOPE in plan["blockers"]
         for text in (json.dumps(plan), json.dumps(status)):
             assert other not in text and hidden not in text and f"pid {foreign}" not in text, text
+            # A host's reasons go with it: none names a root out of scope.
+            assert other[:8] not in text and hidden[:8] not in text, text
         assert any(mine in step for step in status["steps"]), "an in-scope root keeps its resume step"
         # `/upgrade` over slash_run renders the same scoped views as text.
         session_id = (await client.request("new", "new_session", {"provider": "codex"}))["result"]["session"]["session_id"]

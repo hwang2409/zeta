@@ -14,6 +14,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from typing import Literal
 
 from . import _fallback, _launch, _waiter, drain, hooks, lifecycle, reopen
 
@@ -24,10 +25,11 @@ async def drain_host(
     *, home: Path, surface: lifecycle.Surface, attempt: lifecycle.Attempt, fence: drain.HostFence,
     close: Callable[[], None], drain_deadline: float, park_deadline: float,
     recoverable: lifecycle.RecoverableStateCheck | None = None,
-) -> bool:
+) -> Literal[True] | drain.Blocked:
     """Prove natural finish, then request this host's ordinary close.
 
-    A negative result leaves the host running with admission reopened. A
+    A negative result names what blocked it and leaves the host running with
+    admission reopened (held wakes then run). A
     positive one keeps admission closed and arms `park_finished` for the
     post-close seam; the close itself must not cancel work, since none is left.
     A close request that fails reopens admission: a finish proof without a
@@ -38,8 +40,8 @@ async def drain_host(
         raise RuntimeError("upgrade host already finished")
     finished = await drain.finish_host(home=home, surface=surface, attempt=attempt, fence=fence,
                                        deadline=drain_deadline, recoverable=recoverable)
-    if finished is None:
-        return False
+    if isinstance(finished, drain.Blocked):
+        return finished
     # No await since the proof: from here new work waits for the relaunch instead of declining.
     hooks.finish_drain()
     try:

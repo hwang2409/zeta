@@ -442,20 +442,22 @@ class SessionControllers:
     def records(self) -> tuple[SessionController, ...]:
         return tuple(self._records.values())
 
-    def settled_sessions(self) -> tuple[SessionController, ...] | None:
-        """Each owned record with an open session, or None while any record has a
-        use, setup, close, claim, publisher, or work that closing now would cut."""
-        if any(
-            record.closing or record.close_task is not None or record.uses or record.publishers
-            or record.setup_by is not None or record.final_release is not None
-            or self._lifecycle_fenced(record) or record.control.holds_work()
-            for record in self._records.values()
-        ):
-            return None
-        return tuple(
-            record for record in self._records.values()
-            if record.owns_runtime and record.runtime.opened is not None
-        )
+    def unsettled(self) -> tuple[str, ...]:
+        """What keeps the records from settling, by session: a use, setup, close,
+        claim, or publisher. Empty when settled. Work on a runtime is the runtime's
+        own drain classifier's, not this."""
+        reasons: list[str] = []
+        for record in self._records.values():
+            opened = record.runtime.opened
+            session = "session" if opened is None else f"session {opened.metadata.session_id[:8]}"
+            reasons += [f"{session} {reason}" for busy, reason in (
+                (record.closing or record.close_task is not None or record.final_release is not None, "closing"),
+                (record.uses, "in use"),
+                (record.publishers, "publishing"),
+                (record.setup_by is not None, "setting up"),
+                (self._lifecycle_fenced(record), "claimed"),
+            ) if busy]
+        return tuple(reasons)
 
     def record_for(self, control: ServeControl) -> SessionController:
         return self._records[control]

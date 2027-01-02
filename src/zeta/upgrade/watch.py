@@ -5,8 +5,8 @@ pinned build, resident roots, whether it is idle now, and for a TUI in tmux
 its pane and restart command) and polls for an
 upgrade request off the loop. A request for this home and build starts the
 host's own finish-only drain; a host that cannot drain, or whose user started
-new work during it, says so at once with a `declined` record (with that reason),
-so the coordinator need not wait out its deadline.
+new work during it, says so at once with a `declined` record whose reason names
+what blocked it, so the coordinator need not wait out its deadline.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from . import _receipt, drain, lifecycle, pane
 
@@ -97,7 +97,7 @@ async def announce(home: Path, surface: lifecycle.Surface, fence: WatchedFence,
     """Publish presence when it changed. A host awaits the first one before it serves, so its
     home writes happen at startup and on host state changes (busy or idle)."""
     await fence.refresh()
-    state = (fence.session_ids(), fence.inventory() is not None)
+    state = (fence.session_ids(), not isinstance(fence.inventory(), drain.Blocked))
     if state != published:
         await asyncio.to_thread(_presence, home, surface, *state)
     return state
@@ -105,7 +105,7 @@ async def announce(home: Path, surface: lifecycle.Surface, fence: WatchedFence,
 
 async def watch(
     *, home: Path, surface: lifecycle.Surface, fence: WatchedFence,
-    drain_host: Callable[[Request], Awaitable[bool]], published: Presence | None = None,
+    drain_host: Callable[[Request], Awaitable[Literal[True] | drain.Blocked]], published: Presence | None = None,
 ) -> None:
     """Run on the host loop from after startup until close.
 
@@ -124,10 +124,11 @@ async def watch(
             except lifecycle._INVALID:
                 request = None  # no records yet, or one this build cannot read
             if request is not None:
-                if await drain_host(request):
+                drained = await drain_host(request)
+                if not isinstance(drained, drain.Blocked):
                     return
                 with suppress(*lifecycle._INVALID):
-                    await asyncio.to_thread(_decline, home, request.attempt.attempt_id, fence.declined())
+                    await asyncio.to_thread(_decline, home, request.attempt.attempt_id, drained.text())
                 published = None  # republish: the drain changed nothing, but say so again
             await asyncio.sleep(POLL_SECONDS)
     finally:
