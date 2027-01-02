@@ -278,10 +278,10 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 # n4: alerts-status (when shown) aligns flush-left with .bar
                 bar_left = page.locator(".bar").evaluate("el => el.getBoundingClientRect().left")
                 alerts_left = page.locator("#alerts-status").evaluate(
-                    "el => { const wasHidden = el.hidden; const prev = el.textContent;"
-                    " el.hidden = false; el.textContent = 'Browser alerts are blocked for this site.';"
+                    "el => { const line = el.parentElement; const wasHidden = line.hidden; const prev = el.textContent;"
+                    " line.hidden = false; el.textContent = 'Browser alerts are blocked for this site.';"
                     " const left = el.getBoundingClientRect().left;"
-                    " el.hidden = wasHidden; el.textContent = prev; return left; }"
+                    " line.hidden = wasHidden; el.textContent = prev; return left; }"
                 )
                 assert abs(alerts_left - bar_left) < 1.5, f"alerts-status misaligned: {alerts_left} vs {bar_left}"
 

@@ -27,7 +27,8 @@ export function shell() {
     identityToggle.setAttribute("aria-expanded", "true");
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !identityPanel.hidden) closeIdentity(true);
+    // A dialog opened from the menu (Devices) takes its own Escape and returns focus to its opener.
+    if (event.key === "Escape" && !identityPanel.hidden && !document.querySelector("dialog[open]")) closeIdentity(true);
   });
   document.addEventListener("pointerdown", (event) => {
     if (!identityPanel.contains(event.target) && !identityToggle.contains(event.target)) closeIdentity();

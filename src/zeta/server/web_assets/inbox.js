@@ -89,15 +89,6 @@ export function inboxView() {
     if (typeof sessionId !== "string" || !sessionId) return "";
     const cached = sessionNames.get(sessionId);
     if (cached && !hexId(cached)) return cached;
-    for (const button of document.querySelectorAll("#rows .session-select")) {
-      if (button.dataset.session === sessionId && button.textContent.trim()) {
-        const name = button.textContent.trim();
-        if (!hexId(name)) {
-          sessionNames.set(sessionId, name);
-          return name;
-        }
-      }
-    }
     return "";
   }
 

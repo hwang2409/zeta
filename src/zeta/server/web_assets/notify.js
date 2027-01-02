@@ -29,10 +29,11 @@ export function notifyView(onOpenSession = null, isViewingSession = null) {
   const control = $("alerts-control");
   const enableBtn = $("enable-alerts");
   const statusEl = $("alerts-status");
+  const statusLine = $("alerts-line");
+  let dismissed = "";
   const section = $("live-notices");
   const list = $("live-notices-rows");
   const clearBtn = $("clear-notices");
-  const baseTitle = (document.title || "Sessions · zeta").replace(/^\(\d+\)\s+/, "");
 
   let enabled = false;
   let requesting = false;
@@ -40,8 +41,17 @@ export function notifyView(onOpenSession = null, isViewingSession = null) {
   let noticeSeq = 0;
   const notices = [];
 
+  // The view owns the title; this keeps only the unread count in front of it.
   function updateTitle() {
-    document.title = unread > 0 ? `(${unread}) ${baseTitle}` : baseTitle;
+    const base = document.title.replace(/^\(\d+\)\s+/, "");
+    document.title = unread > 0 ? `(${unread}) ${base}` : base;
+  }
+
+  // One dismissible line under the masthead; a dismissed text stays hidden for this tab.
+  function setStatus(text) {
+    statusEl.textContent = text;
+    statusEl.title = text;
+    statusLine.hidden = !text || text === dismissed;
   }
 
   function clearTitleCount() {
@@ -51,37 +61,32 @@ export function notifyView(onOpenSession = null, isViewingSession = null) {
   }
 
   function renderControls() {
-    if (!control || !enableBtn || !statusEl) return;
+    if (!control || !enableBtn || !statusEl || !statusLine) return;
     control.hidden = !enabled;
     if (!enabled) {
-      statusEl.textContent = "";
-      statusEl.hidden = true;
+      setStatus("");
       return;
     }
     const reason = unavailableReason();
     if (reason) {
       enableBtn.textContent = "Enable alerts";
       enableBtn.disabled = true;
-      statusEl.textContent = reason;
-      statusEl.hidden = false;
+      setStatus(reason);
       return;
     }
     const perm = window.Notification.permission;
     if (perm === "granted") {
       enableBtn.textContent = "Alerts enabled";
       enableBtn.disabled = true;
-      statusEl.textContent = "";
-      statusEl.hidden = true;
+      setStatus("");
     } else if (perm === "denied") {
       enableBtn.textContent = "Enable alerts";
       enableBtn.disabled = true;
-      statusEl.textContent = "Browser alerts are blocked for this site. Tab title count still works.";
-      statusEl.hidden = false;
+      setStatus("Browser alerts are blocked for this site. Tab title count still works.");
     } else {
       enableBtn.textContent = requesting ? "Requesting…" : "Enable alerts";
       enableBtn.disabled = requesting;
-      statusEl.textContent = "";
-      statusEl.hidden = true;
+      setStatus("");
     }
   }
 
@@ -135,6 +140,11 @@ export function notifyView(onOpenSession = null, isViewingSession = null) {
     list.replaceChildren(...items);
   }
 
+  $("alerts-dismiss")?.addEventListener("click", () => {
+    dismissed = statusEl.textContent;
+    statusLine.hidden = true;
+    (enableBtn && !control.hidden ? enableBtn : $("catalog-title")).focus();
+  });
   enableBtn?.addEventListener("click", async () => {
     if (!enabled || requesting) return;
     if (unavailableReason()) {

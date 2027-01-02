@@ -110,7 +110,8 @@ const sessions = sessionsList({
 });
 const devices = devicesView();
 const work = workspace((reload, method) => {
-  sessions.markCurrent(work.id);
+  sessions.markCurrent(work.viewingSession ? work.id : null);
+  updateTitle();
   if (reload && current) {
     void sessions.refresh();
     if (method === "resume") resume.refresh();
@@ -132,12 +133,13 @@ const work = workspace((reload, method) => {
 });
 
 // The list reads `state_sessions`; residency and ownership come from `list_sessions` rows.
-async function listed(rows, {complete, seenIds, startedAt}) {
+async function listed(rows, {complete, seenIds, startedAt, query}) {
   rememberCatalogRows(rows);
   resume.rerender();
   inbox.rememberSessions(rows);
   const state = current;
-  if (!state?.connected) return;
+  // A search changes only which rows show; residency is re-read on home loads, not on each keystroke.
+  if (!state?.connected || query) return;
   let fresh = [];
   try {
     const page = await state.rpc.call("list_sessions", {offset: 0, limit: 50});
@@ -192,6 +194,7 @@ function applyPanel(route) {
 
 function showView(view) {
   app.setView(view);
+  updateTitle();
   if (view === "inbox") return inbox.show();
   inbox.hide();
   return true;
@@ -225,11 +228,23 @@ async function applyRoute(rawRoute, {replaceOnMissing = false, projectHint = nul
       await findSessionRow(state, route.session, projectHint ?? known?.project_id);
     if (stale()) return null;
     if (!row) {
-      $("list-status").textContent = "Session from link was not found on this server.";
-      if (replaceOnMissing) pushNav({view: "sessions"}, {replace: true});
+      // The URL and the pane must agree: close the pane and put the home route in place of the bad link.
+      children.close(false, {fromHistory: true});
+      suppressHistory = true;
+      try {
+        work.showCatalog({fromHistory: true});
+      } finally {
+        suppressHistory = false;
+      }
+      sessions.markCurrent(null);
+      showView("sessions");
+      pushNav({view: "sessions"}, {replace: true});
+      showRouteNotice("The session in this link was not found on this server.");
+      updateTitle();
       return null;
     }
   }
+  if (route.session) showRouteNotice("");
   // A running session operation ignores select; keep this route pending until it settles, so the URL
   // and the view never disagree for longer than that operation.
   while (work.busy && work.id !== route.session) {
@@ -243,6 +258,7 @@ async function applyRoute(rawRoute, {replaceOnMissing = false, projectHint = nul
     if (!route.session) {
       children.close(false, {fromHistory: true});
       work.showCatalog({fromHistory: true});
+      sessions.markCurrent(null);
     } else if (work.id === route.session) {
       if (route.panel !== "children") children.close(false, {fromHistory: true});
       if (!work.viewingSession || route.panel !== "children") work.revealSelected();
@@ -255,7 +271,21 @@ async function applyRoute(rawRoute, {replaceOnMissing = false, projectHint = nul
     suppressHistory = false;
   }
   if (shown.panel !== route.panel || shown.child !== route.child) pushNav(shown, {replace: true});
+  updateTitle();
   return shown;
+}
+
+function showRouteNotice(text) {
+  $("route-notice-text").textContent = text;
+  $("route-notice").hidden = !text;
+}
+
+// The tab title names the view: the open session's title, Inbox, or Sessions.
+function updateTitle() {
+  if (document.body.dataset.refused) return;
+  const name = navState.view === "inbox" ? "Inbox" :
+    work.viewingSession && navState.session ? $("session-title").textContent.trim() || "Session" : "Sessions";
+  document.title = `${name} · zeta`;
 }
 
 async function openSessionRoute(sessionId, projectHint = null) {
@@ -273,6 +303,10 @@ async function openSessionRoute(sessionId, projectHint = null) {
 function setConnection(text, state) {
   $("connection").textContent = text;
   $("connection").dataset.state = state;
+  // Phones hide the masthead in a session; the session head carries the same state as a dot.
+  $("session-connection").dataset.state = state;
+  $("session-connection").title = text;
+  $("session-connection").setAttribute("aria-label", text);
 }
 
 function renderIdentity(reconnecting = false) {
@@ -485,7 +519,8 @@ async function negotiate(state, restoring = false) {
     capabilities(state, result);
     const {features: accepted, requests} = state;
     if (!accepted.includes("list_sessions_paging") || !requests.includes("list_sessions") ||
-        !accepted.includes("multi_controller") || !accepted.includes("state_sessions_query_v1")) {
+        !accepted.includes("multi_controller") || !accepted.includes("state_sessions_query_v1") ||
+        !accepted.includes("state_session_groups_v1")) {
       offline("This server did not negotiate the required capabilities. Update zeta and reload.");
       return;
     }
@@ -521,7 +556,7 @@ async function negotiate(state, restoring = false) {
         }
       }
       if (!openedDeepLink && state === current && document.activeElement === document.body) {
-        focusQuietly($("session-groups").querySelector(".session-select") ?? $("catalog-title"));
+        focusQuietly($("catalog-title"));
       }
     } else if (restoring && state === current && navState.view === "inbox") {
       showView("inbox");
@@ -585,7 +620,26 @@ history.replaceState({zetaNav: true, ...navState}, "", location.pathname + locat
 app.setView(navState.view);
 window.addEventListener("popstate", (event) => {
   const route = event.state?.zetaNav ? event.state : parseHash(location.hash);
+  // An edited hash that names no valid view or session is rewritten to the route it shows.
+  if (!event.state?.zetaNav) {
+    history.replaceState({zetaNav: true, ...route}, "", location.pathname + location.search + buildHash(route));
+  }
   void applyRoute(route);
+});
+$("route-notice-dismiss").addEventListener("click", () => {
+  showRouteNotice("");
+  $("catalog-title").focus();
+});
+new MutationObserver(updateTitle).observe($("session-title"), {childList: true, characterData: true, subtree: true});
+// Desktop: Escape in an open session returns to the list (a dialog, panel, or field keeps its own Escape).
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || !navState.session || navState.panel) return;
+  if (window.matchMedia("(max-width: 44rem)").matches || document.querySelector("dialog[open]")) return;
+  if (event.target.closest?.("input, textarea, select, [contenteditable], .identity-panel")) return;
+  if (!$("identity-panel").hidden) return;
+  event.preventDefault();
+  pushNav({view: "sessions"});
+  void applyRoute({view: "sessions"});
 });
 window.addEventListener("pagehide", () => {
   clearRetryTimers();

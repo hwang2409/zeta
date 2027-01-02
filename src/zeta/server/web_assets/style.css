@@ -55,6 +55,12 @@ body {
 h1, h2, p, dl, dd { margin: 0; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 [data-programmatic-focus="true"]:focus { outline: none; }
+/* Headings take focus only as a jump target; they are not controls, so they show no input-like ring. */
+:is(h1, h2, h3)[tabindex="-1"]:focus { outline: none; }
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}
 code { font-family: var(--mono); }
 .skip {
   position: fixed; z-index: 1; inset: .5rem auto auto .5rem;
@@ -68,16 +74,11 @@ body[data-refused="true"] .skip { display: none; }
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
 }
 .brand, .connection-state { font: 700 1rem/1.25 var(--mono); }
-.mark { margin-inline: .55rem; color: var(--accent); }
-.workspace, .connection-state { font-size: .75rem; }
-.workspace { color: var(--muted); }
+.connection-state { font-size: .75rem; }
 .masthead-connection { display: flex; align-items: center; gap: .6rem; min-width: 0; }
 .masthead-meta {
   display: inline-flex; align-items: center; gap: .35rem; min-width: 0;
   font: .75rem/1.25 var(--mono); color: var(--muted);
-}
-.masthead-endpoint {
-  max-width: 24rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .identity-toggle {
   display: inline-flex; align-items: center; gap: .3em; min-width: 0; max-width: 100%; min-height: 2rem;
@@ -105,13 +106,17 @@ body[data-refused="true"] .skip { display: none; }
 .connection-banner-inner { display: flex; align-items: center; justify-content: space-between; gap: .5rem 1rem; flex-wrap: wrap; }
 .connection-notice { font-size: .8125rem; color: var(--muted); max-width: 64ch; }
 .connection-banner[data-severity="error"] .connection-notice { color: var(--danger); }
-.masthead-devices { font-size: .75rem; min-height: 1.75rem; padding: .1rem .5rem; white-space: nowrap; }
+.masthead-devices { justify-self: start; font-size: .8125rem; min-height: var(--touch-target); padding: .2rem .75rem; white-space: nowrap; }
+/* Top-anchored, so a confirm row or status line does not move the dialog. */
 .devices {
-  width: min(calc(100% - 2rem), 40rem); max-height: min(80vh, 40rem); padding: 1rem 1.25rem;
+  width: min(calc(100% - 2rem), 40rem); max-height: min(84dvh, 48rem); padding: 0 1.25rem 1rem; margin: 8dvh auto auto;
   color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-panel);
 }
 .devices::backdrop { background: rgb(0 0 0 / .35); }
-.devices-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .5rem; }
+.devices-head {
+  position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  margin-bottom: .5rem; padding-top: 1rem; padding-bottom: .25rem; background: var(--surface);
+}
 .devices-head h2 { font-size: 1.05rem; }
 .devices .help { font-size: .8125rem; margin-bottom: .5rem; }
 .devices .help:empty { display: none; }
@@ -130,13 +135,18 @@ body[data-refused="true"] .skip { display: none; }
 .device-meta { display: block; font: .75rem/1.4 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .device-actions { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
 .device-actions .help { margin: 0; font-size: .75rem; }
+.device-actions button, .devices-head button { min-height: var(--touch-target); }
+.device-question { flex-basis: 100%; }
+.device-empty { padding: .6rem 0; border-top: 1px solid var(--line); }
 .device-danger { color: var(--danger); border-color: var(--danger); }
 .masthead-retry { font-size: .75rem; min-height: 1.75rem; padding: .2rem .6rem; white-space: nowrap; }
 .masthead .masthead-alerts-status {
+  display: flex; align-items: center; gap: .5rem;
   max-width: none; margin: 0; padding: .2rem 1.5rem .4rem;
   font-size: .75rem;
 }
-.masthead .masthead-alerts-status:empty { display: none; }
+#alerts-status { flex: 1; min-width: 0; max-width: none; font-size: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.alerts-dismiss { flex: none; font-size: .75rem; min-height: 1.75rem; padding: .1rem .5rem; }
 body[data-refused="true"] .masthead, body[data-refused="true"] .shell { display: none; }
 body[data-refused="true"] { overflow: auto; }
 .refused {
@@ -202,18 +212,30 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .scope-note { margin-top: .35rem; }
 .session-search { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; margin-top: .7rem; }
 #session-search { flex: 1 1 11rem; max-width: 28rem; font-size: .875rem; min-height: 2rem; }
+/* The search stays in view while the rows scroll under it. */
+.session-search { position: sticky; top: -1px; z-index: 1; padding-block: .35rem; background: var(--canvas); }
+.session-search label { flex-basis: 100%; }
+.route-notice {
+  display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-top: .6rem;
+  padding: .45rem .65rem; border: 1px solid var(--warning); border-radius: var(--radius-panel); background: var(--surface);
+  font-size: .875rem;
+}
+.route-notice button { flex: none; font-size: .75rem; }
 .list-status-bar {
   display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap;
   margin-top: .85rem; padding: .35rem 0; border-top: 1px solid var(--line);
 }
 .list-status { color: var(--muted); font: .75rem/1.5 var(--mono); }
+.list-status[data-empty] { color: var(--ink); font: .9375rem/1.5 system-ui, sans-serif; padding-block: .5rem; }
+.catalog-heading .primary { margin-top: 0; }
 #list-retry { font-size: .75rem; min-height: 1.75rem; padding: .15rem .55rem; }
 .session-groups { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
 .session-group, .session-group .rows { min-width: 0; }
 .session-groups[aria-busy="true"], .session-groups[data-stale="true"] { opacity: .55; }
 .group-title { display: flex; align-items: baseline; gap: .6rem; min-width: 0; margin-bottom: .35rem; font-size: .875rem; font-weight: 700; }
-.group-name { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.group-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 400 .75rem/1.35 var(--mono); }
+.group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-count { flex: none; color: var(--muted); font: 400 .75rem/1.35 var(--mono); }
+.group-more { margin-top: .35rem; font-size: .75rem; }
 .more-sessions { margin-top: .75rem; }
 .setup-card { margin-top: .7rem; border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface); padding: .65rem .8rem; }
 .setup-card h2 { font-size: 1rem; }
@@ -236,17 +258,15 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .rows { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface); }
 .session { overflow-wrap: anywhere; }
 .row-head strong { font-size: .9375rem; }
-.tags { flex: 0 1 auto; min-width: 0; max-width: 100%; display: flex; flex-wrap: wrap; gap: .2rem .4rem; }
 .meta { display: flex; flex-wrap: wrap; gap: .15rem .55rem; align-items: baseline; }
-.tag, .meta, .path { font: .75rem/1.35 var(--mono); }
+.tag, .meta { font: .75rem/1.35 var(--mono); }
 .tag { padding-inline: .3rem; border: 1px solid var(--line); border-radius: var(--radius-tag); color: var(--muted); max-width: 100%; }
 .tag.status { flex: none; }
 .tag.running { background: var(--tint); color: var(--accent); }
 .tag.waiting { color: var(--warning); border-color: currentColor; }
 .tag.failed { color: var(--danger); }
 .preview { display: block; margin-top: .12rem; font-size: .8125rem; font-weight: 400; color: var(--muted); max-width: 72ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.meta, .path { color: var(--muted); margin-top: .15rem; }
-.path { display: block; }
+.meta { color: var(--muted); margin-top: .15rem; }
 .meta time { font-variant-numeric: tabular-nums; }
 @media (max-width: 44rem), (max-height: 30rem) {
   /* Phones: one column, the top bar, the view, and a bottom nav; an open session fills the screen. */
@@ -268,24 +288,29 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   .identity-panel { right: .75rem; }
   .connection-banner { padding: .3rem .75rem; }
   .masthead-retry { min-height: var(--touch-target); padding-inline: .8rem; }
-  .masthead-alerts {
-    display: inline-flex; align-items: center; justify-content: center;
-    font-size: .75rem; min-height: 2rem; min-width: auto; padding: .2rem .55rem;
+  .masthead-alerts, .alerts-dismiss, #session-search, #list-retry, .route-notice button, .group-more {
+    min-height: var(--touch-target);
   }
+  .masthead-alerts { min-width: auto; padding-inline: .55rem; }
   .masthead .masthead-alerts-status { padding: .15rem .75rem .35rem; }
   .row-head { flex-wrap: wrap; }
   #session-search { max-width: none; flex-basis: 100%; }
-  .session-search label { flex-basis: 100%; }
   button, select, input { min-height: var(--touch-target); }
   button { min-width: var(--touch-target); }
   input, select, textarea { font-size: 1rem; }
+}
+@media (max-width: 25rem) {
+  /* Narrow phones: the connection state is its dot (the text stays for screen readers); the full login is in the menu. */
+  .connection-state { font-size: 0; gap: 0; }
+  .connection-state::before { width: .55rem; height: .55rem; }
+  .identity-toggle { max-width: 7rem; }
 }
 
 /* The catalog becomes a rail once a transcript is selected. */
 .layout.in-session { grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); }
 .layout.in-session .catalog { grid-row: 1; border-inline-end: 1px solid var(--line); padding: .8rem 1rem; }
 .layout:not(.in-session) .transcript { display: none; }
-.layout.in-session .group-path, .layout.in-session .session .session-id { display: none; }
+.layout.in-session .session .session-id { display: none; }
 .actions { display: flex; flex-wrap: wrap; gap: .4rem; }
 /* A session row is one button: title and status, preview, then time, model, and id. */
 .session-select {
@@ -307,7 +332,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .session-heading { display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap; }
 .session-heading h2 { font-size: 1.2rem; line-height: 1.3; overflow-wrap: anywhere; }
 .session-actions:not(:empty) { margin-top: .35rem; }
-.back, .head-toggle, .panel-trigger, .panel-head, .panel-close, .load-earlier { display: none; }
+.back, .head-toggle, .panel-trigger, .panel-head, .panel-close, .load-earlier, .session-connection { display: none; }
 #open-approvals { display: inline-flex; align-items: center; justify-content: center; }
 #open-approvals[data-pending="true"] { border-color: var(--accent); background: var(--tint); color: var(--accent); }
 .transcript-scroll { flex: 1; min-height: 6rem; overflow: auto; overscroll-behavior: contain; padding-block: 1rem; color: var(--ink); }
@@ -428,21 +453,27 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
 .composer-actions p { flex: 1 1 14rem; }
 .composer-actions .primary { margin: 0; }
 @media (max-width: 44rem), (max-height: 30rem) {
-  body:has(.layout.in-session[data-pane="transcript"]) .masthead-alerts-status,
-  body:has(.layout.in-session #children:not([hidden])) .masthead-alerts-status {
-    display: none;
-  }
-  body:has(.layout.in-session[data-pane="transcript"]) .bar,
+  /* An open session owns the screen: the masthead leaves (the session head shows the connection dot);
+     only the floating reconnect banner stays. */
+  body:has(.layout.in-session[data-pane="transcript"]) :is(.bar, .masthead-alerts-status, .identity-panel) { display: none; }
+  body:has(.layout.in-session[data-pane="transcript"]) .masthead { border-bottom: 0; }
+  body:has(.layout.in-session #children:not([hidden])) .masthead-alerts-status { display: none; }
   body:has(.layout.in-session #children:not([hidden])) .bar {
     min-height: 2.25rem; padding: max(.2rem, env(safe-area-inset-top)) .75rem .2rem;
   }
+  .session-connection {
+    display: inline-block; flex: none; width: .55rem; height: .55rem; margin-inline: .2rem;
+    border: 1px solid currentColor; color: var(--muted);
+  }
+  .session-connection[data-state="online"] { color: var(--accent); background: currentColor; }
+  .session-connection[data-state="pending"] { color: var(--warning); }
   .layout.in-session[data-pane="transcript"] .catalog { display: none; }
   .layout.in-session[data-pane="catalog"] .transcript { display: none; }
   .session-select { min-height: var(--touch-target); }
   .transcript { flex: 1; min-height: 0; height: auto; }
   .transcript-head, .transcript-nav, .work-status, #composer, .transcript-scroll { padding-inline: .75rem; }
-  .transcript-head { padding-block: .3rem .35rem; }
-  .session-bar { display: flex; align-items: center; gap: .4rem; min-width: 0; }
+  .transcript-head { padding-block: env(safe-area-inset-top) 0; }
+  .session-bar { display: flex; align-items: center; gap: .4rem; min-width: 0; min-height: var(--touch-target); }
   .back, .head-toggle { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; padding-inline: .5rem; }
   .session-heading {
     flex: 1; min-width: 0; display: flex; flex-direction: column; gap: .1rem;
@@ -452,15 +483,18 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
     font-size: .9375rem; line-height: 1.2; max-width: 100%;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .session-heading .tag { font-size: .6875rem; line-height: 1.2; }
+  .session-heading .tag { font-size: .6875rem; line-height: 1.2; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .transcript:not([data-head-open="true"]) .session-head-details,
   .transcript:not([data-head-open="true"]) #reload-history,
   .transcript:not([data-head-open="true"], [data-browsing-history="true"]) .transcript-nav {
     display: none;
   }
   .session-head-details { margin-top: .3rem; }
-  .session-actions:not(:empty) { margin-top: .3rem; gap: .35rem; flex-wrap: nowrap; overflow-x: auto; }
-  .session-actions button { flex: 1 0 auto; padding-inline: .5rem; white-space: nowrap; }
+  /* Approvals and Child agents wait under More unless something is pending; the row wraps, never clips. */
+  .session-actions:not(:empty) { margin-top: 0; gap: 0 .35rem; flex-wrap: wrap; }
+  .session-actions button { flex: 1 1 auto; margin-bottom: .35rem; padding-inline: .5rem; white-space: nowrap; }
+  .transcript:not([data-head-open="true"]) #open-children,
+  .transcript:not([data-head-open="true"]) #open-approvals:not([data-pending="true"]) { display: none; }
   .panel-trigger { display: inline-flex; align-items: center; justify-content: center; }
   #open-approvals[data-pending="true"] {
     border-color: var(--accent); background: var(--tint); color: var(--accent);
@@ -491,8 +525,13 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
     max-height: 18dvh; resize: none; padding: .5rem .55rem;
     field-sizing: content;
   }
-  .composer-actions { flex-wrap: nowrap; gap: .35rem; }
-  .composer-actions #send { flex: 1; }
+  /* One row: the draft beside Send, so the transcript keeps the screen while the keyboard is open. */
+  #composer:not([hidden]) { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .35rem; }
+  #draft { flex: 1 1 10rem; width: auto; margin-block: 0; }
+  .composer-actions { flex-shrink: 0; flex-wrap: nowrap; gap: .35rem; }
+  .composer-actions #send { flex: 0 0 auto; padding-inline: .9rem; }
+  #check-delivery { flex: 1 0 100%; }
+  #stop[aria-disabled="true"], #steer[aria-disabled="true"] { display: none; }
   .tool summary { min-height: var(--touch-target); align-items: center; }
   .tool-earlier-link { min-height: 0; min-width: 0; padding: .2rem 0; }
 
