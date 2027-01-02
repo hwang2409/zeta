@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any
 
 from ..resource_protocol import Access, ResourceMethod, require_params
@@ -26,12 +27,7 @@ def session_work(control: Any) -> dict[str, object]:
         int(control.has_pending_approvals()),
     )
     children = (
-        0
-        if loop is None
-        else len(
-            loop._background_owner.active_instance_ids
-            | loop._background_child_cancellers.keys()
-        )
+        0 if loop is None else len(loop._background_owner.active_instance_ids)
     )
     tasks = 0 if loop is None else loop.tool_registry.background_tasks.running_count
     return {
@@ -47,6 +43,7 @@ async def close_owned_session(
 ) -> dict[str, object]:
     """Close an attached or parked session owned by ``client`` immediately, no grace."""
     from ..attention_forms import detach_attention_forms
+    from ..parking import keeps_lanes
     from ..protocol import ErrorDescriptor, ProtocolError
 
     controllers = client.server.controllers
@@ -66,9 +63,7 @@ async def close_owned_session(
         )
     controllers.require_lifecycle_idle(record)
     work = session_work(record.control)
-    has_work = bool(
-        work["turn"] or work["approvals"] or work["children"] or work["tasks"]
-    )
+    has_work = record.control.holds_work() or keeps_lanes(record.control)
     if has_work and not stop_work:
         raise ProtocolError(
             ErrorDescriptor.SESSION_BUSY,
@@ -76,8 +71,6 @@ async def close_owned_session(
             {"work": work},
         )
     stopped = {"children": work["children"], "tasks": work["tasks"]}
-    if is_attached:
-        detach_attention_forms(client)
     if stop_work and (work["turn"] or work["approvals"]):
         with record.control.hold_wake_start():
             await record.control.abort("session")
@@ -86,7 +79,10 @@ async def close_owned_session(
     close_task = client.server.parking.close(record.control)
     if close_task is None:
         close_task = controllers.retire_owned(record)
-    await asyncio.shield(close_task)
+    if is_attached:
+        detach_attention_forms(client)
+    with contextlib.suppress(Exception):  # _report_close logs it; finally already freed the slot
+        await asyncio.shield(close_task)
     return {"session_id": session_id, "stopped": stopped}
 
 
@@ -107,5 +103,5 @@ async def session_close(
 
 
 METHODS = (
-    ResourceMethod("session_close", Access.CONTROLLER_WRITE, session_close),
+    ResourceMethod("session_close", Access.CONTROLLER_WRITE, session_close, since="1.2"),
 )

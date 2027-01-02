@@ -57,12 +57,16 @@ async def _until(cond: Callable[[], bool], what: str) -> None:
         raise AssertionError(f"timed out waiting for {what}") from None
 
 
+class _OfflineGatedBackend(GatedBackend):
+    model = "offline"
+
+
 @dataclass
 class CloseRun:
     tmp_path: Path
     monkeypatch: pytest.MonkeyPatch
     server: ZetaServer | None = None
-    backend: GatedBackend | None = None
+    backend: _OfflineGatedBackend | None = None
     clients: list[ReplayClient] = field(default_factory=list)
     _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(10))
 
@@ -71,7 +75,7 @@ class CloseRun:
         return self.tmp_path / "go"
 
     async def serve(self, replies: list[tuple[list[object], list[Any]]] | None = None) -> ZetaServer:
-        self.backend = GatedBackend(replies or [OK] * 6)
+        self.backend = _OfflineGatedBackend(replies or [OK] * 6)
         backend = self.backend
         self.server = replay_server(self.tmp_path, "unix", lambda *_: (backend, "offline"))
         await self.server.start()
@@ -155,7 +159,9 @@ async def row_idle_attached_legacy(run: CloseRun) -> None:
 
 async def row_busy_turn_refused_then_stop_work(run: CloseRun) -> None:
     server = await run.serve([HELD, OK])
-    client = await run.open(features=MULTI_FEATURES)
+    client = await run.open(
+        features=(*MULTI_FEATURES, "session_history_read_v1", "served_turn_end")
+    )
     sid = await run.new(client)
     await run.call(client, "send", {"text": "hold"})
     assert run.backend is not None
@@ -173,6 +179,15 @@ async def row_busy_turn_refused_then_stop_work(run: CloseRun) -> None:
     closed = await run.call(client, "session_close", {"session_id": sid, "stop_work": True})
     assert closed["result"] == {"session_id": sid, "stopped": {"children": 0, "tasks": 0}}, closed
     assert server.controllers.resident(sid) is None
+
+    # Explicit stop_work close aborts the turn with user_stop (not disconnect).
+    hist = await run.call(
+        client, "session_history_read", {"session_id": sid, "direction": "forward"}
+    )
+    turn_ends = [row for row in hist["result"]["messages"] if row.get("event") == "served_turn_end"]
+    assert len(turn_ends) == 1, hist
+    assert turn_ends[0]["data"]["reason"] == "user_stop", turn_ends[0]
+
     deleted = await run.call(client, "delete_session", {"session_id": sid})
     assert deleted["result"]["session_id"] == sid, deleted
 
@@ -234,42 +249,38 @@ async def row_busy_task_refused_then_stop_work(run: CloseRun) -> None:
 
 async def row_busy_child_refused_then_stop_work(run: CloseRun) -> None:
     server = await run.serve([HELD, OK])
-    client = await run.open(features=MULTI_FEATURES)
-    sid = await run.new(client, mode="allow")
+    client = await run.open(features=(*MULTI_FEATURES, "child_runs", "child_run_control_v1"))
+    created = await run.call(client, "new_session", {"provider": "codex"})
+    assert "result" in created, created
+    sid = created["result"]["session"]["session_id"]
+    spawned = await run.call(
+        client,
+        "child_run_spawn",
+        {"session_id": sid, "agent_type": "explore", "task": "inspect"},
+    )
+    assert "result" in spawned, spawned
+    assert run.backend is not None
+    await await_or_fail(run.backend.held[0].wait(), what="background child held")
     record = server.controllers.resident(sid)
     assert record is not None and record.runtime.loop is not None
-    owner = record.runtime.loop._background_owner
+    loop = record.runtime.loop
+    # Production registers the child in both structures under disjoint id spaces.
+    assert len(loop._background_owner.active_instance_ids) == 1
+    assert len(loop._background_child_cancellers) == 1
+    assert loop._background_owner.active_instance_ids.isdisjoint(loop._background_child_cancellers)
 
-    cancelled = asyncio.Event()
+    busy = await run.call(client, "session_close", {"session_id": sid})
+    assert busy["error"]["code"] == -32004, busy
+    assert busy["error"]["data"] == {
+        "code": "session_busy",
+        "work": {"turn": False, "approvals": 0, "children": 1, "tasks": 0},
+    }, busy
 
-    async def watch() -> None:
-        try:
-            await await_or_fail(cancelled.wait(), what="child cancelled")
-        finally:
-            owner.unregister("child:1")
-
-    watcher = asyncio.create_task(watch())
-    owner.register("child:1", cancelled.set, watcher, description="worker child")
-    try:
-        busy = await run.call(client, "session_close", {"session_id": sid})
-        assert busy["error"]["code"] == -32004, busy
-        assert busy["error"]["data"] == {
-            "code": "session_busy",
-            "work": {"turn": False, "approvals": 0, "children": 1, "tasks": 0},
-        }, busy
-
-        closed = await run.call(client, "session_close", {"session_id": sid, "stop_work": True})
-        assert closed["result"] == {"session_id": sid, "stopped": {"children": 1, "tasks": 0}}, closed
-        assert cancelled.is_set()
-        assert watcher.done()
-        assert server.controllers.resident(sid) is None
-    finally:
-        cancelled.set()
-        if not watcher.done():
-            await await_or_fail(
-                asyncio.gather(watcher, return_exceptions=True),
-                what="child watcher cleanup",
-            )
+    closed = await run.call(client, "session_close", {"session_id": sid, "stop_work": True})
+    assert closed["result"] == {"session_id": sid, "stopped": {"children": 1, "tasks": 0}}, closed
+    assert server.controllers.resident(sid) is None
+    assert not loop._background_owner.active_instance_ids
+    assert not loop._background_child_cancellers
 
 
 async def row_parked_session_busy_and_stop_work(run: CloseRun) -> None:
@@ -342,6 +353,45 @@ async def row_not_owned_and_gates(run: CloseRun) -> None:
     assert "result" in await run.call(owner, "session_close", {"session_id": a, "stop_work": True})
 
 
+async def row_refused_keeps_forms_and_cleanup_error_suppressed(run: CloseRun) -> None:
+    server = await run.serve([OK])
+    owner = await run.open(features=(*MULTI_FEATURES, "attention_form_v1"))
+    peer = await run.open(
+        features=("multi_controller", "shared_session_interaction", "session_replay_seq")
+    )
+    sid = await run.new(owner)
+    record = server.controllers.resident(sid)
+    assert record is not None and record.runtime.loop is not None
+    owner_conn = server.controllers.owner_of(record)
+    assert owner_conn is not None
+    forms = record.runtime.loop.tool_registry.mcp_forms
+    assert getattr(owner_conn, "_attention_forms", None) is forms
+
+    # Peer interaction fences close: refused close must keep attention forms attached.
+    joined = await run.call(peer, "session_interaction_join", {"session_id": sid})
+    assert "result" in joined, joined
+    refused = await run.call(owner, "session_close", {"session_id": sid})
+    assert refused["error"]["code"] == -32004, refused
+    assert refused["error"]["data"]["reason"] == "session_interaction_active", refused
+    assert getattr(owner_conn, "_attention_forms", None) is forms
+
+    # End peer interaction so close commits; inject a cleanup exception after runtime close.
+    await peer.close()
+    await _until(lambda: not server.controllers._lifecycle_fenced(record), "peer interaction released")
+    real_close = record.runtime.close
+
+    async def failing_close() -> None:
+        await real_close()
+        raise RuntimeError("cleanup boom")
+
+    # test-contract: seam injects post-close cleanup error to assert client still gets result
+    run.monkeypatch.setattr(record.runtime, "close", failing_close)
+    closed = await run.call(owner, "session_close", {"session_id": sid})
+    assert closed["result"] == {"session_id": sid, "stopped": {"children": 0, "tasks": 0}}, closed
+    assert server.controllers.resident(sid) is None
+    assert getattr(owner_conn, "_attention_forms", None) is None
+
+
 SESSION_CLOSE_ROWS: list[Callable[[CloseRun], Awaitable[None]]] = [
     row_idle_attached_multi,
     row_idle_attached_legacy,
@@ -351,6 +401,7 @@ SESSION_CLOSE_ROWS: list[Callable[[CloseRun], Awaitable[None]]] = [
     row_busy_child_refused_then_stop_work,
     row_parked_session_busy_and_stop_work,
     row_not_owned_and_gates,
+    row_refused_keeps_forms_and_cleanup_error_suppressed,
 ]
 
 
@@ -425,6 +476,23 @@ async def test_parked_limit_auto_closes_lru_idle_and_never_busy(
             lambda: not parked_b.control.holds_work() and not parked_c.control.holds_work(),
             "B and C become idle while parked",
         )
+        # Failing swap (peer interaction fences outgoing D) must not close idle parked B.
+        peer = await run.open(
+            features=("multi_controller", "shared_session_interaction", "session_replay_seq")
+        )
+        assert "result" in await run.call(peer, "session_interaction_join", {"session_id": d})
+        fenced = await run.call(client, "new_session", {"provider": "codex"})
+        assert fenced["error"]["code"] == -32004, fenced
+        assert fenced["error"]["data"]["reason"] == "session_interaction_active", fenced
+        assert server.controllers.resident(b) is not None
+        assert [
+            row["session_id"] for row in (await run.call(client, "status"))["result"]["parked_sessions"]
+        ] == [a, b, c]
+        await peer.close()
+        record_d = server.controllers.resident(d)
+        assert record_d is not None
+        await _until(lambda: not server.controllers._lifecycle_fenced(record_d), "peer left D")
+
         # New attach while D is busy must auto-close B (LRU idle), never busy A, and keep C!
         e = await run.new(client)
         assert server.controllers.resident(b) is None

@@ -392,7 +392,7 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'session rows add `preview` (at most 160 code points) and `cwd`'
     ),
     FeatureDescriptor.SESSION_CLOSE_V1: (
-        'adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked '
+        'protocol 1.2: adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked '
         'session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature)'
     ),
 }

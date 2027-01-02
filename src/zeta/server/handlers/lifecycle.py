@@ -183,23 +183,14 @@ async def _session_swap(
     server = self.server
     outgoing = controller.control
     multi = server.controllers.controller_mode == "multi"
-    if not multi and park and keeps_resident(outgoing):
-        await server.parking.make_room(self)
-    elif multi and "session_park" in self.features:
-        current = server.controllers.session_of(self)
-        if (
-            current is not None
-            and current.runtime.opened is not None
-            and not current.control.unhealthy()
-            and current.runtime.session_id != target_id
-            and keeps_resident(current.control)
-        ):
-            await server.parking.make_room(self)
     if not multi and (not park or not keeps_resident(outgoing)):
         with outgoing.reserve_session_swap(), stage_attention_forms(self, outgoing):
             server.connections.replay_session_replaced()
             yield None, _Outgoing()
         return
+    if multi and target_id is not None:
+        server.controllers.acquisition_target(self, target_id, reconnect=False)
+    await server.parking.make_room_for(self, None, target_id=target_id)
     # Keep the outgoing charge and incoming use across setup and rollback.
     with (
         _outgoing(self, target_id) if multi else contextlib.nullcontext(_Outgoing()) as leaving,
@@ -761,17 +752,9 @@ async def _resume_resident(
     acquisition = None
     target_use = None
     try:
-        if "session_park" in self.features:
-            current = self.server.controllers.session_of(self)
-            if (
-                current is not None
-                and current is not resident
-                and current.runtime.opened is not None
-                and not current.control.unhealthy()
-                and current.runtime.session_id != session_id
-                and keeps_resident(current.control)
-            ):
-                await self.server.parking.make_room(self, target=resident)
+        self.server.controllers.acquisition_target(self, session_id, reconnect=True)
+        _check_live_bindings(resident.control, bindings)
+        await self.server.parking.make_room_for(self, resident)
         with _outgoing(self, session_id, resident) as leaving:
             acquisition = self.server.controllers.reserve_existing(self, session_id)
             target_use = self.server.controllers.use_acquisition(acquisition)
@@ -1006,6 +989,38 @@ async def _resolve_id(controller: SessionUse | SessionController, session_id: st
         ) from exc
 
 
+def _check_live_bindings(
+    control: Any,
+    bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
+) -> tuple[
+    tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
+    frozenset[str] | None,
+]:
+    if bindings is None:
+        return None, None
+    headers, configs = bindings
+    # an idle session takes new bindings, as a reopen does
+    idle = not control.holds_work()
+    rebound = frozenset(headers) if idle else None
+    if not idle and (
+        not control._mcp_binding_required
+        or frozenset(headers) != control._mcp_binding_servers
+    ):
+        raise ProtocolError(
+            ErrorDescriptor.INVALID_PARAMS,
+            "mcp_bindings must match the active session",
+        )
+    if not control._active_mcp_bindings or (idle and control._active_mcp_bindings != headers):
+        return (headers, configs), rebound
+    if control._active_mcp_bindings != headers:
+        # A running tool call may hold the current headers; swap them only when idle.
+        raise ProtocolError(
+            ErrorDescriptor.OPERATION_BUSY,
+            "mcp_bindings cannot change during a live turn",
+        )
+    return None, rebound
+
+
 async def _attach_live_turn(
     self,
     bindings: tuple[dict[str, dict[str, str]], dict[str, MCPServerConfig]] | None,
@@ -1022,30 +1037,7 @@ async def _attach_live_turn(
     a reopen: the turn, its approvals and children stay; only this connection's
     bindings are re-supplied."""
     control = (parked or controller).control
-    reattach = None
-    rebound = None
-    if bindings is not None:
-        headers, configs = bindings
-        # an idle session takes new bindings, as a reopen does
-        idle = not control.holds_work()
-        if idle:
-            rebound = frozenset(headers)
-        elif (
-            not control._mcp_binding_required
-            or frozenset(headers) != control._mcp_binding_servers
-        ):
-            raise ProtocolError(
-                ErrorDescriptor.INVALID_PARAMS,
-                "mcp_bindings must match the active session",
-            )
-        if not control._active_mcp_bindings or (idle and control._active_mcp_bindings != headers):
-            reattach = (headers, configs)
-        elif control._active_mcp_bindings != headers:
-            # A running tool call may hold the current headers; swap them only when idle.
-            raise ProtocolError(
-                ErrorDescriptor.OPERATION_BUSY,
-                "mcp_bindings cannot change during a live turn",
-            )
+    reattach, rebound = _check_live_bindings(control, bindings)
     if limits is not None:
         await _configure_resident_budget(control, limits, policy, assignment_limit)
     if parked is not None:

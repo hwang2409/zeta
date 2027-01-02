@@ -19564,7 +19564,7 @@
         ],
         "type": "object"
       },
-      "since": "1.0"
+      "since": "1.2"
     },
     "session_compact": {
       "access": "session_mutation",

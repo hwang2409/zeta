@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .connections import last_turn_outcome
 from .protocol import EventDescriptor
@@ -130,6 +130,42 @@ class ParkedPairs:
             after=task,
         )
         return task
+
+    async def make_room_for(
+        self,
+        client: Any,
+        target: SessionController | None = None,
+        *,
+        target_id: str | None = None,
+    ) -> None:
+        """Before a swap that parks ``client``'s current session would exceed
+        the parked limit, verify outgoing park preconditions and auto-close
+        its least recently used idle parked session."""
+        if "session_park" not in client.features:
+            return
+        controllers = self._controllers
+        multi = controllers.controller_mode == "multi"
+        current = controllers.session_of(client) if multi else controllers.attached()
+        if current is None or current is target or current.runtime.opened is None:
+            return
+        resolved_target_id = (
+            target_id
+            if target_id is not None
+            else (
+                target.runtime.session_id
+                if target is not None and target.runtime.opened is not None
+                else None
+            )
+        )
+        if current.runtime.session_id == resolved_target_id:
+            return
+        if multi:
+            controllers.require_lifecycle_idle(current)
+            if current.control.unhealthy():
+                return
+        if not keeps_resident(current.control):
+            return
+        await self.make_room(client, target=target)
 
     async def make_room(
         self, connection: object, *, target: SessionController | None = None

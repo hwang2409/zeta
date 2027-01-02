@@ -686,7 +686,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
-| `session_close` | `1.0` | `session_close_v1` | `controller_write` | no |
+| `session_close` | `1.2` | `session_close_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -1514,8 +1514,9 @@ immediate `delete_session` succeeds without `active_session`.
   in reconnect grace, or an unknown id), the server returns `-32003` with
   `data.code: "session_not_owned"`.
 - If the session has running work (an active turn, pending approval, running
-  background child, or running background task) and `stop_work` is omitted or
-  `false`, the server returns `-32004` with `data.code: "session_busy"` and
+  background child, running background task, pending task exit delivery, or
+  live role lanes) and `stop_work` is omitted or `false`, the server returns
+  `-32004` with `data.code: "session_busy"` and
   `data.work: {"turn": <bool>, "approvals": <n>, "children": <n>, "tasks": <n>}`.
 - With `stop_work: true`, the server aborts any active turn and pending
   approvals and runs the normal session close (stopping background children and
@@ -6895,7 +6896,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 | `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |
 | `state_sessions_query_v1` | `state_read_v1` | none | `state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and session rows add `preview` (at most 160 code points) and `cwd` |
-| `session_close_v1` | none | none | adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature) |
+| `session_close_v1` | none | none | protocol 1.2: adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

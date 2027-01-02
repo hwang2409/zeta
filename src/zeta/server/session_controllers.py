@@ -872,8 +872,30 @@ class SessionControllers:
                 {"reason": "parked_limit", "parked": held},
             )
 
+    def _held_parked(
+        self, connection: object, target: SessionController | None = None
+    ) -> list[str]:
+        """The parked and closing session ids charged to ``connection``, excluding ``target``."""
+        if self._controller_mode == "multi":
+            return [
+                held.closing_session_id if held.closing_session_id is not None else held.runtime.session_id
+                for held in self._records.values()
+                if held.parked_by is connection and held is not target
+            ]
+        return [
+            *(sid for sid, record in self._parked.items() if record is not target),
+            *(
+                record.closing_session_id
+                for record in self._records.values()
+                if record is not target
+                and record.closing
+                and record is not self._attached
+                and record.closing_session_id
+            ),
+        ]
+
     def require_legacy_parked_room(self) -> None:
-        self._require_parked_room([*self._parked, *self.closing_session_ids()])
+        self._require_parked_room(self._held_parked(None))
 
     def session_of(self, connection: object) -> SessionController | None:
         """The connection's committed session record, or None."""
@@ -888,10 +910,7 @@ class SessionControllers:
         self._require_open()
         self.require_lifecycle_idle(record)
         assert record.parked_by is None
-        self._require_parked_room([
-            held.closing_session_id if held.closing_session_id is not None else held.runtime.session_id
-            for held in self._records.values() if held.parked_by is connection and held is not target
-        ])
+        self._require_parked_room(self._held_parked(connection, target))
         record.parked_by = connection
         try:
             yield
@@ -1007,30 +1026,19 @@ class SessionControllers:
     ) -> SessionController | None:
         """When ``connection`` is at ``MAX_PARKED_RECORDS``, return its least
         recently used idle parked record to auto-close; ``None`` otherwise."""
-        if self._frozen:
+        if self._frozen or len(self._held_parked(connection, target)) < MAX_PARKED_RECORDS:
             return None
-        if self._controller_mode == "multi":
-            held_count = sum(
-                1 for record in self._records.values()
-                if record.parked_by is connection and record is not target
-            )
-        else:
-            held_count = sum(
-                1 for record in self._records.values()
-                if (
-                    record in self._parked.values()
-                    or (record.closing and record is not self._attached and record.closing_session_id)
-                )
-                and record is not target
-            )
-        if held_count < MAX_PARKED_RECORDS:
-            return None
-        for record in self.parked_records(connection):
-            if record is target or record.closing:
-                continue
-            if self.parked_can_retire(record.control) and is_idle(record):
-                return record
-        return None
+        return next(
+            (
+                record
+                for record in self.parked_records(connection)
+                if record is not target
+                and not record.closing
+                and self.parked_can_retire(record.control)
+                and is_idle(record)
+            ),
+            None,
+        )
 
     def closing_session_ids(self) -> list[str]:
         """The sessions of detached records still closing."""
