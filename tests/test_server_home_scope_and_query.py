@@ -500,3 +500,112 @@ def test_state_sessions_query_bounded_on_large_transcript(tmp_path: Path) -> Non
     )
     assert [row["session_id"] for row in unfiltered["items"]] == [sid]
     assert unfiltered["items"][0]["preview"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["home", "launch"])
+async def test_state_session_groups_table(tmp_path: Path, mode: str) -> None:
+    """state_session_groups: readable sessions grouped by project, newest group first, with count,
+    latest_ns, and the newest rows; group paging, no_project paging, launch scope, and gating."""
+    home = tmp_path / "home"
+    alpha = tmp_path / "alpha"
+    beta = tmp_path / "beta"
+    loose = tmp_path / "loose"
+    for path in (alpha, beta, loose):
+        path.mkdir()
+    server = ZetaServer(
+        home=home, cwd=alpha, provider="codex", socket_path=short_socket_path(tmp_path),
+        backend_factory=lambda provider, model, _home: (FakeBackend([]), model or "offline"),
+        read_scope=mode,
+    )
+    (server.home / "settings.toml").write_text("[retention]\ndays = 0\n")
+
+    def seed() -> dict[str, Any]:
+        registry = server.manager.project_registry
+        assert registry is not None
+        proj_a = registry.create_project("alpha", "repo", str(alpha.resolve())).project_id
+        proj_b = registry.create_project("beta", "repo", str(beta.resolve())).project_id
+        ids: dict[str, Any] = {"proj_a": proj_a, "proj_b": proj_b}
+        # creation order sets updated_at: newest group is loose (l2), then beta (b1), then alpha (a3)
+        for key, cwd, project in (
+            ("a1", alpha, proj_a), ("a2", alpha, proj_a), ("a3", alpha, proj_a),
+            ("l1", loose, None), ("b1", beta, proj_b), ("l2", loose, None),
+        ):
+            opened = server.manager.create(
+                provider="codex", model="offline", cwd=cwd, project_id=project, name=key, auto_project=False,
+            )
+            opened.store.close()
+            ids[key] = opened.metadata.session_id
+        return ids
+
+    ids = await asyncio.to_thread(seed)
+    writers: list[asyncio.StreamWriter] = []
+    features = ["multi_controller", "state_read_v1", "state_sessions_query_v1", "state_session_groups_v1"]
+    try:
+        await server.start()
+        client, hello = await _connect(server, writers, features=features)
+        assert "state_session_groups_v1" in hello["capabilities"]["features"]
+
+        def shape(items: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+            return [
+                (item["project_id"], item["name"], item["session_count"], [row["title"] for row in item["sessions"]])
+                for item in items
+            ]
+
+        reply = await client.request("g", "state_session_groups", {"rows": 2})
+        result = reply["result"]
+        expected_all = [
+            (None, None, 2, ["l2", "l1"]),
+            (ids["proj_b"], "beta", 1, ["b1"]),
+            (ids["proj_a"], "alpha", 3, ["a3", "a2"]),
+        ]
+        if mode == "home":
+            assert shape(result["items"]) == expected_all, result
+            assert result["next_cursor"] is None
+            latest = [item["latest_ns"] for item in result["items"]]
+            assert latest == sorted(latest, reverse=True) and latest[0] > 0
+            assert {"preview", "cwd", "in_scope"} <= result["items"][0]["sessions"][0].keys()
+
+            # one group per page; the cursor walks the same order and ends
+            seen = []
+            cursor = None
+            for _ in range(4):
+                page = (await client.request("gp", "state_session_groups", {
+                    "rows": 2, "limit": 1, **({"cursor": cursor} if cursor else {}),
+                }))["result"]
+                seen.extend(shape(page["items"]))
+                cursor = page["next_cursor"]
+                if cursor is None:
+                    break
+            assert seen == expected_all
+            # a cursor is bound to its rows value
+            first = (await client.request("g1", "state_session_groups", {"rows": 2, "limit": 1}))["result"]
+            bad = await client.request("gb", "state_session_groups", {"rows": 3, "cursor": first["next_cursor"]})
+            assert bad["error"]["code"] == -32602, bad
+
+            # no_project pages the no-project group; it does not combine with project_id
+            loose_rows = (await client.request("np", "state_sessions", {"no_project": True}))["result"]["items"]
+            assert [row["title"] for row in loose_rows] == ["l2", "l1"]
+            paged = (await client.request("np1", "state_sessions", {"no_project": True, "limit": 1}))["result"]
+            rest = (await client.request("np2", "state_sessions", {
+                "no_project": True, "limit": 1, "cursor": paged["next_cursor"],
+            }))["result"]
+            assert [row["title"] for row in paged["items"] + rest["items"]] == ["l2", "l1"]
+            mixed = await client.request("npx", "state_sessions", {"no_project": True, "project_id": ids["proj_a"]})
+            assert mixed["error"]["code"] == -32602, mixed
+        else:
+            # launch scope: only the launch project's group
+            assert shape(result["items"]) == [expected_all[2]], result
+
+        for params in ({"rows": 0}, {"rows": 21}, {"limit": 0}, {"extra": 1}):
+            invalid = await client.request("gi", "state_session_groups", params)
+            assert invalid["error"]["code"] == -32602, (params, invalid)
+
+        # without the feature: no method, and state_sessions refuses no_project
+        plain, _ = await _connect(server, writers, features=["multi_controller", "state_read_v1", "state_sessions_query_v1"])
+        missing = await plain.request("gm", "state_session_groups", {})
+        assert "error" in missing, missing
+        refused = await plain.request("nr", "state_sessions", {"no_project": True})
+        assert refused["error"]["code"] == -32602, refused
+    finally:
+        await close_serve(server, *writers)

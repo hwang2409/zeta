@@ -399,6 +399,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and '
         'session rows add `preview` (at most 160 code points) and `cwd`'
     ),
+    FeatureDescriptor.STATE_SESSION_GROUPS_V1: (
+        'adds read-only `state_session_groups {rows?, limit?, cursor?}`: readable sessions grouped by project, '
+        'newest group first, each with `session_count`, `latest_ns`, and its newest `rows` sessions; '
+        '`state_sessions` accepts `no_project: true`; see [session state](#session-state-state_read_v1-feature)'
+    ),
     FeatureDescriptor.SESSION_CLOSE_V1: (
         'protocol 1.2: adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked '
         'session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature)'

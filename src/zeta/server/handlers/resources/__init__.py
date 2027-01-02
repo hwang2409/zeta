@@ -46,6 +46,19 @@ usage = SimpleNamespace(
     FEATURE="usage_read_v1", METHODS=(ResourceMethod("usage_query", Access.CONTROLLER_READ, _usage_query),),
 )
 
+async def _state_session_groups(client, request_id, params, controller):
+    # imported here: handlers/state.py imports serve's protocol table, which collects these families
+    from ..state import state_session_groups
+
+    return await state_session_groups(client, request_id, params, controller)
+
+
+# state_session_groups_v1: the sessions home's per-project summary page; its adapter is handlers/state.py.
+session_groups = SimpleNamespace(
+    FEATURE="state_session_groups_v1",
+    METHODS=(ResourceMethod("state_session_groups", Access.READ, _state_session_groups),),
+)
+
 # upgrade_v1 lives in handlers/upgrade.py, beside resources/, to keep this directory in its file limit.
 FAMILIES = (
     attention_forms,
@@ -82,4 +95,5 @@ FAMILIES = (
     folder_complete,
     upgrade,
     session_close,
+    session_groups,
 )

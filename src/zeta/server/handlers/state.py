@@ -8,7 +8,7 @@ from ..read_home_state import (
     settings_page,
     storage_page,
 )
-from ..read_sessions import read_session_page
+from ..read_sessions import read_session_groups, read_session_page
 from ..session_visibility import list_scope
 
 
@@ -61,6 +61,7 @@ async def _session_read(client, request_id, params, method, *, collection=None, 
     # by-id reads check visibility; the session list only flags each row's scope
     in_scope = collection is None and not detail and "session_in_scope" in client.features
     session_query = collection is None and not detail and "state_sessions_query_v1" in client.features
+    session_groups = collection is None and not detail and SESSION_GROUPS_FEATURE in client.features
     read_scope = (lambda: list_scope(server)) if in_scope else server.read_scope
 
     try:
@@ -68,7 +69,24 @@ async def _session_read(client, request_id, params, method, *, collection=None, 
             server.home, method, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
             collection=collection, detail=detail, read_scope=read_scope,
             registry=server.manager.project_registry, in_scope=in_scope,
-            attention_card=_attention_card(client), session_query=session_query,
+            attention_card=_attention_card(client), session_query=session_query, session_groups=session_groups,
+        ))
+    except InvalidParams:
+        raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None
+    except TooLarge:
+        raise ProtocolError(ErrorDescriptor.RESULT_TOO_LARGE, "result exceeds frame limit") from None
+
+
+SESSION_GROUPS_FEATURE = "state_session_groups_v1"  # resources/__init__.py negotiates it
+
+
+async def state_session_groups(client, request_id, params, controller):
+    server = client.server
+    snapshot = server.session_statuses()
+    try:
+        return await client.connections.run_blocking(lambda: read_session_groups(
+            server.home, params, lambda result: client.codec.response_fits(request_id, result), snapshot,
+            scope=list_scope(server), registry=server.manager.project_registry,
         ))
     except InvalidParams:
         raise ProtocolError(ErrorDescriptor.INVALID_STATE_PARAMS, "invalid params") from None

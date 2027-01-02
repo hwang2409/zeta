@@ -12820,6 +12820,13 @@
       "implies": [],
       "requires": []
     },
+    "state_session_groups_v1": {
+      "implies": [],
+      "requires": [
+        "state_read_v1",
+        "state_sessions_query_v1"
+      ]
+    },
     "state_sessions_query_v1": {
       "implies": [],
       "requires": [
@@ -21893,6 +21900,110 @@
       },
       "since": "1.0"
     },
+    "state_session_groups": {
+      "access": "read",
+      "control_lane": false,
+      "feature": "state_session_groups_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "rows": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "as_of_ns": {
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "latest_ns": {
+                  "type": "integer"
+                },
+                "name": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "project_id": {
+                  "anyOf": [
+                    {
+                      "pattern": "^p_[0-9a-f]{32}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "session_count": {
+                  "type": "integer"
+                },
+                "sessions": {
+                  "items": {
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "latest_ns",
+                "name",
+                "project_id",
+                "session_count",
+                "sessions"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "as_of_ns",
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
+    },
     "state_sessions": {
       "access": "read",
       "control_lane": false,
@@ -21914,6 +22025,9 @@
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
+          },
+          "no_project": {
+            "type": "boolean"
           },
           "project_id": {
             "anyOf": [
