@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ._unix_permissions import prepare_socket_directory
+from .locking._lease_release import release_later
 
 _LOG = logging.getLogger(__name__)
 
@@ -225,8 +226,9 @@ class WakeSubscription:
         self._callback = callback
         self._loop = loop
         self._closed = False
+        # A finalizer can run inside any held lock: it only queues the release.
         self._finalizer = (
-            weakref.finalize(self, _forget, host) if host is not None else None
+            weakref.finalize(self, release_later, _forget, host) if host is not None else None
         )
 
     @property
@@ -544,7 +546,10 @@ def _release(path: Path, identity: _Key) -> None:
 
 
 def _forget(host: _Host) -> None:
-    """A subscription was collected without ``aclose`` (a leaked loop)."""
+    """A subscription was collected without ``aclose`` (a leaked loop).
+
+    Runs from ``drain_releases`` at a safe point, never inside the finalizer.
+    """
     with _lock:
         remaining = host.live_subs()
         host.subs = tuple(weakref.ref(sub) for sub in remaining)
@@ -554,7 +559,7 @@ def _forget(host: _Host) -> None:
             del _hosts[host.key]
         release = _close_socket(host, None)
     if release is not None:
-        _unlink_if_owned(*release)
+        _release(*release)
 
 
 # -- pace ----------------------------------------------------------------------

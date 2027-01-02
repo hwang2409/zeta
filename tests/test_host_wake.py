@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import gc
 import os
 import shutil
 import socket
@@ -20,6 +21,7 @@ from tests.support.owned import await_or_fail, hang_guard
 from zeta import host_wake
 from zeta._unix_permissions import private_temp_parent
 from zeta.host_wake import PollPace, WakeTopic
+from zeta.locking._lease_release import drain_releases
 
 pytestmark = pytest.mark.platform
 
@@ -131,20 +133,33 @@ def _own_socket(home: Path) -> Path:
 
 
 def _flood(path: Path, payload: bytes) -> int:
-    """Send ``payload`` without yielding to the loop until the queue is full."""
-    sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    sender.setblocking(False)
+    """Fill the receiver's queue without yielding to the loop.
+
+    One sender can stop on its own send buffer first (Linux), so each round
+    uses a fresh sender until a fresh sender's first datagram is refused: then
+    the receiver queue itself is full.
+    """
+    senders: list[socket.socket] = []
     sent = 0
     try:
-        while sent < 10_000:
-            try:
-                sender.sendto(payload, os.fspath(path))
-            except OSError as exc:
-                assert exc.errno in {errno.EAGAIN, errno.ENOBUFS}, exc
+        while len(senders) < 200:
+            sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sender.setblocking(False)
+            senders.append(sender)
+            round_sent = 0
+            while round_sent < 10_000:
+                try:
+                    sender.sendto(payload, os.fspath(path))
+                except OSError as exc:
+                    assert exc.errno in {errno.EAGAIN, errno.ENOBUFS}, exc
+                    break
+                round_sent += 1
+            if round_sent == 0:
                 return sent
-            sent += 1
+            sent += round_sent
     finally:
-        sender.close()
+        for sender in senders:
+            sender.close()
     raise AssertionError("the receiver queue never filled")
 
 
@@ -324,12 +339,19 @@ async def test_a_stale_socket_with_our_pid_is_replaced(short_home, subscriptions
     stale = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     stale.bind(os.fspath(path))
     stale.close()
-    stale_inode = path.lstat().st_ino
 
-    sub = await subscriptions(short_home, WakeTopic.INBOX, _Calls())
+    inbox = _Calls()
+    sub = await subscriptions(short_home, WakeTopic.INBOX, inbox)
 
     assert sub.live
-    assert path.lstat().st_ino != stale_inode
+    # Linux can reuse the freed inode number, so prove the replacement by delivery:
+    # the stale file refused every datagram, the new socket delivers one.
+    sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sender.sendto(bytes((int(WakeTopic.INBOX),)), os.fspath(path))
+    finally:
+        sender.close()
+    await inbox.reach(1, "wake through the replaced socket")
 
 
 @pytest.mark.asyncio
@@ -528,6 +550,19 @@ async def test_subscribe_and_aclose_do_their_filesystem_work_off_the_loop(short_
     assert not _own_socket(short_home).exists()
     assert seen["prepare"] != loop_thread
     assert seen["unlink"] != loop_thread
+
+
+def test_a_leaked_subscription_is_released_at_a_safe_point_not_in_its_finalizer(short_home) -> None:
+    async def leak() -> None:
+        sub = await host_wake.subscribe(short_home, WakeTopic.INBOX, lambda: None)
+        assert sub.live
+
+    asyncio.run(leak())  # the loop closes with the subscription never closed
+    gc.collect()
+    # The finalizer only queued the release: the socket is still bound.
+    assert _own_socket(short_home).exists()
+    drain_releases()
+    assert not _own_socket(short_home).exists()
 
 
 # -- pace ------------------------------------------------------------------------
