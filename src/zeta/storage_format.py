@@ -80,7 +80,7 @@ class StorageFeature(StrEnum):
     INBOX_RETIREMENT = "inbox_retirement"  # operator-retired inbox rows kept as a replay fence
     CHILD_CANCEL_REASON = "child_cancel_reason"  # cancel reason and retained-worktree handoff
     COMPACT_COMPLETION_MIRROR = "compact_completion_mirror"  # root mirrors point at the receipt
-    WEB_DEVICES = "web_devices"  # run/web-devices.json: hashed device tokens and pairing codes
+    WEB_DEVICES = "web_devices"  # run/web-devices.json: tailnet devices of the web app, signed-out flags
     ACCOUNT_POOL = "account_pool"  # accounts/pool.json, pool.wake
     # child_hold notices for a failover child waiting on a refused login or model
     ACCOUNT_FAILOVER = "account_failover"

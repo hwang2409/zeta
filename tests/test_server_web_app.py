@@ -17,11 +17,21 @@ from tests.test_server_websocket import _read_http_headers, close_serve
 from zeta.cli.main import build_parser
 from zeta.server import ZetaServer
 from zeta.server.web import _ASSETS, validate_web_origin
+from zeta.server.web import access as web_access
+from zeta.web_devices import TailnetNode
 
 _PROXY = "https://machine.tail123.ts.net"
 _LOGIN = "owner@example.com"
 _FEATURES = ["multi_controller", "serve_observers", "list_sessions_paging", "session_in_scope"]
 pytestmark = pytest.mark.platform
+
+
+@pytest.fixture(autouse=True)
+def _whois(monkeypatch):
+    """Answer ``tailscale whois`` for the one fake tailnet client, so no test runs the real CLI."""
+    node = TailnetNode("nPhone1CNTRL", "phone", _LOGIN)
+    # test-contract: seam tailscale whois for the fake client address 100.64.0.9
+    monkeypatch.setattr(web_access, "tailnet_node", {"100.64.0.9": node}.get)
 
 
 async def _fetch(port: int, request: str, *, method: str = "GET", headers: str = ""):

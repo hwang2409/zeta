@@ -1,4 +1,5 @@
-"""Smoke: live tab driven into refusal via allowed_logins + serve restart, reconnect UX, and styled 403 pages."""
+"""Smoke: devices view and sign-out (4401), live tab driven into refusal via allowed_logins + serve restart,
+reconnect UX, and styled 403 pages."""
 
 from __future__ import annotations
 
@@ -23,6 +24,15 @@ from cryptography.x509.oid import NameOID
 PROXY_HOST = "smoke.tail123.ts.net"
 WRONG_LOCAL_HOST = "wrong.local"
 TAILNET_LOGIN = "alice@example.com"
+SMOKE_NODE = "nSmoke1CNTRL"
+# a stand-in `tailscale` CLI on serve's PATH: whois names the proxy's client address as one tailnet node
+_FAKE_TAILSCALE = f"""#!/bin/sh
+if [ "$1" = whois ] && [ "$2" = --json ] && [ "$3" = 100.64.0.9 ]; then
+  printf '%s\\n' '{{"Node": {{"StableID": "{SMOKE_NODE}", "ComputedName": "smoke-phone"}}, "UserProfile": {{"LoginName": "{TAILNET_LOGIN}"}}}}'
+  exit 0
+fi
+exit 1
+"""
 
 
 def _free_port() -> int:
@@ -205,10 +215,14 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
         proxy.start()
         proxy_origin = f"https://{PROXY_HOST}:{proxy.port}"
         server_path = Path(sys.executable).with_name("zeta")
+        fake_bin = home / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "tailscale").write_text(_FAKE_TAILSCALE)
+        (fake_bin / "tailscale").chmod(0o755)
         env = {
             "HOME": str(home),
             "ZETA_HOME": str(zeta_home),
-            "PATH": f"{server_path.parent}:/usr/bin:/bin",
+            "PATH": f"{fake_bin}:{server_path.parent}:/usr/bin:/bin",
             "XDG_CONFIG_HOME": str(home / "config"),
             "XDG_CACHE_HOME": str(home / "cache"),
         }
@@ -267,6 +281,48 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 )
                 assert abs(alerts_left - bar_left) < 1.5, f"alerts-status misaligned: {alerts_left} vs {bar_left}"
 
+                # Devices: the masthead opens the list; signing this device out closes its socket with 4401,
+                # shows the signed-out page with no retry loop, and allowing it again restores access.
+                page.locator("#open-devices").click()
+                expect(page.locator("#devices")).to_be_visible()
+                rows = page.locator("#devices-rows .device-row")
+                expect(rows).to_have_count(2)
+                expect(rows.nth(0)).to_contain_text("This Mac")
+                expect(rows.nth(0)).to_contain_text("Cannot be signed out")
+                phone = page.locator(f'#devices-rows [data-device="{SMOKE_NODE}"]')
+                expect(phone).to_contain_text("smoke-phone")
+                expect(phone).to_contain_text("This device")
+                expect(phone).to_contain_text(TAILNET_LOGIN)
+                page.screenshot(path=shots / "devices.png")
+                phone.get_by_role("button", name="Sign out").click()
+                expect(phone).to_contain_text("Sign out this device?")
+                expect(phone.get_by_role("button", name="Sign out")).to_be_focused()
+                opened: list[str] = []
+                page.on("websocket", lambda ws: opened.append(ws.url))
+                phone.get_by_role("button", name="Sign out").click()
+                expect(page.locator("#refused")).to_be_visible(timeout=15000)
+                expect(page.locator("#refused-title")).to_have_text("Signed out")
+                expect(page.locator("#refused-text")).to_have_text(
+                    "This device was signed out on smoke. Ask the owner to allow it again."
+                )
+                expect(page.locator("#devices")).to_be_hidden()
+                page.screenshot(path=shots / "signed-out.png")
+                page.wait_for_timeout(3000)
+                assert not opened, f"a signed-out tab reconnected: {opened}"
+                signed_out = page.reload()
+                assert signed_out is not None and signed_out.status == 403
+                expect(page.get_by_role("heading", name="Signed out")).to_be_visible()
+                expect(page.locator("main")).to_contain_text("This device was signed out on smoke.")
+                page.screenshot(path=shots / "server-403-signed-out.png")
+                subprocess.run(
+                    [str(server_path), "serve", "devices", "allow", SMOKE_NODE],
+                    env=env, check=True, capture_output=True, timeout=30,
+                )
+                page.goto(f"{proxy_origin}/")
+                expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+                assert not csp_errors, f"unexpected CSP errors: {csp_errors}"
+                assert not page_errors, f"unexpected page errors: {page_errors}"
+
                 # Stop serve to check m3 (identity kept), m4 (Retry now keeps focus), m5 (masthead banner),
                 # M2 (visible cap <= 5 s), and n2 (neutral severity).
                 _stop_serve(server)
@@ -315,7 +371,8 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 expect(page.locator("main")).to_contain_text("[web] allowed_logins")
                 retry_link = page.get_by_role("link", name="Retry")
                 expect(retry_link).to_be_visible()
-                assert css_statuses == [200], f"expected /web/refused.css 200, got {css_statuses}"
+                # 304: the signed-out page above already loaded it, so the browser revalidates its copy
+                assert css_statuses in ([200], [304]), f"expected /web/refused.css 200 or 304, got {css_statuses}"
                 assert page.evaluate("() => getComputedStyle(document.querySelector('a.button')).textDecorationLine") == "none"
                 assert not csp_errors, f"unexpected CSP errors on 403 page: {csp_errors}"
                 page.screenshot(path=shots / "server-403-tailnet.png")
