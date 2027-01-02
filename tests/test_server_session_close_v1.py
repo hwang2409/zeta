@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.replay_transport import (
     ReplayClient,
     connect_replay,
@@ -50,7 +50,7 @@ OK = ([TextContent("ok")], [TextContent("ok")])
 
 async def _until(cond: Callable[[], bool], what: str) -> None:
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(hang_guard()):
             while not cond():
                 await asyncio.sleep(0)
     except TimeoutError:
@@ -244,7 +244,7 @@ async def row_busy_child_refused_then_stop_work(run: CloseRun) -> None:
 
     async def watch() -> None:
         try:
-            await cancelled.wait()
+            await await_or_fail(cancelled.wait(), what="child cancelled")
         finally:
             owner.unregister("child:1")
 
@@ -266,7 +266,10 @@ async def row_busy_child_refused_then_stop_work(run: CloseRun) -> None:
     finally:
         cancelled.set()
         if not watcher.done():
-            await asyncio.gather(watcher, return_exceptions=True)
+            await await_or_fail(
+                asyncio.gather(watcher, return_exceptions=True),
+                what="child watcher cleanup",
+            )
 
 
 async def row_parked_session_busy_and_stop_work(run: CloseRun) -> None:
@@ -443,6 +446,7 @@ async def test_parked_limit_auto_closes_lru_idle_and_never_busy(
 
         # 3) Start an idle close of C that blocks in runtime.close while A, D, and E are busy:
         # a new attach awaits C's in-flight close and succeeds instead of returning parked_limit.
+        # test-contract: seam restores the deferred idle-check seam before phase 3
         monkeypatch.setattr(server.parking, "_check", original_check)
         await run.call(client, "send", {"text": "turn-4"})
         await await_or_fail(run.backend.held[4].wait(), what="turn 4 held")
