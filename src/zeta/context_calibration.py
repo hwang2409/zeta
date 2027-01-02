@@ -11,7 +11,7 @@ from .core.store._rows import ContextCalibrationRecord
 from .protocol.usage import PERSISTED_USAGE_KEYS
 
 _ALPHA = 0.5
-_MIN_RATIO = 1.0
+_MIN_RATIO = 0.3
 _MAX_RATIO = 2.0
 
 
@@ -59,6 +59,27 @@ class ContextCalibration:
 
         self._observe(estimated_prompt_tokens, provider_prompt_tokens)
         self.provider_token_total = provider_prompt_tokens
+        return self.provider_budgets
+
+    def calibrate_overflow(
+        self,
+        estimated_prompt_tokens: int,
+        provider_prompt_tokens: int | None,
+    ) -> ProviderContextBudgets:
+        """Tighten calibration immediately after a provider context overflow."""
+
+        if provider_prompt_tokens and provider_prompt_tokens > 0:
+            if estimated_prompt_tokens > 0:
+                observed = min(
+                    _MAX_RATIO,
+                    max(_MIN_RATIO, provider_prompt_tokens / estimated_prompt_tokens),
+                )
+                self.ratio = max(self.ratio, observed)
+                self.has_measurement = True
+            self.provider_token_total = provider_prompt_tokens
+        elif self.ratio < 1.0:
+            self.ratio = 1.0
+            self.has_measurement = True
         return self.provider_budgets
 
     @property

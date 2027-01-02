@@ -1282,6 +1282,70 @@ def test_context_calibration_matches_previous_budgets(context_root: Path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_context_calibration_allows_below_one_with_floor_and_guards(
+    tmp_path: Path,
+) -> None:
+    with ConversationStore(tmp_path) as store:
+        store.append_message(
+            with_message_origin(text(MessageRole.USER, "work"), MessageOrigin.USER)
+        )
+        assembler = ContextAssembler(
+            store,
+            token_budget=400_000,
+            retained_tail=1,
+            token_counter=lambda _message: 200_000,
+            safety_margin=0.1,
+        )
+        await assembler.assemble()
+        assembler.begin_provider_attempt([], estimated_tokens=100_000)
+        assembler.record_usage({"input_tokens": 45_000})
+
+        assert assembler.calibration_ratio == pytest.approx(0.45)
+        assert assembler.request_context_tokens == 90_000
+        assert assembler.estimator_token_budget == 888_888
+
+        store.append_message(
+            Message(
+                MessageRole.ASSISTANT,
+                [TextContent("completed")],
+                metadata=assembler.completion_metadata(),
+            )
+        )
+        session_id = store.session_id
+
+        # Repeated low outliers cannot push calibration below the 0.3 floor.
+        for _ in range(20):
+            assembler.begin_provider_attempt([], estimated_tokens=100_000)
+            assembler.record_usage({"input_tokens": 1_000})
+        assert assembler.calibration_ratio >= 0.3
+        assert assembler.calibration_ratio == pytest.approx(0.3, abs=1e-4)
+        assert assembler.estimator_token_budget <= 1_333_333
+
+        # A request reporting more tokens moves the ratio upward and keeps the
+        # exact provider total as the immediate floor.
+        assembler.begin_provider_attempt([], estimated_tokens=200_000)
+        assembler.record_usage({"input_tokens": 200_000})
+        assert assembler.calibration_ratio == pytest.approx(0.65, abs=1e-4)
+        assert assembler.request_context_tokens == 200_000
+
+    # Persisted ratio below 1.0 reloads cleanly, and overflow guards tighten
+    # immediately for both counted and uncounted overflows.
+    with ConversationStore(tmp_path, session_id=session_id) as reopened_store:
+        reopened = ContextAssembler(reopened_store, token_budget=400_000)
+        assert reopened.calibration_ratio == pytest.approx(0.45)
+
+        reopened.begin_provider_attempt([], estimated_tokens=800_000)
+        reopened.record_context_overflow(420_000)
+        assert reopened.calibration_ratio == pytest.approx(0.525)
+        assert reopened.estimator_token_budget == 761_904
+
+        reopened.begin_provider_attempt([], estimated_tokens=800_000)
+        reopened.record_context_overflow(None)
+        assert reopened.calibration_ratio == pytest.approx(1.0)
+        assert reopened.estimator_token_budget == 400_000
+
+
+@pytest.mark.asyncio
 async def test_eviction_triggers_with_safety_margin_and_calibration(
     context_root: Path,
 ) -> None:

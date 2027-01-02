@@ -114,10 +114,9 @@ class ContextRequestBudget:
         # by how much (the window or the clamped calibration can overstate it):
         # the one retry evicts to the floor
         self._overflow_retry = True
-        if provider_prompt_tokens:
-            self.provider_budgets = self.calibration.calibrate(
-                estimate, provider_prompt_tokens
-            )
+        self.provider_budgets = self.calibration.calibrate_overflow(
+            estimate, provider_prompt_tokens
+        )
 
     def completion_metadata(self, usage: Mapping[str, Any]) -> dict[str, Any]:
         return self.calibration.completion_metadata(
