@@ -264,30 +264,36 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 page.goto(f"{proxy_origin}/")
                 expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
                 # m1: visible "Signed in as <login>" prefix and full login title
-                expect(page.locator(".masthead-identity")).to_have_text(f"Signed in as {TAILNET_LOGIN}")
-                expect(page.locator("#masthead-signed-in")).to_have_attribute("title", TAILNET_LOGIN)
+                expect(page.locator("#identity-toggle")).to_have_text(f"Signed in as {TAILNET_LOGIN}")
                 # n1: initial programmatic focus lands on #catalog-title without painting a focus ring
                 expect(page.locator("#catalog-title")).to_be_focused()
                 assert page.evaluate("() => getComputedStyle(document.activeElement).outlineStyle") == "none"
+                # n-new-7: the full login is one tap away (no hover-only title).
+                page.locator("#identity-toggle").click()
+                expect(page.locator("#identity-login")).to_have_text(TAILNET_LOGIN)
+                page.keyboard.press("Escape")
+                expect(page.locator("#identity-panel")).to_be_hidden()
                 # m5: no .rail element in the DOM
                 assert page.locator(".rail").count() == 0
                 # n4: alerts-status (when shown) aligns flush-left with .bar
                 bar_left = page.locator(".bar").evaluate("el => el.getBoundingClientRect().left")
                 alerts_left = page.locator("#alerts-status").evaluate(
-                    "el => { const wasHidden = el.hidden; const prev = el.textContent;"
-                    " el.hidden = false; el.textContent = 'Browser alerts are blocked for this site.';"
-                    " const left = el.getBoundingClientRect().left;"
-                    " el.hidden = wasHidden; el.textContent = prev; return left; }"
+                    "el => { const line = el.parentElement; const wasHidden = line.hidden; const prev = el.textContent;"
+                    " line.hidden = false; el.textContent = 'Browser alerts are blocked for this site.';"
+                    " const left = line.getBoundingClientRect().left;"
+                    " line.hidden = wasHidden; el.textContent = prev; return left; }"
                 )
                 assert abs(alerts_left - bar_left) < 1.5, f"alerts-status misaligned: {alerts_left} vs {bar_left}"
 
                 # Devices: the masthead opens the list; signing this device out closes its socket with 4401,
                 # shows the signed-out page with no retry loop, and allowing it again restores access.
+                page.locator("#identity-toggle").click()
                 page.locator("#open-devices").click()
                 expect(page.locator("#devices")).to_be_visible()
                 rows = page.locator("#devices-rows .device-row")
                 expect(rows).to_have_count(2)
-                expect(rows.nth(0)).to_contain_text("This Mac")
+                # Seen from a tailnet device, the Mac is named by its host, not "This Mac".
+                expect(rows.nth(0)).to_contain_text("smoke (the Mac running zeta)")
                 expect(rows.nth(0)).to_contain_text("Cannot be signed out")
                 phone = page.locator(f'#devices-rows [data-device="{SMOKE_NODE}"]')
                 expect(phone).to_contain_text("smoke-phone")
@@ -320,14 +326,44 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 )
                 page.goto(f"{proxy_origin}/")
                 expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+
+                # An open Devices list follows changes made elsewhere (here the CLI), and keeps the
+                # keyboard place after an action.
+                local = context.new_page()
+                local.goto(f"http://127.0.0.1:{serve_port}/")
+                expect(local.locator("#connection")).to_have_text("Connected", timeout=15000)
+                local.locator("#identity-toggle").click()
+                local.locator("#open-devices").click()
+                expect(local.locator("#devices-rows .device-row").first).to_contain_text("This Mac")
+                local_phone = local.locator(f'#devices-rows [data-device="{SMOKE_NODE}"]')
+                expect(local_phone.get_by_role("button", name="Sign out")).to_be_visible(timeout=15000)
+                subprocess.run(
+                    [str(server_path), "serve", "devices", "revoke", SMOKE_NODE],
+                    env=env, check=True, capture_output=True, timeout=30,
+                )
+                expect(local_phone.get_by_role("button", name="Allow again")).to_be_visible(timeout=12000)
+                local_phone.get_by_role("button", name="Allow again").click()
+                expect(local_phone.get_by_role("button", name="Sign out")).to_be_focused(timeout=15000)
+                local.close()
+                expect(page.locator("#refused")).to_be_visible(timeout=15000)
+                page.goto(f"{proxy_origin}/")
+                expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
                 assert not csp_errors, f"unexpected CSP errors: {csp_errors}"
                 assert not page_errors, f"unexpected page errors: {page_errors}"
 
                 # Stop serve to check m3 (identity kept), m4 (Retry now keeps focus), m5 (masthead banner),
                 # M2 (visible cap <= 5 s), and n2 (neutral severity).
+                heading_top = page.locator("#catalog-title").bounding_box()["y"]
+                search_box = page.locator("#session-search").bounding_box()
                 _stop_serve(server)
                 server = None
                 expect(page.locator("#connection-banner")).to_be_visible(timeout=15000)
+                # n-new-3/4: the banner floats full width under the masthead; nothing under it moves or hides.
+                assert page.locator("#catalog-title").bounding_box()["y"] == heading_top
+                assert page.locator("#session-search").bounding_box() == search_box
+                banner_box = page.locator("#connection-banner").bounding_box()
+                assert banner_box["x"] == 0 and banner_box["width"] == page.viewport_size["width"], banner_box
+                expect(page.locator("#connection-error")).to_have_attribute("aria-live", "polite")
                 expect(page.locator("#masthead-signed-in")).to_have_text(f"{TAILNET_LOGIN} · reconnecting")
                 expect(page.locator("#connection-banner")).to_have_attribute("data-severity", "transient")
                 expect(page.locator("#list-status")).to_have_text("Offline · waiting to reconnect.")
@@ -339,11 +375,16 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 expect(retry_btn).to_be_focused()
                 expect(retry_btn).to_have_attribute("aria-disabled", "false", timeout=10000)
                 expect(retry_btn).to_be_focused()
-                notice = page.locator("#connection-error").inner_text()
+                notice = page.locator(".connection-notice").inner_text()
                 assert "Retrying in " in notice and not any(
                     f"Retrying in {n} s" in notice for n in range(6, 31)
                 ), f"visible backoff exceeded 5 s: {notice!r}"
                 page.screenshot(path=shots / "offline-banner.png")
+                # n-new-2: Retry now is a 44 px target on a phone.
+                desktop_size = page.viewport_size
+                page.set_viewport_size({"width": 390, "height": 844})
+                assert page.locator("#reconnect").bounding_box()["height"] >= 44
+                page.set_viewport_size(desktop_size)
 
                 # M1: change allowed_logins to exclude TAILNET_LOGIN and restart serve while tab stays open.
                 (zeta_home / "settings.toml").write_text('[web]\nallowed_logins = ["nobody@example.com"]\n')
@@ -354,6 +395,15 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 expect(page.locator("#refused-login")).to_contain_text(TAILNET_LOGIN)
                 expect(page.locator("#refused-login")).to_contain_text("[web] allowed_logins")
                 expect(page.locator("#refused-retry")).to_be_focused()
+                # n-new-5/6: same words as the server page, the refusal title, and no skip link to a hidden page.
+                expect(page.locator("#refused-login")).to_contain_text(f"You are signed in to the tailnet as {TAILNET_LOGIN}.")
+                expect(page).to_have_title("Access limited · zeta")
+                expect(page.locator("#skip")).to_be_hidden()
+                # n-new-1: the card keeps a side inset at 390 px.
+                page.set_viewport_size({"width": 390, "height": 844})
+                refused_box = page.locator("#refused").bounding_box()
+                assert refused_box["x"] >= 16 and refused_box["x"] + refused_box["width"] <= 390 - 16, refused_box
+                page.set_viewport_size(desktop_size)
                 assert not csp_errors, f"unexpected CSP errors: {csp_errors}"
                 assert not page_errors, f"unexpected page errors: {page_errors}"
                 page.screenshot(path=shots / "live-refused.png")

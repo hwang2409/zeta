@@ -76,13 +76,14 @@ function render(li, row, {canCopy = false, onCopyToDraft = null, hasEarlier = fa
   }
 }
 
-export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier = null) {
+export function transcriptView(onCopyToDraft = null, onLoadEarlier = null) {
   const layout = document.querySelector(".layout");
   const scroll = $("transcript-scroll");
-  $("skip").addEventListener("click", () => {
-    onBeforeHide?.();
-    layout.dataset.pane = "catalog";
-  });
+  // On a phone the list and the transcript share the screen; a hidden list keeps its scroll position.
+  const showTranscriptPane = () => {
+    delete layout.dataset.panel;
+    layout.dataset.pane = "transcript";
+  };
   const list = $("entries");
   const nodes = new Map();
   let visible;
@@ -94,13 +95,27 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier
   let shownSession = null;
   let follow = true;
   let pendingAnchor = null;
+  const newBelow = $("new-below");
   const bottom = () => { scroll.scrollTop = scroll.scrollHeight; };
+  const hideNewBelow = () => {
+    if (newBelow.hidden) return;
+    if (document.activeElement === newBelow) scroll.focus({preventScroll: true});
+    newBelow.hidden = true;
+  };
   scroll.addEventListener("scroll", () => {
-    if (scroll.offsetHeight) follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32;
+    if (!scroll.offsetHeight) return;
+    follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32;
+    if (follow) hideNewBelow();
   });
+  // A layout change (rotation, phone to desktop width) keeps a reader who was at the bottom there.
+  new ResizeObserver(() => { if (follow && scroll.offsetHeight) bottom(); }).observe(scroll);
+  newBelow.onclick = () => { hideNewBelow(); $("latest").click(); };
   function flush() {
     scheduled = false;
+    const sameModel = visible === model;
+    let grew = false;
     if (visible !== model) {
+      hideNewBelow();
       if (list.contains(document.activeElement)) scroll.focus();
       list.replaceChildren();
       nodes.clear();
@@ -113,6 +128,8 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier
         nodes.delete(key);
       }
     }
+    let lastKey = null;
+    if (sameModel) for (const key of model?.entries.keys() ?? []) lastKey = key;
     for (const [key, row] of model?.entries ?? []) {
       const previous = nodes.get(key);
       // Only tool cards read the earlier-page state; other rows must not re-render when it toggles.
@@ -122,6 +139,7 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier
       const li = previous?.li ?? entry(row);
       render(li, row, {canCopy: canCopyDraft, onCopyToDraft, hasEarlier, canLoadEarlier, onLoadEarlier});
       if (!previous) list.append(li);
+      grew ||= sameModel && (!previous || key === lastKey);
       nodes.set(key, {row, li, canCopy: canCopyDraft, hasEarlier, canLoadEarlier});
     }
     $("transcript-empty").hidden = nodes.size !== 0;
@@ -144,6 +162,7 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier
       }
       pendingAnchor = null;
     } else if (follow) bottom();
+    else if (grew && scroll.offsetHeight) newBelow.hidden = false;
   }
   return {
     show(session, {reveal = false, keepHidden = false} = {}) {
@@ -151,18 +170,11 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier
       if (!session) { shownSession = null; return; }
       if (shownSession !== session) {
         shownSession = session;
-        if (!keepHidden) {
-          delete layout.dataset.panel;
-          layout.dataset.pane = "transcript";
-        }
+        if (!keepHidden) showTranscriptPane();
         delete $("transcript").dataset.headOpen;
         $("head-toggle")?.setAttribute("aria-expanded", "false");
         $("open-approvals")?.setAttribute("aria-expanded", "false");
-        $("open-inbox")?.setAttribute("aria-expanded", "false");
-      } else if (reveal) {
-        delete layout.dataset.panel;
-        layout.dataset.pane = "transcript";
-      }
+        } else if (reveal) showTranscriptPane();
       $("session-head").hidden = false;
       $("session-title").textContent = sessionTitle(session);
       $("session-meta").textContent = [session.session_id, [session.provider, session.model].filter(Boolean).join(" / ")].filter(Boolean).join(" · ");
@@ -170,10 +182,9 @@ export function transcriptView(onBeforeHide, onCopyToDraft = null, onLoadEarlier
     catalog() {
       delete layout.dataset.panel;
       $("open-approvals")?.setAttribute("aria-expanded", "false");
-      $("open-inbox")?.setAttribute("aria-expanded", "false");
       layout.classList.remove("in-session");
       layout.dataset.pane = "catalog";
-      (document.querySelector('.session-select[aria-current="true"]') ?? $("catalog")).focus();
+      (document.querySelector('.session-select[aria-current="true"]') ?? $("catalog-title")).focus({preventScroll: true});
     },
     captureAnchor() {
       if (!nodes.size || !scroll.offsetHeight) return null;

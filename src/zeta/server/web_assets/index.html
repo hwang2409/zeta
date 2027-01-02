@@ -2,23 +2,22 @@
 <html lang="en" translate="no">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
   <title>Sessions · zeta</title>
   <link rel="stylesheet" href="/web/style.css">
   <link rel="stylesheet" href="/web/children.css">
   <script type="module" src="/web/app.js"></script>
 </head>
-<body>
-  <a class="skip" href="#catalog" id="skip">Skip to sessions</a>
+<body data-view="sessions">
+  <a class="skip" href="#main" id="skip">Skip to content</a>
   <header class="masthead">
-    <div class="bar"><span class="brand">zeta<span class="mark">/</span><span class="workspace">web client</span></span>
+    <div class="bar"><span class="brand">zeta</span>
       <span class="masthead-connection">
         <span class="masthead-meta" id="masthead-meta" hidden>
-          <span class="masthead-endpoint" id="masthead-endpoint"></span>
-          <span class="masthead-sep" aria-hidden="true">·</span>
-          <span class="masthead-identity"><span class="masthead-signed-in-label">Signed in as </span><span class="masthead-signed-in" id="masthead-signed-in"></span></span>
-          <button type="button" id="open-devices" class="masthead-devices" aria-haspopup="dialog" hidden>Devices</button>
+          <button type="button" class="identity-toggle" id="identity-toggle" aria-expanded="false" aria-controls="identity-panel">
+            <span class="masthead-signed-in-label">Signed in as </span><span class="masthead-signed-in" id="masthead-signed-in"></span>
+          </button>
         </span>
         <span class="connection-state" id="connection" role="status" data-state="offline">Offline</span>
         <span class="alerts-control" id="alerts-control" hidden>
@@ -26,11 +25,21 @@
         </span>
       </span>
     </div>
-    <div id="connection-banner" class="connection-banner" hidden>
-      <p id="connection-error" class="connection-notice" role="status"></p>
-      <button type="button" id="reconnect" class="masthead-retry" hidden>Retry now</button>
+    <div id="identity-panel" class="identity-panel" hidden>
+      <p>Signed in as <strong id="identity-login"></strong></p>
+      <p class="help">Server <code id="masthead-endpoint"></code></p>
+      <button type="button" id="open-devices" class="masthead-devices" aria-haspopup="dialog" hidden>Devices</button>
     </div>
-    <p id="alerts-status" class="help masthead-alerts-status" role="status" hidden></p>
+    <div id="connection-banner" class="connection-banner" hidden>
+      <div class="connection-banner-inner">
+        <p class="connection-notice"><span id="connection-error" aria-live="polite" aria-atomic="true"></span><span id="connection-countdown" aria-hidden="true"></span></p>
+        <button type="button" id="reconnect" class="masthead-retry" hidden>Retry now</button>
+      </div>
+    </div>
+    <div id="alerts-line" class="masthead-alerts-status" hidden>
+      <p id="alerts-status" class="help" role="status"></p>
+      <button type="button" id="alerts-dismiss" class="alerts-dismiss" aria-label="Dismiss alerts note">Dismiss</button>
+    </div>
     <noscript><p class="help masthead-alerts-status">Enable JavaScript to connect and list sessions.</p></noscript>
   </header>
   <section id="refused" class="refused" role="alert" aria-labelledby="refused-title" hidden>
@@ -48,27 +57,24 @@
     <p id="devices-status" class="help" role="status"></p>
     <ul id="devices-rows" class="devices-rows" aria-label="Devices"></ul>
   </dialog>
-  <main class="layout">
-    <section class="catalog" id="catalog" tabindex="-1" aria-labelledby="catalog-title">
+  <div class="shell" id="shell">
+  <nav class="app-nav" id="app-nav" aria-label="App">
+    <a class="nav-item" href="#" data-view="sessions" aria-current="page">Sessions</a>
+    <a class="nav-item" href="#view=inbox" data-view="inbox" hidden>Inbox</a>
+  </nav>
+  <main class="layout" id="main" tabindex="-1">
+    <section class="catalog" id="catalog" aria-labelledby="catalog-title">
       <div class="catalog-heading">
         <h1 id="catalog-title" tabindex="-1">Sessions</h1>
-        <div class="actions"><button type="button" id="refresh" disabled>Refresh</button>
-          <button type="button" id="new-session" hidden>New session</button></div>
+        <div class="actions"><button type="button" id="refresh" aria-disabled="true">Refresh</button>
+          <button type="button" id="new-session" class="primary" hidden>New session</button></div>
       </div>
-      <p class="help catalog-note">Select a session to read it. Opening it for work is a separate action.</p>
+      <p id="scope-note" class="help scope-note" hidden></p>
       <section id="setup-card" class="setup-card" aria-labelledby="setup-title" hidden></section>
-      <div class="catalog-filters" id="catalog-filters" hidden>
-        <div class="project-filter" id="projects" hidden>
-          <label for="project">Project</label>
-          <select id="project"><option value="">All projects</option></select>
-          <button type="button" id="more-projects" hidden>More projects</button>
-        </div>
-        <div class="session-filter">
-          <label for="session-filter">Filter</label>
-          <input id="session-filter" type="search" placeholder="Title, preview, or path…" autocomplete="off" spellcheck="false">
-        </div>
+      <div class="session-search">
+        <label for="session-search">Search sessions</label>
+        <input id="session-search" type="search" maxlength="200" placeholder="Title, first message, or folder…" autocomplete="off" spellcheck="false">
       </div>
-      <p role="status" id="project-status" class="help"></p>
       <section id="live-notices" class="live-notices" aria-label="Live notices" hidden>
         <div class="live-notices-head">
           <h3>Recent notices</h3>
@@ -76,12 +82,20 @@
         </div>
         <ul id="live-notices-rows" aria-label="Recent session notices"></ul>
       </section>
-      <details id="project-inbox" hidden>
-        <summary>Project attention and inbox</summary>
-        <div class="panel-head" id="inbox-panel-head">
-          <button type="button" id="close-inbox">← Transcript</button>
-          <h2 id="inbox-panel-title" tabindex="-1">Project inbox</h2>
-        </div>
+      <section id="resume-panel" class="resume-panel" aria-labelledby="resume-title" hidden></section>
+      <div id="route-notice" class="route-notice" hidden>
+        <p id="route-notice-text" role="status"></p>
+        <button type="button" id="route-notice-dismiss">Dismiss</button>
+      </div>
+      <div class="list-status-bar">
+        <p role="status" id="list-status" class="list-status">Connect to load sessions.</p>
+        <button type="button" id="list-retry" hidden>Retry</button>
+      </div>
+      <div id="session-groups" class="session-groups"></div>
+      <button type="button" id="more-sessions" class="more-sessions" hidden>Show more sessions</button>
+    </section>
+    <section id="project-inbox" class="inbox-view" aria-labelledby="inbox-panel-title" hidden>
+        <h1 id="inbox-panel-title" tabindex="-1">Inbox</h1>
         <div class="inbox-controls">
           <label for="inbox-project">Inbox project</label>
           <select id="inbox-project"><option value="">Choose project</option></select>
@@ -128,18 +142,6 @@
         <div id="inbox-detail" hidden></div>
         <ul id="inbox-rows" aria-label="Project items"></ul>
         <button type="button" id="inbox-more" hidden>More items</button>
-      </details>
-      <section id="resume-panel" class="resume-panel" aria-labelledby="resume-title" hidden></section>
-      <div class="list-status-bar">
-        <p role="status" id="list-status" class="list-status">Connect to load sessions.</p>
-        <button type="button" id="list-retry" hidden>Retry</button>
-      </div>
-      <p id="scope-legend" class="help scope-legend" hidden>Outside scope: this server cannot open sessions from other projects.</p>
-      <ol id="rows" class="rows" aria-label="Sessions on this page" hidden></ol>
-      <nav aria-label="Session pages" id="pagination" class="pagination" hidden>
-        <button type="button" id="previous">Previous</button>
-        <button type="button" id="next">Next</button>
-      </nav>
     </section>
     <section class="transcript" id="transcript" aria-label="Selected session">
       <div class="transcript-head" id="session-head" hidden>
@@ -149,6 +151,7 @@
             <h2 id="session-title" tabindex="-1">Transcript</h2>
             <span class="tag" id="access"></span>
           </div>
+          <span class="session-connection" id="session-connection" role="img" data-state="offline" aria-label="Offline" title="Offline"></span>
           <button type="button" class="head-toggle" id="head-toggle" aria-expanded="false" aria-controls="session-head-details">More</button>
         </div>
         <div class="session-head-details" id="session-head-details">
@@ -158,9 +161,20 @@
           <button type="button" id="acquire" hidden></button>
           <button type="button" id="reload-history" hidden>Reload transcript</button>
           <button type="button" class="panel-trigger" id="open-approvals" aria-expanded="false" aria-controls="approval-panel">Approvals</button>
-          <button type="button" class="panel-trigger" id="open-inbox" aria-expanded="false" aria-controls="project-inbox" hidden>Inbox</button>
           <button type="button" id="open-children">Child agents</button>
         </div>
+      </div>
+      <div class="transcript-scroll" id="transcript-scroll" role="region" aria-label="Transcript history" tabindex="0">
+        <button type="button" class="load-earlier" id="load-earlier" hidden>Earlier messages</button>
+        <p id="transcript-empty">Select a session to open its transcript.</p>
+        <ol class="entries" id="entries" aria-label="Transcript entries"></ol>
+      </div>
+      <button type="button" class="new-below" id="new-below" hidden>New output below · Latest</button>
+      <div class="transcript-nav" id="transcript-nav" hidden>
+        <button type="button" id="older">Older</button>
+        <button type="button" id="newer">Newer</button>
+        <button type="button" id="latest">Latest</button>
+        <p id="history-position"></p>
       </div>
       <section id="approval-panel" aria-labelledby="approval-title" tabindex="-1" hidden>
         <div class="approval-head" id="approval-panel-head">
@@ -171,17 +185,6 @@
         <p id="approval-empty" class="help" hidden>No pending approvals.</p>
         <ul id="approval-cards" aria-label="Pending requests"></ul>
       </section>
-      <div class="transcript-scroll" id="transcript-scroll" role="region" aria-label="Transcript history" tabindex="0">
-        <button type="button" class="load-earlier" id="load-earlier" hidden>Earlier messages</button>
-        <p id="transcript-empty">Select a session to open its transcript.</p>
-        <ol class="entries" id="entries" aria-label="Transcript entries"></ol>
-      </div>
-      <div class="transcript-nav" id="transcript-nav" hidden>
-        <button type="button" id="older">Older</button>
-        <button type="button" id="newer">Newer</button>
-        <button type="button" id="latest">Latest</button>
-        <p id="history-position"></p>
-      </div>
       <div class="work-status">
         <p id="session-status" role="status"></p>
         <p id="approval-status" role="status"></p>
@@ -192,7 +195,7 @@
         <label for="draft">Message</label>
         <textarea id="draft" rows="3" maxlength="32000" placeholder="Write a message…" aria-describedby="composer-help"></textarea>
         <div class="composer-actions">
-          <p class="help" id="composer-help">Ctrl/⌘ + Enter to send or steer · Enter for a new line</p>
+          <p class="help" id="composer-help">Ctrl/⌘ + Enter to send or steer · Enter for a new line · drafts stay in this tab</p>
           <button type="button" id="stop">Stop turn</button>
           <button type="button" id="steer">Steer</button>
           <button class="primary" type="submit" id="send">Send</button>
@@ -262,5 +265,6 @@
       </div>
     </section>
   </main>
+  </div>
 </body>
 </html>

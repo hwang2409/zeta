@@ -153,6 +153,11 @@ class ListedSessions:
             projects = None
         return cls(projects, scope)
 
+    @property
+    def projects(self) -> Sequence[Project]:
+        """The registry snapshot; empty when it could not be read."""
+        return self._projects or ()
+
     def project(self, metadata: SessionMetadata) -> str | None:
         """The project the session counts as. Raise ``ProjectRegistryError`` when unknown."""
         if self._resolver is None:

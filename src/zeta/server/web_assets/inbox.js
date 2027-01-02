@@ -1,4 +1,4 @@
-import {$, phoneMedia, sessionTitle} from "./transcript.js";
+import {$, sessionTitle} from "./transcript.js";
 
 export const inboxFeatures = [
   "state_read_v1", "attention_card_v1", "attention_fyi_noted_v1", "project_writes_v1", "inbox_reply_to_v1",
@@ -51,11 +51,9 @@ const timeNode = (ns, {full = false} = {}) => {
   return node;
 };
 
-export function inboxView(onPanelChange = null) {
+// The Inbox view of the app shell: project attention items and inbox messages.
+export function inboxView() {
   const panel = $("project-inbox");
-  const layout = document.querySelector(".layout");
-  const openBtn = $("open-inbox");
-  const closeBtn = $("close-inbox");
   const projects = $("inbox-project");
   const filter = $("inbox-filter");
   const rows = $("inbox-rows");
@@ -77,7 +75,8 @@ export function inboxView(onPanelChange = null) {
   let lastUsedProject = "";
   let recentSessionProject = "";
   let canAutoSelect = false;
-  let expectedOpen = panel.open;
+  let available = false;
+  let shown = false;
 
   function senderLabel(sender) {
     if (typeof sender !== "string" || !sender) return "";
@@ -90,15 +89,6 @@ export function inboxView(onPanelChange = null) {
     if (typeof sessionId !== "string" || !sessionId) return "";
     const cached = sessionNames.get(sessionId);
     if (cached && !hexId(cached)) return cached;
-    for (const button of document.querySelectorAll("#rows .session-select")) {
-      if (button.dataset.session === sessionId && button.textContent.trim()) {
-        const name = button.textContent.trim();
-        if (!hexId(name)) {
-          sessionNames.set(sessionId, name);
-          return name;
-        }
-      }
-    }
     return "";
   }
 
@@ -442,7 +432,7 @@ export function inboxView(onPanelChange = null) {
     }
     more.hidden = true;
     controls();
-    if (!panel.open || !project) { notice.textContent = "Choose a project."; return; }
+    if (!shown || !project) { notice.textContent = "Choose a project."; return; }
     const method = mode === "inbox" ? "state_inbox" : "state_attention";
     if (!has(link, method, "state_read_v1")) { notice.textContent = "This view is unavailable on this connection."; return; }
     const params = {project_id: project, limit: 20};
@@ -523,7 +513,7 @@ export function inboxView(onPanelChange = null) {
       projectCursor = page.next_cursor;
       button.hidden = !projectCursor;
       if (projects.options.length === 1) notice.textContent = "No projects available.";
-      else if (panel.open) maybePreselectProject();
+      else if (shown) maybePreselectProject();
     } catch {
       if (connection === link) {
         notice.textContent = "Could not load projects. Use More projects to retry.";
@@ -611,7 +601,7 @@ export function inboxView(onPanelChange = null) {
       } else if (error.code === -32004 && operation !== "message") {
         receipt.textContent =
           'This session has running background work, so the reply cannot be recorded now. Try again when it is idle, or use "Send correlated message", which works while it runs.';
-        owner?.syncBackground?.(panel.open);
+        owner?.syncBackground?.(shown);
       } else receipt.textContent = error.code === -32004 ? "The session is busy. Wait for it to become idle, then refresh." :
         "Write not confirmed. Check the current list before trying again.";
     } finally {
@@ -631,20 +621,11 @@ export function inboxView(onPanelChange = null) {
     (trigger?.isConnected ? trigger : $("inbox-compose-toggle")).focus();
   }
 
-  function closePanel(focusTrigger = false, {fromHistory = false, closeDetails = false} = {}) {
-    const wasPanel = layout?.dataset.panel === "inbox";
-    const wasOpen = wasPanel || (closeDetails && panel.open);
-    if (wasPanel) delete layout.dataset.panel;
-    openBtn?.setAttribute("aria-expanded", "false");
-    if ((wasPanel || closeDetails) && panel.open) {
-      expectedOpen = false;
-      panel.open = false;
-      owner?.syncBackground?.(false);
-    }
-    if (!fromHistory && wasOpen) onPanelChange?.(null);
-    if (focusTrigger && openBtn && openBtn.offsetParent !== null) {
-      openBtn.focus();
-    }
+  function hide() {
+    if (!shown) return;
+    shown = false;
+    panel.hidden = true;
+    owner?.syncBackground?.(false);
   }
 
   function maybePreselectProject() {
@@ -662,33 +643,18 @@ export function inboxView(onPanelChange = null) {
     return true;
   }
 
-  function openPanel({fromHistory = false} = {}) {
-    if (!layout || panel.hidden) return false;
-    const isPhone = Boolean(window.matchMedia?.(phoneMedia)?.matches);
-    const wasOpen = isPhone ? layout.dataset.panel === "inbox" : panel.open;
-    if (isPhone) {
-      layout.dataset.panel = "inbox";
-      openBtn?.setAttribute("aria-expanded", "true");
-    }
-    if (!panel.open) {
-      expectedOpen = true;
-      panel.open = true;
-    }
+  function show() {
+    if (!available) return false;
+    const wasShown = shown;
+    shown = true;
+    panel.hidden = false;
     if (projects.options.length === 1) void loadProjects();
-    else maybePreselectProject();
+    else if (!maybePreselectProject() && !wasShown) void load();
     owner?.syncBackground?.(true);
-    if (!fromHistory && !wasOpen) onPanelChange?.("inbox");
-    if (isPhone) (closeBtn ?? $("inbox-panel-title") ?? projects)?.focus();
+    if (!wasShown) $("inbox-panel-title").focus();
     return true;
   }
 
-  if (openBtn) {
-    openBtn.onclick = () => {
-      if (layout?.dataset.panel === "inbox") closePanel(true);
-      else openPanel();
-    };
-  }
-  if (closeBtn) closeBtn.onclick = () => closePanel(true);
   detail.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || detail.hidden) return;
     event.preventDefault();
@@ -696,31 +662,6 @@ export function inboxView(onPanelChange = null) {
     hideDetail();
     if (trigger?.isConnected) trigger.focus();
   });
-  panel.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || layout?.dataset.panel !== "inbox") return;
-    if (!form.hidden || !detail.hidden) return;
-    event.preventDefault();
-    closePanel(true);
-  });
-  if (window.matchMedia) {
-    window.matchMedia(phoneMedia).addEventListener("change", (ev) => {
-      if (!ev.matches && layout?.dataset.panel === "inbox") {
-        delete layout.dataset.panel;
-        openBtn?.setAttribute("aria-expanded", "false");
-      }
-    });
-  }
-
-  panel.ontoggle = () => {
-    const userToggle = panel.open !== expectedOpen;
-    expectedOpen = panel.open;
-    if (panel.open) {
-      if (projects.options.length === 1) void loadProjects();
-      else maybePreselectProject();
-    }
-    owner?.syncBackground?.(panel.open);
-    if (userToggle) onPanelChange?.(panel.open ? "inbox" : null);
-  };
   $("inbox-project-more").onclick = () => void loadProjects();
   $("inbox-refresh").onclick = () => { if (!projects.value) void loadProjects(); else void load(); };
   $("inbox-more").onclick = () => void load({append: true});
@@ -745,10 +686,8 @@ export function inboxView(onPanelChange = null) {
   return {
     attach(state) {
       connection = state;
-      const hidden = !has(state, "state_projects", "state_read_v1");
-      panel.hidden = hidden;
-      if (openBtn) openBtn.hidden = hidden;
-      if (hidden) closePanel(false);
+      available = has(state, "state_projects", "state_read_v1");
+      if (!available) hide();
       projects.replaceChildren(new Option("Choose project", ""));
       projectNames.clear();
       sessionNames.clear();
@@ -761,7 +700,7 @@ export function inboxView(onPanelChange = null) {
       clearDraft();
       clearFeedback();
       void load();
-      if (panel.open && !panel.hidden) void loadProjects();
+      if (shown) void loadProjects();
     },
     access(next) {
       // A transient lock or disconnect may disable writes, but never retarget a draft.
@@ -783,7 +722,7 @@ export function inboxView(onPanelChange = null) {
           lastUsedProject = next;
           canAutoSelect = true;
         }
-        if (panel.open && projects.options.length > 1) maybePreselectProject();
+        if (shown && projects.options.length > 1) maybePreselectProject();
       }
     },
     rememberSessions(list) {
@@ -798,9 +737,10 @@ export function inboxView(onPanelChange = null) {
           sessionNames.set(row.session_id, title);
         }
       }
-      if (panel.open && !projects.value && projects.options.length > 1) maybePreselectProject();
+      if (shown && !projects.value && projects.options.length > 1) maybePreselectProject();
     },
-    openPanel(opts) { return openPanel(opts); },
-    closePanel(focusTrigger = false, opts) { closePanel(focusTrigger, opts); },
+    get available() { return available; },
+    show,
+    hide,
   };
 }

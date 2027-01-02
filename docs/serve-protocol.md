@@ -709,6 +709,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
 | `session_close` | `1.2` | `session_close_v1` | `controller_write` | no |
+| `state_session_groups` | `1.0` | `state_session_groups_v1` | `read` | no |
 | `session_takeover` | `1.2` | `session_takeover_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
@@ -2441,7 +2442,8 @@ or task command is returned.
 
 | request | params | order (descending) |
 |---|---|---|
-| `state_sessions` | optional `project_id`, `status`, and (with `state_sessions_query_v1`) `query` | `updated_ns`, `session_id` |
+| `state_sessions` | optional `project_id`, `status`, and (with `state_sessions_query_v1`) `query`; (with `state_session_groups_v1`) `no_project` | `updated_ns`, `session_id` |
+| `state_session_groups` (with `state_session_groups_v1`) | optional `rows` (1–20, default 5) | `latest_ns`, `project_id` |
 | `state_session` | required `session_id`, `collection` (`agents`, `background_tasks`, or `attention`) | `attention`: `updated_ns`, `attention_id`; otherwise same as the selected list |
 | `state_agents` | optional `session_id`, `status` | `started_ns` (null last), `run_id` |
 | `state_background_tasks` | optional `session_id`, `status` | `started_ns` (null last), `task_id` |
@@ -2477,6 +2479,18 @@ nanoseconds; missing times are null.
   `cursor` (passing a cursor from another query or without a matching query
   returns `-32602` `invalid_params`). `zeta session list --query <text>` uses
   the same reader.
+  With the `state_session_groups_v1` feature (`state_sessions_query_v1`
+  required), `state_sessions` accepts `no_project: true` (not with
+  `project_id`, bound to the cursor) to list only sessions that count as no
+  project, and `state_session_groups` returns the sessions the connection may
+  read (rows with `in_scope: false` are left out) grouped by the project each
+  counts as. Each item has `project_id` (null for the no-project group),
+  `name` (the project name, or null), `session_count`, `latest_ns` (the
+  newest `updated_ns` in the group, 0 when none is known), and `sessions`:
+  the group's newest `rows` session rows in `state_sessions` order, with
+  `in_scope`, `preview`, and `cwd`. Groups come newest first; pass
+  `project_id` (or `no_project: true`) to `state_sessions` to page the rest
+  of a group. Each page reads session metadata once.
   `attention_open` counts only `decision` and `deferred` items owned by that
   top-level session and matching its project (including null for an unassigned
   session). It is not a project-wide total. It excludes resolved, FYI (`answer`
@@ -7035,6 +7049,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 | `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |
 | `state_sessions_query_v1` | `state_read_v1` | none | `state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and session rows add `preview` (at most 160 code points) and `cwd` |
+| `state_session_groups_v1` | `state_read_v1`, `state_sessions_query_v1` | none | adds read-only `state_session_groups {rows?, limit?, cursor?}`: readable sessions grouped by project, newest group first, each with `session_count`, `latest_ns`, and its newest `rows` sessions; `state_sessions` accepts `no_project: true`; see [session state](#session-state-state_read_v1-feature) |
 | `session_close_v1` | none | none | protocol 1.2: adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature) |
 | `account_add_v1` | `account_list_idle_v1` | none | `login_start` accepts `{provider, account, new: true}` (and with `remote: true` when `account_login_remote_v1` is negotiated) to register a new named account label (`[a-z0-9_-]{1,32}`); an existing label returns `-32602` with `data.reason: "account_exists"` |
 | `account_default_v1` | none | none | enables controller-only `account_set_default {account}` to set the provider default account and return `{account, revision}` |

@@ -155,7 +155,7 @@ def _task_rows(fd, session_id, active):
         }
 
 
-def _parse(method, params, collection, detail, *, session_query=False):
+def _parse(method, params, collection, detail, *, session_query=False, session_groups=False):
     sessions = collection is None and not detail
     if detail:
         collection = params.get("collection")
@@ -164,14 +164,19 @@ def _parse(method, params, collection, detail, *, session_query=False):
     status = params.get("status")
     allow_query = sessions and session_query
     query = params.get("query") if allow_query else None
+    no_project = params.get("no_project", False) if sessions and session_groups else False
     limit = params.get("limit", 200 if detail else 50)
-    allowed = {selection, "limit", "cursor", "collection" if detail else "status"} | ({"query"} if allow_query else set())
+    allowed = (
+        {selection, "limit", "cursor", "collection" if detail else "status"}
+        | ({"query"} if allow_query else set()) | ({"no_project"} if sessions and session_groups else set())
+    )
     states = _SESSION_STATES if sessions else (_AGENT_STATES if collection == "agents" else _TASK_STATES)
     if (
         params.keys() - allowed or type(limit) is not int or not 1 <= limit <= 200
         or (select is not None and (type(select) is not str or not select))
         or (status is not None and (type(status) is not str or status not in states))
         or not _valid_query(query)
+        or type(no_project) is not bool or (no_project and select is not None)
         or (detail and (select is None or type(collection) is not str or collection not in _COLLECTIONS))
     ):
         raise InvalidParams("invalid session state params")
@@ -183,22 +188,22 @@ def _parse(method, params, collection, detail, *, session_query=False):
     fields = ("updated_ns", "session_id") if sessions else _COLLECTIONS[collection]
     order = (Key(fields[0], int, descending=True), Key(fields[1], str, descending=True))
     cursor_scope = (
-        (method.wire, select, status, query)
+        (method.wire, select, status, query, *(("no_project",) if no_project else ()))
         if sessions
         else (method.wire, select, collection if detail else status)
     )
     start = resume(params.get("cursor"), cursor_scope, (), order)
-    return collection, select, status, query, fields, start, limit
+    return collection, select, status, query, no_project, fields, start, limit
 
 
 def read_session_page(
     home, method, params, fits, active, *, collection=None, detail=False, read_scope=None, registry=None, in_scope=False,
-    attention_card=False, session_query=False,
+    attention_card=False, session_query=False, session_groups=False,
 ):
     """Resolve visibility only after parsing. ``in_scope`` adds a scope flag to each session row."""
     sessions = collection is None and not detail
-    collection, select, status, query, (stamp, identity), start, limit = _parse(
-        method, params, collection, detail, session_query=session_query,
+    collection, select, status, query, no_project, (stamp, identity), start, limit = _parse(
+        method, params, collection, detail, session_query=session_query, session_groups=session_groups,
     )
     by_id = not sessions and select is not None
     scope = read_scope() if read_scope is not None and (in_scope or by_id) else None
@@ -208,7 +213,7 @@ def read_session_page(
     room = page_room(start, limit, total)
     root = home / "sessions"
     # Reuse the registry snapshot and cwd cache even if the storage read retries.
-    listed = ListedSessions.read(registry, scope) if sessions and (in_scope or select is not None) else None
+    listed = ListedSessions.read(registry, scope) if sessions and (in_scope or select is not None or no_project) else None
     if listed is not None and select is not None:
         listed.require_project(select)
     annotated = listed if in_scope else None
@@ -233,7 +238,7 @@ def read_session_page(
         needle = query.casefold() if query is not None else None
         candidates = []
         for item in list_session_metadata_read_only(root):
-            if listed is not None and select is not None and listed.filter_project(item) != select:
+            if listed is not None and (select is not None or no_project) and listed.filter_project(item) != select:
                 continue
             updated = _ns(item.updated_at) or 0
             key = updated + 1, item.session_id
@@ -325,4 +330,78 @@ def read_session_page(
         after[:room], lambda index: position(after[index]), start, more=more or len(after) > room,
         total=total, fits=fits,
         shape=shape,
+    )
+
+
+GROUP_ROWS_MAX = 20
+
+
+def read_session_groups(home, params, fits, active, *, scope, registry):
+    """``state_session_groups``: the sessions a connection may read, grouped by the project each
+    counts as (None: no project), newest group first. Each group carries its session count, its
+    latest ``updated_ns``, and its newest ``rows`` sessions; ``state_sessions`` with that
+    ``project_id`` (or ``no_project``) pages the rest. One metadata scan per page."""
+    per_group = params.get("rows", 5)
+    limit = params.get("limit", 50)
+    if (
+        params.keys() - {"rows", "limit", "cursor"}
+        or type(per_group) is not int or not 1 <= per_group <= GROUP_ROWS_MAX
+        or type(limit) is not int or not 1 <= limit <= 200
+    ):
+        raise InvalidParams("invalid session group params")
+    order = (Key("latest_ns", int, descending=True), Key("group", str, descending=True))
+    start = resume(params.get("cursor"), ("state_session_groups", per_group), (), order)
+    root = home / "sessions"
+    listed = ListedSessions.read(registry, scope)
+    names = {project.project_id: project.name for project in listed.projects}
+
+    def generation():
+        result = []
+        for path in (home / "storage-format.json", root):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                result.append(None)
+            else:
+                result.append((info.st_ino, info.st_ctime_ns, info.st_mtime_ns))
+        return result
+
+    def read(epoch):
+        members = {}
+        for item in list_session_metadata_read_only(root):
+            if listed.in_scope(item) is False:
+                continue
+            members.setdefault(listed.filter_project(item), []).append((_ns(item.updated_at) or 0, item.session_id, item))
+        groups = []
+        for project, items in members.items():
+            items.sort(key=lambda member: member[:2], reverse=True)
+            key = (items[0][0], project or "")
+            if start.position is None or key < start.position:
+                groups.append((key, project, items))
+        groups.sort(key=lambda group: group[0], reverse=True)
+        more = len(groups) > limit
+        rows = []
+        if not groups:  # an empty home may have no sessions directory yet
+            return rows, more
+        with session_root(root) as root_fd:
+            for (latest, _), project, items in groups[:limit]:
+                sessions = []
+                for updated, sid, item in items[:per_group]:
+                    with child_directory(root_fd, sid) as fd:
+                        sessions.append(_session_row(
+                            item, fd, _session_status(sid, fd, active), updated, root, epoch, listed,
+                            preview=read_session_preview(fd), include_query_fields=True,
+                        ))
+                rows.append({
+                    "project_id": project, "name": names.get(project) if project else None,
+                    "session_count": len(items), "latest_ns": latest, "sessions": sessions,
+                })
+        return rows, more
+
+    rows, more = validated_state_read(home, "sessions", generation, read)
+    as_of_ns = time.time_ns()
+    return page_result(
+        rows, lambda index: (rows[index]["latest_ns"], rows[index]["project_id"] or ""), start,
+        more=more, total=None, fits=fits,
+        shape=lambda items, cursor: {"items": items, "next_cursor": cursor, "as_of_ns": as_of_ns},
     )

@@ -40,6 +40,8 @@ _ASSETS = {
     "/web/resume.js": ("resume.js", "text/javascript"),
     "/web/delivery.js": ("delivery.js", "text/javascript"),
     "/web/notify.js": ("notify.js", "text/javascript"),
+    "/web/shell.js": ("shell.js", "text/javascript"),
+    "/web/sessions-list.js": ("sessions-list.js", "text/javascript"),
     "/web/devices.js": ("devices.js", "text/javascript"),
 }
 # The entry page stays uncached: the browser fetches it fresh on every load,

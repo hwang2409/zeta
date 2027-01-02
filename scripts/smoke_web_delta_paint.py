@@ -7,6 +7,7 @@ count paints.
 
 from __future__ import annotations
 
+import re
 import time
 from threading import Event
 
@@ -77,7 +78,7 @@ def check_delta_paint(browser, base, tokens) -> None:
         page.add_init_script(_COUNT_FRAMES)
         page.clock.install()
         page.goto(base)
-        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        expect(page.locator("#list-status")).to_have_text(re.compile(r"^\d+ sessions?\b"), timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         draft = page.get_by_role("textbox", name="Message")

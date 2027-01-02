@@ -166,7 +166,7 @@ function copyCommand(code, command, status) {
 }
 
 export function workspace(catalogChanged, sessionLinkChanged, accessChanged, childrenChanged, projectChanged, navChanged, onNotice = null) {
-  const view = transcriptView(() => saveReading(selected), (text) => {
+  const view = transcriptView((text) => {
     const s = selected;
     if (!s?.session_id || !controller()) return;
     if (delivery.copyToDraft(s.session_id, text)) {
@@ -194,7 +194,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     el.style.height = `${el.scrollHeight + (el.offsetHeight - el.clientHeight)}px`;
   }
   phoneQuery?.addEventListener("change", () => { syncDraftHeight(); paint(); });
-  for (const id of ["open-approvals", "open-inbox", "open-children"]) {
+  for (const id of ["open-approvals", "open-children"]) {
     $(id)?.addEventListener("click", () => saveReading(selected), true);
   }
   function getToolNames(id) {
@@ -323,7 +323,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       return;
     }
     const count = fulfilled.reduce((sum, r) => sum + (Array.isArray(r.value?.items) ? r.value.items.length : 0), 0);
-    const inboxOpen = Boolean($("project-inbox")?.open);
+    const inboxOpen = $("project-inbox")?.hidden === false;
     const capped = count > 0 && bgPolls >= bgMaxPolls;
     s.unloadWork = capped ? 0 : count;
     if (s.turn === "idle" && (!fromTimer || inboxOpen)) {
@@ -391,8 +391,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   function paint(reset = false, anchor = null) {
     if (deltaPaint !== null) { clearTimeout(deltaPaint); deltaPaint = null; }
     lastPaint = performance.now();
-    $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
-    setActionDisabled($("new-session"), busy);
+    // Offline keeps New session in place (disabled), so a short outage does not reflow the list.
+    if (catalog) $("new-session").hidden = !controller() || !has(catalog, "new_session") || !canReplay(catalog) || !reclaimable(catalog);
+    setActionDisabled($("new-session"), busy || !catalog);
     notifyLink();
     const s = selected;
     const write = Boolean(!busy && s?.live && s.authority && link && reclaimable(link));
@@ -464,9 +465,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     setActionDisabled($("reload-history"), busy);
     const bg = !running && s.backgroundWork > 0 ?
       ` · ${s.backgroundWork} ${s.backgroundWork === 1 ? "background task" : "background tasks"} running` : "";
-    const approvalHint = !controller() ? "" : isPhoneLayout() ? "tap Approvals to review" : "review in Pending approvals above";
+    const approvalHint = !controller() ? "" : isPhoneLayout() ? "tap Approvals to review" : "review in Pending approvals below";
     const stateText = running ? (s.turn === "tool" ? "Tool running" : "Turn running") : (s.stopped ? "Turn stopped." : s.transcript?.failed ? "Turn failed" : "Ready");
-    $("session-status").textContent = s.note || (s.live ? `${stateText}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting${approvalHint ? ` · ${approvalHint}` : ""}` : ""}` : "");
+    // Without a transcript the note is the pane's empty text; do not repeat it in the footer.
+    $("session-status").textContent = (s.transcript ? s.note : "") || (s.live ? `${stateText}${bg}${s.approvals ? ` · ${s.approvals} ${s.approvals === 1 ? "approval" : "approvals"} waiting${approvalHint ? ` · ${approvalHint}` : ""}` : ""}` : "");
     $("history-position").textContent = s.older ? `History · ${s.cursors.length} ${s.cursors.length === 1 ? "page" : "pages"} back` :
       s.transcript?.trimmed ? (canLiveHistory ? "Recent window · use Older for earlier entries" : "Recent window · older entries omitted") : "Newest page";
     if (s.older) $("transcript").dataset.browsingHistory = "true";
@@ -496,7 +498,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
     const canCopy = Boolean(value && controller() && !value.pending);
     view.update(s.older ?? s.transcript, emptyText, reset, anchor, {canCopy, hasEarlier: hasOlder, canLoadEarlier: canOlder});
   }
+  let selectedAt = -Infinity; // when the selection began or gained access; an older list read cannot reset it
   function initialize(row, note, {focus = true, reclaiming = false} = {}) {
+    selectedAt = performance.now();
     hideSetup();
     saveReading(selected);
     cancelReclaim();
@@ -1041,6 +1045,7 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       paint();
       try {
         await connect(s, kind, method, reclaim, {restore: !method, params});
+        if (active(s)) selectedAt = performance.now(); // rows read before this access are older than it
         if (focusComposer && active(s) && s.authority && !$("composer").hidden) {
           $("draft").focus();
         }
@@ -1271,7 +1276,9 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
   }
   // The server refused New session until setup is done: show its recovery steps in the session list,
   // with no session view left behind.
+  let setupShownAt = -Infinity;
   function showSetup(data) {
+    setupShownAt = performance.now();
     selected = undefined;
     view.show(null);
     inCatalog = true;
@@ -1321,6 +1328,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       if (active(s) && !$("composer").hidden && !$("draft").disabled) {
         $("draft").focus();
       }
+      // The first message names an untitled session: refresh its list row.
+      if (accepted && method === "send" && active(s) && !s.first_message_preview) catalogChanged(true);
       if (!active(s) || link !== source || !s.live || !has(source, "status")) return;
       try {
         const revision = s.eventRevision;
@@ -1427,9 +1436,10 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
       }
       paint();
     },
-    syncRows(rows, {presentIds = null} = {}) {
+    syncRows(rows, {presentIds = null, listed = false, startedAt = -Infinity, rowsAt = startedAt} = {}) {
       if (!catalog || busy || !Array.isArray(rows)) return;
-      if (rows.length) hideSetup(); // a refreshed list with sessions replaces a stale setup card
+      // A list read after the setup card appeared, and with sessions, replaces that stale card.
+      if (listed && startedAt > setupShownAt) hideSetup();
       for (const row of rows) {
         if (!row?.session_id || row.resident === true) continue;
         owned.delete(row.session_id);
@@ -1440,7 +1450,8 @@ export function workspace(catalogChanged, sessionLinkChanged, accessChanged, chi
           if (!presentIds.has(id)) dropSavedSession(id);
         }
       }
-      if (!selected?.session_id) return;
+      // Rows requested before the current selection began (a new session opening) cannot reset it.
+      if (!selected?.session_id || rowsAt < selectedAt) return;
       const fresh = rows.find((row) => row.session_id === selected.session_id);
       if (!fresh) {
         if (presentIds && !presentIds.has(selected.session_id)) dropSavedSession(selected.session_id);

@@ -330,8 +330,15 @@ def _home_page(*collections: str) -> tuple[dict[str, object], dict[str, object]]
 
 _STATE = {
     "state_sessions": _state_list(_SESSION_STATES, "project_id", {
-        "query": _nullable({"type": "string", "minLength": 1, "maxLength": 200}),
+        "query": _nullable({"type": "string", "minLength": 1, "maxLength": 200}), "no_project": BOOLEAN,
     }),
+    "state_session_groups": (
+        _params(optional={"rows": {"type": "integer", "minimum": 1, "maximum": 20}, "limit": _PAGE, "cursor": _CURSOR}),
+        _page(_array(_object({
+            "project_id": _nullable(_PROJECT_ID), "name": _nullable(STRING), "session_count": INTEGER,
+            "latest_ns": INTEGER, "sessions": _ROWS,
+        }, closed=True)), as_of_ns=INTEGER),
+    ),
     "state_agents": _state_list(_AGENT_STATES, "session_id"),
     "state_background_tasks": _state_list(_TASK_STATES, "session_id"),
     "state_session": (

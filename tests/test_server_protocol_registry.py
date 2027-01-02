@@ -148,6 +148,7 @@ _EXPECTED_OWNERSHIP = {
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
         durable_roles_v1:state_roles durable_roles_v1:state_lanes
         folder_complete_v1:folder_complete
+        state_session_groups_v1:state_session_groups
     """,
 }
 
@@ -371,6 +372,7 @@ _OWNER_FAILURE_CASES = {
     "upgrade_apply": ("zeta.upgrade.coordinator.plan", {"target": "a" * 40}),
     "folder_complete": ("zeta.core.commands.path_completion.complete_folders", {"text": "~/"}),
     "session_close": ("zeta.server.handlers.session_close.close_owned_session", {"session_id": "test-session"}),
+    "state_session_groups": ("zeta.server.handlers.state.read_session_groups", {}),
     "session_takeover": ("zeta.server.session_visibility.require_session_visible", {
         "session_id": "test-session", "when": "now",
     }),
@@ -413,7 +415,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             refresh_home_settings=refresh_home_settings, commit_home_settings=run_blocking,
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
             manager=manager, read_scope=lambda: ReadScope("test-project"),
-            web_devices=WebDevices(tmp_path), _websocket=None,
+            web_devices=WebDevices(tmp_path), _websocket=None, session_statuses=dict,
         ),
     )
     controller = SimpleNamespace(

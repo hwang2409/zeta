@@ -1,18 +1,19 @@
 import {openSocket} from "./rpc.js";
-import {cwdBasename, sessionTitle} from "./transcript.js";
 import {workspace, workFeatures} from "./workspace.js";
 import {inboxView, inboxFeatures} from "./inbox.js";
 import {resumeView, resumeFeatures} from "./resume.js";
 import {childrenView} from "./children.js";
 import {notifyView, notifyFeatures} from "./notify.js";
+import {sessionsList, sessionsFeatures} from "./sessions-list.js";
+import {shell} from "./shell.js";
 import {devicesView, devicesFeatures} from "./devices.js";
 
 const $ = (id) => document.getElementById(id);
-const features = ["web_identity_v1", "multi_controller", "list_sessions_paging", "serve_observers", "session_in_scope", "projects", "child_runs", ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures, ...devicesFeatures];
-const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
-const pageSize = 20;
+const features = ["web_identity_v1", "multi_controller", "list_sessions_paging", "serve_observers", "projects", "child_runs",
+  ...sessionsFeatures, ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures, ...devicesFeatures];
 const sessionIdPattern = /^[a-f0-9]{32}$/;
-const validPanels = new Set(["approvals", "children", "inbox"]);
+const validPanels = new Set(["approvals", "children"]);
+const validViews = new Set(["sessions", "inbox"]);
 let current;
 // Reconnect backoff: cap at 5 s while visible so serve restarts recover quickly,
 // and up to 30 s while backgrounded.
@@ -25,25 +26,28 @@ let everConnected = false;
 let signedInAs = "";
 let signedInKind = "";
 
+// A route is one view; the sessions view can carry an open session and its panel.
 function normalizeRoute(route) {
+  const view = validViews.has(route?.view) ? route.view : "sessions";
+  if (view !== "sessions") return {view, session: null, panel: null, child: null};
   const session = typeof route?.session === "string" && sessionIdPattern.test(route.session) ? route.session : null;
   const rawChild = typeof route?.child === "string" ? route.child : "";
   const child = session && rawChild ? rawChild : null;
   const rawPanel = typeof route?.panel === "string" ? route.panel : "";
-  const panel = validPanels.has(rawPanel) ? rawPanel : (child ? "children" : null);
-  const validPanel = (panel === "approvals" || panel === "children") && !session ? null : panel;
-  return {session, panel: validPanel, child: validPanel === "children" ? child : null};
+  const panel = session && validPanels.has(rawPanel) ? rawPanel : (session && child ? "children" : null);
+  return {view, session, panel, child: panel === "children" ? child : null};
 }
 
 function parseHash(hash) {
   const raw = typeof hash === "string" && hash.startsWith("#") ? hash.slice(1) : "";
-  if (!raw) return {session: null, panel: null, child: null};
+  if (!raw) return normalizeRoute(null);
   const params = new URLSearchParams(raw);
-  return normalizeRoute({session: params.get("session"), panel: params.get("panel"), child: params.get("child")});
+  return normalizeRoute({view: params.get("view"), session: params.get("session"), panel: params.get("panel"), child: params.get("child")});
 }
 
 function buildHash(route) {
   const params = new URLSearchParams();
+  if (route.view !== "sessions") params.set("view", route.view);
   if (route.session) params.set("session", route.session);
   if (route.panel) params.set("panel", route.panel);
   if (route.session && route.panel === "children" && route.child) params.set("child", route.child);
@@ -51,10 +55,12 @@ function buildHash(route) {
   return text ? `#${text}` : "";
 }
 
+const sameRoute = (a, b) => a.view === b.view && a.session === b.session && a.panel === b.panel && a.child === b.child;
 let navState = parseHash(location.hash);
-let pendingRoute = (navState.session || navState.panel) ? {...navState} : null;
+let pendingRoute = (navState.session || navState.view !== "sessions") ? {...navState} : null;
 let suppressHistory = false;
 let routeSeq = 0;
+const app = shell();
 
 function pushNav(next, {replace = false} = {}) {
   const normalized = normalizeRoute(next);
@@ -62,9 +68,7 @@ function pushNav(next, {replace = false} = {}) {
     navState = normalized;
     return;
   }
-  if (normalized.session === navState.session &&
-      normalized.panel === navState.panel &&
-      normalized.child === navState.child) return;
+  if (sameRoute(normalized, navState)) return;
   navState = normalized;
   routeSeq++; // A user navigation supersedes a pending history route.
   const url = location.pathname + location.search + buildHash(normalized);
@@ -76,14 +80,12 @@ function rememberCatalogRows(rows) {
   if (!Array.isArray(rows)) return;
   for (const row of rows) {
     if (row && typeof row.session_id === "string" && row.session_id) {
-      knownSessions.set(row.session_id, row);
+      knownSessions.set(row.session_id, {...knownSessions.get(row.session_id), ...row});
     }
   }
 }
 
-const inbox = inboxView((panel) => {
-  pushNav({session: work.viewingSession ? work.id : null, panel, child: null});
-});
+const inbox = inboxView();
 const children = childrenView((panel, child, options) => {
   pushNav({session: work.viewingSession ? work.id : null, panel, child}, options);
 });
@@ -97,15 +99,21 @@ const resume = resumeView(async (candidate) => {
 }, (sessionId) => knownSessions.get(sessionId) ?? null);
 const notify = notifyView(
   (sessionId) => openSessionRoute(sessionId),
-  (sessionId) => Boolean(work.viewingSession && work.id === sessionId && !children.isOpen()),
+  (sessionId) => Boolean(navState.view === "sessions" && work.viewingSession && work.id === sessionId && !children.isOpen()),
 );
+const sessions = sessionsList({
+  onOpen: (row) => void openSessionRoute(row.session_id, row.project_id),
+  onRows: (rows, meta) => void listed(rows, meta),
+  emptyHint: () => ($("new-session").hidden ?
+    "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh." :
+    "No sessions on this server yet. Use New session to start one."),
+});
 const devices = devicesView();
 const work = workspace((reload, method) => {
-  for (const button of $("rows").querySelectorAll(".session-select")) {
-    button.setAttribute("aria-current", String(button.dataset.session === work.id));
-  }
+  sessions.markCurrent(work.viewingSession ? work.id : null);
+  updateTitle();
   if (reload && current) {
-    void loadSessions(current, [0]);
+    void sessions.refresh();
     if (method === "resume") resume.refresh();
   }
 }, (reclaiming) => {
@@ -124,20 +132,51 @@ const work = workspace((reload, method) => {
   notify.receive(frame, merged);
 });
 
-async function findSessionRow(state, sessionId) {
-  // Always read fresh rows: a cached row can carry a stale resident flag into select.
-  let offset = 0;
-  for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
-    if (state !== current || !state.connected) return null;
-    try {
-      const page = await state.rpc.call("list_sessions", {offset, limit: 50});
+// The list reads `state_sessions`; residency and ownership come from `list_sessions` rows.
+async function listed(rows, {complete, seenIds, startedAt, query}) {
+  rememberCatalogRows(rows);
+  resume.rerender();
+  inbox.rememberSessions(rows);
+  const state = current;
+  // A search changes only which rows show; residency is re-read on home loads, not on each keystroke.
+  if (!state?.connected || query) return;
+  let fresh = [];
+  const rowsAt = performance.now();
+  try {
+    const page = await state.rpc.call("list_sessions", {offset: 0, limit: 50});
+    if (Array.isArray(page?.sessions)) fresh = page.sessions;
+  } catch { /* the selected row is looked up below */ }
+  if (state !== current) return;
+  const id = work.id;
+  if (id && !fresh.some((row) => row?.session_id === id)) {
+    const row = await findSessionRow(state, id, knownSessions.get(id)?.project_id);
+    if (state !== current) return;
+    if (row) fresh.push(row);
+  }
+  rememberCatalogRows(fresh);
+  // A stored-state read can lag a session opened a moment ago: a session that `list_sessions` still
+  // returns is present, so its saved reading position and ownership stay.
+  const presentIds = complete ? new Set([...seenIds, ...fresh.map((row) => row?.session_id)]) : null;
+  work.syncRows(fresh, {presentIds, listed: rows.length > 0, startedAt, rowsAt});
+}
+
+// Reads one fresh `list_sessions` row; a project hint narrows the scan to that project's sessions.
+async function findSessionRow(state, sessionId, projectId = null) {
+  for (const project of projectId ? [projectId, null] : [null]) {
+    let offset = 0;
+    for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
+      if (state !== current || !state.connected) return null;
+      let page;
+      try {
+        page = await state.rpc.call("list_sessions", {offset, limit: 50, ...(project && {project_id: project})});
+      } catch {
+        break;
+      }
       if (state !== current || !Array.isArray(page?.sessions)) return null;
       const row = page.sessions.find((candidate) => candidate?.session_id === sessionId);
       if (row) return row;
       if (page.next_offset === null || !Number.isSafeInteger(page.next_offset) || page.next_offset <= offset) break;
       offset = page.next_offset;
-    } catch {
-      return null;
     }
   }
   return null;
@@ -147,17 +186,23 @@ function applyPanel(route) {
   const closeOthers = (keep) => {
     if (keep !== "children") children.close(false, {fromHistory: true});
     if (keep !== "approvals") work.closeApprovals(null, {fromHistory: true});
-    if (keep !== "inbox") inbox.closePanel(false, {fromHistory: true, closeDetails: true});
   };
   closeOthers(route.panel);
   const opened = route.panel === "approvals" ? work.openApprovals({fromHistory: true}) :
-    route.panel === "inbox" ? inbox.openPanel({fromHistory: true}) :
     route.panel === "children" ? children.open({fromHistory: true, childId: route.child}) : false;
   return opened ? route : {...route, panel: null, child: null};
 }
 
-// Applies a route from a deep link or Back/Forward. Returns the route shown, or null when none was.
-async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
+function showView(view) {
+  app.setView(view);
+  updateTitle();
+  if (view === "inbox") return inbox.show();
+  inbox.hide();
+  return true;
+}
+
+// Applies a route from a deep link, a nav link, or Back/Forward. Returns the route shown, or null when none was.
+async function applyRoute(rawRoute, {replaceOnMissing = false, projectHint = null} = {}) {
   const route = normalizeRoute(rawRoute);
   const seq = ++routeSeq;
   if (!current?.connected) {
@@ -168,28 +213,53 @@ async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
   navState = route;
   const state = current;
   const stale = () => seq !== routeSeq || current !== state || !state.connected;
+  if (route.view === "inbox") {
+    children.close(false, {fromHistory: true});
+    work.closeApprovals(null, {fromHistory: true});
+    if (showView("inbox")) return route;
+    showView("sessions");
+    pushNav({view: "sessions"}, {replace: true});
+    return navState;
+  }
   let row = null;
   if (route.session && work.id !== route.session) {
-    row = await findSessionRow(state, route.session);
+    // A row the last list read returned opens at once; a deep link or an older row reads a fresh one.
+    const known = knownSessions.get(route.session);
+    row = typeof known?.resident === "boolean" ? known :
+      await findSessionRow(state, route.session, projectHint ?? known?.project_id);
     if (stale()) return null;
     if (!row) {
-      $("list-status").textContent = "Session from link was not found on this server.";
-      if (replaceOnMissing) pushNav({session: null, panel: null, child: null}, {replace: true});
+      // The URL and the pane must agree: close the pane and put the home route in place of the bad link.
+      children.close(false, {fromHistory: true});
+      suppressHistory = true;
+      try {
+        work.showCatalog({fromHistory: true});
+      } finally {
+        suppressHistory = false;
+      }
+      sessions.markCurrent(null);
+      showView("sessions");
+      pushNav({view: "sessions"}, {replace: true});
+      showRouteNotice("The session in this link was not found on this server.");
+      updateTitle();
       return null;
     }
   }
+  if (route.session) showRouteNotice("");
   // A running session operation ignores select; keep this route pending until it settles, so the URL
   // and the view never disagree for longer than that operation.
   while (work.busy && work.id !== route.session) {
     await work.settled();
     if (stale()) return null;
   }
+  showView("sessions");
   suppressHistory = true;
   let shown;
   try {
     if (!route.session) {
       children.close(false, {fromHistory: true});
       work.showCatalog({fromHistory: true});
+      sessions.markCurrent(null);
     } else if (work.id === route.session) {
       if (route.panel !== "children") children.close(false, {fromHistory: true});
       if (!work.viewingSession || route.panel !== "children") work.revealSelected();
@@ -202,12 +272,28 @@ async function applyRoute(rawRoute, {replaceOnMissing = false} = {}) {
     suppressHistory = false;
   }
   if (shown.panel !== route.panel || shown.child !== route.child) pushNav(shown, {replace: true});
+  updateTitle();
   return shown;
 }
 
-async function openSessionRoute(sessionId) {
+function showRouteNotice(text) {
+  $("route-notice-text").textContent = text;
+  $("route-notice").hidden = !text;
+}
+
+// The tab title names the view: the open session's title, Inbox, or Sessions.
+function updateTitle() {
+  if (document.body.dataset.refused) return;
+  const name = navState.view === "inbox" ? "Inbox" :
+    work.viewingSession && navState.session ? $("session-title").textContent.trim() || "Session" : "Sessions";
+  // notify.js keeps an unread count in front ("(3) …"); keep it.
+  const count = document.title.match(/^\(\d+\)\s+/)?.[0] ?? "";
+  document.title = `${count}${name} · zeta`;
+}
+
+async function openSessionRoute(sessionId, projectHint = null) {
   if (typeof sessionId !== "string" || !sessionIdPattern.test(sessionId)) return null;
-  const shown = await applyRoute({session: sessionId, panel: null, child: null});
+  const shown = await applyRoute({view: "sessions", session: sessionId}, {projectHint});
   if (shown) {
     const hash = buildHash(shown);
     if (location.hash !== hash) {
@@ -217,114 +303,25 @@ async function openSessionRoute(sessionId) {
   return shown;
 }
 
-function node(tag, content, className) {
-  const element = document.createElement(tag);
-  element.textContent = content;
-  if (className) element.className = className;
-  return element;
-}
-
-function sessionRow(row) {
-  const item = node("li", "", "session");
-  const head = node("div", "", "row-head");
-  const title = sessionTitle(row);
-  const select = node("button", title, "session-select");
-  select.type = "button";
-  select.title = title;
-  select.dataset.session = row.session_id;
-  select.setAttribute("aria-current", String(row.session_id === work.id));
-  select.onclick = () => { if (!work.busy) children.close(false, {fromHistory: true}); work.select(row); };
-  head.append(select);
-  const holding = row.resident === true ? "Resident here" :
-    row.in_use === true ? "Other process" : row.in_use === false ? "Stored" : "Ownership unknown";
-  const tags = node("div", "", "tags");
-  const owner = row.in_use && row.owner_pid ? `${holding} · PID ${row.owner_pid}` : holding;
-  tags.append(node("span", owner, row.resident ? "tag resident" : "tag"));
-  if (row.in_scope === false) {
-    const scope = node("span", "Outside scope", "tag scope");
-    scope.title = "This server cannot open sessions from other projects";
-    tags.append(scope);
-  }
-  if (row.in_scope === null) tags.append(node("span", "Scope unknown", "tag"));
-  head.append(tags);
-  item.append(head);
-  const hasName = typeof row.name === "string" && row.name.trim().length > 0;
-  const previewText = typeof row.first_message_preview === "string"
-    ? row.first_message_preview.replace(/\s+/g, " ").trim()
-    : "";
-  if (hasName && previewText) {
-    const preview = node("p", previewText, "preview");
-    preview.title = previewText;
-    item.append(preview);
-  }
-  const meta = node("div", "", "meta");
-  const cwdBase = cwdBasename(row.cwd);
-  if (cwdBase) {
-    const cwdNode = node("span", cwdBase, "cwd-short");
-    cwdNode.title = row.cwd;
-    meta.append(cwdNode);
-  }
-  const modelText = [row.provider, row.model].filter(Boolean).join(" / ");
-  if (modelText) meta.append(node("span", modelText));
-  const updated = new Date(row.updated_at);
-  if (Number.isFinite(updated.valueOf())) {
-    const time = node("time", dateFormat.format(updated));
-    time.dateTime = updated.toISOString();
-    meta.append(time);
-  }
-  if (row.session_id) {
-    const shortId = node("code", row.session_id.slice(0, 8), "session-id");
-    shortId.title = row.session_id;
-    meta.append(shortId);
-  }
-  item.append(meta);
-  return item;
-}
-
-function matchesFilter(row, query) {
-  if (!query) return true;
-  return [sessionTitle(row), row.name, row.first_message_preview, row.cwd]
-    .some((value) => typeof value === "string" && value.toLowerCase().includes(query));
-}
-
-function renderLoadedRows(state) {
-  const sessions = state.pageSessions ?? [];
-  const offset = state.pageOffset ?? 0;
-  const project = state.project ?? "";
-  const rawQuery = $("session-filter").value.trim();
-  const query = rawQuery.toLowerCase();
-  const filtered = query ? sessions.filter((row) => matchesFilter(row, query)) : sessions;
-  $("rows").replaceChildren(...filtered.map(sessionRow));
-  $("rows").hidden = !filtered.length;
-  $("scope-legend").hidden = !filtered.some((row) => row.in_scope === false);
-  if (!sessions.length) {
-    $("list-status").textContent = offset ? "No sessions on this page. Go back or refresh." :
-      project ? "No sessions in this project." :
-        $("new-session").hidden ? "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh." :
-          "No sessions on this server yet. Use New session to start one.";
-  } else if (query) {
-    $("list-status").textContent = filtered.length ?
-      `Showing ${filtered.length} of ${sessions.length} loaded (${offset + 1}–${offset + sessions.length})${state.next !== null ? " · more available" : ""}` :
-      `No loaded sessions match “${rawQuery}”.`;
-  } else {
-    $("list-status").textContent = `Showing ${offset + 1}–${offset + sessions.length}${state.next !== null ? " · more available" : ""}`;
-  }
-}
-
 function setConnection(text, state) {
   $("connection").textContent = text;
   $("connection").dataset.state = state;
+  // Phones hide the masthead in a session; the session head carries the same state as a dot.
+  $("session-connection").dataset.state = state;
+  $("session-connection").title = text;
+  $("session-connection").setAttribute("aria-label", text);
 }
 
 function renderIdentity(reconnecting = false) {
   if (!signedInAs) {
     $("masthead-signed-in").textContent = "";
-    $("masthead-signed-in").removeAttribute("title");
+    $("identity-login").textContent = "";
     $("masthead-meta").hidden = true;
+    app.closeIdentity();
     return;
   }
   $("masthead-signed-in").textContent = reconnecting ? `${signedInAs} · reconnecting` : signedInAs;
-  $("masthead-signed-in").title = signedInAs;
+  $("identity-login").textContent = signedInAs;
   $("masthead-meta").hidden = false;
 }
 
@@ -335,22 +332,25 @@ function focusQuietly(target) {
   target.focus();
 }
 
-function showBanner(message, {severity = "transient", retry = false, attempting = false} = {}) {
+// The banner floats over the top of the page, so a short outage never moves the content under it.
+function showBanner(message, {severity = "transient", retry = false, attempting = false, countdown = ""} = {}) {
   const banner = $("connection-banner");
   const button = $("reconnect");
   if (!message && !retry) {
     if (document.activeElement === button) {
-      focusQuietly($("rows").querySelector(".session-select") ?? $("catalog-title"));
+      focusQuietly($("session-groups").querySelector(".session-select") ?? $("catalog-title"));
     }
     banner.hidden = true;
     delete banner.dataset.severity;
     $("connection-error").textContent = "";
+    $("connection-countdown").textContent = "";
     button.hidden = true;
     button.setAttribute("aria-disabled", "false");
     return;
   }
   banner.dataset.severity = severity;
-  $("connection-error").textContent = message;
+  if ($("connection-error").textContent !== message) $("connection-error").textContent = message;
+  $("connection-countdown").textContent = countdown;
   banner.hidden = false;
   button.hidden = !retry;
   button.setAttribute("aria-disabled", String(retry && attempting));
@@ -363,155 +363,26 @@ function clearRetryTimers() {
   retryTick = null;
 }
 
-function offline(message = "", keepRows = false, {transient = false, retry = false} = {}) {
+function offline(message = "", {transient = false, retry = false, countdown = ""} = {}) {
   const previous = current;
   current = undefined;
   previous?.rpc.close();
   knownSessions.clear();
   inbox.attach(null);
   resume.attach(null);
-  notify.attach(null);
+  // A short outage keeps the alert controls and recent notices in place; the next hello re-reads them.
+  if (!transient) notify.attach(null);
   devices.attach(null);
   work.offline();
   setConnection("Offline", "offline");
   if (transient && signedInAs) renderIdentity(true);
   else if (!signedInAs) renderIdentity(false);
-  showBanner(message, {severity: transient ? "transient" : "error", retry});
+  showBanner(message, {severity: transient ? "transient" : "error", retry, countdown});
   delete document.body.dataset.connected;
-  $("refresh").disabled = true;
-  hideRetry();
-  $("catalog-filters").hidden = true;
-  $("projects").hidden = true;
-  $("session-filter").value = "";
-  $("project-status").textContent = "";
-  $("project").replaceChildren(new Option("All projects", ""));
-  $("project").removeAttribute("aria-disabled");
-  $("pagination").hidden = true;
-  $("rows").removeAttribute("aria-busy");
-  if (keepRows && $("rows").childElementCount) {
-    $("rows").dataset.stale = "true";
-    $("list-status").textContent = "Offline · showing last loaded sessions (stale).";
-  } else {
-    delete $("rows").dataset.stale;
-    $("rows").replaceChildren();
-    $("rows").hidden = true;
-    $("scope-legend").hidden = true;
-    $("list-status").textContent = transient ? "Offline · waiting to reconnect." :
-      message ? "Offline." : "Connecting to load sessions.";
-  }
-}
-
-function hidePagination() {
-  if ($("pagination").contains(document.activeElement)) $("refresh").focus();
-  $("pagination").hidden = true;
-}
-
-function hideRetry() {
-  if (document.activeElement === $("list-retry")) $("refresh").focus();
-  $("list-retry").hidden = true;
-}
-
-function catalogControls(state) {
-  $("refresh").setAttribute("aria-disabled", state.loading);
-  $("previous").setAttribute("aria-disabled", state.loading || state.offsets.length < 2);
-  $("next").setAttribute("aria-disabled", state.loading || state.next === null);
-  $("project").setAttribute("aria-disabled", state.loading);
-}
-
-async function loadSessions(state, offsets, {scrollTop = false} = {}) {
-  const seq = (state.loadSeq ?? 0) + 1;
-  state.loadSeq = seq;
-  state.loading = true;
-  const offset = offsets.at(-1);
-  const project = $("project").value;
-  hideRetry();
-  catalogControls(state);
-  $("list-status").textContent = "Loading sessions…";
-  if ($("rows").childElementCount) $("rows").setAttribute("aria-busy", "true");
-  try {
-    const params = {offset, limit: pageSize};
-    if (project) params.project_id = project;
-    const page = await state.rpc.call("list_sessions", params);
-    if (state !== current || seq !== state.loadSeq) return;
-    if (!Array.isArray(page?.sessions) || !(page.next_offset === null ||
-        (Number.isSafeInteger(page.next_offset) && page.next_offset > offset))) {
-      throw new Error("Invalid catalog page");
-    }
-    state.project = project;
-    state.offsets = offsets;
-    state.failedOffsets = null;
-    state.next = page.next_offset;
-    state.pageSessions = page.sessions;
-    state.pageOffset = offset;
-    rememberCatalogRows(page.sessions);
-    resume.rerender();
-    inbox.rememberSessions(page.sessions);
-    delete $("rows").dataset.stale;
-    state.loading = false;
-    $("rows").removeAttribute("aria-busy");
-    renderLoadedRows(state);
-    if (state.offsets.length < 2 && state.next === null) hidePagination();
-    else $("pagination").hidden = false;
-    catalogControls(state);
-    if (project) {
-      state.seenIds = null;
-    } else if (offset === 0) {
-      state.seenIds = new Set(page.sessions.map((row) => row.session_id));
-    } else if (state.seenIds) {
-      for (const row of page.sessions) state.seenIds.add(row.session_id);
-    }
-    const presentIds = !project && state.next === null && state.seenIds ? state.seenIds : null;
-    work.syncRows(page.sessions, {presentIds});
-    if (scrollTop) $("list-status").scrollIntoView({block: "nearest"});
-  } catch {
-    if (state !== current || seq !== state.loadSeq) return;
-    state.failedOffsets = offsets;
-    if ($("rows").childElementCount) {
-      $("rows").dataset.stale = "true";
-      $("list-status").textContent = "Could not load sessions · showing last loaded sessions (stale).";
-    } else {
-      state.pageSessions = [];
-      delete $("rows").dataset.stale;
-      $("rows").replaceChildren();
-      $("rows").hidden = true;
-      $("scope-legend").hidden = true;
-      hidePagination();
-      $("list-status").textContent = "Could not load sessions. Refresh or retry to try again.";
-    }
-    $("list-retry").hidden = false;
-  } finally {
-    if (state === current && seq === state.loadSeq) {
-      state.loading = false;
-      $("rows").removeAttribute("aria-busy");
-      catalogControls(state);
-    }
-  }
-}
-
-async function loadProjects(state) {
-  const more = $("more-projects");
-  if (state.projectsLoading || state.projectOffset === null) return;
-  state.projectsLoading = true;
-  more.setAttribute("aria-disabled", "true");
-  $("project-status").textContent = "Loading projects…";
-  try {
-    const page = await state.rpc.call("list_projects", {offset: state.projectOffset, limit: 50});
-    if (state !== current) return;
-    state.projectOffset = page.next_offset;
-    for (const project of page.projects) $("project").add(new Option(project.name, project.id));
-    $("projects").hidden = $("project").options.length < 2;
-    if (page.next_offset === null && document.activeElement === more) $("project").focus();
-    more.hidden = page.next_offset === null;
-    $("project-status").textContent = "";
-  } catch {
-    if (state !== current) return;
-    $("projects").hidden = false;
-    more.hidden = false;
-    $("project-status").textContent = "Could not load projects. Use More projects to retry.";
-  } finally {
-    state.projectsLoading = false;
-    if (state === current) more.setAttribute("aria-disabled", "false");
-  }
+  sessions.offline({
+    stale: "Offline · showing last loaded sessions (stale).",
+    empty: transient ? "Offline · waiting to reconnect." : message ? "Offline." : "Connecting to load sessions.",
+  });
 }
 
 function hello(role, sessionId, extra = []) {
@@ -525,13 +396,14 @@ function capabilities(target, result) {
   target.features = Array.isArray(result?.capabilities?.features) ? result.capabilities.features : [];
   target.requests = Array.isArray(result?.capabilities?.requests) ? result.capabilities.requests : [];
   target.instance = result?.instance_id;
+  target.readScope = result?.capabilities?.read_scope === "launch" ? "launch" : "home";
 }
 
 // The hosted app needs no credential: serve admits this browser by who it is.
 function connect({restoring = everConnected} = {}) {
   clearRetryTimers();
   if (current) return;
-  const state = {offsets: [0], next: null, projectOffset: 0, project: "", role: "controller"};
+  const state = {role: "controller"};
   state.open = (onClose, onEvent, sessionId, socketRole = "controller", extra) => {
     const target = {};
     target.rpc = openSocket(() => onClose(target), (frame) => onEvent(frame, target));
@@ -550,13 +422,10 @@ function connect({restoring = everConnected} = {}) {
       resume.attach(null);
       setConnection("Reconnecting…", "pending");
       renderIdentity(true);
-      $("refresh").disabled = true;
-      if ($("rows").childElementCount) {
-        $("rows").dataset.stale = "true";
-        $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
-      } else {
-        $("list-status").textContent = "Reconnecting to load sessions…";
-      }
+      sessions.offline({
+        stale: "Reconnecting · showing last loaded sessions (stale).",
+        empty: "Reconnecting to load sessions…",
+      });
       state.rpc = openCatalog();
       void negotiate(state, true);
     });
@@ -574,13 +443,13 @@ function retryLater(message) {
   retryCount++;
   const deadline = Date.now() + delay;
   let shownSeconds = Math.max(1, Math.ceil(delay / 1000));
-  const countdownText = (seconds) => `${message} Retrying in ${seconds} s.`;
-  offline(countdownText(shownSeconds), everConnected, {transient: true, retry: true});
+  const countdownText = (seconds) => ` Retrying in ${seconds} s.`;
+  offline(message, {transient: true, retry: true, countdown: countdownText(shownSeconds)});
   retryTick = setInterval(() => {
     const remaining = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
     if (remaining !== shownSeconds) {
       shownSeconds = remaining;
-      $("connection-error").textContent = countdownText(remaining);
+      $("connection-countdown").textContent = countdownText(remaining);
     }
   }, 250);
   retryTimer = setTimeout(() => connect(), delay);
@@ -599,25 +468,37 @@ async function refused() {
   }
 }
 
+function code(text) {
+  const element = document.createElement("code");
+  element.textContent = text;
+  return element;
+}
+
+// Same words as the server's refusal page, so a live refusal and a reload show the same card.
 function showRefused(reason = "access_limited") {
   clearRetryTimers();
   offline();
   const signedOut = reason === "device_revoked";
-  const host = location.hostname.split(".")[0] || location.hostname;
-  $("refused-title").textContent = signedOut ? "Signed out" : "Access limited";
-  $("refused-text").textContent = signedOut ?
-    `This device was signed out on ${host}. Ask the owner to allow it again.` :
-    "This web app is open only on this Mac and to the allowed tailnet logins.";
+  const title = signedOut ? "Signed out" : "Access limited";
+  const text = $("refused-text");
+  const detail = $("refused-login");
+  $("refused-title").textContent = title;
   if (signedOut) {
-    $("refused-login").textContent = signedInAs ? `Last signed in as ${signedInAs}.` : "";
-  } else if (signedInKind === "tailnet" && signedInAs) {
-    $("refused-login").textContent =
-      `Last signed in as ${signedInAs}. Ask the owner to add ${signedInAs} to [web] allowed_logins and restart zeta serve.`;
+    const host = location.hostname.split(".")[0] || location.hostname;
+    text.replaceChildren("This device was signed out on ", code(host), ". Ask the owner to allow it again.");
+    detail.replaceChildren();
   } else {
-    $("refused-login").textContent = signedInAs ? `Last signed in as ${signedInAs}.` : "";
+    text.textContent = "This web app is open only on this Mac and to the allowed tailnet logins.";
+    if (signedInKind === "tailnet" && signedInAs) {
+      detail.replaceChildren("You are signed in to the tailnet as ", code(signedInAs), ". Ask the owner to add ",
+        code(signedInAs), " to ", code("[web] allowed_logins"), " and restart ", code("zeta serve"), ".");
+    } else {
+      detail.replaceChildren("Open it on this Mac as the user running zeta, or over Tailscale with an allowed tailnet login.");
+    }
   }
   $("refused").hidden = false;
   document.body.dataset.refused = "true";
+  document.title = `${title} · zeta`;
   $("refused-retry").focus();
 }
 
@@ -630,8 +511,6 @@ async function negotiate(state, restoring = false) {
       severity: "transient", retry: !$("reconnect").hidden, attempting: true,
     });
   }
-  if ($("rows").dataset.stale) $("list-status").textContent = "Reconnecting · showing last loaded sessions (stale).";
-  else $("list-status").textContent = restoring ? "Reconnecting to load sessions…" : "Connecting to load sessions.";
   let stage = "upgrade";
   try {
     await state.rpc.ready;
@@ -643,7 +522,8 @@ async function negotiate(state, restoring = false) {
     capabilities(state, result);
     const {features: accepted, requests} = state;
     if (!accepted.includes("list_sessions_paging") || !requests.includes("list_sessions") ||
-        !accepted.includes("multi_controller")) {
+        !accepted.includes("multi_controller") || !accepted.includes("state_sessions_query_v1") ||
+        !accepted.includes("state_session_groups_v1")) {
       offline("This server did not negotiate the required capabilities. Update zeta and reload.");
       return;
     }
@@ -653,6 +533,7 @@ async function negotiate(state, restoring = false) {
     document.body.dataset.connected = "true";
     work.attach(state);
     inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role: "controller"});
+    app.offer("inbox", inbox.available);
     notify.attach({features: state.features});
     devices.attach(state);
     setConnection("Connected", "online");
@@ -661,9 +542,7 @@ async function negotiate(state, restoring = false) {
     signedInAs = signedInKind === "tailnet" ? identity.login : "This Mac";
     renderIdentity(false);
     showBanner("");
-    $("refresh").disabled = false;
-    $("catalog-filters").hidden = false;
-    await loadSessions(state, [0]);
+    await sessions.attach(state);
     if (state === current) resume.attach(state);
     if (!restoring && state === current) {
       let openedDeepLink = false;
@@ -671,21 +550,19 @@ async function negotiate(state, restoring = false) {
         const target = pendingRoute;
         pendingRoute = null;
         const shown = await applyRoute(target, {replaceOnMissing: true});
-        if (shown && state === current && (shown.session || shown.panel)) {
-          // The link is the first entry of this tab: put the catalog under it, so Back stays in the app.
+        if (shown && state === current && (shown.session || shown.view !== "sessions")) {
+          // The link is the first entry of this tab: put the sessions home under it, so Back stays in the app.
           const base = location.pathname + location.search;
-          history.replaceState({zetaNav: true, session: null, panel: null, child: null}, "", base);
+          history.replaceState({zetaNav: true, ...normalizeRoute(null)}, "", base);
           history.pushState({zetaNav: true, ...shown}, "", base + buildHash(shown));
-          openedDeepLink = Boolean(shown.session);
+          openedDeepLink = true;
         }
       }
       if (!openedDeepLink && state === current && document.activeElement === document.body) {
-        focusQuietly($("rows").querySelector(".session-select") ?? $("catalog-title"));
+        focusQuietly($("catalog-title"));
       }
-    }
-    // A fresh state has not listed projects yet; a socket reopened on the same state keeps its list.
-    if (state === current && state.projectOffset === 0 && requests.includes("list_projects")) {
-      loadProjects(state);
+    } else if (restoring && state === current && navState.view === "inbox") {
+      showView("inbox");
     }
   } catch (error) {
     if (current !== state) return;
@@ -710,7 +587,6 @@ function retryNow() {
 }
 
 $("masthead-endpoint").textContent = location.host;
-$("masthead-endpoint").title = location.host;
 $("reconnect").addEventListener("click", () => {
   if (current || $("reconnect").getAttribute("aria-disabled") === "true") return;
   retryCount = 0;
@@ -721,31 +597,52 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("online", retryNow);
 window.addEventListener("focus", retryNow);
+$("refresh").addEventListener("click", () => { if (current?.connected) resume.refresh(); });
 $("refused-retry").addEventListener("click", () => location.reload());
+$("skip").addEventListener("click", (event) => {
+  event.preventDefault();
+  const target = navState.view === "inbox" ? $("inbox-panel-title") :
+    work.viewingSession ? $("session-title") : $("catalog-title");
+  target.focus();
+});
 window.addEventListener("zeta-device-revoked", () => {
   if (document.body.dataset.refused) return;
   showRefused("device_revoked");
 });
-$("session-filter").addEventListener("input", () => {
-  if (current && !current.loading) renderLoadedRows(current);
-});
-$("refresh").addEventListener("click", () => { if (current) { loadSessions(current, [0]); resume.refresh(); } });
-$("list-retry").addEventListener("click", () => { if (current) loadSessions(current, current.failedOffsets ?? current.offsets); });
-$("project").addEventListener("change", () => {
-  if (!current) return;
-  loadSessions(current, [0]);
-});
-$("more-projects").addEventListener("click", () => { if (current) loadProjects(current); });
-$("previous").addEventListener("click", () => {
-  if (current?.offsets.length > 1) loadSessions(current, current.offsets.slice(0, -1), {scrollTop: true});
-});
-$("next").addEventListener("click", () => {
-  if (current && current.next !== null) loadSessions(current, [...current.offsets, current.next], {scrollTop: true});
+// Nav links change only the hash; keep each entry's route in history state like pushNav does.
+$("app-nav").addEventListener("click", (event) => {
+  const link = event.target.closest(".nav-item");
+  if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const route = normalizeRoute({view: link.dataset.view});
+  if (sameRoute(route, navState)) return;
+  pushNav(route);
+  void applyRoute(route);
 });
 history.replaceState({zetaNav: true, ...navState}, "", location.pathname + location.search + buildHash(navState));
+app.setView(navState.view);
 window.addEventListener("popstate", (event) => {
   const route = event.state?.zetaNav ? event.state : parseHash(location.hash);
+  // An edited hash that names no valid view or session is rewritten to the route it shows.
+  if (!event.state?.zetaNav) {
+    history.replaceState({zetaNav: true, ...route}, "", location.pathname + location.search + buildHash(route));
+  }
   void applyRoute(route);
+});
+$("route-notice-dismiss").addEventListener("click", () => {
+  showRouteNotice("");
+  $("catalog-title").focus();
+});
+new MutationObserver(updateTitle).observe($("session-title"), {childList: true, characterData: true, subtree: true});
+// Desktop: Escape in an open session returns to the list (a dialog, panel, or field keeps its own Escape).
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || !navState.session || navState.panel) return;
+  if (window.matchMedia("(max-width: 44rem)").matches || document.querySelector("dialog[open]")) return;
+  if (event.target.closest?.("input, textarea, select, [contenteditable], .identity-panel")) return;
+  if (!$("identity-panel").hidden) return;
+  event.preventDefault();
+  pushNav({view: "sessions"});
+  void applyRoute({view: "sessions"});
 });
 window.addEventListener("pagehide", () => {
   clearRetryTimers();
