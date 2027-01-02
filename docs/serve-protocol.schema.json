@@ -8500,6 +8500,22 @@
       },
       "data_code": "web_devices_unavailable",
       "meaning": "the home is below the web-devices storage epoch, or its devices file is refused"
+    },
+    "web_push_unavailable": {
+      "code": -32005,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "web_push_unavailable"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "web_push_unavailable",
+      "meaning": "push needs the hosted web app's socket, a home at the web-devices storage epoch, and unrefused push files"
     }
   },
   "events": {
@@ -12927,6 +12943,10 @@
       "requires": []
     },
     "web_identity_v1": {
+      "implies": [],
+      "requires": []
+    },
+    "web_push_v1": {
       "implies": [],
       "requires": []
     },
@@ -25069,6 +25089,226 @@
         "type": "object"
       },
       "since": "1.2"
+    },
+    "web_presence": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "web_push_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "visible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "visible"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "web_push_config": {
+      "access": "controller_read",
+      "control_lane": false,
+      "feature": "web_push_v1",
+      "params": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "public_key": {
+            "type": "string"
+          },
+          "subscriptions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "created_at": {
+                  "type": "string"
+                },
+                "device_id": {
+                  "type": "string"
+                },
+                "kinds": {
+                  "items": {
+                    "enum": [
+                      "attention",
+                      "fyi",
+                      "completion",
+                      "error",
+                      "approval"
+                    ]
+                  },
+                  "type": "array"
+                },
+                "last_ok_at": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "push_host": {
+                  "type": "string"
+                },
+                "subscription_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "created_at",
+                "device_id",
+                "kinds",
+                "last_ok_at",
+                "push_host",
+                "subscription_id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "public_key",
+          "subscriptions"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "web_push_subscribe": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "web_push_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "keys": {
+            "additionalProperties": false,
+            "properties": {
+              "auth": {
+                "type": "string"
+              },
+              "p256dh": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "auth",
+              "p256dh"
+            ],
+            "type": "object"
+          },
+          "kinds": {
+            "items": {
+              "enum": [
+                "attention",
+                "fyi",
+                "completion",
+                "error",
+                "approval"
+              ]
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "endpoint",
+          "keys",
+          "kinds"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "subscription_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subscription_id"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "web_push_test": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "web_push_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "subscription_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subscription_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "sent": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sent",
+          "status"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
+    },
+    "web_push_unsubscribe": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "web_push_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "subscription_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subscription_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "additionalProperties": false,
+        "properties": {
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed"
+        ],
+        "type": "object"
+      },
+      "since": "1.1"
     }
   },
   "protocol_versions": [

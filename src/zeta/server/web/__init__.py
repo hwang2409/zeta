@@ -41,6 +41,12 @@ _ASSETS = {
     "/web/delivery.js": ("delivery.js", "text/javascript"),
     "/web/notify.js": ("notify.js", "text/javascript"),
     "/web/devices.js": ("devices.js", "text/javascript"),
+    "/web/push.js": ("push.js", "text/javascript"),
+    # the service worker stays at the root, so its scope is the whole app
+    "/sw.js": ("sw.js", "text/javascript"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/web/icon-192.png": ("icon-192.png", "image/png"),
+    "/web/icon-512.png": ("icon-512.png", "image/png"),
 }
 # The entry page stays uncached: the browser fetches it fresh on every load,
 # so a new install's asset references are never read from a stale copy.
@@ -243,7 +249,9 @@ class WebApp:
                 del response.headers["Content-Length"]
                 del response.headers["Content-Type"]
                 response.headers["Content-Length"] = str(len(body))
-                response.headers["Content-Type"] = f"{asset.mime}; charset=utf-8"
+                response.headers["Content-Type"] = (
+                    asset.mime if asset.mime.startswith("image/") else f"{asset.mime}; charset=utf-8"
+                )
                 if compressed:
                     response.headers["Content-Encoding"] = "gzip"
             response.headers["Vary"] = "Accept-Encoding"
@@ -255,6 +263,7 @@ class WebApp:
                 response.headers["Content-Security-Policy"] = (
                     "default-src 'none'; script-src 'self'; style-src 'self'; "
                     f"connect-src 'self' {ws_origin}{SOCKET_PATH}; "
+                    "worker-src 'self'; manifest-src 'self'; img-src 'self'; "
                     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
                 )
             else:

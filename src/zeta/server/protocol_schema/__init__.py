@@ -229,6 +229,11 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'enables [web devices](#web-devices-web_devices_v2-feature): the `device_list`, `device_revoke`, '
         'and `device_allow` methods over the tailnet devices that opened the hosted web app'
     ),
+    FeatureDescriptor.WEB_PUSH_V1: (
+        'enables [web push](#web-push-web_push_v1-feature): `web_push_config`, `web_push_subscribe`, '
+        '`web_push_unsubscribe`, `web_push_test`, and `web_presence` on the hosted web app socket, and '
+        'Web Push for operator notices and new attention items'
+    ),
     FeatureDescriptor.WEB_IDENTITY_V1: (
         'adds `web_identity` `{kind, login?}` (kind `tailnet` or `local`) to the `hello` result of a '
         'hosted web app socket (see [Packaged web client](#packaged-web-client))'

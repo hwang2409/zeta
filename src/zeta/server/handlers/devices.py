@@ -52,6 +52,10 @@ async def device_list(client, request_id, params, controller):
 async def device_revoke(client, request_id, params, controller):
     device_id = _device_id(params)
     revoked = await _run(client, lambda store: store.set_blocked(device_id, True))
+    push = client.server.web_push
+    if revoked and push is not None:
+        # a signed-out device gets no push; a CLI or TUI sign-out is dropped at the next send
+        await push.forget_devices([device_id])
     websocket = client.server._websocket
     if websocket is not None:
         await websocket.check_devices()  # close the device's live sockets now, not on the next poll

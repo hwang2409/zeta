@@ -39,6 +39,7 @@ from ..telemetry import Telemetry, TelemetryError
 from ..upgrade.hooks import serve_request_admission, serve_startup
 from ..upgrade.serve_host import reopen_root, watch_upgrades
 from ..web_devices import WebDevices
+from ..web_push import WebPush
 from . import (
     accounts,
     login,
@@ -239,6 +240,15 @@ class ZetaServer:
             if feature_enabled(runtime.manager._storage_lease.observed_epoch, StorageFeature.WEB_DEVICES)
             else None
         )
+        # web_push_v1: only a serve that hosts the web app sends push, and only at WEB_DEVICES' epoch
+        self.web_push = (
+            WebPush(
+                self.home, devices=self.web_devices, title_for=self._session_title,
+                subject=web_app.proxy_origin or "mailto:zeta@localhost",
+            )
+            if web_app is not None and self.web_devices is not None
+            else None
+        )
         self._websocket = (
             WebSocketServer(
                 port=ws_port,
@@ -398,9 +408,15 @@ class ZetaServer:
                 envelope.event, session_id=envelope.source.session_id, turn_id=turn_id,
             )
 
+    def _session_title(self, session_id: str) -> str | None:
+        """The session's name for a push title (thread); None when it has none."""
+        return self.manager.read_metadata(session_id).name or None
+
     def publish_operator_notice(self, data: dict[str, object], source: SessionEventSource | None = None) -> None:
         """The operator notice sideband (ReplayOutput.publish_notice); a TUI's observer passes no source."""
         source = source or self._borrowed_source
+        if self.web_push is not None and source is not None and source.session_id is not None:
+            self.web_push.notice(source.session_id, str(data["kind"]))
         if self.connections is not None and source is not None and source.session_id is not None:
             self.connections.publish_notice(self.controllers.event_owner(source), source.session_id, data)
 
@@ -544,6 +560,8 @@ class ZetaServer:
             except BaseException:
                 await self.close()
                 raise
+        if self.web_push is not None:
+            self.web_push.start()
         self._idle_drain = asyncio.create_task(_drain_released_leases())
         if not self._borrowed:
             try:
@@ -614,6 +632,8 @@ class ZetaServer:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         self._idle_drain = self._upgrade_watch = None
+        if self.web_push is not None:
+            await attempt(self.web_push.close())
 
         async def drain(tasks: tuple[asyncio.Task[None], ...]) -> None:
             await asyncio.gather(*tasks, return_exceptions=True)

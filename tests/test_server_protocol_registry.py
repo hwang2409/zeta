@@ -40,8 +40,10 @@ from zeta.server.protocol import (
 from zeta.server.resource_protocol import collect_families
 from zeta.server.server import ZetaServer
 from zeta.server.session_visibility import ReadScope
+from zeta.server.web.access import WebIdentity
 from zeta.skills import SkillCatalog
 from zeta.web_devices import WebDevices
+from zeta.web_push import WebPush
 
 ROOT = Path(__file__).parents[1]
 PROTOCOL_DOC = ROOT / "docs" / "serve-protocol.md"
@@ -108,6 +110,7 @@ _EXPECTED_OWNERSHIP = {
         watch_v1:watch
         durable_roles_v1:role_open durable_roles_v1:role_release durable_roles_v1:lane_mutate
         web_devices_v2:device_revoke web_devices_v2:device_allow
+        web_push_v1:web_push_subscribe web_push_v1:web_push_unsubscribe web_push_v1:web_push_test
     """,
     Resolve.OBSERVER_VIEW: """
         status content_read model_catalog session_settings delivery_status session_grants
@@ -145,6 +148,7 @@ _EXPECTED_OWNERSHIP = {
         fleet_send_v1:fleet.send
         account_pool_v1:account_pool_status
         web_devices_v2:device_list
+        web_push_v1:web_push_config web_push_v1:web_presence
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
         durable_roles_v1:state_roles durable_roles_v1:state_lanes
         folder_complete_v1:folder_complete
@@ -370,6 +374,13 @@ _OWNER_FAILURE_CASES = {
     "upgrade_status": ("zeta.upgrade.coordinator.status", {}),
     "upgrade_apply": ("zeta.upgrade.coordinator.plan", {"target": "a" * 40}),
     "folder_complete": ("zeta.core.commands.path_completion.complete_folders", {"text": "~/"}),
+    "web_push_config": ("zeta.web_push.store.WebPushStore.listing", {}),
+    "web_push_subscribe": ("zeta.web_push.store.WebPushStore.subscribe", {
+        "endpoint": "https://push.example.com/x", "keys": {"p256dh": "x", "auth": "x"}, "kinds": ["completion"],
+    }),
+    "web_push_unsubscribe": ("zeta.web_push.store.WebPushStore.unsubscribe", {"subscription_id": "a" * 22}),
+    "web_push_test": ("zeta.web_push.sender.WebPush.send_test", {"subscription_id": "a" * 22}),
+    "web_presence": ("zeta.web_push.sender.WebPush.set_presence", {"visible": True}),
     "session_close": ("zeta.server.handlers.session_close.close_owned_session", {"session_id": "test-session"}),
     "session_takeover": ("zeta.server.session_visibility.require_session_visible", {
         "session_id": "test-session", "when": "now",
@@ -414,6 +425,7 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             projects=ProjectRequests(home=tmp_path, manager=manager, registry=registry),
             manager=manager, read_scope=lambda: ReadScope("test-project"),
             web_devices=WebDevices(tmp_path), _websocket=None,
+            web_push=WebPush(tmp_path, subject="mailto:test@example.com", devices=None, title_for=lambda _id: None),
         ),
     )
     controller = SimpleNamespace(
@@ -450,6 +462,8 @@ async def test_collected_resource_handler_closes_unexpected_errors(method: str, 
             # test-contract: seam prove denied requests never reached the owner
             owner.assert_not_called()
             client._attention_forms = controller.runtime.loop.tool_registry.mcp_forms
+        if method.startswith("web_push") or method == "web_presence":
+            client.web_identity = WebIdentity("local", "http://127.0.0.1:1")  # web_push_v1 binds the app socket
         if method in ("fleet.send", "fleet.brief"):
             # fleet.send is served only on fleet_controller connections; fleet.brief
             # checks session visibility first on every other connection.

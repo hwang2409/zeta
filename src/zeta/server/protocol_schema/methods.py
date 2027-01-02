@@ -78,6 +78,9 @@ _LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 _OFFSET = {"type": "integer", "minimum": 0}
 
 
+_WEB_PUSH_KIND = _enum("attention", "fyi", "completion", "error", "approval")
+
+
 def _params(required: dict[str, object] | None = None, optional: dict[str, object] | None = None) -> dict[str, object]:
     """A closed params object: ``require_params`` rejects every undeclared field."""
     return {**_object(required, optional), "additionalProperties": False}
@@ -1203,6 +1206,28 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
     }, closed=True))}, closed=True)},
     "device_revoke": {"params": _params({"device_id": STRING}), "result": _object({"revoked": BOOLEAN}, closed=True)},
     "device_allow": {"params": _params({"device_id": STRING}), "result": _object({"allowed": BOOLEAN}, closed=True)},
+    "web_push_config": {"params": _params(), "result": _object({
+        "public_key": STRING,
+        "subscriptions": _array(_object({
+            "subscription_id": STRING, "device_id": STRING, "push_host": STRING, "kinds": _array(_WEB_PUSH_KIND),
+            "created_at": STRING, "last_ok_at": _nullable(STRING),
+        }, closed=True)),
+    }, closed=True)},
+    "web_push_subscribe": {
+        "params": _params({
+            "endpoint": STRING, "keys": _object({"p256dh": STRING, "auth": STRING}, closed=True),
+            "kinds": _array(_WEB_PUSH_KIND),
+        }),
+        "result": _object({"subscription_id": STRING}, closed=True),
+    },
+    "web_push_unsubscribe": {
+        "params": _params({"subscription_id": STRING}), "result": _object({"removed": BOOLEAN}, closed=True),
+    },
+    "web_push_test": {
+        "params": _params({"subscription_id": STRING}),
+        "result": _object({"sent": BOOLEAN, "status": INTEGER}, closed=True),
+    },
+    "web_presence": {"params": _params({"visible": BOOLEAN}), "result": _object({}, closed=True)},
     "upgrade_plan": {"params": _params(), "result": _UPGRADE_PLAN},
     "upgrade_status": {"params": _params(), "result": _UPGRADE_STATUS},
     "upgrade_apply": {
