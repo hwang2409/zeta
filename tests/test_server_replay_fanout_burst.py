@@ -248,12 +248,12 @@ async def test_a_write_older_than_the_stall_time_keeps_up_while_its_peer_reads(
         def pending() -> bool:
             return output.current_write is not None and not output.current_write.done()
 
-        # fixed kernel buffers on both ends: the kernel holds at most a few hundred KB of the
-        # backlog, so the server transport's own buffer passes its high mark on any kernel (Linux
-        # TCP loopback autotunes them to MBs, which hid every write from the peer). 64 KB stays
-        # above the loopback MSS, so a read always reopens the receive window.
-        peer_socket.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
-        transport_buffer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65_536)
+        # small fixed kernel buffers on both ends: the kernel fills with a few KB of the backlog at
+        # once, so the server transport's own buffer passes its high mark and stops moving while
+        # the peer is paused, on any kernel (Linux TCP loopback autotunes them to MBs, which hid
+        # every write from the peer)
+        peer_socket.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        transport_buffer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         # the observer's socket reads nothing while frames arrive, so one write waits on its peer
         peer_socket.pause_reading()
         # publish until a write waits, at most 8 MB: far past the 512 KB high mark plus the
@@ -276,7 +276,7 @@ async def test_a_write_older_than_the_stall_time_keeps_up_while_its_peer_reads(
         # the peer reads again, and stops once the server's backlog moved
         peer_socket.resume_reading()
         try:
-            # the kernel's window update can take real time, so wait on the bytes, not loop turns
+            # the kernel's window update or retransmit takes real time: wait on bytes, not turns
             async with asyncio.timeout(hang_guard(10)):
                 while transport_buffer.get_write_buffer_size() >= unread:
                     await asyncio.sleep(0)
