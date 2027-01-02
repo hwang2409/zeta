@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -121,7 +121,6 @@ class AttentionReplies:
         source_session_id: str,
         *,
         registry_state: ProjectRegistryState | None = None,
-        on_inbox_visible: Callable[[], None] | None = None,
         origin: str = USER_ORIGIN,
     ) -> None:
         self.home = Path(home)
@@ -130,7 +129,6 @@ class AttentionReplies:
         self.attention_dir = self.session_dir / "attention"
         self.staged_dir = self.attention_dir / "staged"
         self.registry_state = registry_state
-        self.on_inbox_visible = on_inbox_visible
         self.origin = origin
 
     @contextmanager
@@ -838,7 +836,6 @@ class AttentionReplies:
                 body=preamble + "\n\n" + _reply_section(record, reply),
                 in_reply_to=record.id,
                 message_id=_item_message_id(record.id, reply),
-                on_visible=self.on_inbox_visible,
                 _origin=origin,
             )
             current = self._record(record.id)

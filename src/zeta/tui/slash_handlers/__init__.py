@@ -1188,9 +1188,6 @@ class SlashHandlerMixin(DevicesPanelMixin):
             )
         except (InboxError, OSError) as exc:
             return f"project inbox unavailable: {exc}"
-        notify = getattr(self.loop, "notify_project_inbox_publication", None)
-        if notify is not None and state.startswith("inbox message sent: "):
-            notify()
         return state
 
     async def slash_relay_authority(self, args: str) -> str:

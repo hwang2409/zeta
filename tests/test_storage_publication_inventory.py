@@ -175,6 +175,8 @@ _RAW_DELETION = {
     ("tools/_shared/write_scope.py", "release", "unlink"),
     ("remote/descriptor.py", "remove", "unlink"),
     ("remote/descriptor.py", "_unlink_if_owned", "unlink"),
+    # A host-wake socket file nobody listens on, by the identity it had when checked; not stored data.
+    ("host_wake.py", "_unlink_if_owned", "unlink"),
     ("subscription_proxy/runtime.py", "_remove_descriptor", "unlink"),
     # Bounded cleanup of inactive process-status files, not stored session data.
     ("subscription_proxy/status.py", "_remove", "unlink"),

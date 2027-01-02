@@ -3002,7 +3002,14 @@ async def test_p03a_failed_commit_retries_same_poll_before_rescan(
     monkeypatch.setattr(loop, "_ensure_step_delivery", ensure)
     events: list[StreamEvent] = []
     sink, degraded, healthy = _health_signal(events)
-    loop.set_background_event_sink(sink)
+    scans_at_recovery: list[int] = []
+
+    def recording_sink(event):
+        sink(event)
+        if healthy.is_set() and not scans_at_recovery:
+            scans_at_recovery.append(scan_calls["n"])
+
+    loop.set_background_event_sink(recording_sink)
     try:
         # activation signals the supervisor: the first poll scans, then its
         # delivery commit fails, so the supervisor degrades and keeps the poll.
@@ -3015,8 +3022,9 @@ async def test_p03a_failed_commit_retries_same_poll_before_rescan(
         notices = store.agent_notifications()
         assert len(notices) == 1
         assert notices[0].data["message_ids"] == [message_id]
-        # the identical poll is reused: the scanner never polls a second time.
-        assert scan_calls["n"] == 1
+        # the identical poll is reused: the retry did not poll a second time
+        # (the delivery's own claim write may wake one later ordinary scan).
+        assert scans_at_recovery == [1]
     finally:
         await loop.close()
         store.close()

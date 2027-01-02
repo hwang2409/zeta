@@ -442,7 +442,6 @@ class SessionStartupMixin:
             return AttentionReplies(
                 self.store.session_dir.parent.parent, self.store.session_id,
                 registry_state=self.tool_registry.project_registry_state,
-                on_inbox_visible=self.notify_project_inbox_publication,
             ).recover()
 
         await await_joined_offload(recover_attention)

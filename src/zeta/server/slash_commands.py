@@ -256,17 +256,11 @@ class ServerSlashSession:
     def _attention_replies(self, session_id: str):
         from ..attention_replies import AttentionReplies
 
-        loop, _opened = self._active_loop_and_session()
-        on_visible = (
-            loop.notify_project_inbox_publication
-            if session_id == loop.store.session_id
-            else None
-        )
+        self._active_loop_and_session()
         return AttentionReplies(
             self._runtime.home,
             session_id,
             registry_state=self._runtime.manager.project_registry_state,
-            on_inbox_visible=on_visible,
         )
 
     async def _run_attention_operation(self, operation, *args):
@@ -690,9 +684,6 @@ class ServerSlashSession:
             )
         except (InboxError, OSError) as exc:
             return f"project inbox unavailable: {exc}"
-        notify = getattr(runtime.loop, "notify_project_inbox_publication", None)
-        if notify is not None and state.startswith("inbox message sent: "):
-            notify()
         return state
 
 

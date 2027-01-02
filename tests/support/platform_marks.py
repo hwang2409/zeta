@@ -120,6 +120,8 @@ _MODULES = {
     "zeta.resident.runtime": SIGNALS,
     "zeta.core.session_execution.lifetime": FILE_LOCKS,
     "zeta.fleet.machine": SOCKETS,
+    # one unix datagram socket per host process; wakes cross processes through it
+    "zeta.host_wake": SOCKETS,
     "zeta.fleet.presence": FILE_LOCKS,
     "zeta.fleet.machine_identity": FILE_LOCKS,
     "zeta.fleet_board.watch_ci": PROCESSES,
