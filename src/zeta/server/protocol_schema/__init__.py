@@ -198,9 +198,9 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.SESSION_PARK: (
         '`new_session` and `resume` of another session park a busy attached session '
         'instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes '
-        'once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: '
-        '"parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` '
-        'events (see "parking a busy session")'
+        'once idle, at most 3 per connection are parked or closing (auto-closing the least recently used '
+        'idle parked session before refusing with `-32004` `data.reason: "parked_limit"`), `status` adds '
+        '`parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session")'
     ),
     FeatureDescriptor.TOOL_APPROVAL_ORIGIN: (
         'adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history '
@@ -399,6 +399,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         'case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and '
         'session rows add `preview` (at most 160 code points) and `cwd`'
     ),
+    FeatureDescriptor.SESSION_CLOSE_V1: (
+        'protocol 1.2: adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked '
+        'session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature)'
+    ),
     FeatureDescriptor.ACCOUNT_ADD_V1: (
         '`login_start` accepts `{provider, account, new: true}` (and with `remote: true` when '
         '`account_login_remote_v1` is negotiated) to register a new named account label (`[a-z0-9_-]{1,32}`); '
@@ -407,6 +411,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.ACCOUNT_DEFAULT_V1: (
         'enables controller-only `account_set_default {account}` to set the provider default account '
         'and return `{account, revision}`'
+    ),
+    FeatureDescriptor.FOLDER_COMPLETE_V1: (
+        'adds sessionless controller-only `folder_complete {text}` to complete directories under the '
+        "serve user's home directory; see [home folder completion](#home-folder-completion-folder_complete_v1-feature)"
     ),
     FeatureDescriptor.HOME_SETTINGS_MODEL_V1: (
         '`home_settings_get` and `home_settings_update` project `settings.model {default, class, classes}`, '

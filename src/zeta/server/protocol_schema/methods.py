@@ -1146,6 +1146,13 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "unfinished_children": INTEGER, "latest_child": STRING,
         }, closed=True)), "complete": BOOLEAN}, closed=True),
     },
+    "folder_complete": {
+        "params": _params({"text": STRING}),
+        "result": _object({
+            "entries": _array(_object({"text": STRING, "display": STRING}, closed=True)),
+            "truncated": BOOLEAN,
+        }, closed=True),
+    },
     "session_compact": {
         "params": _params({"session_id": STRING}),
         "result": {"oneOf": [
@@ -1342,6 +1349,19 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             },
             closed=True,
         ),
+    },
+    "session_close": {
+        "params": _params({"session_id": _TEXT}, {"stop_work": BOOLEAN}),
+        "result": _object({
+            "session_id": STRING,
+            "stopped": _object(
+                {
+                    "children": {"type": "integer", "minimum": 0},
+                    "tasks": {"type": "integer", "minimum": 0},
+                },
+                closed=True,
+            ),
+        }),
     },
     **{name: {"params": params, "result": result} for name, (params, result) in {
         **_STATE, **_TELEMETRY, **_SESSION,

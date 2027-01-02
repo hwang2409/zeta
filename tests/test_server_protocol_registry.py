@@ -103,6 +103,7 @@ _EXPECTED_OWNERSHIP = {
         project_init_v1:project_init openai_account_import_v1:account_import_key login_callback_submit_v1:login_complete
         session_tree_budget_set_v1:session_tree_budget_set
         session_compact_v1:session_compact upgrade_v1:upgrade_apply
+        session_close_v1:session_close
         watch_v1:watch
         durable_roles_v1:role_open durable_roles_v1:role_release durable_roles_v1:lane_mutate
         web_devices_v1:device_pair_start web_devices_v1:device_revoke
@@ -145,6 +146,7 @@ _EXPECTED_OWNERSHIP = {
         web_devices_v1:device_pair_complete web_devices_v1:device_list
         telemetry_content_v1:telemetry_operation_evidence telemetry_content_v1:telemetry_content
         durable_roles_v1:state_roles durable_roles_v1:state_lanes
+        folder_complete_v1:folder_complete
     """,
 }
 
@@ -367,6 +369,8 @@ _OWNER_FAILURE_CASES = {
     "upgrade_plan": ("zeta.upgrade.coordinator.plan", {}),
     "upgrade_status": ("zeta.upgrade.coordinator.status", {}),
     "upgrade_apply": ("zeta.upgrade.coordinator.plan", {"target": "a" * 40}),
+    "folder_complete": ("zeta.core.commands.path_completion.complete_folders", {"text": "~/"}),
+    "session_close": ("zeta.server.handlers.session_close.close_owned_session", {"session_id": "test-session"}),
 }
 
 
@@ -1946,6 +1950,18 @@ STRUCTURED_ERROR_FIXTURES = (
         "the fleet root is on another machine; read it through that machine's serve",
         None,
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"the fleet root is on another machine; read it through that machine\'s serve","data":{"code":"fleet_remote_root"}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_BUSY,
+        "session has active work; pass stop_work: true to close it",
+        {"work": {"turn": True, "approvals": 0, "children": 1, "tasks": 2}},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32004,"message":"session has active work; pass stop_work: true to close it","data":{"code":"session_busy","work":{"turn":true,"approvals":0,"children":1,"tasks":2}}}}\n',
+    ),
+    (
+        ErrorDescriptor.SESSION_NOT_OWNED,
+        "the session is not attached to or parked by this connection",
+        {"session_id": "s1"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32003,"message":"the session is not attached to or parked by this connection","data":{"code":"session_not_owned","session_id":"s1"}}}\n',
     ),
     (
         ErrorDescriptor.PROFILE_NOT_FOUND,
