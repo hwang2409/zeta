@@ -40,6 +40,8 @@ from .shapes import (
     INTEGER,
     OBJECT,
     RELAY_ASSIGNMENT_SENDERS,
+    SESSION_HOLDER,
+    SESSION_WORK,
     STRING,
     STRINGS,
     _enum,
@@ -1355,6 +1357,13 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
                 closed=True,
             ),
         }),
+    },
+    "session_takeover": {
+        "params": _params({"session_id": _TEXT, "when": _enum("now", "idle")}),
+        "result": _object(
+            {"state": _enum("released", "waiting", "declined"), "holder": _nullable(SESSION_HOLDER)},
+            {"work": SESSION_WORK, "reason": _enum("attached", "busy")},
+        ),
     },
     **{name: {"params": params, "result": result} for name, (params, result) in {
         **_STATE, **_TELEMETRY, **_SESSION,

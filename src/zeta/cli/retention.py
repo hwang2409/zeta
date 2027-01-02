@@ -13,7 +13,7 @@ def create_tui_app(
     tui_print: Callable[[str], None],
     has_console_message: Callable[[Exception], bool],
 ) -> object | None:
-    from ..core.session import SessionError
+    from ..core.session import SessionError, SessionOwnedError
     from ..first_run import SetupRequired
     from ..tui.bootstrap import create_app
     from ..tui.first_run import SetupCancelled, guide
@@ -42,6 +42,11 @@ def create_tui_app(
         return None
     except StorageFormatError:
         raise
+    except SessionOwnedError as exc:
+        if interactive and args.resume is not None and take_over_in_terminal(exc, tui_print):
+            return create_tui_app(args, tui_print, has_console_message)
+        tui_print(f"zeta: {exc}")
+        return None
     except ValueError as exc:
         # SessionError lands here too; stderr goes to logs/tui-stderr while the TUI owns the terminal.
         tui_print(f"zeta: {exc}")
@@ -54,3 +59,40 @@ def create_tui_app(
         # The app and its session were not created.
         tui_print(f"zeta: crashed; details in {log_tui_crash(exc, None)}")
         return None
+
+
+def take_over_in_terminal(exc: object, tui_print: Callable[[str], None]) -> bool:
+    """`zeta --resume` of a session another host holds: offer the same take-over the web app uses.
+
+    True once the holder let go and the lease is free; the caller opens the session again.
+    """
+    import asyncio
+    import sys
+
+    from ..core.session import env_home
+    from ..upgrade import release
+
+    session_id, pid = exc.session_id, exc.owner_pid
+    if pid is None:
+        return False
+    home = env_home().resolve()
+    surface = release.holder_surface(home, pid, session_id)
+    if surface is None:
+        return False  # headless, a child, recovery, or an older zeta: it cannot be asked
+    where = "the browser" if surface == "serve" else "another terminal"
+    tui_print(f"session {session_id[:8]} is open in {where} — take it over? [y/N]")
+    if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+        return False
+    try:
+        outcome = asyncio.run(release.take_over(
+            home, session_id, "now", lambda: release.lease_owner(home / "sessions", session_id),
+            by="tui", window=10.0,
+        ))
+    except release.HolderUnreachable:
+        return False
+    if outcome.state == "released":
+        return True
+    release.clear(home, session_id)
+    reason = {"attached": "a client is using it", "busy": "it has work running"}.get(outcome.reason or "", "it did not answer")
+    tui_print(f"zeta: {where} kept the session: {reason}; try again when it is idle")
+    return False

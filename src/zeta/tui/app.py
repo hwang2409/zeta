@@ -421,6 +421,7 @@ class TUIApp(
         self._external_tools = external_tools
         self._ephemeral_root = ephemeral_root
         self._new_session_requested = False
+        self.moved_to: str | None = None  # set when a take-over request released this session
         self._new_session_overrides: tuple[str | None, str | None] = (None, None)
         self.resume_choices = ResumeChoices()
         self._session_name = session_name

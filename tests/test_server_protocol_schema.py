@@ -347,6 +347,15 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
         "work": {"turn": True, "approvals": 1, "children": 0, "tasks": 2},
     }),
     ("/errors/session_not_owned/data", {"code": "session_not_owned", "session_id": _HEX}),
+    ("/methods/session_takeover/params", {"session_id": _HEX, "when": "idle"}),
+    ("/methods/session_takeover/result", {"state": "released", "holder": None}),
+    ("/methods/session_takeover/result", {
+        "state": "waiting", "holder": {"surface": "tui", "pid": 7},
+        "work": {"turn": True, "approvals": 0, "children": 1, "tasks": 0},
+    }),
+    ("/methods/session_takeover/result", {"state": "declined", "holder": {"surface": "serve", "pid": 7},
+                                          "reason": "attached"}),
+    ("/errors/holder_unreachable/data", {"code": "holder_unreachable", "holder": {"surface": "headless", "pid": 7}}),
     # ZETA-659 S3-serve: account_add_v1, account_default_v1, home_settings_model_v1, home_settings_rules_v1
     ("/methods/login_start/params", {"provider": "codex", "account": "work_1", "new": True}),
     ("/methods/login_start/params", {"provider": "claude", "account": "work_1", "new": True, "remote": True}),
@@ -559,6 +568,10 @@ def test_s2a_serve_schema_rejects_invalid_params_and_read_scope(
 
 @pytest.mark.parametrize(("pointer", "value"), [
     ("/methods/session_close/params", {}),
+    ("/methods/session_takeover/params", {"session_id": _HEX}),
+    ("/methods/session_takeover/params", {"session_id": _HEX, "when": "later"}),
+    ("/methods/session_takeover/result", {"state": "gone", "holder": None}),
+    ("/errors/holder_unreachable/data", {"code": "holder_unreachable"}),
     ("/methods/session_close/params", {"session_id": ""}),
     ("/methods/session_close/params", {"session_id": _HEX, "stop_work": "yes"}),
     ("/methods/session_close/params", {"session_id": _HEX, "extra": 1}),

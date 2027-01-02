@@ -715,6 +715,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
 | `session_close` | `1.2` | `session_close_v1` | `controller_write` | no |
+| `session_takeover` | `1.2` | `session_takeover_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -1570,6 +1571,46 @@ immediate `delete_session` succeeds without `active_session`.
   unchanged and emits `parked_session_changed` (`state: "closed"`).
 - Observers receive `-32008` (`observer_read_only`). A server running on a
   borrowed TUI runtime does not negotiate `session_close_v1`.
+
+#### taking over a session (`session_takeover_v1` feature)
+
+`session_takeover` (`controller_write`, sessionless) asks the zeta host that
+holds a session's execution lease (a TUI, or another serve) to release it, so
+this connection can `resume` it. A holder with work is never interrupted.
+
+Params: required `session_id` (a full stored session id) and `when`
+(`"now"` or `"idle"`). Undeclared fields return `-32602`.
+
+Result: `{"state": "released" | "waiting" | "declined", "holder": {"surface":
+"tui" | "serve" | null, "pid": <n>} | null, "work"?: {"turn": <bool>,
+"approvals": <n>, "children": <n>, "tasks": <n>}, "reason"?: "attached" |
+"busy"}`. `holder` is `null` when no process held the session.
+
+- `released`: the lease is free now; `resume` the session next.
+- `waiting`: the request stands. With `when: "idle"` the holder releases at its
+  turn end and `work` says what it is still running; the request expires 10
+  minutes after it was first made. A `waiting` without `work` means the holder
+  has not answered yet (it answers within about one second).
+- `declined`: `reason: "attached"` (a serve holder has the session attached to a
+  live client) or `reason: "busy"` (`when: "now"` and the holder has work; `work`
+  is set). A declined request is forgotten; a later call asks again.
+- The call is idempotent per session: call again with the same `when` to poll;
+  the server keeps one request per session in the home, so a restart of either
+  host keeps it. A different `when` replaces the request.
+- A TUI holder releases only when it has no turn, approval, running child or
+  background task, draft, or open discussion fork; it then exits and prints
+  ``moved to the browser; `zeta --resume <id>` takes it back``. A serve holder
+  releases a parked or reconnect-grace session once it holds no work. No holder
+  releases during an upgrade drain.
+- `-32004` `holder_unreachable` with `data.holder {surface, pid}`: the lease
+  holder cannot be asked (a headless run, a child, recovery, or an older zeta).
+- `-32602` `session_not_found` for an unknown id, and `session_out_of_scope`
+  outside this server's read scope.
+- The open-elsewhere read view needs no other method: poll
+  `session_history_read` every 5 seconds while the session row's `updated_ns`
+  moves.
+- `zeta --resume <id>` of a session held by a release-capable host asks
+  `take it over? [y/N]` and sends the same request (`when: "now"`).
 
 ### `mcp_refresh_tools` (`mcp_refresh_tools` feature)
 
@@ -5799,6 +5840,7 @@ Error descriptors are:
 | `web_devices_unavailable` | `-32005` | `web_devices_unavailable` | the home is below the web-devices storage epoch, or its devices file is refused |
 | `session_busy` | `-32004` | `session_busy` | session has active work; pass stop_work: true to close it |
 | `session_not_owned` | `-32003` | `session_not_owned` | the session is not attached to or parked by this connection |
+| `holder_unreachable` | `-32004` | `holder_unreachable` | the session's holder cannot be asked to release it |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -7000,6 +7042,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `account_default_v1` | none | none | enables controller-only `account_set_default {account}` to set the provider default account and return `{account, revision}` |
 | `home_settings_model_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.model {default, class, classes}`, and `home_settings_update` accepts `model.default` and `model.class` (new sessions only) |
 | `home_settings_rules_v1` | `home_settings_v1` | none | `home_settings_get` and `home_settings_update` project `settings.approval.rules {allow, ask, deny}`, and `home_settings_update` accepts `approval.rules.allow`, `approval.rules.ask`, and `approval.rules.deny` (whole list, up to 200 rules of up to 512 chars; bad rules return `-32602` with `data.reason: "invalid_rule"` and `data.index`) |
+| `session_takeover_v1` | none | none | protocol 1.2: adds controller-only `session_takeover {session_id, when}` to ask the TUI or serve that holds a session to release it; see [taking over a session](#taking-over-a-session-session_takeover_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

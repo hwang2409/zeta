@@ -311,6 +311,7 @@ class ErrorDescriptor(Enum):
     )
     SESSION_BUSY = (-32004, "session_busy", "session has active work; pass stop_work: true to close it")
     SESSION_NOT_OWNED = (-32003, "session_not_owned", "the session is not attached to or parked by this connection")
+    HOLDER_UNREACHABLE = (-32004, "holder_unreachable", "the session's holder cannot be asked to release it")
 
     def __init__(self, code: int, data_code: str | None, meaning: str) -> None:
         self.code = code
@@ -481,6 +482,7 @@ class FeatureDescriptor(StrEnum):
     ACCOUNT_DEFAULT_V1 = "account_default_v1"
     HOME_SETTINGS_MODEL_V1 = "home_settings_model_v1", ("home_settings_v1",)
     HOME_SETTINGS_RULES_V1 = "home_settings_rules_v1", ("home_settings_v1",)
+    SESSION_TAKEOVER_V1 = "session_takeover_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)

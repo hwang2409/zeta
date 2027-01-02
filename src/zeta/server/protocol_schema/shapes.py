@@ -52,6 +52,13 @@ RELAY_ASSIGNMENT_SENDERS = {
 }
 
 _NONNEGATIVE = {"type": "integer", "minimum": 0}
+# the work a busy session holds (`session_close` refusals, `session_takeover` waits)
+SESSION_WORK = _object(
+    {"turn": BOOLEAN, "approvals": _NONNEGATIVE, "children": _NONNEGATIVE, "tasks": _NONNEGATIVE}, closed=True,
+)
+# the zeta host that holds a session's lease (`session_takeover`)
+SESSION_HOLDER = _object({"surface": _nullable(_enum("tui", "serve", "headless", "child", "recovery")), "pid": INTEGER},
+                         closed=True)
 _NO_CEILING = "null means no ceiling, only with resident_budget_ceiling_v1"
 _BUDGET_LIMIT = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
 _REQUEST_BUDGET_LIMIT = {
@@ -671,20 +678,8 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     # session_id from resume and session visibility, id from the state_session selector
     "SESSION_NOT_FOUND": ({}, {"session_id": STRING, "id": STRING}),
     "SESSION_NOT_OWNED": ({}, {"session_id": STRING}),
-    "SESSION_BUSY": (
-        {
-            "work": _object(
-                {
-                    "turn": BOOLEAN,
-                    "approvals": _NONNEGATIVE,
-                    "children": _NONNEGATIVE,
-                    "tasks": _NONNEGATIVE,
-                },
-                closed=True,
-            )
-        },
-        {},
-    ),
+    "SESSION_BUSY": ({"work": SESSION_WORK}, {}),
+    "HOLDER_UNREACHABLE": ({"holder": SESSION_HOLDER}, {}),
     "SESSION_OUT_OF_SCOPE": ({"reason": STRING, "session_id": STRING, "scope_project_id": _nullable(STRING)}, {}),
     "MCP_TOOL_REFRESH_FAILED": ({"session_id": STRING, "reason": STRING}, {"server": STRING}),
     "CORRUPT_STATE": ({"resource": STRING}, {}),
