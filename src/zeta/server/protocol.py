@@ -476,6 +476,7 @@ class FeatureDescriptor(StrEnum):
     ACCOUNT_DEFAULT_V1 = "account_default_v1"
     HOME_SETTINGS_MODEL_V1 = "home_settings_model_v1", ("home_settings_v1",)
     HOME_SETTINGS_RULES_V1 = "home_settings_rules_v1", ("home_settings_v1",)
+    FOLDER_COMPLETE_V1 = "folder_complete_v1"
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
