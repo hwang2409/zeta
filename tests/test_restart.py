@@ -12,7 +12,7 @@ from prompt_toolkit.output import DummyOutput
 from tests.support.fake_backend import FakeBackend
 from tests.support.owned import await_or_fail, owned_app
 from zeta.cli import main as cli_main
-from zeta.cli.main import _exec_restart, _restart_argv
+from zeta.cli.main import _exec_restart
 from zeta.core.store import ConversationStore
 from zeta.runtime.loop import AgentLoop
 from zeta.skills import SkillCatalog
@@ -20,6 +20,7 @@ from zeta.tui import layout
 from zeta.tui.app import TUIApp
 from zeta.tui.composer import FullScreenPromptSession
 from zeta.tui.fork_session import ForkStackController
+from zeta.upgrade.pane import restart_argv
 
 
 @pytest.mark.parametrize(
@@ -59,7 +60,7 @@ from zeta.tui.fork_session import ForkStackController
 def test_restart_argv_replaces_session_selection(
     argv: list[str], expected: list[str]
 ) -> None:
-    assert _restart_argv("/usr/local/bin/zeta", argv, "root-session") == [
+    assert restart_argv("/usr/local/bin/zeta", argv, "root-session") == [
         "/usr/local/bin/zeta",
         *expected,
     ]
