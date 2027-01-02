@@ -137,6 +137,86 @@ async def test_watcher_start_failure_prevents_spawn(monkeypatch: pytest.MonkeyPa
     assert len(os.listdir("/dev/fd")) == baseline_fds
 
 
+async def _assert_owned_command_contract() -> None:
+    """The command leads its own session, holds only passed fds, and has default SIGPIPE/SIGXFSZ."""
+    inherited_read, inherited_write = os.pipe()
+    try:
+        probe_command = shlex.join(
+            [
+                sys.executable,
+                "-c",
+                textwrap.dedent(
+                    """
+                    import fcntl, json, os, signal
+                    open_fds = []
+                    for fd in range(3, 256):
+                        try:
+                            fcntl.fcntl(fd, fcntl.F_GETFD)
+                        except OSError:
+                            continue
+                        open_fds.append(fd)
+                    print(json.dumps({
+                        "is_session_leader": os.getsid(0) == os.getpid(),
+                        "open_fds": open_fds,
+                        "sigpipe_default": int(os.environ["ZETA_TEST_SIGPIPE_STATUS"]) == 128 + signal.SIGPIPE,
+                        "sigxfsz_default": not hasattr(signal, "SIGXFSZ") or int(os.environ["ZETA_TEST_SIGXFSZ_STATUS"]) == 128 + signal.SIGXFSZ,
+                    }))
+                    """
+                ),
+            ]
+        )
+        command = (
+            "sh -c 'kill -s PIPE $$'; ZETA_TEST_SIGPIPE_STATUS=$?; "
+            "sh -c 'kill -s XFSZ $$'; ZETA_TEST_SIGXFSZ_STATUS=$?; "
+            "export ZETA_TEST_SIGPIPE_STATUS ZETA_TEST_SIGXFSZ_STATUS; "
+            f"exec {probe_command}"
+        )
+        process: asyncio.subprocess.Process | None = None
+        spawn_error: BaseException | None = None
+        try:
+            process = await asyncio.wait_for(
+                create_tool_subprocess_shell(command, pass_fds=(inherited_read,)),
+                10,
+            )
+        except (NotImplementedError, RuntimeError, TimeoutError) as exc:
+            spawn_error = exc
+        assert spawn_error is None, "spawn must accept the session-leader request"
+        assert process is not None
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
+        assert process.returncode == 0, stderr.decode()
+        assert json.loads(stdout) == {
+            "is_session_leader": True,
+            "open_fds": [inherited_read],
+            "sigpipe_default": True,
+            "sigxfsz_default": True,
+        }
+    finally:
+        os.close(inherited_read)
+        os.close(inherited_write)
+
+
+@pytest.mark.asyncio
+async def test_tool_command_runs_owned_in_its_bound_directory(tmp_path: Path) -> None:
+    await _assert_owned_command_contract()
+    # The bound directory is a descriptor: a rename after it was opened does not move the command.
+    bound = tmp_path / "bound"
+    bound.mkdir()
+    cwd_fd = os.open(bound, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        bound.rename(tmp_path / "moved")
+        process = await await_or_fail(
+            create_tool_subprocess_shell('echo "$$ $(pwd -P)"', cwd_fd=cwd_fd), what="spawn"
+        )
+    finally:
+        os.close(cwd_fd)
+    stdout, stderr = await await_or_fail(process.communicate(), what="command output")
+    assert process.returncode == 0, stderr.decode()
+    pid, directory = stdout.decode().strip().split(" ", 1)
+    assert int(pid) == process.pid, "the spawned pid must be the command itself"
+    assert Path(directory) == (tmp_path / "moved").resolve(), "the command must run in the bound directory"
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Darwin spawns the command itself, with no launcher")
 @pytest.mark.parametrize(
     ("spawn_path", "scenario"),
     [
@@ -183,60 +263,7 @@ async def test_tool_spawn_paths_preserve_process_contract(
     monkeypatch.setattr(os, "posix_spawn", controlled_posix_spawn)
 
     if scenario == "success":
-        inherited_read, inherited_write = os.pipe()
-        try:
-            probe_command = shlex.join(
-                [
-                    sys.executable,
-                    "-c",
-                    textwrap.dedent(
-                        """
-                        import fcntl, json, os, signal
-                        open_fds = []
-                        for fd in range(3, 256):
-                            try:
-                                fcntl.fcntl(fd, fcntl.F_GETFD)
-                            except OSError:
-                                continue
-                            open_fds.append(fd)
-                        print(json.dumps({
-                            "is_session_leader": os.getsid(0) == os.getpid(),
-                            "open_fds": open_fds,
-                            "sigpipe_default": int(os.environ["ZETA_TEST_SIGPIPE_STATUS"]) == 128 + signal.SIGPIPE,
-                            "sigxfsz_default": not hasattr(signal, "SIGXFSZ") or int(os.environ["ZETA_TEST_SIGXFSZ_STATUS"]) == 128 + signal.SIGXFSZ,
-                        }))
-                        """
-                    ),
-                ]
-            )
-            command = (
-                "sh -c 'kill -s PIPE $$'; ZETA_TEST_SIGPIPE_STATUS=$?; "
-                "sh -c 'kill -s XFSZ $$'; ZETA_TEST_SIGXFSZ_STATUS=$?; "
-                "export ZETA_TEST_SIGPIPE_STATUS ZETA_TEST_SIGXFSZ_STATUS; "
-                f"exec {probe_command}"
-            )
-            process: asyncio.subprocess.Process | None = None
-            spawn_error: BaseException | None = None
-            try:
-                process = await asyncio.wait_for(
-                    create_tool_subprocess_shell(command, pass_fds=(inherited_read,)),
-                    10,
-                )
-            except (NotImplementedError, RuntimeError, TimeoutError) as exc:
-                spawn_error = exc
-            assert spawn_error is None, "spawn must accept the session-leader request"
-            assert process is not None
-            stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
-            assert process.returncode == 0, stderr.decode()
-            assert json.loads(stdout) == {
-                "is_session_leader": True,
-                "open_fds": [inherited_read],
-                "sigpipe_default": True,
-                "sigxfsz_default": True,
-            }
-        finally:
-            os.close(inherited_read)
-            os.close(inherited_write)
+        await _assert_owned_command_contract()
     elif scenario == "launcher_failure":
         # test-contract: seam force failure before the private readiness byte
         monkeypatch.setattr(tool_spawn, "_LAUNCHER", "raise SystemExit(1)")
@@ -315,17 +342,18 @@ async def test_launcher_exit_before_failure_preserves_spawn_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def fail_after_reap(*, process):
-        process.ready.close()  # EOF ends the gated launcher before the shell can exec.
+        os.kill(process.pid, signal.SIGKILL)  # The held command dies before it is released.
         await asyncio.wait_for(process.wait_reaped(), 10)
         assert process.returncode is not None
         raise RuntimeError("tool subprocess launcher failed to start")
 
     # test-contract: seam the readiness failure after the real spawn owner reaps.
-    monkeypatch.setattr(tool_spawn, "_wait_for_launcher", fail_after_reap)
+    monkeypatch.setattr(tool_spawn, "_release", fail_after_reap)
     with pytest.raises(RuntimeError, match="tool subprocess launcher failed to start"):
         await create_tool_subprocess_shell("printf unreachable")
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="Darwin spawns the command itself, stopped, with no launcher")
 @pytest.mark.asyncio
 async def test_launcher_runs_nothing_when_zeta_dies_before_its_go_byte(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -341,7 +369,7 @@ async def test_launcher_runs_nothing_when_zeta_dies_before_its_go_byte(
         process.ready.close()
 
     # test-contract: seam zeta dies between the launcher's ready byte and its go byte.
-    monkeypatch.setattr(tool_spawn, "_wait_for_launcher", die_after_ready)
+    monkeypatch.setattr(tool_spawn, "_release", die_after_ready)
     process = await asyncio.wait_for(
         create_tool_subprocess_shell(f"echo ran > {shlex.quote(str(marker))}"), 10
     )
@@ -360,7 +388,7 @@ async def test_on_spawn_runs_before_the_go_byte_lets_the_command_run(
 ) -> None:
     marker = tmp_path / "ran"
     events: list[str] = []
-    real_wait = tool_spawn._wait_for_launcher
+    real_wait = tool_spawn._release
 
     async def record_go(*, process) -> None:
         events.append("go")
@@ -370,7 +398,7 @@ async def test_on_spawn_runs_before_the_go_byte_lets_the_command_run(
         events.append(f"on_spawn ran={marker.exists()}")
 
     # test-contract: seam record when zeta lets the launcher run the command.
-    monkeypatch.setattr(tool_spawn, "_wait_for_launcher", record_go)
+    monkeypatch.setattr(tool_spawn, "_release", record_go)
     process = await asyncio.wait_for(
         create_tool_subprocess_shell(f"touch {shlex.quote(str(marker))}", on_spawn=on_spawn), 10
     )

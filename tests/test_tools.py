@@ -1919,13 +1919,14 @@ async def test_bash_timeout_starts_after_launcher_is_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     launcher_ready = tmp_path / "launcher-ready"
-    # test-contract: seam launcher script readiness is controlled by this test
-    monkeypatch.setattr(
-        tool_spawn_module,
-        "_LAUNCHER",
-        f"import pathlib; pathlib.Path({str(launcher_ready)!r}).touch()\n"
-        + tool_spawn_module._LAUNCHER,
-    )
+    real_release = tool_spawn_module._release
+
+    async def mark_release(*, process) -> None:
+        launcher_ready.touch()
+        await real_release(process=process)
+
+    # test-contract: seam the command's release is recorded by this test
+    monkeypatch.setattr(tool_spawn_module, "_release", mark_release)
     timeout_started = asyncio.Event()
     release_timeout = asyncio.Event()
     timeout_started_early = False

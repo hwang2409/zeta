@@ -34,7 +34,13 @@ _PROC_PGRP_ONLY = 2
 _PROC_BSDINFO_SIZE = 136
 _SZOMB = 5
 _POSIX_SPAWN_SETSID_SUPPORTED: bool | None = None
+# Python ignores these; a tool command gets the default actions back.
+_DEFAULT_SIGNALS = tuple(
+    signum for signum in (signal.SIGPIPE, getattr(signal, "SIGXFSZ", None)) if signum is not None
+)
 
+# Linux runs every tool command through this launcher; Darwin spawns the command
+# itself, stopped (``darwin_spawn``). Landlock must be applied inside the child.
 _LAUNCHER = """
 import errno, json, os, signal, sys
 try:
@@ -139,7 +145,7 @@ class _SpawnedProcess:
         stdin: IO[bytes] | None,
         stdout: IO[bytes] | None,
         stderr: IO[bytes] | None,
-        ready: IO[bytes],
+        ready: IO[bytes] | None,
     ) -> None:
         self.pid = pid
         self.stdin = stdin
@@ -503,7 +509,7 @@ async def _create_tool_subprocess(
             transport = _ToolSubprocessTransport(
                 loop,
                 protocol,
-                (sys.executable, "-c", _LAUNCHER, str(niceness), json.dumps([argv, landlock])),
+                tuple(argv),
                 False,
                 stdin,
                 stdout,
@@ -514,6 +520,8 @@ async def _create_tool_subprocess(
                 pass_fds=tuple(pass_fds),
                 report_exec_error=report_exec_error,
                 env=dict(env),
+                niceness=niceness,
+                landlock=landlock,
             )
             proc = transport.owner
             proc.prepare = prepare
@@ -527,9 +535,10 @@ async def _create_tool_subprocess(
             if on_spawn is not None:
                 on_spawn(proc.pid)
             await asyncio.shield(waiter)
-            await _wait_for_launcher(process=proc)
+            await _release(process=proc)
         except BaseException:
-            proc.ready.close()
+            if proc.ready is not None:
+                proc.ready.close()
             # Finish pipe setup before closing; transport.close only closes connected pipes.
             with contextlib.suppress(Exception):
                 await _join_cleanup(waiter)
@@ -562,7 +571,19 @@ async def _read_launcher_byte(fd: int) -> bytes:
         loop.remove_reader(fd)
 
 
-async def _wait_for_launcher(*, process: _SpawnedProcess) -> None:
+async def _release(*, process: _SpawnedProcess) -> None:
+    """Let the owned command run, after ``on_spawn`` and ``prepare`` have seen its pid."""
+    if process.ready is None:
+        # Darwin: the command itself was spawned stopped in its own session.
+        process.group_ready = True
+        if process.prepare is not None:
+            if process.returncode is not None:
+                raise RuntimeError("tool subprocess lost ownership before exec")
+            await process.prepare(process.pid)
+        if process.returncode is None:
+            # Unreaped, so the pid still names this child.
+            os.kill(process.pid, signal.SIGCONT)
+        return
     fd = process.ready.fileno()
     try:
         try:
@@ -597,16 +618,19 @@ async def _wait_for_launcher(*, process: _SpawnedProcess) -> None:
 
 
 class _PipeOwner:
-    def __init__(self, stdin: int, stdout: int, stderr: int) -> None:
+    def __init__(self, stdin: int, stdout: int, stderr: int, *, handshake: bool) -> None:
         self.opened: set[int] = set()
         self.parent_stdin: IO[bytes] | None = None
         self.parent_stdout: IO[bytes] | None = None
         self.parent_stderr: IO[bytes] | None = None
-        # Two-way: the launcher says ready, then waits for zeta's go byte.
-        parent_ready, self.child_ready = (end.detach() for end in socket.socketpair())
-        self.opened.update((parent_ready, self.child_ready))
-        self.parent_ready = os.fdopen(parent_ready, "rb", buffering=0)
-        self.opened.remove(parent_ready)
+        self.parent_ready: IO[bytes] | None = None
+        self.child_ready = -1
+        if handshake:
+            # Two-way: the launcher says ready, then waits for zeta's go byte.
+            parent_ready, self.child_ready = (end.detach() for end in socket.socketpair())
+            self.opened.update((parent_ready, self.child_ready))
+            self.parent_ready = os.fdopen(parent_ready, "rb", buffering=0)
+            self.opened.remove(parent_ready)
         if stdin == subprocess.PIPE:
             child_stdin, parent_stdin = os.pipe()
             self.opened.update((child_stdin, parent_stdin))
@@ -642,7 +666,7 @@ class _PipeOwner:
             ready=self.parent_ready,
         )
         self.parent_stdin = self.parent_stdout = self.parent_stderr = None
-        self.parent_ready = None  # type: ignore[assignment]
+        self.parent_ready = None
         self.close()
         return process
 
@@ -689,6 +713,8 @@ def _posix_spawn(
     pass_fds: Sequence[int],
     env: Mapping[str, str],
     report_exec_error: bool,
+    niceness: int,
+    landlock: list[object] | None,
 ) -> _SpawnedProcess:
     if stdin < 0 and stdin not in (subprocess.PIPE, subprocess.DEVNULL):
         raise ValueError("tool subprocess stdin must be a descriptor, PIPE or DEVNULL")
@@ -696,10 +722,17 @@ def _posix_spawn(
         raise ValueError("tool subprocess stdout must be PIPE or DEVNULL")
     if stderr not in (subprocess.PIPE, subprocess.STDOUT):
         raise ValueError("tool subprocess stderr must be PIPE or STDOUT")
+    if sys.platform == "darwin":
+        if landlock is not None:
+            raise ValueError("landlock rules exist only on Linux")
+        return _spawn_stopped(
+            args, stdin, stdout, stderr, cwd_fd=cwd_fd, pass_fds=pass_fds, env=env,
+            report_exec_error=report_exec_error, niceness=niceness,
+        )
 
     owner: _PipeOwner | None = None
     try:
-        owner = _PipeOwner(stdin, stdout, stderr)
+        owner = _PipeOwner(stdin, stdout, stderr, handshake=True)
         inherited = (cwd_fd, owner.child_ready, *pass_fds)
         unavailable = {0, 1, 2, *owner.opened, *inherited}
         child_fds = tuple(
@@ -708,10 +741,11 @@ def _posix_spawn(
             if fd not in unavailable
         )[: len(inherited)]
         spawn_args = (
-            args[0], "-I", "-S", *args[1:3],
+            sys.executable, "-I", "-S", "-c", _LAUNCHER,
             str(child_fds[0]),
             str(child_fds[1]),
-            *args[3:],
+            str(niceness),
+            json.dumps([list(args), landlock]),
             *(
                 f"{source}:{target}"
                 for source, target in zip(child_fds[2:], pass_fds, strict=True)
@@ -720,11 +754,7 @@ def _posix_spawn(
         )
         spawn_kwargs = {
             "file_actions": _file_actions(owner, inherited, child_fds),
-            "setsigdef": tuple(
-                signum
-                for signum in (signal.SIGPIPE, getattr(signal, "SIGXFSZ", None))
-                if signum is not None
-            ),
+            "setsigdef": _DEFAULT_SIGNALS,
         }
         global _POSIX_SPAWN_SETSID_SUPPORTED
         if _POSIX_SPAWN_SETSID_SUPPORTED is not False:
@@ -742,4 +772,41 @@ def _posix_spawn(
     except BaseException:
         if owner is not None:
             owner.close()
+        raise
+
+
+def _spawn_stopped(
+    args: Sequence[str],
+    stdin: int,
+    stdout: int,
+    stderr: int,
+    *,
+    cwd_fd: int,
+    pass_fds: Sequence[int],
+    env: Mapping[str, str],
+    report_exec_error: bool,
+    niceness: int,
+) -> _SpawnedProcess:
+    from . import darwin_spawn
+
+    owner = _PipeOwner(stdin, stdout, stderr, handshake=False)
+    try:
+        try:
+            pid = darwin_spawn.spawn_stopped(
+                args, env,
+                dup2=((owner.child_stdin, 0), (owner.child_stdout, 1), (owner.child_stderr, 2)),
+                inherit=tuple(pass_fds), cwd_fd=cwd_fd, sigdefault=_DEFAULT_SIGNALS,
+            )
+        except OSError as exc:
+            if not report_exec_error:
+                raise
+            raise ToolExecError(127 if exc.errno in (errno.ENOENT, errno.ENOTDIR) else 126) from None
+        if niceness:
+            # The child is stopped, so it runs nothing at its old priority.
+            with contextlib.suppress(OSError):
+                current = os.getpriority(os.PRIO_PROCESS, pid)
+                os.setpriority(os.PRIO_PROCESS, pid, min(19, current + niceness))
+        return owner.transfer(pid)
+    except BaseException:
+        owner.close()
         raise

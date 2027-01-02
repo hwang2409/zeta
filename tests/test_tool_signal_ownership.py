@@ -96,7 +96,8 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
     def observe_leader(pid, signum):
         if pid in published:
             assert pid not in reaped, "leader signal was attempted after reaping"
-            leader_signals.append(signum)
+            if signum != signal.SIGCONT:  # Darwin releases the stopped command; not a stop signal.
+                leader_signals.append(signum)
         return kill(pid, signum)
 
     def observe_reap(pid, options):
@@ -124,7 +125,7 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
                 raise OSError("readiness failed")
 
             # test-contract: seam readiness error or cancel after stdio is published.
-            monkeypatch.setattr(tool_spawn, "_wait_for_launcher", fail_readiness)
+            monkeypatch.setattr(tool_spawn, "_release", fail_readiness)
         expected = {
             "publish_error": ValueError, "fail_readiness": OSError, "fail_stdio": OSError,
             "cancel_stdio": asyncio.CancelledError, "cancel_readiness": asyncio.CancelledError,
@@ -132,7 +133,7 @@ async def test_owned_shell_lifecycle(row, tmp_path, monkeypatch):
         with pytest.raises(expected[row]):
             await await_or_fail(create_tool_subprocess_shell(command, on_spawn=on_spawn), what="failed spawn")
         assert reaped == published and len(reaped) == 1
-        assert not signaled  # The launcher had not proven an owned process group yet.
+        assert not signaled  # The owned process group was not proven before release.
         assert all(sig == signal.SIGKILL for sig in leader_signals)
         return
 
