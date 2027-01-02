@@ -48,7 +48,7 @@ def declined_name(attempt_id: str, pid: int) -> str:
     return f"{attempt_id}.{pid}.declined.json"
 
 
-def _presence(home: Path, surface: lifecycle.Surface, roots: tuple[str, ...], idle: bool, release: bool) -> None:
+def _presence(home: Path, surface: lifecycle.Surface, roots: tuple[str, ...], idle: bool, release: bool = False) -> None:
     pid, birth = lifecycle.process_identity()
     build = lifecycle._actual_build()
     record = {"pid": pid, "birth": birth, "surface": surface, "build": None if build is None else asdict(build),
