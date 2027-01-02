@@ -642,10 +642,10 @@ async def _bash(
             time.monotonic() - started,
             timed_out,
         ) or (_TIMEOUT_HINT if timed_out else None)
-        denials, nested = (
-            await sandbox_run.finish(stderr, cwd_after, exit_code) if sandbox_run is not None else (None, False)
+        denials, hints = (
+            await sandbox_run.finish(stderr, cwd_after, exit_code) if sandbox_run is not None else (None, ())
         )
-        if scope is not None and (sandbox_line := scope.model_line(denials, nested=nested)) is not None:
+        if scope is not None and (sandbox_line := scope.model_line(denials, hints=hints)) is not None:
             hint = sandbox_line if hint is None else f"{hint}; {sandbox_line}"
         hint_suffix = f"\nhint: {hint}" if hint is not None else ""
         if combined_full_size > output_limit:
