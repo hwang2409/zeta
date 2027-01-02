@@ -137,12 +137,6 @@ origins are rejected. A non-browser client can omit `Origin`, but it must still
 supply a credential. Credential or origin failures are rejected during the HTTP upgrade,
 before any serve protocol message is read.
 
-On a home whose storage epoch includes `web_devices`, two more credential
-kinds are accepted in `Sec-WebSocket-Protocol`, and `ws_auth` adds `device`
-and `pair`: `zeta.device.<device_token>` (a paired device, controller role) and
-`zeta.pair.<code>` (pairing role). See
-[web-device pairing](#web-device-pairing-web_devices_v1-feature).
-
 Minimal browser connection, where the launcher supplied `connection` from the
 discovery file:
 
@@ -707,10 +701,9 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `lane_mutate` | `1.2` | `durable_roles_v1` | `controller_write` | no |
 | `account_pool_status` | `1.0` | `account_pool_v1` | `controller_read` | no |
 | `account_set_default` | `1.0` | `account_default_v1` | `controller_write` | no |
-| `device_pair_complete` | `1.1` | `web_devices_v1` | `controller_read` | no |
-| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write` | no |
-| `device_list` | `1.1` | `web_devices_v1` | `controller_read` | no |
-| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` | no |
+| `device_list` | `1.1` | `web_devices_v2` | `controller_read` | no |
+| `device_revoke` | `1.1` | `web_devices_v2` | `controller_write` | no |
+| `device_allow` | `1.1` | `web_devices_v2` | `controller_write` | no |
 | `folder_complete` | `1.0` | `folder_complete_v1` | `controller_read` | no |
 | `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
@@ -5428,7 +5421,7 @@ at the storage epoch that has the pool. One row per subscription account
 
 ### remote login (`account_login_remote_v1` feature)
 
-A controller on another device (a paired phone) finishes a subscription login
+A controller on another device (a phone on the tailnet) finishes a subscription login
 that runs on the serve host. The feature needs `account_list_idle_v1` and
 `login_callback_submit_v1`, and is offered only on a home at the account-pool
 storage epoch. Every login this serve starts, remote or not, runs in one host
@@ -5624,57 +5617,47 @@ A client that negotiates `operator_notification_v1` gets one
 - The same moment runs the `notification` hook (`hooks.toml`,
   `event = "notification"`) with stdin `{"event", "session_id", "kind"}`.
 
-### web-device pairing (`web_devices_v1` feature)
+### web devices (`web_devices_v2` feature)
 
 | method | since | feature | access |
 | --- | --- | --- | --- |
-| `device_pair_complete` | `1.1` | `web_devices_v1` | pairing connection only |
-| `device_pair_start` | `1.1` | `web_devices_v1` | `controller_write`, not device-authenticated |
-| `device_list` | `1.1` | `web_devices_v1` | `controller_read` |
-| `device_revoke` | `1.1` | `web_devices_v1` | `controller_write` |
+| `device_list` | `1.1` | `web_devices_v2` | `controller_read` |
+| `device_revoke` | `1.1` | `web_devices_v2` | `controller_write` |
+| `device_allow` | `1.1` | `web_devices_v2` | `controller_write` |
 
-A phone pairs once and then reconnects with no pasted credential, also after a
-serve restart. The host mints a one-time pairing code (`device_pair_start`,
-`zeta serve devices pair`, or TUI `/devices pair`): 8 characters from
-`ABCDEFGHJKMNPQRSTUVWXYZ23456789`, shown as `XXXX-XXXX`, accepted with or
-without the dash in any case, valid for 10 minutes, single use, at most 4
-pending. The client connects with subprotocols `["zeta.v1", "zeta.pair.<code>"]`;
-that connection may send only `hello` and `device_pair_complete {label}`
-(any other method returns `-32001` `unauthorized`). `device_pair_complete`
-consumes the code and returns `{device_id, device_token}`, the only time the
-token is sent. Later connections use `["zeta.v1", "zeta.device.<device_token>"]`
-and get the controller role. Five failed pairing handshakes within 10 minutes
-void every pending code.
+A browser device is a tailnet node; no code or token is ever pasted. On each
+tailnet admission of the hosted web app, serve resolves the last
+`X-Forwarded-For` address with `tailscale whois --json` (cached 5 minutes per
+address): `Node.StableID` is the `device_id`, `Node.ComputedName` the `label`
+(cut to 64 UTF-8 bytes), and `UserProfile.LoginName` must equal the admitted
+`Tailscale-User-Login`. A failed lookup or a different login refuses the
+request. Serve records every node it admits; a node the owner signed out is
+refused, and its entry page says "This device was signed out on `<host>`.
+Ask the owner to allow it again." This Mac (local admission) is the synthetic
+row `device_id` `local`: never stored, never signed out.
 
-| subprotocols | result |
-| --- | --- |
-| `zeta.v1`, `zeta.bearer.<token>` | unchanged |
-| `zeta.v1`, `zeta.device.<device_token>` | controller, bound to that device |
-| `zeta.v1`, `zeta.pair.<code>` | pairing role |
-| more than one credential kind, or an empty value | HTTP 401 |
-| unknown token, expired or used code, home below the epoch | HTTP 401 `Unauthorized` |
+- `device_list {}` returns `{devices: [{device_id, label, login, first_seen_at,
+  last_seen_at, blocked, current}]}`: `local` first (`login`, `first_seen_at`,
+  `last_seen_at` null), then recorded devices, most recently seen first.
+  `current` marks the calling app socket's device. `last_seen_at` moves at most
+  once per 10 minutes.
+- `device_revoke {device_id}` returns `{revoked}` (false: no such recorded
+  device). It blocks the device, and its live app sockets close with WebSocket
+  code `4401` reason `device_revoked`, also when the sign-out comes from
+  `zeta serve devices revoke <id>` or TUI `/devices revoke <id>` (serve polls
+  the devices file each second). `local` returns `-32602` `cannot_revoke_local`.
+- `device_allow {device_id}` returns `{allowed}` (false: no such recorded
+  device) and lets the device in again.
 
-The `Origin` check applies to all of them; for `zeta.device.` and `zeta.pair.`
-it runs before the credential check. The `token` query parameter stays
-controller-credential only. `hello` offers `web_devices_v1` only on a home
-whose storage epoch includes `web_devices`.
-
-- `label`: 1–64 UTF-8 bytes of printable text; otherwise `-32602` `invalid_params`.
-- `device_list` returns `{devices: [{device_id, label, created_at, last_seen_at, current}]}`;
-  `current` marks the calling device. `last_seen_at` updates at most once per 10 minutes.
-- `device_revoke {device_id}` or `{all: true}` returns `{revoked}`. Live connections of
-  a revoked device close with WebSocket code `4401` reason `device_revoked`, also when the
-  revoke comes from the CLI or TUI (serve polls the devices file).
-- a device-authenticated connection gets `-32001` `device_cannot_pair` from `device_pair_start`.
-
-Errors: `-32005` `pairing_code_consumed` (the code was used or expired since the
-handshake), `-32005` `device_limit` (32 devices), `-32004` `device_not_found`,
-`-32005` `web_devices_unavailable` (home below the epoch, or the devices file is
-refused). The devices file `$ZETA_HOME/run/web-devices.json` (mode `0600`)
-holds only sha256 hashes of tokens and codes. A malformed, oversized, or unsafe
-file is refused with one warning that names no content; device auth stays off
-until `zeta serve devices revoke --all` resets it. Tokens and codes never appear
-in URLs, events, logs, telemetry, or transcripts.
+Errors: `-32602` `invalid_params` (not a device id), `-32005`
+`web_devices_unavailable` (home below the epoch, or the devices file is
+refused). The devices file `$ZETA_HOME/run/web-devices.json` (mode `0600`) is
+`{"version": 2, "devices": [{device_id, label, login, first_seen_at,
+last_seen_at, blocked}]}`, at most 256 devices; when full, the allowed device
+seen longest ago is forgotten, never a signed-out one. A version-1 file (the
+retired pairing tokens) reads as empty and is replaced on the first write. A
+malformed, oversized, or unsafe file is refused with one warning that names no
+content; no tailnet device is admitted until it is fixed or removed.
 
 ## errors
 
@@ -5792,11 +5775,6 @@ Error descriptors are:
 | `fleet_spool_full` | `-32005` | `fleet_spool_full` | fleet send spool capacity reached |
 | `fleet_remote_root` | `-32602` | `fleet_remote_root` | the fleet root is on another machine; read it through that machine's serve |
 | `model_unavailable` | `-32005` | `model_unavailable` | the serving account's current model list does not include the requested model |
-| `unauthorized` | `-32001` | `unauthorized` | the method is not allowed for this connection's role |
-| `device_cannot_pair` | `-32001` | `device_cannot_pair` | a device-authenticated connection cannot mint pairing codes |
-| `pairing_code_consumed` | `-32005` | `pairing_code_consumed` | the pairing code was already used or expired |
-| `device_limit` | `-32005` | `device_limit` | 32 devices are already paired |
-| `device_not_found` | `-32004` | `device_not_found` | no paired device has this id |
 | `web_devices_unavailable` | `-32005` | `web_devices_unavailable` | the home is below the web-devices storage epoch, or its devices file is refused |
 | `session_busy` | `-32004` | `session_busy` | session has active work; pass stop_work: true to close it |
 | `session_not_owned` | `-32003` | `session_not_owned` | the session is not attached to or parked by this connection |
@@ -7007,7 +6985,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `account_pool_v1` | none | none | enables [`account_pool_status`](#account-pool-account_pool_v1-feature): the machine-wide account pool, its live picks, marks, and alert |
 | `account_failover_v1` | none | none | adds the live `account_failover` event: a child continued on another account or model of its class; see [account failover](#account-failover-account_failover_v1-feature) |
 | `account_login_remote_v1` | `account_list_idle_v1`, `login_callback_submit_v1` | none | enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): `login_start {account, remote: true}` and `login_complete` by `login_id` |
-| `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
+| `web_devices_v2` | none | none | enables [web devices](#web-devices-web_devices_v2-feature): the `device_list`, `device_revoke`, and `device_allow` methods over the tailnet devices that opened the hosted web app |
 | `web_identity_v1` | none | none | adds `web_identity` `{kind, login?}` (kind `tailnet` or `local`) to the `hello` result of a hosted web app socket (see [Packaged web client](#packaged-web-client)) |
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 | `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |

@@ -131,6 +131,7 @@ def test_install_decision(tmp_path: Path, platform: str, unit: str | None, pid: 
     assert urls == [f"https://{_DNS}:9448/", "http://127.0.0.1:8798/"]
     text = next(path for path in user_home.rglob("*") if path.is_file()).read_text()
     assert "--web-origin" in text and f"https://{_DNS}:9448" in text and "8797" not in text
+    assert "--read-scope" in text and "home" in text  # the app host lists every session of the home
     if not tailscale_up:
         assert any(f"tailscale not running; kept https://{_DNS}:9448" in line for line in lines)
     if "%" in home_name:

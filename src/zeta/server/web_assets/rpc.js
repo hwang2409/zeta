@@ -50,7 +50,9 @@ export function openSocket(onClose, onEvent) {
     if (response.error) entry.reject({code: response.error.code, reason: response.error.data?.code, data: response.error.data});
     else entry.resolve(response.result);
   });
-  socket.addEventListener("close", () => {
+  socket.addEventListener("close", (event) => {
+    // 4401 device_revoked: the owner signed this device out; the app stops and never retries
+    if (event.code === 4401) window.dispatchEvent(new CustomEvent("zeta-device-revoked"));
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(new Error("Connection closed"));

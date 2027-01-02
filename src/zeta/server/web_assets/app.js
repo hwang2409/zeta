@@ -6,10 +6,11 @@ import {childrenView} from "./children.js";
 import {notifyView, notifyFeatures} from "./notify.js";
 import {sessionsList, sessionsFeatures} from "./sessions-list.js";
 import {shell} from "./shell.js";
+import {devicesView, devicesFeatures} from "./devices.js";
 
 const $ = (id) => document.getElementById(id);
 const features = ["web_identity_v1", "multi_controller", "list_sessions_paging", "serve_observers", "projects", "child_runs",
-  ...sessionsFeatures, ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures];
+  ...sessionsFeatures, ...workFeatures, ...inboxFeatures, ...resumeFeatures, ...notifyFeatures, ...devicesFeatures];
 const sessionIdPattern = /^[a-f0-9]{32}$/;
 const validPanels = new Set(["approvals", "children"]);
 const validViews = new Set(["sessions", "inbox"]);
@@ -107,6 +108,7 @@ const sessions = sessionsList({
     "No sessions on this server yet. Start a session in the zeta TUI; it appears here after Refresh." :
     "No sessions on this server yet. Use New session to start one."),
 });
+const devices = devicesView();
 const work = workspace((reload, method) => {
   sessions.markCurrent(work.id);
   if (reload && current) {
@@ -333,6 +335,7 @@ function offline(message = "", {transient = false, retry = false, countdown = ""
   resume.attach(null);
   // A short outage keeps the alert controls and recent notices in place; the next hello re-reads them.
   if (!transient) notify.attach(null);
+  devices.attach(null);
   work.offline();
   setConnection("Offline", "offline");
   if (transient && signedInAs) renderIdentity(true);
@@ -416,12 +419,15 @@ function retryLater(message) {
 }
 
 // The socket upgrade hides its HTTP status; the entry page answers with the same admission.
+// Returns null (admitted or unreachable), "device_revoked", or "access_limited".
 async function refused() {
   try {
-    const response = await fetch("/", {method: "HEAD", cache: "no-store"});
-    return response.status === 403;
+    const response = await fetch("/", {cache: "no-store"});
+    if (response.status !== 403) return null;
+    const page = await response.text();
+    return page.includes('data-reason="device_revoked"') ? "device_revoked" : "access_limited";
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -431,20 +437,31 @@ function code(text) {
   return element;
 }
 
-// Same words as the server's refusal page, so Retry moving from one to the other changes nothing.
-function showRefused() {
+// Same words as the server's refusal page, so a live refusal and a reload show the same card.
+function showRefused(reason = "access_limited") {
   clearRetryTimers();
   offline();
+  const signedOut = reason === "device_revoked";
+  const title = signedOut ? "Signed out" : "Access limited";
+  const text = $("refused-text");
   const detail = $("refused-login");
-  if (signedInKind === "tailnet" && signedInAs) {
-    detail.replaceChildren("You are signed in to the tailnet as ", code(signedInAs), ". Ask the owner to add ",
-      code(signedInAs), " to ", code("[web] allowed_logins"), " and restart ", code("zeta serve"), ".");
+  $("refused-title").textContent = title;
+  if (signedOut) {
+    const host = location.hostname.split(".")[0] || location.hostname;
+    text.replaceChildren("This device was signed out on ", code(host), ". Ask the owner to allow it again.");
+    detail.replaceChildren();
   } else {
-    detail.replaceChildren("Open it on this Mac as the user running zeta, or over Tailscale with an allowed tailnet login.");
+    text.textContent = "This web app is open only on this Mac and to the allowed tailnet logins.";
+    if (signedInKind === "tailnet" && signedInAs) {
+      detail.replaceChildren("You are signed in to the tailnet as ", code(signedInAs), ". Ask the owner to add ",
+        code(signedInAs), " to ", code("[web] allowed_logins"), " and restart ", code("zeta serve"), ".");
+    } else {
+      detail.replaceChildren("Open it on this Mac as the user running zeta, or over Tailscale with an allowed tailnet login.");
+    }
   }
   $("refused").hidden = false;
   document.body.dataset.refused = "true";
-  document.title = "Access limited · zeta";
+  document.title = `${title} · zeta`;
   $("refused-retry").focus();
 }
 
@@ -480,6 +497,7 @@ async function negotiate(state, restoring = false) {
     inbox.attach({rpc: state.rpc, requests: state.requests, features: state.features, role: "controller"});
     app.offer("inbox", inbox.available);
     notify.attach({features: state.features});
+    devices.attach(state);
     setConnection("Connected", "online");
     const identity = result?.web_identity;
     signedInKind = identity?.kind === "tailnet" && typeof identity.login === "string" ? "tailnet" : "local";
@@ -510,8 +528,9 @@ async function negotiate(state, restoring = false) {
     }
   } catch (error) {
     if (current !== state) return;
-    if (stage === "upgrade" && await refused()) {
-      if (current === state) showRefused();
+    const refusal = stage === "upgrade" ? await refused() : null;
+    if (refusal) {
+      if (current === state) showRefused(refusal);
       return;
     }
     if (current !== state) return;
@@ -547,6 +566,10 @@ $("skip").addEventListener("click", (event) => {
   const target = navState.view === "inbox" ? $("inbox-panel-title") :
     work.viewingSession ? $("session-title") : $("catalog-title");
   target.focus();
+});
+window.addEventListener("zeta-device-revoked", () => {
+  if (document.body.dataset.refused) return;
+  showRefused("device_revoked");
 });
 // Nav links change only the hash; keep each entry's route in history state like pushNav does.
 $("app-nav").addEventListener("click", (event) => {
