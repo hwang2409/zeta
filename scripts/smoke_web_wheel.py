@@ -1675,6 +1675,10 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#session-status")).to_contain_text("tap Approvals to review", timeout=15000)
         expect(page.locator("#session-status")).not_to_contain_text("Pending approvals below")
         # n-A: Child agents "Parent transcript · Approvals (1)" opens approvals panel directly with focus inside.
+        # A pending approval keeps Approvals in the bar; Child agents sits under More on a phone.
+        expect(page.locator("#open-approvals")).to_be_visible()
+        expect(page.locator("#open-children")).to_be_hidden()
+        page.locator("#head-toggle").click()
         page.locator("#open-children").click()
         expect(page.locator("#children")).to_be_visible(timeout=15000)
         child_back = page.locator("#child-back-root")
@@ -1716,6 +1720,8 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(open_children).to_be_focused()
 
         # Collapsible header details reveal session-meta and transcript-nav on demand, with no overflow (m1).
+        page.locator("#head-toggle").click()
+        expect(page.locator("#open-children")).to_be_hidden()
         expect(page.locator("#session-meta")).to_be_hidden()
         page.locator("#head-toggle").click()
         expect(page.locator("#session-meta")).to_be_visible()
