@@ -79,11 +79,8 @@ function render(li, row, {canCopy = false, onCopyToDraft = null, hasEarlier = fa
 export function transcriptView(onCopyToDraft = null, onLoadEarlier = null) {
   const layout = document.querySelector(".layout");
   const scroll = $("transcript-scroll");
-  const catalog = $("catalog");
-  // On a phone the list and the transcript share the screen; Back returns to the same list position.
-  let catalogScroll = 0;
+  // On a phone the list and the transcript share the screen; a hidden list keeps its scroll position.
   const showTranscriptPane = () => {
-    if (layout.dataset.pane !== "transcript") catalogScroll = catalog.scrollTop;
     delete layout.dataset.panel;
     layout.dataset.pane = "transcript";
   };
@@ -186,9 +183,7 @@ export function transcriptView(onCopyToDraft = null, onLoadEarlier = null) {
       delete layout.dataset.panel;
       $("open-approvals")?.setAttribute("aria-expanded", "false");
       layout.classList.remove("in-session");
-      const wasTranscript = layout.dataset.pane === "transcript";
       layout.dataset.pane = "catalog";
-      if (wasTranscript && catalogScroll && !catalog.scrollTop) catalog.scrollTop = catalogScroll;
       (document.querySelector('.session-select[aria-current="true"]') ?? $("catalog-title")).focus({preventScroll: true});
     },
     captureAnchor() {

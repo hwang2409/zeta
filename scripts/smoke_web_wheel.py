@@ -3275,9 +3275,10 @@ def check_browser(
         page.reload()  # the project list is read once per connection
         expect(page.locator("#connection")).to_have_text("Connected")
         rows = page.locator("#session-groups .session")
-        # --read-scope home: all 21 sessions on one page, grouped by project or folder, latest group first.
+        # --read-scope home: a small home shows all 21 sessions, grouped by project, latest group first.
         expect(rows).to_have_count(21)
-        expect(page.locator("#session-groups .group-name")).to_have_text([home.name, "fallback-cwd", "smoke"])
+        expect(page.locator("#session-groups .group-name")).to_have_text(["No project", "smoke"])
+        expect(page.locator("#session-groups .group-count")).to_have_text(["20 sessions", "1 session"])
         expect(page.get_by_role("button", name="First line fallback second line trimmed")).to_be_visible()
         expect(page.locator("#session-groups .session-name", has_text="fallback-cwd · ")).to_have_count(1)
         expect(page.locator("#session-groups .session-name", has_text="Untitled session")).to_have_count(0)

@@ -384,12 +384,7 @@ export function sessionsList({onOpen, onRows, emptyHint}) {
         groups = read.collected;
         groupsNext = read.cursor;
         groupPages = append ? groupPages + 1 : Math.max(1, read.loaded);
-        // One group (a one-project home, or a launch-scope server) reads like a plain list: its first page.
-        const [only] = groups;
-        if (!append && groups.length === 1 && !groupsNext && only.rows.length < only.count && !only.cursor) {
-          await fetchGroupPage(target, only, pageSize);
-          if (state !== target || mine !== seq) return;
-        }
+        if (!append && !groupsNext && !(await fillSmallHome(target, mine))) return;
         if (target.readScope === "launch" && groups.length === 1) {
           scopeFilter = groups[0].projectId ? {project_id: groups[0].projectId} : {no_project: true};
         }
@@ -415,6 +410,19 @@ export function sessionsList({onOpen, onRows, emptyHint}) {
     readRows(result?.items, group.rows, new Set(group.rows.map((row) => row.session_id)));
     group.cursor = typeof result.next_cursor === "string" ? result.next_cursor : null;
     group.done = !group.cursor;
+  }
+
+  // A small home (at most one page of sessions) or a single group reads like a plain list: every group
+  // gets up to a page of rows, so "n more" appears only where a project really has more. False: superseded.
+  async function fillSmallHome(target, mine) {
+    const total = groups.reduce((sum, group) => sum + group.count, 0);
+    if (groups.length !== 1 && total > pageSize) return true;
+    for (const group of groups) {
+      if (group.rows.length >= group.count || group.cursor !== undefined) continue;
+      await fetchGroupPage(target, group, pageSize);
+      if (state !== target || mine !== seq) return false;
+    }
+    return true;
   }
 
   // "n more in <project>".

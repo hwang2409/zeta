@@ -287,11 +287,13 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
 
                 # Devices: the masthead opens the list; signing this device out closes its socket with 4401,
                 # shows the signed-out page with no retry loop, and allowing it again restores access.
+                page.locator("#identity-toggle").click()
                 page.locator("#open-devices").click()
                 expect(page.locator("#devices")).to_be_visible()
                 rows = page.locator("#devices-rows .device-row")
                 expect(rows).to_have_count(2)
-                expect(rows.nth(0)).to_contain_text("This Mac")
+                # Seen from a tailnet device, the Mac is named by its host, not "This Mac".
+                expect(rows.nth(0)).to_contain_text("smoke (the Mac running zeta)")
                 expect(rows.nth(0)).to_contain_text("Cannot be signed out")
                 phone = page.locator(f'#devices-rows [data-device="{SMOKE_NODE}"]')
                 expect(phone).to_contain_text("smoke-phone")
@@ -322,6 +324,28 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                     [str(server_path), "serve", "devices", "allow", SMOKE_NODE],
                     env=env, check=True, capture_output=True, timeout=30,
                 )
+                page.goto(f"{proxy_origin}/")
+                expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+
+                # An open Devices list follows changes made elsewhere (here the CLI), and keeps the
+                # keyboard place after an action.
+                local = context.new_page()
+                local.goto(f"http://127.0.0.1:{serve_port}/")
+                expect(local.locator("#connection")).to_have_text("Connected", timeout=15000)
+                local.locator("#identity-toggle").click()
+                local.locator("#open-devices").click()
+                expect(local.locator("#devices-rows .device-row").first).to_contain_text("This Mac")
+                local_phone = local.locator(f'#devices-rows [data-device="{SMOKE_NODE}"]')
+                expect(local_phone.get_by_role("button", name="Sign out")).to_be_visible(timeout=15000)
+                subprocess.run(
+                    [str(server_path), "serve", "devices", "revoke", SMOKE_NODE],
+                    env=env, check=True, capture_output=True, timeout=30,
+                )
+                expect(local_phone.get_by_role("button", name="Allow again")).to_be_visible(timeout=12000)
+                local_phone.get_by_role("button", name="Allow again").click()
+                expect(local_phone.get_by_role("button", name="Sign out")).to_be_focused(timeout=15000)
+                local.close()
+                expect(page.locator("#refused")).to_be_visible(timeout=15000)
                 page.goto(f"{proxy_origin}/")
                 expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
                 assert not csp_errors, f"unexpected CSP errors: {csp_errors}"

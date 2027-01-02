@@ -285,7 +285,9 @@ function updateTitle() {
   if (document.body.dataset.refused) return;
   const name = navState.view === "inbox" ? "Inbox" :
     work.viewingSession && navState.session ? $("session-title").textContent.trim() || "Session" : "Sessions";
-  document.title = `${name} · zeta`;
+  // notify.js keeps an unread count in front ("(3) …"); keep it.
+  const count = document.title.match(/^\(\d+\)\s+/)?.[0] ?? "";
+  document.title = `${count}${name} · zeta`;
 }
 
 async function openSessionRoute(sessionId, projectHint = null) {

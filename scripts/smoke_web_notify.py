@@ -171,7 +171,7 @@ def check_notifications(browser, base: str, tokens: dict, artifacts: Path, *, li
                 },
             }))
 
-        expect(page).to_have_title("(3) Sessions · zeta", timeout=10000)
+        expect(page).to_have_title(f"(3) {session_title} · zeta", timeout=10000)
 
         # Verify Notification mock received one call per kind with fixed text and tag=session_id.
         # The OS body names the session (name, else cwd basename and date), never the first prompt:
@@ -201,7 +201,7 @@ def check_notifications(browser, base: str, tokens: dict, artifacts: Path, *, li
         # Focus clears the title count.
         _set_visibility(page, False)
         page.evaluate("window.dispatchEvent(new Event('focus'))")
-        expect(page).to_have_title("Sessions · zeta", timeout=10000)
+        expect(page).to_have_title(f"{session_title} · zeta", timeout=10000)
 
         # Real replay after notices must show no gap error (and a real server turn produces completion cleanly).
         draft = page.get_by_role("textbox", name="Message")
@@ -258,6 +258,7 @@ def check_notifications(browser, base: str, tokens: dict, artifacts: Path, *, li
         expect(page.locator("#access")).to_have_text("Live · read-only", timeout=15000)
         expect(page.locator("#acquire")).to_have_text("Join live work", timeout=15000)
         assert sock["session_client"] is not None
+        reader_title = page.locator("#session-title").inner_text().strip()
 
         _set_visibility(page, True)
         sock["session_client"].send(json.dumps({
@@ -269,12 +270,12 @@ def check_notifications(browser, base: str, tokens: dict, artifacts: Path, *, li
                 "data": {"kind": "completion"},
             },
         }))
-        expect(page).to_have_title("(1) Sessions · zeta", timeout=10000)
+        expect(page).to_have_title(f"(1) {reader_title} · zeta", timeout=10000)
         expect(page.locator("#live-notices-rows > li")).to_have_count(1)
         page.screenshot(path=artifacts / "13-n1-insecure-dark.png")
 
         _set_visibility(page, False)
-        expect(page).to_have_title("Sessions · zeta", timeout=10000)
+        expect(page).to_have_title(f"{reader_title} · zeta", timeout=10000)
 
     assert not page_errors, f"N1 notify smoke page errors: {page_errors!r}"
     print("N1 notify smoke: negotiation, hidden title count, Notification API, no seq gap, click-open, and insecure fallback passed")

@@ -6,7 +6,7 @@ import json
 import re
 from urllib.parse import parse_qs, urlsplit
 
-_NOT_FOUND = "Session from link was not found on this server."
+_NOT_FOUND = "The session in this link was not found on this server."
 
 
 def _connect(page, url: str) -> None:
@@ -69,10 +69,10 @@ def check_ownership_table(browser, base: str, tokens: dict, live_sid: str) -> No
     failures: list[str] = []
 
     def row(name: str, page, hellos: list, session_id: str, *, access: str | None, owner_hello: bool,
-            acquire: str | None = None, list_status: str | None = None) -> None:
+            acquire: str | None = None, not_found: str | None = None) -> None:
         try:
-            if list_status is not None:
-                expect(page.locator("#list-status")).to_have_text(list_status, timeout=15000)
+            if not_found is not None:
+                expect(page.locator("#route-notice-text")).to_have_text(not_found, timeout=15000)
                 assert not urlsplit(page.url).fragment, f"hash kept: {page.url!r}"
             if access is not None:
                 expect(page.locator("#access")).to_have_text(access, timeout=15000)
@@ -140,7 +140,7 @@ def check_ownership_table(browser, base: str, tokens: dict, live_sid: str) -> No
         hellos = _socket_log(page)
         unknown = "f" * 32
         _connect(page, f"{base}#session={unknown}")
-        row("unknown id", page, hellos, unknown, access=None, owner_hello=False, list_status=_NOT_FOUND)
+        row("unknown id", page, hellos, unknown, access=None, owner_hello=False, not_found=_NOT_FOUND)
 
     assert not failures, "ownership table:\n" + "\n".join(failures)
 
