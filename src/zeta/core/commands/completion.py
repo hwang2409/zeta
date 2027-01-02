@@ -97,7 +97,7 @@ _zeta() {
                 serve)
                     case ${original_words[command_index+1]} in
                         devices) _arguments '--all[revoke every device]' '1:action:(pair list revoke)' '2:device id:' ;;
-                        *) _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--web[host the web app on the loopback WebSocket listener]' '--web-origin=[private HTTPS reverse-proxy origin]:URL:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]' '1:subcommand:(devices)' ;;
+                        *) _arguments '--socket=[Unix socket path]:path:' '--port=[localhost TCP port]:port:' '--ws=[WebSocket port]:port:' '--web[host the web app on the loopback WebSocket listener]' '--web-origin=[private HTTPS reverse-proxy origin]:URL:' '--ws-discovery=[WebSocket discovery path]:path:' '*--ws-origin=[allowed browser origin]:URL:' '--provider=[completion provider]:provider:(claude codex ollama openai)' '--model=[provider model]:model:' '--cwd=[working directory]:directory:_directories' '--read-scope=[stored-session read scope]:scope:(launch home)' '--approval-reconnect-grace=[approval reconnect grace]:seconds:' '--tools=[tool allowlist]:pattern list:' '--disallowed-tools=[tool denylist]:pattern list:' '--require-tools[fail when exact allowlisted tools are unavailable]' '--allow-hooks[run trusted hooks in restricted sessions]' '--auto-memory[enable automatic project memory]' '--no-auto-memory[disable automatic project memory]' '1:subcommand:(devices)' ;;
                     esac
                     ;;
                 subscription-proxy)
@@ -140,7 +140,7 @@ _zeta() {
                     ;;
                 session)
                     case ${original_words[command_index+1]} in
-                        list) _arguments '--retention-dry-run[list sessions retention would delete now]' ;;
+                        list) _arguments '--retention-dry-run[list sessions retention would delete now]' '--query=[filter sessions by title, preview, cwd, or id prefix]:text:' ;;
                         rename) _arguments '1:session id:' '2:display name:' ;;
                         delete) _arguments '--force[skip confirmation]' '1:session id:' ;;
                         export) _arguments '--out=[output file]:file:_files' '1:session id:' ;;
@@ -218,14 +218,14 @@ def bash_script() -> str:
     while (( index < COMP_CWORD )); do
         token="${COMP_WORDS[index]}"
         case "$token" in
-            --provider|--model|--resume|--role|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|--socket|--port|--ws|--web-origin|--ws-discovery|--ws-origin|--cwd|--approval-reconnect-grace|-p|--print)
+            --provider|--model|--resume|--role|--token-budget|--tools|--disallowed-tools|--max-turns|--format|--system-prompt|--append-system-prompt|--socket|--port|--ws|--web-origin|--ws-discovery|--ws-origin|--cwd|--read-scope|--approval-reconnect-grace|-p|--print)
                 if [[ "${COMP_WORDS[index+1]:-}" == "=" ]]; then
                     (( index += 3 ))
                 else
                     (( index += 2 ))
                 fi
                 ;;
-            --provider=*|--model=*|--resume=*|--role=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|--socket=*|--port=*|--ws=*|--web-origin=*|--ws-discovery=*|--ws-origin=*|--cwd=*|--approval-reconnect-grace=*|-p*)
+            --provider=*|--model=*|--resume=*|--role=*|--token-budget=*|--tools=*|--disallowed-tools=*|--max-turns=*|--format=*|--system-prompt=*|--append-system-prompt=*|--socket=*|--port=*|--ws=*|--web-origin=*|--ws-discovery=*|--ws-origin=*|--cwd=*|--read-scope=*|--approval-reconnect-grace=*|-p*)
                 (( index++ ))
                 ;;
             --)
@@ -282,7 +282,7 @@ def bash_script() -> str:
             if [[ "$verb" == devices ]]; then
                 COMPREPLY=( $(compgen -W "pair list revoke --all" -- "$cur") )
             else
-                COMPREPLY=( $(compgen -W "--socket --port --ws --web --web-origin --ws-discovery --ws-origin --provider --model --cwd --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory devices" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--socket --port --ws --web --web-origin --ws-discovery --ws-origin --provider --model --cwd --read-scope --approval-reconnect-grace --tools --disallowed-tools --require-tools --allow-hooks --auto-memory --no-auto-memory devices" -- "$cur") )
             fi
             ;;
         subscription-proxy)
@@ -333,7 +333,7 @@ def bash_script() -> str:
                 COMPREPLY=( $(compgen -W "list rename delete export stats push pull scrub" -- "$cur") )
             else
                 case "$verb" in
-                    list) COMPREPLY=( $(compgen -W "--retention-dry-run" -- "$cur") ) ;;
+                    list) COMPREPLY=( $(compgen -W "--retention-dry-run --query" -- "$cur") ) ;;
                     delete) COMPREPLY=( $(compgen -W "--force" -- "$cur") ) ;;
                     export) COMPREPLY=( $(compgen -W "--out" -- "$cur") ) ;;
                     stats) COMPREPLY=( $(compgen -W "--json" -- "$cur") ) ;;

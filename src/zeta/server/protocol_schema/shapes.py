@@ -707,7 +707,7 @@ HELLO_RESULT = _object(
         "server": {"const": "zeta"},
         "capabilities": _object(
             {"requests": STRINGS, "notifications": {"type": "array", "items": {"const": "event"}}},
-            {"features": STRINGS},
+            {"features": STRINGS, "read_scope": _enum("home", "launch")},
         ),
         "instance_id": STRING,
         "enforce_approvals": BOOLEAN,

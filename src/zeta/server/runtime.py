@@ -255,6 +255,7 @@ class ServerRuntime:
 
     # one shared object: sibling() copies the reference
     _launch_scope: ReadScope | _LaunchScopeState = _LaunchScopeState.NOT_CAPTURED
+    _read_scope_mode: Literal["launch", "home"] = "launch"
     opening_session_id: str | None = None
 
     def __init__(
@@ -273,7 +274,11 @@ class ServerRuntime:
         max_turns: int | None = None,
         backend_factory: BackendFactory | None = None,
         unix_listener_only: bool = False,
+        read_scope: Literal["launch", "home"] = "launch",
     ) -> None:
+        if read_scope not in ("launch", "home"):
+            raise ValueError("read_scope must be 'launch' or 'home'")
+        self._read_scope_mode = read_scope
         self.home = Path(home).expanduser()
         self.account_homes = AccountHomes()
         self.cwd = Path(cwd or Path.cwd()).expanduser().resolve()
@@ -403,7 +408,7 @@ class ServerRuntime:
             "_auto_memory", "cli_yolo", "_max_turns", "_test_scripted_provider",
             "enforce_approvals",
             "backend_factory", "manager", "watch_notice", "retention_event_sink", "retention_wake", "_launch_scope",
-            "role_host",
+            "_read_scope_mode", "role_host",
         ):
             if hasattr(self, name):
                 setattr(runtime, name, getattr(self, name))
@@ -598,6 +603,8 @@ class ServerRuntime:
 
     def _resolve_launch_scope(self) -> ReadScope | _LaunchScopeState:
         """The project identity only: project memory health does not change it."""
+        if self._read_scope_mode == "home":
+            return ReadScope.home(launch_cwd=str(self.cwd))
         registry = self.manager.project_registry
         if registry is None:
             return _LaunchScopeState.UNAVAILABLE

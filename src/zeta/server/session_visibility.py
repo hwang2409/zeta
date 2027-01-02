@@ -21,7 +21,7 @@ import os
 import threading
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from ..core.checkpoints import ConversationIntegrityError, load_session_json
 from ..core.project_context import (
@@ -49,22 +49,41 @@ if TYPE_CHECKING:
     from .server import ZetaServer
 
 
+READ_SCOPE_MODES = ("launch", "home")
+
+
 class ReadScope:
-    """The launch scope. Every pair shares one object, so a move is seen by all of them."""
+    """The server's read scope. Every pair shares one object, so a move is seen by all of them."""
 
     def __init__(
-        self, project_id: str | None, launch: ProjectDiscovery | None = None, *, launch_cwd: str | None = None,
+        self,
+        project_id: str | None,
+        launch: ProjectDiscovery | None = None,
+        *,
+        launch_cwd: str | None = None,
+        mode: Literal["launch", "home"] = "launch",
     ) -> None:
+        if mode not in READ_SCOPE_MODES:
+            raise ValueError(f"invalid read scope mode: {mode!r}")
         self._project_id = project_id  # None is the project-less scope
-        self._launch = launch  # set only while the scope may still move None -> P
+        self._launch = launch if mode == "launch" else None  # set only while a launch scope may still move None -> P
         self._lock = threading.Lock()
         self.launch_cwd = launch_cwd  # serve's launch directory, when it was captured
+        self.mode: Literal["launch", "home"] = mode
 
     @classmethod
     def at_launch(cls, projects: Sequence[Project], cwd: str | Path) -> ReadScope:
         discovery = discover(cwd)
         project_id = resolve(projects, discovery)
         return cls(project_id, discovery if project_id is None else None, launch_cwd=str(cwd))
+
+    @classmethod
+    def home(cls, *, launch_cwd: str | Path | None = None) -> ReadScope:
+        return cls(None, None, launch_cwd=None if launch_cwd is None else str(launch_cwd), mode="home")
+
+    @property
+    def is_home(self) -> bool:
+        return self.mode == "home"
 
     @property
     def project_id(self) -> str | None:
@@ -108,9 +127,10 @@ class ListedSessions:
     def __init__(self, projects: Sequence[Project] | None, scope: ReadScope | None) -> None:
         self._projects = projects
         self._scope_id: str | None = None
-        self._scope_known = False
+        self._home = scope is not None and scope.is_home
+        self._scope_known = self._home
         self._resolver = SessionProjects(projects) if projects is not None else None
-        if scope is not None and projects is not None:
+        if scope is not None and not self._home and projects is not None:
             try:
                 self._scope_id = scope.resolve(projects)
             except (ProjectRegistryError, OSError, ValueError):
@@ -158,6 +178,8 @@ class ListedSessions:
 
     def in_scope(self, metadata: SessionMetadata) -> bool | None:
         """Whether the rule lets this connection read the session; None when unknown."""
+        if self._home:
+            return True
         if not self._scope_known:
             return None
         try:
@@ -199,6 +221,8 @@ def _require_visible(
 ) -> None:
     """``cwd`` None (delete of an unvalidated meta.json only): a known ``project_id`` is
     checked; otherwise the session's project cannot be known and it passes."""
+    if scope.is_home:
+        return
     try:
         if registry is None:
             raise ProjectRegistryError("no project registry")

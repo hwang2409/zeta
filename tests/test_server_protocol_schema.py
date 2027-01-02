@@ -43,6 +43,22 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     ("/methods/telemetry_overview/params", {"start_ns": None, "end_ns": None, "bucket": "hour", "limit": 200,
                                             "cursor": None}),
     ("/methods/state_sessions/params", {"limit": 50, "cursor": None}),
+    ("/methods/state_sessions/params", {"limit": 50, "cursor": None, "query": "search"}),
+    ("/methods/state_sessions/params", {"query": None}),
+    ("/hello/result", {
+        "protocol_version": "1.2",
+        "server": "zeta",
+        "capabilities": {
+            "requests": ["state_sessions"],
+            "notifications": ["event"],
+            "features": ["home_read_scope_v1", "state_read_v1", "state_sessions_query_v1"],
+            "read_scope": "home",
+        },
+        "instance_id": _HEX,
+        "enforce_approvals": False,
+        "default_approval_mode": "ask",
+        "persistent_approval_grants_allowed": True,
+    }),
     ("/methods/session_history_read/params", {"session_id": "s", "cursor": None}),
     # runtime/loop/relay.py relay status notice
     ("/events/sub_agent_receipt/params", {"event": "sub_agent_receipt", "session_id": "s", "data": {
@@ -470,6 +486,30 @@ def test_idempotent_child_run_spawn_schema_rejects_invalid_params(
     ("/errors/fleet_spool_full/data", {"code": "fleet_spool_full", "extra": "bad"}),
 ])
 def test_fleet_send_schema_rejects_invalid_params_and_open_error_data(
+    pointer: str, value: dict[str, object],
+) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(value, pointer)
+
+
+@pytest.mark.parametrize(("pointer", "value"), [
+    ("/methods/state_sessions/params", {"query": ""}),
+    ("/methods/state_sessions/params", {"query": "x" * 201}),
+    ("/methods/state_sessions/params", {"query": 123}),
+    ("/methods/state_sessions/params", {"extra": True}),
+    ("/hello/result", {
+        "protocol_version": "1.2",
+        "server": "zeta",
+        "capabilities": {"requests": [], "notifications": ["event"], "read_scope": "all"},
+        "instance_id": _HEX,
+        "enforce_approvals": False,
+        "default_approval_mode": "ask",
+        "persistent_approval_grants_allowed": True,
+    }),
+])
+def test_s2a_serve_schema_rejects_invalid_params_and_read_scope(
     pointer: str, value: dict[str, object],
 ) -> None:
     from tests.support.serve_contract import check_schema

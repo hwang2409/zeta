@@ -98,6 +98,8 @@ def hello_reply(
     }
     if hello.extended and hello.requested_features:
         capabilities["features"] = list(hello.features)
+    if FeatureDescriptor.HOME_READ_SCOPE_V1 in hello.features:
+        capabilities["read_scope"] = client.server.read_scope_mode
     unavailable = client.server.manager.project_registry_unavailable
     result = hello_result(
         hello.protocol_version,

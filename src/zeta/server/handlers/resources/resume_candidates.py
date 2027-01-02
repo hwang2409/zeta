@@ -49,7 +49,7 @@ def _scan(server, stop: threading.Event) -> ResumeScan:
         if listed.in_scope(metadata) is not True:
             return False
         # project-less: the rows stored at serve's launch directory only
-        return scope_id is not None or (here is not None and os.path.realpath(metadata.cwd) == here)
+        return scope.is_home or scope_id is not None or (here is not None and os.path.realpath(metadata.cwd) == here)
 
     return read_candidates(server.manager, visible=visible, cancelled=stop.is_set)
 
