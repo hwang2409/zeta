@@ -723,9 +723,73 @@
             },
             "effective_default": {
               "type": "string"
+            },
+            "rules": {
+              "properties": {
+                "allow": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "ask": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "deny": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "allow",
+                "ask",
+                "deny"
+              ],
+              "type": "object"
             }
           },
           "required": [
+            "default"
+          ],
+          "type": "object"
+        },
+        "model": {
+          "properties": {
+            "class": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "classes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "default": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "class",
+            "classes",
             "default"
           ],
           "type": "object"
@@ -12323,6 +12387,16 @@
       "implies": [],
       "requires": []
     },
+    "account_add_v1": {
+      "implies": [],
+      "requires": [
+        "account_list_idle_v1"
+      ]
+    },
+    "account_default_v1": {
+      "implies": [],
+      "requires": []
+    },
     "account_failover_v1": {
       "implies": [],
       "requires": []
@@ -12447,6 +12521,18 @@
     "home_read_scope_v1": {
       "implies": [],
       "requires": []
+    },
+    "home_settings_model_v1": {
+      "implies": [],
+      "requires": [
+        "home_settings_v1"
+      ]
+    },
+    "home_settings_rules_v1": {
+      "implies": [],
+      "requires": [
+        "home_settings_v1"
+      ]
     },
     "home_settings_v1": {
       "implies": [],
@@ -13758,6 +13844,39 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "account_set_default": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "account_default_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
     },
     "account_switch": {
       "access": "controller_write",
@@ -16208,6 +16327,77 @@
                     "value"
                   ],
                   "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "const": "model.default"
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "const": "model.class"
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "key": {
+                      "enum": [
+                        "approval.rules.allow",
+                        "approval.rules.ask",
+                        "approval.rules.deny"
+                      ]
+                    },
+                    "value": {
+                      "items": {
+                        "maxLength": 512,
+                        "type": "string"
+                      },
+                      "maxItems": 200,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ],
+                  "type": "object"
                 }
               ]
             },
@@ -16940,6 +17130,9 @@
         "properties": {
           "account": {
             "type": "string"
+          },
+          "new": {
+            "const": true
           },
           "profile": {
             "type": "string"

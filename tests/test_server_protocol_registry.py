@@ -86,6 +86,7 @@ _EXPECTED_OWNERSHIP = {
         account_logout account_refresh account_switch login_start login_cancel run_work_list
         child_run_send
         account_list_idle_v1:account_list account_list_idle_v1:login_start
+        account_default_v1:account_set_default
         child_run_control_v1:child_run_spawn child_run_control_v1:child_run_cancel
         home_settings_v1:home_settings_update library_write_v1:skill_write
         library_write_v1:skill_delete library_write_v1:agent_profile_write
@@ -358,6 +359,7 @@ _OWNER_FAILURE_CASES = {
     "state_lanes": ("zeta.server.handlers.roles._launch_project", {}),
     "lane_mutate": ("zeta.server.handlers.roles._launch_project", {"action": "skip", "lane_id": "a" * 32}),
     "account_pool_status": ("zeta.accounts.pool.AccountPool.status", {}),
+    "account_set_default": ("zeta.accounts.selection.set_default_account", {"account": "codex:work"}),
     "device_pair_complete": ("zeta.web_devices.WebDevices.pair_complete", {"label": "phone"}),
     "device_pair_start": ("zeta.web_devices.WebDevices.pair_start", {}),
     "device_list": ("zeta.web_devices.WebDevices.devices", {}),

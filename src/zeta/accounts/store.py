@@ -215,8 +215,16 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
             os.close(fd)
 
     @contextmanager
-    def _registry_guard(self, home_fd: int) -> Iterator[None]:
-        with self._lock_at(home_fd, ".accounts.lock"):
+    def _registry_guard(self, home_fd: int, *, timeout: float | None = None) -> Iterator[None]:
+        if timeout is None:
+            with self._lock_at(home_fd, ".accounts.lock"):
+                yield
+            return
+        @contextmanager
+        def acquire() -> Iterator[int]:
+            with self._lock_at(home_fd, ".accounts.lock", wait=False):
+                yield home_fd
+        with _bounded_guard(acquire, timeout):
             yield
 
     @contextmanager
@@ -353,16 +361,13 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         return rows, warnings
 
     def catalog_snapshot(
-        self,
+        self, *, timeout: float | None = None
     ) -> tuple[str, list[availability.AccountDisplay], dict[str, str]]:
         """Read a consistent catalog without a writer lease or credential recovery."""
         from .usage import UsageState, read_usage, usage_json
 
         displays = []
-        with (
-            self._read_home() as home_fd,
-            self._registry_guard(home_fd),
-        ):
+        with self._read_home() as home_fd, self._registry_guard(home_fd, timeout=timeout):
             registry = self._read_registry(home_fd)
             defaults = registry["defaults"]
             content = []
@@ -411,8 +416,8 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         ) as home_fd:
             return str(account) in self._read_registry(home_fd)["accounts"]
 
-    def set_default(self, account: AccountId) -> None:
-        with self._home() as home_fd, self._registry_guard(home_fd):
+    def set_default(self, account: AccountId, *, timeout: float | None = None) -> None:
+        with self._home() as home_fd, self._registry_guard(home_fd, timeout=timeout):
             value = self._read_registry(home_fd)
             if str(account) not in value["accounts"]:
                 raise AccountError(f"account {account} does not exist; use /accounts")
@@ -480,18 +485,23 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
         suffix = f"; cleared {account.provider} default" if cleared_default else ""
         return f"logged out {account}{suffix}"
 
-    def resolve_qualified_reference(self, value: str) -> AccountId:
+    def resolve_qualified_reference(
+        self, value: str, *, refuse_orphans: bool = False, timeout: float | None = None
+    ) -> AccountId:
         try:
             provider, reference = value.split(":", 1)
         except (AttributeError, ValueError) as exc:
             raise AccountError("account reference must be provider:name") from exc
-        return self.resolve_reference(provider, reference)
+        return self.resolve_reference(
+            provider, reference, refuse_orphans=refuse_orphans, timeout=timeout
+        )
 
     def resolve_reference(
-        self, provider: str, name_or_label: str, *, refuse_orphans: bool = False,
+        self, provider: str, name_or_label: str, *,
+        refuse_orphans: bool = False, timeout: float | None = None,
     ) -> AccountId:
         reference = AccountId(provider, name_or_label)
-        with self._home() as home_fd, self._registry_guard(home_fd):
+        with self._home() as home_fd, self._registry_guard(home_fd, timeout=timeout):
             registry = self._read_registry(home_fd, refuse_orphans=refuse_orphans)
             resolved = _registry_reference_index(registry).get((provider, reference.name))
         if resolved is not None:
@@ -896,7 +906,7 @@ class AccountStore(_AccountRegistry, _CatalogLoginIds):
 def rename_account_command(store: AccountStore, args: str) -> str:
     requested = args.split()
     if len(requested) != 3 or requested[0] != "rename":
-        return "usage: /accounts [rename provider:old new-label]"
+        return "usage: /accounts [default provider:name | rename provider:old new-label]"
     try:
         account = store.resolve_qualified_reference(requested[1])
         return store.rename(account, requested[2])

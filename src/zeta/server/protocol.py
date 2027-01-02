@@ -474,6 +474,10 @@ class FeatureDescriptor(StrEnum):
     UPGRADE_V1 = "upgrade_v1"
     HOME_READ_SCOPE_V1 = "home_read_scope_v1"
     STATE_SESSIONS_QUERY_V1 = "state_sessions_query_v1", ("state_read_v1",)
+    ACCOUNT_ADD_V1 = "account_add_v1", ("account_list_idle_v1",)
+    ACCOUNT_DEFAULT_V1 = "account_default_v1"
+    HOME_SETTINGS_MODEL_V1 = "home_settings_model_v1", ("home_settings_v1",)
+    HOME_SETTINGS_RULES_V1 = "home_settings_rules_v1", ("home_settings_v1",)
 
     def __new__(cls, wire: str, requires: tuple[str, ...] = (), implies: tuple[str, ...] = ()) -> Self:
         member = str.__new__(cls, wire)
@@ -1124,9 +1128,9 @@ def resource_error(descriptor: ErrorDescriptor) -> ProtocolError:
     return ProtocolError(descriptor, descriptor.meaning, {"code": reason, "reason": reason})
 
 
-def invalid_resource_params(*, reason: str | None = None, detail: str | None = None) -> ProtocolError:
+def invalid_resource_params(*, reason: str | None = None, detail: str | None = None, **extra: object) -> ProtocolError:
     """``detail`` is public owner text the adapter already made safe (relative paths, redacted)."""
-    data = {"code": "invalid_params"}
+    data: dict[str, object] = {"code": "invalid_params", **extra}
     if reason is not None:
         data["reason"] = reason
     if detail is not None:

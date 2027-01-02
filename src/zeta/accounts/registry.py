@@ -120,6 +120,10 @@ class AccountUnavailableError(AccountError):
     """The account has no usable credential: the operator must sign in again."""
 
 
+class AccountExistsError(AccountError):
+    """An account with this provider and label already exists."""
+
+
 class AccountRegistryMissingError(AccountError):
     """Adding an account would create a registry that orphans existing ones."""
 

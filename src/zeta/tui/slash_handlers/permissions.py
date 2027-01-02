@@ -58,6 +58,8 @@ def revoke_permissions(policy: ApprovalPolicy | None, args: str) -> str:
 def publish_permissions(result: PermissionsResult, policy: ApprovalPolicy | None) -> str:
     if result.error is not None:
         return result.error
+    if result.rule_notice is not None:
+        return result.rule_notice
     inputs = result.inputs
     if not inputs.args:
         return format_permissions(result)
@@ -120,6 +122,11 @@ def format_permissions(result: PermissionsResult) -> str:
         f"Effective default for new sessions in this process: {result.effective}",
         "Change home default: /permissions default ask|allow.",
     ])
+    if result.home_rules:
+        lines.append("Home approval rules for new sessions:")
+        for name, rules in result.home_rules:
+            lines.append(f"  {name.capitalize()}: " + (", ".join(rules) or "none"))
+    lines.append("Edit home rules: /permissions allow|ask|deny add|remove <rule>.")
     return "\n".join(lines)
 
 

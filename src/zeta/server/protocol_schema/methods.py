@@ -173,7 +173,19 @@ DEFS: dict[str, dict[str, object]] = {
     }}),
     "HomeSettings": _object({
         "telemetry": _object({"source": STRING, "editable": BOOLEAN}, {"enabled": BOOLEAN}),
-        "approval": _object({"default": _enum("ask", "allow", "unknown")}, {"effective_default": STRING}),
+        "approval": _object(
+            {"default": _enum("ask", "allow", "unknown")},
+            {
+                "effective_default": STRING,
+                "rules": _object({"allow": STRINGS, "ask": STRINGS, "deny": STRINGS}),
+            },
+        ),
+    }, {
+        "model": _object({
+            "default": _nullable(STRING),
+            "class": _nullable(STRING),
+            "classes": STRINGS,
+        }),
     }),
     "NotificationContextClaim": _params({"items": {
         "type": "array", "minItems": 1, "maxItems": 256,
@@ -879,7 +891,10 @@ _SESSION = {
         _object({"account": STRING, "replay": BOOLEAN, "account_state": STRING}),
     ),
     "login_start": (
-        _object(optional={"provider": STRING, "account": STRING, "profile": STRING, "remote": {"const": True}}),
+        _object(optional={
+            "provider": STRING, "account": STRING, "profile": STRING,
+            "remote": {"const": True}, "new": {"const": True},
+        }),
         {"anyOf": [_LOGIN, _object(
             {"login_id": STRING, "authorize_url": STRING, "expires_at": INTEGER}, {"user_code": STRING},
         )]},
@@ -937,6 +952,12 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             "changes": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"oneOf": [
                 _params({"key": {"const": "telemetry.enabled"}, "value": BOOLEAN}),
                 _params({"key": {"const": "approval.default"}, "value": _enum("ask", "allow")}),
+                _params({"key": {"const": "model.default"}, "value": _nullable(STRING)}),
+                _params({"key": {"const": "model.class"}, "value": _nullable(STRING)}),
+                _params({
+                    "key": _enum("approval.rules.allow", "approval.rules.ask", "approval.rules.deny"),
+                    "value": {"type": "array", "maxItems": 200, "items": {"type": "string", "maxLength": 512}},
+                }),
             ]}},
         }),
         "result": _object({"revision": STRING, "settings": _ref("HomeSettings"), "restart": _RESTART}),
@@ -1113,6 +1134,10 @@ METHODS: dict[str, dict[str, dict[str, object]]] = {
             }, closed=True)),
             "classes": _array(_object({"name": STRING, "models": _array(STRING)}, closed=True)),
         }, closed=True),
+    },
+    "account_set_default": {
+        "params": _params({"account": STRING}),
+        "result": _object({"account": STRING, "revision": STRING}),
     },
     "resume_candidates": {
         "params": _params(),

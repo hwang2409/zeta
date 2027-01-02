@@ -5,7 +5,6 @@ Keep a durable fallback until the selected model completes its first response.
 This uses the existing protocol 1.1 settings RPC and ordinary error events.
 """
 
-import re
 from collections.abc import Callable
 
 from ..accounts import AccountCredentialLockTimeoutError
@@ -15,7 +14,7 @@ from ..core.session import SessionMetadata, persist_metadata_change
 from ..models.catalog import (
     ModelUnavailable,
     ModelUnavailableError,
-    known_model_names,
+    is_routable_model,
     provider_for_model,
 )
 from ..protocol.terminal_error import MODEL_NOT_FOUND, catalog_error_from_message
@@ -24,24 +23,9 @@ from ..runtime.backend_state import PreparedBackendState, prepare_session_budget
 from .protocol import ErrorDescriptor, ProtocolError
 from .runtime import ServerRuntime
 
-_MODEL_NAME = re.compile(r"[A-Za-z0-9_.:@+/-]{1,256}")
-
-
-def _routable(model: str) -> bool:
-    """Memory only: a bounded name that routes to a provider; availability is checked off-loop later."""
-    if not _MODEL_NAME.fullmatch(model):
-        return False
-    if model.startswith("openai:"):
-        return model in known_model_names(include_openai=True)  # a configured endpoint profile
-    try:
-        provider_for_model(model)
-    except ValueError:
-        return False
-    return True
-
 
 def validate(model: str | None, mode: str) -> None:
-    if (model is not None and not _routable(model)) or mode not in {"ask", "allow", "deny"}:
+    if (model is not None and not is_routable_model(model)) or mode not in {"ask", "allow", "deny"}:
         raise invalid_settings()
 
 
