@@ -30,7 +30,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..locking import open_created
-from . import _launch, _receipt, lifecycle, watch
+from . import _fallback, _launch, _receipt, lifecycle, watch
+from . import pane as _pane
 from ._install import Install, InstallError
 from ._provenance import Build, birth_of
 from .report import target_moved
@@ -58,6 +59,7 @@ class Host:
     idle: bool
     build: Build | None
     birth: str = field(repr=False, default="")
+    pane: dict | None = field(repr=False, default=None)  # a TUI's tmux slot and restart command
 
     def label(self) -> str:
         roots = ", ".join(self.roots) or "no sessions"
@@ -66,6 +68,10 @@ class Host:
     def to_json(self) -> dict:
         return {"pid": self.pid, "surface": self.surface, "roots": list(self.roots), "idle": self.idle,
                 "sha": None if self.build is None else self.build.sha}
+
+    def to_journal(self) -> dict:
+        # The pane stays in the journal: status views never show it.
+        return {**self.to_json(), "pane": self.pane}
 
 
 @dataclass(frozen=True)
@@ -112,6 +118,8 @@ class Journal:
     error: str | None = None
     reopened: list[int] = field(default_factory=list)
     parked: list[int] = field(default_factory=list)  # hosts that closed and wait to relaunch
+    recreated: list[int] = field(default_factory=list)  # reopened hosts that exited: started again in their slot
+    failed: list[str] = field(default_factory=list)  # each reopen that fell back to an ordinary launch, and why
     backups_before: list[str] = field(default_factory=list)
     updated: float = 0.0
 
@@ -152,8 +160,10 @@ def _hosts(home: Path, *, prune: bool = False) -> tuple[Host, ...]:
                     continue
                 try:
                     raw = _receipt.read(directory, name)
+                    pane = raw.get("pane")
                     host = Host(raw["pid"], raw["surface"], tuple(raw["roots"]), raw["idle"] is True,
-                                None if raw["build"] is None else Build(**raw["build"]), raw["birth"])
+                                None if raw["build"] is None else Build(**raw["build"]), raw["birth"],
+                                pane if isinstance(pane, dict) else None)
                     alive = birth_of(host.pid) == host.birth
                 except ProcessLookupError:
                     alive = False
@@ -461,7 +471,7 @@ def _attempt(home: Path, install: Install, current: Plan, say, timing: Timing) -
         raise UpgradeError("the hosts changed since the plan; plan again")
     journal = Journal(uuid4().hex, "draining", str(install.checkout), current.from_sha, current.to_sha,
                       current.from_epoch, current.to_epoch, current.dependencies_changed,
-                      [host.to_json() for host in hosts])
+                      [host.to_journal() for host in hosts])
     attempt = None
     if hosts:
         old = hosts[0].build
@@ -698,23 +708,61 @@ def _publish(home, attempt, outcome, parked, journal) -> None:
 
 
 def _finish(home: Path, journal: Journal, parked, say, timing: Timing) -> None:
+    """Wait for each closed host to reopen on the outcome's build.
+
+    A host that exited instead is started again at once in its recorded tmux slot,
+    unless another host has its roots open now. One with no slot is reported with
+    its resume command.
+    """
     with suppress(*lifecycle._INVALID), _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
         _receipt.remove(records, watch.request_name(journal.attempt_id))
     sha = journal.to_sha if journal.state == "done" else journal.from_sha
-    waiting = set()
+    waiting: dict[int, str] = {}
     if journal.state in _TERMINAL:
-        waiting = {handoff.pid for handoff in parked}
+        waiting = {handoff.pid: handoff.birth for handoff in parked}
         with suppress(*lifecycle._INVALID):
-            waiting |= {pid for pid, _ in _evidence(home, journal.attempt_id)[0]}
+            waiting |= {pid: birth for pid, birth in _evidence(home, journal.attempt_id)[0] if pid not in waiting}
     journal.parked = sorted(waiting)
+    known = {host["pid"]: host for host in journal.hosts}
     deadline = time.monotonic() + timing.reopen
     while waiting and time.monotonic() < deadline:
-        for host in _hosts(home):
-            if host.pid in waiting and host.build is not None and host.build.sha == sha:
-                waiting.discard(host.pid)
-                journal.reopened.append(host.pid)
+        live = _hosts(home)
+        for pid, birth in list(waiting.items()):
+            roots = set(known.get(pid, {}).get("roots", ()))
+            others = {root for host in live if host.pid != pid for root in host.roots}
+            if pid in journal.recreated:
+                back = roots and any(roots <= set(host.roots) and host.build is not None and host.build.sha == sha
+                                     for host in live)
+            else:
+                back = any(host.pid == pid and host.birth == birth and host.build is not None
+                           and host.build.sha == sha for host in live)
+            if back or (roots and roots <= others and not _alive(pid, birth)):
+                del waiting[pid]
+                journal.reopened.append(pid)
+            elif pid not in journal.recreated and not _alive(pid, birth):
+                pane = known.get(pid, {}).get("pane")
+                if pane is not None and roots and _pane.recreate(pane):
+                    journal.recreated.append(pid)
+                    say(f"{known[pid]['surface']} pid {pid} exited; started it again in its tmux slot")
+                    deadline = max(deadline, time.monotonic() + timing.reopen)
+                else:
+                    del waiting[pid]  # `status` names its resume command
         time.sleep(0.2)
+    journal.failed = _failures(home, journal.attempt_id)
     _step(home, journal, say, journal.state)
+
+
+def _failures(home: Path, attempt_id: str) -> list[str]:
+    """What each host's `.failed.json` says: the reopen step that fell back to an ordinary launch."""
+    found = []
+    with suppress(*lifecycle._INVALID), _receipt.home_dir(home) as (fd, _), _receipt.records(fd) as records:
+        for name in sorted(os.listdir(records)):
+            if name.startswith(attempt_id + ".") and name.endswith(_fallback.FAILED):
+                with suppress(*lifecycle._INVALID):
+                    raw = _receipt.read(records, name)
+                    found.append(f"pid {int(raw['pid'])} reopened as an ordinary launch after "
+                                 f"{raw['stage']} failed: {raw['error']}: {raw['message']}")
+    return found
 
 
 def _settle(home: Path, install: Install, say) -> None:
@@ -768,8 +816,9 @@ def status(home: Path) -> dict:
         state = "interrupted"
     journal.backup = _new_backup(home, journal)
     view = {key: getattr(journal, key) for key in (
-        "attempt_id", "step", "from_sha", "to_sha", "from_epoch", "to_epoch", "backup", "error", "hosts",
-        "reopened", "parked", "updated")}
+        "attempt_id", "step", "from_sha", "to_sha", "from_epoch", "to_epoch", "backup", "error",
+        "reopened", "parked", "recreated", "failed", "updated")}
+    view["hosts"] = [{key: value for key, value in host.items() if key != "pane"} for host in journal.hosts]
     log = home / "run" / "upgrade" / APPLY_LOG
     view["log"] = str(log) if log.is_file() else None
     return {"state": state, "running": running, "attempt": view, "steps": _steps(home, journal, state)}

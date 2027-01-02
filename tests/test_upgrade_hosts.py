@@ -196,7 +196,7 @@ async def test_failed_close_request_reopens_the_finished_host(upgrade_home, fres
 
 
 @pytest.mark.parametrize("replaced", [False, "before-open", "during-open"])
-def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp_path, monkeypatch, replaced):
+def test_tui_relaunch_holds_input_until_restored_and_opens_a_replaced_root_as_ordinary(tmp_path, monkeypatch, replaced):
     from tests.test_session import _args
     from zeta.session_incarnation import SIDECAR, current_owner
     from zeta.tui.bootstrap import create_app
@@ -256,10 +256,17 @@ def test_tui_relaunch_checks_its_root_at_open_and_holds_input_until_restored(tmp
     if replaced:
         if replaced == "before-open":
             (home / "sessions" / session_id / SIDECAR).write_text("3" * 32 + "\n", encoding="utf-8")
-        with pytest.raises(life.RecoveryRequired, match=session_id):
-            create_app(_args("--resume", session_id))
-        assert not hooks.tui_input_admission(None, settles=False), "input must stay held while recovery is required"
-        assert [claim.root for claim in life.pending_reopens(home=home, surface="tui")] == [root]
+        # A replaced root is no upgrade reopen: the relaunch records why and opens it as an ordinary launch.
+        app = create_app(_args("--resume", session_id))
+        try:
+            assert app.loop.store.session_id == session_id
+            assert hooks.tui_input_admission(app, settles=False), "an ordinary launch admits input"
+            assert life.pending_reopens(home=home, surface="tui") == ()
+            failed = json.loads((home / "run" / "upgrade" / f"{handoff.key}.failed.json").read_text(encoding="utf-8"))
+            assert (failed["stage"], failed["error"]) == (
+                "tui_open" if replaced == "before-open" else "tui_verify", "RecoveryRequired")
+        finally:
+            asyncio.run(close_owned_app(app))
         return
     app = create_app(_args("--resume", session_id))
     try:

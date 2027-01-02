@@ -284,7 +284,7 @@ def make_builds(tmp_path):
     source = Path(life.__file__).resolve().parents[1]
     for name in ("__init__.py", "_unix_permissions.py", "session_incarnation/__init__.py",
                  "subscription_proxy/status.py", "upgrade/__init__.py", "upgrade/_receipt.py",
-                 "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py", "upgrade/hooks.py",
+                 "upgrade/_provenance.py", "upgrade/lifecycle.py", "upgrade/_waiter.py", "upgrade/_fallback.py", "upgrade/hooks.py",
                  "upgrade/host.py", "upgrade/drain.py", "upgrade/reopen.py", "upgrade/_launch.py", "cli/__init__.py",
                  "cli/process_name.py", "locking/__init__.py"):
         destination = package / name
@@ -379,6 +379,10 @@ home = Path('home').resolve()
 root = life.Root('lead', '1' * 32)
 try:
     assert life._capture_launch()
+    if '_ZETA_UPGRADE_FALLBACK' in os.environ:  # the waiter could not relaunch: an ordinary start
+        print(json.dumps({'pid': os.getpid(), 'fallback': _waiter._INHERITED not in os.environ,
+                          'args': sys.argv[1:]}))
+        sys.exit(0)
     handoff = _waiter.take_handoff()
     if handoff is not None:
         assert life._inherit_handoff(handoff)
@@ -440,9 +444,15 @@ _waiter.exec_waiter(home=home, handoff=handoff, command=(sys.executable, *sys.ar
                 host.kill()
                 host.communicate(timeout=timeout)
 
-    if case in {"corrupt", "wrong_build"}:
-        diagnostic = "upgrade recovery required" if case == "corrupt" else "fresh console rejected upgrade handoff"
-        assert host.returncode != 0 and not stdout and diagnostic in stderr
+    if case == "wrong_build":
+        assert host.returncode != 0 and not stdout and "fresh console rejected upgrade handoff" in stderr
+        return
+    if case == "corrupt":
+        # The waiter never ends the host: it records why and starts the same command, ordinary.
+        assert host.returncode == 0, stderr
+        assert json.loads(stdout) == {"pid": host.pid, "fallback": True, "args": args}
+        failed = json.loads((fixture.terminal.parent / f"{handoff.key}.failed.json").read_text(encoding="utf-8"))
+        assert (failed["pid"], failed["stage"], failed["error"]) == (host.pid, "waiter", "ValueError")
         return
     assert host.returncode == 0, stderr
     result = json.loads(stdout)

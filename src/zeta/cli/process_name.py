@@ -420,6 +420,9 @@ def _exec_alias(alias: Path, lock_fd: int) -> None:
     }
     try:
         os.execve(alias, [str(alias), *sys.argv], env)
+    except OSError as exc:
+        # Keep running unnamed: an upgrade relaunch still holds its handoff in this image.
+        _no_rename("alias.exec", exc)
     finally:
         os.close(lock_fd)
 
