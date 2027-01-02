@@ -1,7 +1,6 @@
 .transcript.child-view-open { display: none; }
 /* The child panel takes the whole width: the sessions sidebar returns when it closes. */
 .layout.in-session:has(#children:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
-.layout.in-session:has(#children:not([hidden])) > .rail,
 .layout.in-session:has(#children:not([hidden])) > .catalog { display: none; }
 #children {
   grid-column: 1 / -1; grid-row: 1 / -1; min-width: 0; min-height: 0;

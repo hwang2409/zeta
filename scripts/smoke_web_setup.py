@@ -111,6 +111,55 @@ def check_setup_guard(browser, base: str, shot: Path) -> None:
         expect(card).to_contain_text("The server has more setup options than it listed.")
 
 
+def check_setup_list_race(browser, base: str) -> None:
+    """A New session click before the first list read lands keeps the card; a later Refresh with rows replaces it."""
+    from playwright.sync_api import expect
+
+    held: list = []
+    armed = {"first_list": True}
+
+    def route(client):
+        upstream = client.connect_to_server()
+        holding: set = set()
+
+        def request(raw):
+            frame = json.loads(raw)
+            if frame.get("method") == "state_sessions" and armed["first_list"]:
+                armed["first_list"] = False
+                holding.add(frame["id"])
+            upstream.send(raw)
+
+        def response(raw):
+            frame = json.loads(raw)
+            if frame.get("id") in holding:
+                holding.discard(frame["id"])
+                held.append((client, raw))
+                return
+            client.send(raw)
+
+        client.on_message(request)
+        upstream.on_message(response)
+
+    with browser.new_context(viewport={"width": 1440, "height": 900}) as context:
+        page = context.new_page()
+        page.route_web_socket("**/web/socket", route)
+        page.goto(base)
+        expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
+        page.wait_for_function("() => document.getElementById('list-status').textContent === 'Loading sessions…'")
+        page.get_by_role("button", name="New session").click()
+        card = page.get_by_role("region", name="Set up a provider to start a session")
+        expect(card).to_be_visible(timeout=15000)
+        deadline = time.monotonic() + 15
+        while not held and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+        client, raw = held.pop()
+        client.send(raw)
+        expect(page.locator("#list-status")).to_have_text(re.compile(r"^\d+ sessions?\b"), timeout=15000)
+        expect(card).to_be_visible()
+        page.get_by_role("button", name="Refresh", exact=True).click()
+        expect(card).to_be_hidden(timeout=15000)
+
+
 def check_setup(browser, artifacts: Path) -> None:
     """Serve with no provider (own temp home, so the main smoke's resident sessions are untouched)."""
     shots = artifacts / "setup"
@@ -148,6 +197,7 @@ def check_setup(browser, artifacts: Path) -> None:
                         check_setup_page(page, base, shots / f"{name}-setup.png", empty=index == 0)
                         assert not errors, errors
                 check_setup_guard(browser, base, shots / "guard-setup.png")
+                check_setup_list_race(browser, base)
                 log_text = (home / "serve.log").read_text()
                 if any(tokens[key] in log_text for key in ("controller_token", "observer_token")):
                     raise AssertionError("setup smoke serve printed a credential")

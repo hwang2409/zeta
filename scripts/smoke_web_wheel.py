@@ -523,7 +523,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         page.route_web_socket("**/web/socket", route)
         page.clock.install()
         page.goto(base)
-        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        expect(page.locator("#list-status")).to_have_text(re.compile(r"^\d+ sessions?\b"), timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         root = page.locator("#session-meta").inner_text().split(" · ")[0]
@@ -545,7 +545,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         late_lists.clear()
         expect(page.locator("#refresh")).to_have_attribute("aria-disabled", "false")
         page.get_by_role("button", name="Refresh", exact=True).click()
-        expect(page.locator("#list-status")).to_contain_text("Showing")
+        expect(page.locator("#list-status")).to_have_text(re.compile(r"^\d+ sessions?\b"))
         page.clock.resume()
         expect(page.locator("#delivery-status")).to_have_text("Message accepted.", timeout=15000)
         expect(page.locator("#access")).to_have_text("Live · owner")
@@ -556,7 +556,7 @@ def check_replay(browser, base, tokens, release, artifacts):
         release.set()
         expect(page.get_by_text("Fixture reply: complete", exact=True)).to_have_count(1)
         expect(page.locator("#session-status")).to_have_text("Ready")
-        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        expect(page.locator("#list-status")).to_have_text(re.compile(r"^\d+ sessions?\b"), timeout=15000)
         header_text = page.locator("#session-head").inner_text()
         assert "[object" not in header_text, f"N1: session header must not contain '[object': {header_text!r}"
         expect(page.locator("#session-meta")).to_contain_text("ollama / fixture:1", timeout=15000)
@@ -711,7 +711,7 @@ def check_ux_regressions(browser, base, tokens, release):
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
         expect(page.locator("#history-position")).not_to_contain_text("reload", ignore_case=True)
         expect(older).to_have_attribute("aria-disabled", "false", timeout=15000)
-        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        expect(page.locator("#list-status")).to_have_text(re.compile(r"^\d+ sessions?\b"), timeout=15000)
         resumed_header = page.locator("#session-head").inner_text()
         assert "[object" not in resumed_header, f"N1: session header must not contain '[object': {resumed_header!r}"
         expect(page.locator("#entries > li")).to_have_count(256, timeout=15000)
@@ -993,7 +993,7 @@ def check_approval_reclaim_and_rejoin(browser, base, tokens):
 
         page.route_web_socket("**/web/socket", route)
         page.goto(base)
-        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        expect(page.locator("#list-status")).to_have_text(re.compile(r"^\d+ sessions?\b"), timeout=15000)
         page.get_by_role("button", name="New session").click()
         expect(page.locator("#access")).to_have_text("Live · owner", timeout=15000)
 
@@ -1643,7 +1643,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         )
         draft_font = page.locator("#draft").evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
         assert draft_font >= 16.0, f"A: #draft font size must be >= 16px, got {draft_font}"
-        for sel in ("#back-sessions", "#head-toggle", "#open-approvals", "#open-inbox", "#open-children", "#send"):
+        for sel in ("#back-sessions", "#head-toggle", "#open-approvals", "#open-children", "#send"):
             box = page.locator(sel).bounding_box()
             assert box and box["width"] >= 44 and box["height"] >= 44, f"A: {sel} target < 44x44: {box!r}"
 
@@ -1658,12 +1658,12 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         shrunk_draft_h = page.locator("#draft").bounding_box()["height"]
         assert shrunk_draft_h <= empty_draft_h + 2, f"m5: #draft did not shrink back: {shrunk_draft_h} vs {empty_draft_h}"
 
-        # m2: narrow approval status names the Approvals button, not "Pending approvals above".
+        # m2: narrow approval status names the Approvals button, not "Pending approvals below".
         draft.fill("Fixture approval")
         page.get_by_role("button", name="Send", exact=True).click()
         expect(page.locator("#open-approvals")).to_have_text("Approvals (1)", timeout=15000)
         expect(page.locator("#session-status")).to_contain_text("tap Approvals to review", timeout=15000)
-        expect(page.locator("#session-status")).not_to_contain_text("Pending approvals above")
+        expect(page.locator("#session-status")).not_to_contain_text("Pending approvals below")
         # n-A: Child agents "Parent transcript · Approvals (1)" opens approvals panel directly with focus inside.
         page.locator("#open-children").click()
         expect(page.locator("#children")).to_be_visible(timeout=15000)
@@ -1692,15 +1692,6 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         page.locator("#close-approvals").click()
         expect(page.locator("#transcript-scroll")).to_be_visible()
         expect(open_approvals).to_be_focused()
-
-        # Inbox panel opens as a dedicated panel and returns focus to #open-inbox.
-        open_inbox = page.locator("#open-inbox")
-        open_inbox.click()
-        expect(page.locator("#project-inbox")).to_be_visible()
-        expect(page.locator("#transcript-scroll")).to_be_hidden()
-        page.locator("#close-inbox").click()
-        expect(page.locator("#transcript-scroll")).to_be_visible()
-        expect(open_inbox).to_be_focused()
 
         # Child agents panel opens as a dedicated panel and returns focus to #open-children.
         open_children = page.locator("#open-children")
@@ -1774,11 +1765,11 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         page.locator("#back-sessions").click()
         page.get_by_role("button", name="Followup decoy").click()
         expect(page.locator("#session-title")).to_have_text("Followup decoy", timeout=15000)
-        # m4: opening Inbox from a session in a project preselects that project.
-        page.locator("#open-inbox").click()
-        expect(page.locator("#inbox-project")).to_have_value(followup_project_id, timeout=15000)
-        page.locator("#close-inbox").click()
+        # m4: the Inbox view opened while a project session is selected preselects that project.
         page.locator("#back-sessions").click()
+        page.get_by_role("navigation", name="App").get_by_role("link", name="Inbox").click()
+        expect(page.locator("#inbox-project")).to_have_value(followup_project_id, timeout=15000)
+        page.go_back()
         page.get_by_role("button", name="Partial group fixture").click()
         expect(page.locator("#entries > li").first).to_be_visible(timeout=15000)
         expect_top(page, phone_target, "M1: phone reading position not restored across session switch")
@@ -1842,10 +1833,10 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         assert land_send and land_send["y"] >= 0 and land_send["y"] + land_send["height"] <= 390.5, (
             f"M3: landscape Send off screen at 844x390: {land_send!r}"
         )
-        # n-C: More aligns with Approvals/Inbox/Child agents, and draft focus ring fits inside 390px height.
+        # n-C: More aligns with Approvals/Child agents, and draft focus ring fits inside 390px height.
         more_box = page.locator("#head-toggle").bounding_box()
         assert more_box is not None, "n-C: #head-toggle missing bounding box at 844x390"
-        for sel in ("#open-approvals", "#open-inbox", "#open-children"):
+        for sel in ("#open-approvals", "#open-children"):
             btn_box = page.locator(sel).bounding_box()
             assert btn_box is not None and abs(more_box["y"] - btn_box["y"]) <= 0.5, (
                 f"n-C: #head-toggle top {more_box['y']} misaligned with {sel} top {btn_box['y'] if btn_box else None}"
@@ -1890,7 +1881,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         )
         fine_more = page.locator("#head-toggle").bounding_box()
         assert fine_more is not None, "m-A/n-C: #head-toggle missing at 844x390 fine"
-        for sel in ("#open-approvals", "#open-inbox", "#open-children"):
+        for sel in ("#open-approvals", "#open-children"):
             btn_box = page.locator(sel).bounding_box()
             assert btn_box is not None and abs(fine_more["y"] - btn_box["y"]) <= 0.5, (
                 f"m-A/n-C: #head-toggle top {fine_more['y']} misaligned with {sel} top {btn_box['y'] if btn_box else None}"
@@ -2099,8 +2090,6 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         # 7a: stored snapshot of an in-use session (other process) keeps running tool card "Running", not "Done".
         mark_in_use["on"] = True
         page.get_by_role("button", name="Refresh", exact=True).click()
-        in_use_row = page.locator("#rows .session", has_text="In-use running tool fixture")
-        expect(in_use_row).to_contain_text("Other process", timeout=15000)
         page.get_by_role("button", name="In-use running tool fixture", exact=True).click()
         expect(page.locator("#access")).to_have_text("Stored · read-only", timeout=15000)
         expect(page.locator("#session-status")).to_contain_text("Owned by another process", timeout=15000)
@@ -2108,7 +2097,6 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.locator("#entries details.tool summary span").first).to_have_text("Running", timeout=15000)
         mark_in_use["on"] = False
         page.get_by_role("button", name="Refresh", exact=True).click()
-        expect(in_use_row).to_contain_text("Stored", timeout=15000)
         expect(page.locator("#entries details.tool summary span").first).to_have_text("Done", timeout=15000)
 
     # M4/M5 on a live session (real 1 MiB session_history boundary, fresh context with empty toolNames cache).
@@ -2219,7 +2207,7 @@ def check_followups(browser, base, tokens, home, release, artifacts):
         expect(page.get_by_text("decoy msg", exact=True)).to_be_visible(timeout=15000)
         drop_from_catalog["name"] = "Split tool fixture"
         page.get_by_role("button", name="Refresh", exact=True).click()
-        expect(page.locator("#list-status")).to_contain_text("Showing", timeout=15000)
+        expect(page.locator("#list-status")).to_have_text(re.compile(r"^\d+ sessions?\b"), timeout=15000)
         expect(page.get_by_role("button", name="Split tool fixture", exact=True)).to_have_count(0)
         drop_from_catalog["name"] = None
         page.get_by_role("button", name="Refresh", exact=True).click()
@@ -3275,35 +3263,28 @@ def check_browser(
         seed(home / "zeta", home)
         page.reload()  # the project list is read once per connection
         expect(page.locator("#connection")).to_have_text("Connected")
-        expect(page.get_by_role("listitem")).to_have_count(20)
-        expect(page.get_by_text("Stored", exact=True)).to_have_count(20)
+        rows = page.locator("#session-groups .session")
+        # --read-scope home: all 21 sessions on one page, grouped by project or folder, latest group first.
+        expect(rows).to_have_count(21)
+        expect(page.locator("#session-groups .group-name")).to_have_text([home.name, "fallback-cwd", "smoke"])
         expect(page.get_by_role("button", name="First line fallback second line trimmed")).to_be_visible()
-        expect(page.locator("#rows .session-select", has_text="fallback-cwd · ")).to_have_count(1)
-        expect(page.get_by_role("button", name="Untitled session")).to_have_count(0)
+        expect(page.locator("#session-groups .session-name", has_text="fallback-cwd · ")).to_have_count(1)
+        expect(page.locator("#session-groups .session-name", has_text="Untitled session")).to_have_count(0)
         page.screenshot(path=artifacts / "02-after-connect.png")
-        session_filter = page.locator("#session-filter")
-        session_filter.fill("fallback-cwd")
-        expect(page.get_by_role("listitem")).to_have_count(1)
-        expect(page.locator("#list-status")).to_contain_text("Showing 1 of 20 loaded")
-        session_filter.fill("")
-        expect(page.get_by_role("listitem")).to_have_count(20)
-        page.get_by_role("button", name="Next", exact=True).press("Enter")
-        expect(page.get_by_role("listitem")).to_have_count(1)
-        expect(page.locator("#list-status")).to_have_text("Showing 21–21")
+        search = page.locator("#session-search")
+        search.fill("fallback-cwd")
+        expect(rows).to_have_count(1)
+        expect(page.locator("#list-status")).to_have_text("1 session matching “fallback-cwd”")
+        search.fill("")
+        expect(rows).to_have_count(21)
         page.set_viewport_size({"width": 360, "height": 780})
         page.emulate_media(color_scheme="dark")
         assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
-        page.screenshot(path=artifacts / "03-narrow-dark.png", full_page=True)
-        page.get_by_role("button", name="Previous").press("Enter")
-        expect(page.get_by_role("listitem")).to_have_count(20)
+        page.screenshot(path=artifacts / "03-narrow-dark.png")
         page.get_by_role("button", name="First line fallback second line trimmed").click()
         expect(page.locator("#session-title")).to_have_text("First line fallback second line trimmed")
         page.get_by_role("button", name="← Sessions").click()
-        project = page.locator("#project")
-        project.focus()
-        project.select_option(label="smoke")
-        expect(page.get_by_role("listitem")).to_have_count(1)
-        expect(project).to_be_focused()
+        expect(page.locator("#catalog-title")).to_be_visible()
         assert page.url == base
         assert not page.evaluate("localStorage.length + sessionStorage.length")
         assert not page.context.cookies()
@@ -3353,6 +3334,7 @@ def check_browser(
         notify = runpy.run_path(str(Path(__file__).with_name("smoke_web_notify.py")))
         notify["check_notifications"](browser, base, tokens, artifacts, live_sid=aborted_root)
         runpy.run_path(str(Path(__file__).with_name("smoke_web_turn_error.py")))["check_turn_error"](browser, base, tokens, artifacts, live_sid=aborted_root)
+        runpy.run_path(str(Path(__file__).with_name("smoke_web_shell.py")))["check_shell"](browser, base, home, artifacts)
         retire_resident_sessions(base, tokens)
 
 
@@ -3379,7 +3361,7 @@ def main(artifacts: Path) -> None:
         env["OLLAMA_HOST"] = endpoint
         os.environ.update(env)
         with (home / "serve.log").open("w") as log, subprocess.Popen(
-            [str(server_path), "serve", "--web", "--provider", "ollama", "--model", "fixture:1", "--cwd", str(home), "--tools", "bash,agent,edit,write"],
+            [str(server_path), "serve", "--web", "--read-scope", "home", "--provider", "ollama", "--model", "fixture:1", "--cwd", str(home), "--tools", "bash,agent,edit,write"],
             cwd=home, env=env, stdout=log, stderr=log,
         ) as server:
             try:

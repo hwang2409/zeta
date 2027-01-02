@@ -213,6 +213,8 @@ export function renderToolSummary(summary, row) {
   if (text) argEl.title = text;
   else argEl.removeAttribute("title");
   stateEl.textContent = row.state;
+  // One spoken name for the card: "bash, ls -la, Done" rather than "bashDone".
+  summary.setAttribute("aria-label", [row.name, text, row.state].filter(Boolean).join(", "));
 }
 
 export function renderToolArgs(argsBox, row, {hasEarlier = false, canLoadEarlier = false, onLoadEarlier = null} = {}) {
@@ -259,5 +261,6 @@ export function renderPlainToolCard(details, row, opts = {}) {
   const [summary, body] = details.children;
   renderToolSummary(summary, row);
   renderToolArgs(body.children[1], row, opts);
+  body.children[2].textContent = /\[truncated: \d+ bytes\]/.test(row.text || "") ? "Output (truncated)" : "Output";
   body.children[3].textContent = row.text || "No output";
 }

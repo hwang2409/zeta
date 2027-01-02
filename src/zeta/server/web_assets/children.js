@@ -220,7 +220,6 @@ export function childrenView(onNavChange = null) {
     if (layout?.dataset.panel) {
       delete layout.dataset.panel;
       $("open-approvals")?.setAttribute("aria-expanded", "false");
-      $("open-inbox")?.setAttribute("aria-expanded", "false");
     }
     savedRootScroll = $("transcript-scroll").scrollTop;
     $("transcript").classList.add("child-view-open");
@@ -749,7 +748,6 @@ export function childrenView(onNavChange = null) {
     if ($("child-refresh").getAttribute("aria-disabled") === "true") return;
     void refresh();
   };
-  $("skip").addEventListener("click", () => close());
   panel.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
     if (ev.target === draft && draft.value) return;

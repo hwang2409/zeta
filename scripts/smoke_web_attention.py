@@ -97,8 +97,8 @@ def login(page, base):
 
 def inbox(page, project, view="action"):
     get = page.locator
-    if not get("#project-inbox").evaluate("node => node.open"):
-        get("#project-inbox summary").click()
+    if get("#project-inbox").is_hidden():
+        page.get_by_role("navigation", name="App").get_by_role("link", name="Inbox").click()
     get("#inbox-project").select_option(project)
     get("#inbox-filter").select_option(view)
     return get("#inbox-rows")
@@ -644,10 +644,11 @@ def check_background_work(browser):
                     poll_page.get_by_role("button", name="Review actions: Background FYI").click()
                     expect(poll_page.get_by_role("button", name="Reply and close")).to_be_disabled()
                     # Closing the inbox while backgroundWork > 0 fails open and drops the status count.
-                    poll_page.locator("#project-inbox summary").click()
+                    poll_page.go_back()
+                    expect(poll_page.locator("#project-inbox")).to_be_hidden()
                     expect(poll_page.locator("#session-status")).to_have_text("Ready", timeout=5000)
                     # Reopening re-queries live state, disables the gate, then poll re-enables with no wake turn.
-                    poll_page.locator("#project-inbox summary").click()
+                    poll_page.get_by_role("navigation", name="App").get_by_role("link", name="Inbox").click()
                     expect(poll_page.locator("#session-status")).to_have_text(
                         "Ready · 1 background task running", timeout=10000
                     )
@@ -793,7 +794,7 @@ def check_attention(browser, base, tokens, home, artifacts):
             raise AssertionError(owner.locator("#entries").inner_text() + " | " + owner.locator("#delivery-status").inner_text()) from exc
         expect(cards.locator("pre").last).to_contain_text("<b>literal approval</b>")
         expect(cards.locator("b")).to_have_count(0)
-        expect(owner.locator("#session-status")).to_contain_text("1 approval waiting · review in Pending approvals above")
+        expect(owner.locator("#session-status")).to_contain_text("1 approval waiting · review in Pending approvals below")
         expect(owner.locator("details.tool summary span").last).to_have_text("Waiting for approval")
         # M2: no fabricated approval time on the card; raw id stays in details, skip link jumps from draft to Approve.
         request_id = cards.locator(".approval-id code").inner_text()
@@ -805,7 +806,7 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(cards).to_have_count(1)
         expect(cards.locator(".approval-id code")).to_have_text(request_id)
         expect(cards.get_by_role("button", name="Approve once")).to_be_enabled()
-        expect(owner.locator("#session-status")).to_contain_text("1 approval waiting · review in Pending approvals above")
+        expect(owner.locator("#session-status")).to_contain_text("1 approval waiting · review in Pending approvals below")
         expect(owner.locator("details.tool summary span").last).to_have_text("Waiting for approval")
         owner.screenshot(path=artifacts / "06-pending-approval-light.png")
         inbox(owner, project)
@@ -813,6 +814,7 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(owner.get_by_role("button", name="Reply and close")).to_be_disabled()
         expect(owner.locator("#inbox-write-help")).to_contain_text("become idle")
         owner.get_by_role("button", name="Cancel", exact=True).click()
+        owner.go_back()  # back from the Inbox view to the session
 
         peer = context.new_page()
         login(peer, base)

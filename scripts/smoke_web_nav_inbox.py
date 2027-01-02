@@ -91,7 +91,7 @@ def check_ownership_table(browser, base: str, tokens: dict, live_sid: str) -> No
         own = ctx.new_page()
         own_hellos = _socket_log(own)
         _connect(own, base)
-        stored = own.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope").first
+        stored = own.locator("#session-groups .session", has_text="Catalog fixture").first
         stored_sid = stored.locator(".session-select").get_attribute("data-session")
         select(own, live_sid)
         acquire = own.locator("#acquire")
@@ -155,7 +155,7 @@ def check_route_history(browser, base: str, tokens: dict) -> None:
         hold: dict = {}
         _socket_log(page, hold)
         _connect(page, base)
-        stored = page.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope")
+        stored = page.locator("#session-groups .session", has_text="Catalog fixture")
         first = stored.nth(0).locator(".session-select")
         second = stored.nth(1).locator(".session-select")
         first_sid, second_sid = first.get_attribute("data-session"), second.get_attribute("data-session")
@@ -187,7 +187,7 @@ def check_route_history(browser, base: str, tokens: dict) -> None:
         page.go_back()
         try:
             expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
-            expect(page.locator("#rows")).to_be_visible()
+            expect(page.locator("#session-groups")).to_be_visible()
             expect(page.locator("#transcript")).to_be_hidden()
             assert urlsplit(page.url).scheme.startswith("http") and not urlsplit(page.url).fragment, page.url
         except AssertionError as error:
@@ -213,7 +213,7 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
         _connect(page, base)
 
         # Pick an in-scope stored (non-live) session row.
-        stored_row = page.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope").first
+        stored_row = page.locator("#session-groups .session", has_text="Catalog fixture").first
         stored_btn = stored_row.locator(".session-select")
         stored_sid = stored_btn.get_attribute("data-session")
         assert stored_sid, "expected a stored session id in the catalog"
@@ -257,7 +257,7 @@ def check_nav_and_m1(browser, base: str, tokens: dict, release, live_sid: str) -
         page.go_back()
         expect(page.locator("#connection")).to_have_text("Connected")
         expect(page.locator("#transcript")).to_be_hidden()
-        expect(page.locator("#rows")).to_be_visible()
+        expect(page.locator("#session-groups")).to_be_visible()
         assert not urlsplit(page.url).fragment, f"expected empty hash on list, got {page.url!r}"
 
         # Forward returns to the session without disconnecting, then Forward again replays approvals panel (N2).
@@ -342,7 +342,7 @@ def check_slow_refresh_stale(browser, base: str, tokens: dict) -> None:
             def request(raw):
                 nonlocal fail_next
                 frame = json.loads(raw)
-                if fail_next and frame.get("method") == "list_sessions":
+                if fail_next and frame.get("method") == "state_sessions":
                     fail_next = False
                     fail_ids.add(frame["id"])
                     client.send(json.dumps({
@@ -357,22 +357,22 @@ def check_slow_refresh_stale(browser, base: str, tokens: dict) -> None:
 
         page.route_web_socket("**/web/socket", route)
         _connect(page, base)
-        initial_count = page.locator("#rows > li").count()
+        initial_count = page.locator("#session-groups .session").count()
         assert initial_count > 0, "expected initial session rows before Refresh"
 
         fail_next = True
         page.get_by_role("button", name="Refresh", exact=True).click()
-        expect(page.locator("#rows")).to_have_attribute("data-stale", "true", timeout=15000)
-        expect(page.locator("#rows > li")).to_have_count(initial_count)
+        expect(page.locator("#session-groups")).to_have_attribute("data-stale", "true", timeout=15000)
+        expect(page.locator("#session-groups .session")).to_have_count(initial_count)
         expect(page.locator("#list-status")).to_contain_text("stale")
         retry = page.locator("#list-retry")
         expect(retry).to_be_visible()
 
         retry.click()
-        expect(page.locator("#rows")).not_to_have_attribute("data-stale", "true", timeout=15000)
+        expect(page.locator("#session-groups")).not_to_have_attribute("data-stale", "true", timeout=15000)
         expect(retry).to_be_hidden(timeout=15000)
-        expect(page.locator("#rows > li")).to_have_count(initial_count)
-        expect(page.locator("#list-status")).to_contain_text("Showing")
+        expect(page.locator("#session-groups .session")).to_have_count(initial_count)
+        expect(page.locator("#list-status")).to_have_text(re.compile(r"^\d+ sessions?\b"))
 
 
 def check_inbox_list_default(browser, base: str, tokens: dict) -> None:
@@ -382,7 +382,7 @@ def check_inbox_list_default(browser, base: str, tokens: dict) -> None:
     with browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light") as ctx:
         page = ctx.new_page()
         _connect(page, base)
-        page.locator("#project-inbox summary").click()
+        page.get_by_role("navigation", name="App").get_by_role("link", name="Inbox").click()
         expect(page.locator("#inbox-project")).not_to_have_value("", timeout=15000)
 
 
@@ -436,7 +436,7 @@ def check_empty_older_page(browser, base: str, tokens: dict) -> None:
 
         page.route_web_socket("**/web/socket", route)
         _connect(page, base)
-        stored_btn = page.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope").first.locator(".session-select")
+        stored_btn = page.locator("#session-groups .session", has_text="Catalog fixture").first.locator(".session-select")
         sid = stored_btn.get_attribute("data-session")
         assert sid
         target_sid.append(sid)

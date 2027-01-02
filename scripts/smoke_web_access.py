@@ -250,11 +250,15 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 page.goto(f"{proxy_origin}/")
                 expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
                 # m1: visible "Signed in as <login>" prefix and full login title
-                expect(page.locator(".masthead-identity")).to_have_text(f"Signed in as {TAILNET_LOGIN}")
-                expect(page.locator("#masthead-signed-in")).to_have_attribute("title", TAILNET_LOGIN)
+                expect(page.locator("#identity-toggle")).to_have_text(f"Signed in as {TAILNET_LOGIN}")
                 # n1: initial programmatic focus lands on #catalog-title without painting a focus ring
                 expect(page.locator("#catalog-title")).to_be_focused()
                 assert page.evaluate("() => getComputedStyle(document.activeElement).outlineStyle") == "none"
+                # n-new-7: the full login is one tap away (no hover-only title).
+                page.locator("#identity-toggle").click()
+                expect(page.locator("#identity-login")).to_have_text(TAILNET_LOGIN)
+                page.keyboard.press("Escape")
+                expect(page.locator("#identity-panel")).to_be_hidden()
                 # m5: no .rail element in the DOM
                 assert page.locator(".rail").count() == 0
                 # n4: alerts-status (when shown) aligns flush-left with .bar
@@ -269,9 +273,17 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
 
                 # Stop serve to check m3 (identity kept), m4 (Retry now keeps focus), m5 (masthead banner),
                 # M2 (visible cap <= 5 s), and n2 (neutral severity).
+                heading_top = page.locator("#catalog-title").bounding_box()["y"]
+                search_box = page.locator("#session-search").bounding_box()
                 _stop_serve(server)
                 server = None
                 expect(page.locator("#connection-banner")).to_be_visible(timeout=15000)
+                # n-new-3/4: the banner floats full width under the masthead; nothing under it moves or hides.
+                assert page.locator("#catalog-title").bounding_box()["y"] == heading_top
+                assert page.locator("#session-search").bounding_box() == search_box
+                banner_box = page.locator("#connection-banner").bounding_box()
+                assert banner_box["x"] == 0 and banner_box["width"] == page.viewport_size["width"], banner_box
+                expect(page.locator("#connection-error")).to_have_attribute("aria-live", "polite")
                 expect(page.locator("#masthead-signed-in")).to_have_text(f"{TAILNET_LOGIN} · reconnecting")
                 expect(page.locator("#connection-banner")).to_have_attribute("data-severity", "transient")
                 expect(page.locator("#list-status")).to_have_text("Offline · waiting to reconnect.")
@@ -283,11 +295,16 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 expect(retry_btn).to_be_focused()
                 expect(retry_btn).to_have_attribute("aria-disabled", "false", timeout=10000)
                 expect(retry_btn).to_be_focused()
-                notice = page.locator("#connection-error").inner_text()
+                notice = page.locator(".connection-notice").inner_text()
                 assert "Retrying in " in notice and not any(
                     f"Retrying in {n} s" in notice for n in range(6, 31)
                 ), f"visible backoff exceeded 5 s: {notice!r}"
                 page.screenshot(path=shots / "offline-banner.png")
+                # n-new-2: Retry now is a 44 px target on a phone.
+                desktop_size = page.viewport_size
+                page.set_viewport_size({"width": 390, "height": 844})
+                assert page.locator("#reconnect").bounding_box()["height"] >= 44
+                page.set_viewport_size(desktop_size)
 
                 # M1: change allowed_logins to exclude TAILNET_LOGIN and restart serve while tab stays open.
                 (zeta_home / "settings.toml").write_text('[web]\nallowed_logins = ["nobody@example.com"]\n')
@@ -298,6 +315,15 @@ def check_live_refusal_and_ux(playwright, artifacts: Path) -> None:
                 expect(page.locator("#refused-login")).to_contain_text(TAILNET_LOGIN)
                 expect(page.locator("#refused-login")).to_contain_text("[web] allowed_logins")
                 expect(page.locator("#refused-retry")).to_be_focused()
+                # n-new-5/6: same words as the server page, the refusal title, and no skip link to a hidden page.
+                expect(page.locator("#refused-login")).to_contain_text(f"You are signed in to the tailnet as {TAILNET_LOGIN}.")
+                expect(page).to_have_title("Access limited · zeta")
+                expect(page.locator("#skip")).to_be_hidden()
+                # n-new-1: the card keeps a side inset at 390 px.
+                page.set_viewport_size({"width": 390, "height": 844})
+                refused_box = page.locator("#refused").bounding_box()
+                assert refused_box["x"] >= 16 and refused_box["x"] + refused_box["width"] <= 390 - 16, refused_box
+                page.set_viewport_size(desktop_size)
                 assert not csp_errors, f"unexpected CSP errors: {csp_errors}"
                 assert not page_errors, f"unexpected page errors: {page_errors}"
                 page.screenshot(path=shots / "live-refused.png")

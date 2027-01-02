@@ -213,7 +213,7 @@ def check_notifications(browser, base: str, tokens: dict, artifacts: Path, *, li
         assert "Live stream ended" not in status_text and "gap" not in status_text.lower(), status_text
 
         # Clicking an alert focuses the window and opens the session via the history/deep-link route.
-        stored_btn = page.locator("#rows > li", has_text="Stored").filter(has_not_text="Outside scope").first.locator(".session-select")
+        stored_btn = page.locator("#session-groups .session", has_text="Catalog fixture").first.locator(".session-select")
         stored_sid = stored_btn.get_attribute("data-session")
         assert stored_sid and stored_sid != live_sid
         stored_btn.click()
