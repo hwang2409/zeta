@@ -252,6 +252,11 @@ def _required_space(
     return _FREE_FLOOR + copy + migration, _FREE_FLOOR + migration
 
 
+def _require_same_filesystem(home_dev: int, backup_dev: int) -> None:
+    if backup_dev != home_dev:
+        raise BackupError('backup directory is not on the home filesystem')
+
+
 def preflight(home: Path, *, expected_epoch: int, target_epoch: int) -> Preflight:
     """Store size, free bytes, and required free bytes; BackupError for anything the backup would refuse.
 
@@ -261,7 +266,15 @@ def preflight(home: Path, *, expected_epoch: int, target_epoch: int) -> Prefligh
     if isinstance(directory, Absent):
         raise BackupError('upgrade requires an existing home')
     with directory:
-        entries = _tree(directory.fd, os.fstat(directory.fd).st_dev, source=True, live=True)
+        device = os.fstat(directory.fd).st_dev
+        sibling = home.with_name(home.name + '.backups')
+        repository = private_dir(sibling, create=False)
+        if isinstance(repository, Absent):
+            _require_same_filesystem(device, home.parent.stat().st_dev)
+        else:
+            with repository:
+                _require_same_filesystem(device, os.fstat(repository.fd).st_dev)
+        entries = _tree(directory.fd, device, source=True, live=True)
         space = os.fstatvfs(directory.fd)
     required, _ = _required_space(entries, space.f_frsize, expected_epoch, target_epoch)
     return Preflight(
@@ -274,7 +287,7 @@ def preflight(home: Path, *, expected_epoch: int, target_epoch: int) -> Prefligh
 def _require_space(fd: int, required: int) -> None:
     space = os.fstatvfs(fd)
     if space.f_bavail * space.f_frsize < required:
-        raise BackupError('not enough disk space to retain 20 GiB free after backup and migration')
+        raise BackupError(f'not enough disk space to retain {_FREE_FLOOR >> 30} GiB free after backup and migration')
 
 
 def _publish_backup(home: Path, home_fd: int, expected: int, target: int) -> Path:
@@ -284,8 +297,7 @@ def _publish_backup(home: Path, home_fd: int, expected: int, target: int) -> Pat
     with repository:
         repo = repository.fd
         device = os.fstat(home_fd).st_dev
-        if os.fstat(repo).st_dev != device:
-            raise BackupError('backup directory is not on the home filesystem')
+        _require_same_filesystem(device, os.fstat(repo).st_dev)
         inventory = _tree(home_fd, device, source=True)
         before_copy, before_migration = _required_space(
             inventory, os.fstatvfs(repo).f_frsize, expected, target,
