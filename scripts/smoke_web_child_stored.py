@@ -54,8 +54,11 @@ def _seed(zeta_home: Path, user_home: Path) -> str:
 
 def _open_children(page) -> None:
     """On a phone Child agents sits under More; open it there first."""
+    from playwright.sync_api import expect
+
+    expect(page.locator("#session-head")).to_be_visible(timeout=15000)
     button = page.get_by_role("button", name="Child agents")
-    if not button.is_visible():
+    if not button.is_visible() and page.locator("#head-toggle").is_visible():
         page.locator("#head-toggle").click()
     button.click()
 
