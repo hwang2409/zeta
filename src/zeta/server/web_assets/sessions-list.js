@@ -305,14 +305,18 @@ export function sessionsList({onOpen, onRows, emptyHint}) {
         const projectId = typeof item?.project_id === "string" ? item.project_id : null;
         if (projectId && typeof item.name === "string") projectNames.set(projectId, item.name);
         const key = projectId ? `p:${projectId}` : "none";
-        const groupRowsRead = [];
-        const seen = new Set();
-        readRows(item?.sessions, groupRowsRead, seen);
+        let groupRowsRead = [];
+        readRows(item?.sessions, groupRowsRead, new Set());
         const kept = previous.get(key);
         let cursorMore;
         if (kept && kept.rows.length > groupRowsRead.length) {
-          groupRowsRead.push(...kept.rows.filter((row) => !seen.has(row.session_id)));
-          cursorMore = kept.cursor;
+          // A group the user opened further re-reads as many rows, so a session that is gone leaves it.
+          const filter = projectId ? {project_id: projectId} : {no_project: true};
+          const more = await target.rpc.call("state_sessions", {limit: Math.min(200, kept.rows.length), ...filter});
+          if (state !== target || mine !== seq) return null;
+          groupRowsRead = [];
+          readRows(more?.items, groupRowsRead, new Set());
+          cursorMore = typeof more?.next_cursor === "string" ? more.next_cursor : null;
         }
         collected.push({
           key, projectId, label: projectLabel(projectId), rows: groupRowsRead, cursor: cursorMore,
