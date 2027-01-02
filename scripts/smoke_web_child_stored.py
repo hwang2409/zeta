@@ -52,6 +52,14 @@ def _seed(zeta_home: Path, user_home: Path) -> str:
     return sid
 
 
+def _open_children(page) -> None:
+    """On a phone Child agents sits under More; open it there first."""
+    button = page.get_by_role("button", name="Child agents")
+    if not button.is_visible():
+        page.locator("#head-toggle").click()
+    button.click()
+
+
 def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: Path) -> None:
     from playwright.sync_api import expect
 
@@ -67,7 +75,7 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
             page.goto(base)
             expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
             page.locator(f'.session-select[data-session="{sid}"]').click()
-            page.get_by_role("button", name="Child agents").click()
+            _open_children(page)
             tree = page.locator("#child-tree")
             # finished branches start collapsed; opening one reads its nested runs
             for name in ("Stored first child", "Stored broken child"):
@@ -90,7 +98,7 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
             page.screenshot(path=shots / f"child-stored-{width}-{scheme}.png")
             # m7: a reopened panel keeps the last tree on screen while it reads it again
             page.get_by_role("button", name="Parent transcript").click()
-            page.get_by_role("button", name="Child agents").click()
+            _open_children(page)
             assert page.locator("#child-tree .child-row button bdi").count() >= 3, "reopen cleared the tree"
             expect(tree.get_by_role("button", name="Stored nested child", exact=True)).to_be_visible(timeout=15000)
             assert not errors, errors
@@ -127,7 +135,7 @@ def check_child_stored(browser, base: str, tokens: dict, home: Path, artifacts: 
         page.goto(base)
         expect(page.locator("#connection")).to_have_text("Connected", timeout=15000)
         page.locator(f'.session-select[data-session="{sid}"]').click()
-        page.get_by_role("button", name="Child agents").click()
+        _open_children(page)
         tree = page.locator("#child-tree")
         expect(tree.get_by_role("button", name="Stored first child", exact=True)).to_be_visible(timeout=15000)
         tree.get_by_role("button", name="Stored first child", exact=True).click()
@@ -233,7 +241,7 @@ def check_tree_scale(browser, base: str, tokens: dict, home: Path, artifacts: Pa
         _connect(page, base, tokens, base)
         page.locator(f'.session-select[data-session="{sid}"]').click()
         expect(page.locator("#catalog")).to_be_visible()
-        page.get_by_role("button", name="Child agents").click()
+        _open_children(page)
         tree = page.locator("#child-tree")
         late = tree.get_by_role("button", name="Late direct child", exact=True)
         expect(late).to_be_visible(timeout=15000)
@@ -335,7 +343,7 @@ def check_tree_scale(browser, base: str, tokens: dict, home: Path, artifacts: Pa
         expect(page.locator("#session-title")).to_have_text("Stored parent fixture", timeout=15000)
         page.locator(f'.session-select[data-session="{sid}"]').click()
         expect(page.locator("#session-title")).to_have_text("Large tree fixture", timeout=15000)
-        page.get_by_role("button", name="Child agents").click()
+        _open_children(page)
         tree = page.locator("#child-tree")
         tree.get_by_role("button", name="Nested runs under Done branch").click(timeout=15000)
         tree.get_by_role("button", name="Nested runs under Done reviewer").click(timeout=15000)
@@ -423,7 +431,7 @@ def check_open_branch_rotation(browser, base: str, tokens: dict, home: Path) -> 
         page.on("pageerror", lambda _error, errors=errors: errors.append("uncaught page exception"))
         _connect(page, base, tokens, base)
         page.locator(f'.session-select[data-session="{sid}"]').click()
-        page.get_by_role("button", name="Child agents").click()
+        _open_children(page)
         tree = page.locator("#child-tree")
         refresh_btn = page.locator("#child-refresh")
         expect(tree.get_by_role("button", name="Late open branch", exact=True)).to_be_visible(timeout=15000)

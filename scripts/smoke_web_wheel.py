@@ -1364,6 +1364,9 @@ def check_children(
         owner.screenshot(path=artifacts / "09-child-detail-narrow-dark.png")
         # Leaving from detail and reopening at 390 px returns to the tree with the selection marked.
         owner.get_by_role("button", name="Parent transcript").click()
+        # On a phone Child agents sits under More, so the transcript keeps the screen.
+        expect(open_children).to_be_hidden()
+        owner.locator("#head-toggle").click()
         open_children.click()
         expect(owner.locator("#child-detail")).to_be_hidden()
         expect(outer).to_be_visible(timeout=15000)
