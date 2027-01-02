@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from functools import cache
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+# read-only process viewers; setuid programs cannot exec inside the sandbox.
+_NO_SANDBOX_EXEC = ("/bin/ps", "/usr/bin/top")
 # One nonce per zeta process and a counter per spawn; the denial monitor filters on the nonce.
 TOKEN_PREFIX = f"zeta-sbx-{uuid.uuid4().hex[:12]}"
 _TOKENS = itertools.count(1)
@@ -75,6 +77,7 @@ class SeatbeltSandbox:
         rules = [
             "(version 1)",
             "(allow default)",
+            *(f'(allow process-exec (literal "{path}") (with no-sandbox))' for path in _NO_SANDBOX_EXEC),
             '(deny file-write* (with message (param "TOKEN")))',
         ]
         for index, layer in enumerate(self.layers):
