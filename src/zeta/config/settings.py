@@ -124,6 +124,8 @@ _TOP_KEYS = frozenset(
         "sandbox",
         "otel",
         "voice",
+        # Global only: [web] port and https_port for `zeta web install`.
+        "web",
         "subscription_proxy",
         "watch",
         "model_classes",
@@ -150,6 +152,9 @@ _INBOX_KEYS = frozenset({"enabled"})
 _ANTHROPIC_KEYS = frozenset({"oauth_compat"})
 _COMMAND_KEYS = frozenset({"command_niceness"})
 _VOICE_KEYS = frozenset({"engine", "model"})
+_WEB_KEYS = frozenset({"port", "https_port"})
+DEFAULT_WEB_PORT = 8790
+DEFAULT_WEB_HTTPS_PORT = 9443
 _AGENTS_KEYS = frozenset({"explicit_finish", "max_depth", "stall_notice_minutes"})
 _EMPTY_MAPPING: Mapping[str, Any] = MappingProxyType({})
 
@@ -392,6 +397,8 @@ class Settings:
     otel_endpoint: str | None = None
     voice_engine: str = DEFAULT_VOICE_ENGINE
     voice_model: str = DEFAULT_VOICE_MODEL
+    web_port: int = DEFAULT_WEB_PORT
+    web_https_port: int = DEFAULT_WEB_HTTPS_PORT
     redacted_keys: tuple[str, ...] = ()
     openai_endpoints: Mapping[str, OpenAIEndpoint] = field(default_factory=lambda: _EMPTY_MAPPING)
     model_classes: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAPPING)
@@ -902,6 +909,16 @@ def _validated_voice(voice: object) -> tuple[str, str]:
     return voice_engine, voice_model
 
 
+def _validated_web(web: object) -> tuple[int, int]:
+    if not isinstance(web, Mapping) or set(web) - _WEB_KEYS:
+        raise SettingsError("invalid web settings")
+    ports = (web.get("port", DEFAULT_WEB_PORT), web.get("https_port", DEFAULT_WEB_HTTPS_PORT))
+    for key, value in zip(("port", "https_port"), ports, strict=True):
+        if type(value) is not int or not 1 <= value <= 65535:
+            raise SettingsError(f"web.{key} must be a TCP port from 1 to 65535")
+    return ports
+
+
 def _validate(
     data: Mapping[str, Any], notices: list[str], warnings: list[str]
 ) -> Settings:
@@ -1001,6 +1018,7 @@ def _validate(
         except TelemetryError as exc:
             raise SettingsError(str(exc)) from None
     voice_engine, voice_model = _validated_voice(data.get("voice", {}))
+    web_port, web_https_port = _validated_web(data.get("web", {}))
     mcp = data.get("mcp", {})
     mcp_limits = _validated_mcp_limits(mcp)
     mcp = cast(Mapping[str, Any], mcp)
@@ -1062,6 +1080,8 @@ def _validate(
         otel_endpoint=otel_endpoint,
         voice_engine=voice_engine,
         voice_model=voice_model,
+        web_port=web_port,
+        web_https_port=web_https_port,
         openai_endpoints=_openai_endpoints(data.get("openai", {})),
         model_classes=model_classes,
         model_class=model_class,
