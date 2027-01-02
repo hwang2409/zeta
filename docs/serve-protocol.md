@@ -191,11 +191,16 @@ a lookup that cannot run refuses the request. Funnel traffic and tagged nodes
 carry no user login, so they are refused.
 
 Allowed logins come from the global setting `[web] allowed_logins = ["..."]`
-in `$ZETA_HOME/settings.toml` (a project settings file must not set `[web]`).
-When it is unset, the only allowed login is the owner of this Tailscale node
-(`tailscale status --json`: `User[Self.UserID].LoginName`), read at serve start
-and again at most once per 60 seconds when an unknown login arrives. If it
-cannot be read, no tailnet login is admitted and serve prints one warning.
+in `$ZETA_HOME/settings.toml` (a project settings file must not set `[web]`;
+the same `[web]` table also holds `port` and `https_port` for
+`zeta web install`). `allowed_logins` is read once at serve start, so editing
+it requires restarting `zeta serve` (changing `port` or `https_port` takes
+effect on the next `zeta web install`, which updates and restarts the service).
+When `allowed_logins` is unset, the only allowed login is the owner of this
+Tailscale node (`tailscale status --json`: `User[Self.UserID].LoginName`), read
+at serve start and again at most once per 60 seconds when an unknown login
+arrives. If it cannot be read, no tailnet login is admitted and serve prints
+one warning.
 
 A socket that negotiated `web_identity_v1` gets `web_identity` in its `hello`
 result: `{"kind": "tailnet", "login": "<login>"}` or `{"kind": "local"}`.

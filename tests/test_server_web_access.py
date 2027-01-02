@@ -21,6 +21,7 @@ LOCAL = f"http://127.0.0.1:{PORT}"
 OWNER = "owner@example.com"
 FRIEND = "friend@example.com"
 ME = os.getuid()
+_UNREADABLE = object()
 
 
 def _request(*pairs: tuple[str, str]) -> Request:
@@ -48,9 +49,11 @@ class _Owner:
         return self.login
 
 
-async def _access(tmp_path: Path, *, setting: str | None = None, owner: str | None = OWNER, uid: int | None = ME,
+async def _access(tmp_path: Path, *, setting: str | object | None = None, owner: str | None = OWNER, uid: int | None = ME,
                   now: list[float] | None = None) -> tuple[WebAccess, _Owner]:
-    if setting is not None:
+    if setting is _UNREADABLE:
+        (tmp_path / "settings.toml").mkdir()
+    elif isinstance(setting, str):
         (tmp_path / "settings.toml").write_text(setting)
     lookup = _Owner(owner)
     clock = now or [1000.0]
@@ -76,6 +79,8 @@ async def _admit(access: WebAccess, request: Request, *, peer: str = "127.0.0.1"
          ("tailnet", FRIEND, "100.64.0.9")),
         ("owner not listed, setting set", _tailnet(), f'[web]\nallowed_logins = ["{FRIEND}"]\n', OWNER, ME, None),
         ("empty list admits no login", _tailnet(), "[web]\nallowed_logins = []\n", OWNER, ME, None),
+        ("refused settings file admits no login", _tailnet(), "[web]\nallowed_logins = 123\n", OWNER, ME, None),
+        ("unreadable settings file admits no login", _tailnet(), _UNREADABLE, OWNER, ME, None),
         ("owner lookup failed", _tailnet(), None, None, ME, None),
         ("no login header (funnel, tagged node)", _tailnet(None), None, OWNER, ME, None),
         ("two login headers", _tailnet(OWNER, ("Tailscale-User-Login", OWNER)), None, OWNER, ME, None),
@@ -106,10 +111,12 @@ async def _admit(access: WebAccess, request: Request, *, peer: str = "127.0.0.1"
     ],
 )
 async def test_admission_rules(tmp_path, case, request_, setting, owner, uid, expected) -> None:
-    access, _lookup = await _access(tmp_path, setting=setting, owner=owner, uid=uid)
+    access, lookup = await _access(tmp_path, setting=setting, owner=owner, uid=uid)
     identity = await _admit(access, request_)
     got = None if identity is None else (identity.kind, identity.login, identity.client_ip)
     assert got == expected, case
+    if setting is not None:
+        assert lookup.calls == 0, case
     if identity is not None:
         assert identity.origin == (PROXY if identity.kind == "tailnet" else request_.headers["Origin"]), case
 
@@ -161,12 +168,18 @@ def test_web_setting_is_global_and_validated(tmp_path) -> None:
     home, project = tmp_path / "home", tmp_path / "repo"
     home.mkdir()
     project.mkdir()
-    (home / "settings.toml").write_text(f'[web]\nallowed_logins = ["{OWNER}", "{OWNER}"]\n')
-    assert load_settings(home=home).settings.web_allowed_logins == (OWNER,)
+    (home / "settings.toml").write_text(
+        f'[web]\nport = 8799\nhttps_port = 9449\nallowed_logins = ["{OWNER}", "{OWNER}"]\n'
+    )
+    loaded = load_settings(home=home).settings
+    assert (loaded.web_port, loaded.web_https_port, loaded.web_allowed_logins) == (8799, 9449, (OWNER,))
     (project / "settings.toml").write_text(f'[web]\nallowed_logins = ["{FRIEND}"]\n')
     with pytest.raises(SettingsError, match=r"\[web\] is global-only"):
         load_settings(home=home, project_dir=project)
-    for bad in ('allowed_logins = "x"', 'allowed_logins = [""]', 'allowed_logins = ["a b"]', "other = 1"):
+    for bad in (
+        'allowed_logins = "x"', 'allowed_logins = [""]', 'allowed_logins = ["a b"]',
+        "port = 0", "port = 65536", "port = true", 'https_port = "9443"', "other = 1",
+    ):
         (home / "settings.toml").write_text(f"[web]\n{bad}\n")
         with pytest.raises(SettingsError):
             load_settings(home=home)

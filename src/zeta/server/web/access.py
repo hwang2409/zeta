@@ -18,7 +18,6 @@ import ctypes
 import ipaddress
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -29,7 +28,8 @@ from pathlib import Path
 
 from websockets.http11 import Request
 
-from ...config.settings import SettingsError, load_settings
+from ...config.settings import SETTINGS_FILENAME, SettingsError, load_settings
+from ...web_service import tailscale_cli
 
 # A request with one of these came through a proxy; it is never a local request.
 _PROXY_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded")
@@ -37,7 +37,6 @@ _LOGIN_HEADER = "Tailscale-User-Login"
 _LOOPBACK = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 # an unknown tailnet login may re-read the node owner at most this often
 REDISCOVER_SECONDS = 60.0
-_TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +87,13 @@ class WebAccess:
 
     def _load_setting(self) -> tuple[str, ...] | None:
         try:
-            return load_settings(home=self._home).settings.web_allowed_logins
+            raw = (self._home / SETTINGS_FILENAME).read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return ()  # an unreadable settings file admits no tailnet login
+        try:
+            return load_settings(home=self._home, home_bytes=raw).settings.web_allowed_logins
         except SettingsError:
             return ()  # a refused settings file admits no tailnet login
 
@@ -174,7 +179,7 @@ def _origin_ok(origins: list[str], origin: str, required: bool) -> bool:
 
 def tailnet_owner_login() -> str | None:
     """The login name of the user who owns this node, from ``tailscale status --json``."""
-    executable = shutil.which("tailscale") or (_TAILSCALE_APP if os.path.exists(_TAILSCALE_APP) else None)
+    executable = tailscale_cli()
     if executable is None:
         return None
     try:
