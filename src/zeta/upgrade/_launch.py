@@ -5,7 +5,9 @@ image's lifetime (the descriptor closes on exec, so a parked host's waiter holds
 none). The upgrade coordinator takes it exclusively only after every host it
 drained has parked, so the checkout never moves under a running image. A launch
 that has to wait for an upgrade stops instead of mixing old and new modules.
-While an upgrade needs recovery, ordinary launches stay fenced.
+While an upgrade needs recovery, ordinary launches stay fenced. A parked host
+whose reopen failed starts as such an ordinary launch; if it had to wait, it
+re-execs once instead of stopping.
 """
 
 from __future__ import annotations
@@ -13,16 +15,19 @@ from __future__ import annotations
 import fcntl
 import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 from ..locking import open_created
-from .hooks import HANDOFF_ENV
+from .hooks import FALLBACK_ENV, HANDOFF_ENV
 
 INSTALL_LOCK = "zeta-install.lock"
 # This image's shared install lock; never closed before exit or exec.
 _install_fd: int | None = None
 # Set by `enter` when this image inherited an upgrade handoff it has not consumed yet.
 _relaunch = False
+# Set by `enter` when this image waited on the install lock: an upgrade ran while it loaded.
+_waited = False
 
 
 def install_lock(checkout: Path) -> Path | None:
@@ -82,14 +87,17 @@ def enter(argv: list[str] | None = None) -> None:
     A relaunch only pins its build here; `take_relaunch` consumes its handoff
     in the final image.
     """
-    global _relaunch
+    global _relaunch, _waited
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["upgrade"]:
         return
     relaunch = HANDOFF_ENV in os.environ
-    waited = _hold_install(notice="zeta: waiting for an upgrade of this install to finish")
+    fallback = os.environ.pop(FALLBACK_ENV, None) is not None
+    _waited = _hold_install(notice="zeta: waiting for an upgrade of this install to finish")
     if not relaunch:
-        if waited:
+        if _waited:
+            if fallback:
+                reexec()  # a parked host's ordinary start: load the installed build once more
             raise SystemExit("zeta: an upgrade finished while this command waited; run it again")
         _refuse_recovery(_home())
     from . import lifecycle
@@ -98,6 +106,20 @@ def enter(argv: list[str] | None = None) -> None:
     # relaunch's handoff can prove it.
     lifecycle._capture_launch()
     _relaunch = relaunch
+
+
+def reexec() -> None:
+    """Start this same console command again in this process, as an ordinary launch.
+
+    Returns only if the exec failed. The new image has no fallback mark, so a
+    second wait on the install lock stops with the usual message.
+    """
+    from ._waiter import _program
+
+    if (program := _program(sys.argv[0])) is not None:
+        with suppress(OSError):
+            os.execve(program, [program, *sys.argv[1:]],
+                      {key: value for key, value in os.environ.items() if key != HANDOFF_ENV})
 
 
 def take_relaunch() -> None:

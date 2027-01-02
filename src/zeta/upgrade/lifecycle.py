@@ -201,6 +201,16 @@ def _inherit_handoff(handoff: Handoff) -> bool:
     return _launch is not None and _launch.process == (handoff.pid, handoff.birth)
 
 
+def current_handoff() -> Handoff | None:
+    return _handoff
+
+
+def drop_handoff() -> None:
+    """Continue as an ordinary launch: no claimed roots, and no upgrade context on resume."""
+    global _handoff
+    _handoff = None
+
+
 def _actual_build() -> Build | None:
     if _launch is not None and _launch.process == process_identity():
         return _launch.build

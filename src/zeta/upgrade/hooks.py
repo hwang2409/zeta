@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
 # The private exec channel a parked upgrade host passes to its relaunch.
 HANDOFF_ENV = "_ZETA_UPGRADE_HANDOFF_FD"
+# Marks a parked host's ordinary start after its reopen failed: one that waits on the install lock re-execs once.
+FALLBACK_ENV = "_ZETA_UPGRADE_FALLBACK"
 ReopenRoot = Callable[[str], Awaitable[None]]
 
 

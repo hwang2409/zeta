@@ -62,7 +62,9 @@ def render_status(value: dict) -> str:
     if attempt["error"]:
         lines.append(f"  reason  {attempt['error']}")
     if attempt["parked"]:
-        lines.append(f"  reopened {len(attempt['reopened'])} of {len(attempt['parked'])} closed hosts")
+        recreated = f" ({len(attempt['recreated'])} in a new pane)" if attempt["recreated"] else ""
+        lines.append(f"  reopened {len(attempt['reopened'])} of {len(attempt['parked'])} closed hosts{recreated}")
+    lines += [f"  fallback {item}" for item in attempt["failed"]]
     if attempt["log"]:
         lines.append(f"  log     {attempt['log']}")
     if value["steps"]:
@@ -85,9 +87,10 @@ def scope_status(status: dict, visible: frozenset[str], own_pid: int) -> dict:
     shown = {host["pid"] for host in hosts}
     error = attempt["error"] and "; ".join(_redact(attempt["error"].split("; "), hidden))
     return {**status, "steps": _redact(status["steps"], hidden, marker=False), "attempt": {
-        **attempt, "hosts": hosts, "error": error,
+        **attempt, "hosts": hosts, "error": error, "failed": _redact(attempt["failed"], hidden, marker=False),
         "parked": [pid for pid in attempt["parked"] if pid in shown],
-        "reopened": [pid for pid in attempt["reopened"] if pid in shown]}}
+        "reopened": [pid for pid in attempt["reopened"] if pid in shown],
+        "recreated": [pid for pid in attempt["recreated"] if pid in shown]}}
 
 
 def _scope_hosts(hosts: list[dict], visible: frozenset[str], own_pid: int) -> tuple[list[dict], list[re.Pattern]]:

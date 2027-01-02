@@ -1,7 +1,8 @@
 """Host side of a local upgrade: presence for the coordinator, and request intake.
 
 Each TUI and serve host publishes one presence record (its process identity,
-pinned build, resident roots, and whether it is idle now) and polls for an
+pinned build, resident roots, whether it is idle now, and for a TUI in tmux
+its pane and restart command) and polls for an
 upgrade request off the loop. A request for this home and build starts the
 host's own finish-only drain; a host that cannot drain, or whose user started
 new work during it, says so at once with a `declined` record (with that reason),
@@ -19,7 +20,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
-from . import _receipt, drain, lifecycle
+from . import _receipt, drain, lifecycle, pane
 
 POLL_SECONDS = 1.0
 HOSTS = "hosts"
@@ -51,6 +52,8 @@ def _presence(home: Path, surface: lifecycle.Surface, roots: tuple[str, ...], id
     build = lifecycle._actual_build()
     record = {"pid": pid, "birth": birth, "surface": surface, "build": None if build is None else asdict(build),
               "roots": list(roots), "idle": idle}
+    if surface == "tui" and (slot := pane.capture(roots[0] if roots else None)) is not None:
+        record["pane"] = slot  # so the coordinator can start it again here if it exits during an upgrade
     with (_receipt.home_dir(home) as (fd, _), _receipt.records(fd, create=True) as records,
           _receipt.directory(records, HOSTS, create=True) as hosts):
         _receipt.replace(hosts, f"{pid}.json", record)
