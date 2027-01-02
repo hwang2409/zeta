@@ -665,6 +665,21 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "SESSION_MISMATCH": ({}, {"attached_session_id": _nullable(STRING), "session_id": STRING}),
     # session_id from resume and session visibility, id from the state_session selector
     "SESSION_NOT_FOUND": ({}, {"session_id": STRING, "id": STRING}),
+    "SESSION_NOT_OWNED": ({}, {"session_id": STRING}),
+    "SESSION_BUSY": (
+        {
+            "work": _object(
+                {
+                    "turn": BOOLEAN,
+                    "approvals": _NONNEGATIVE,
+                    "children": _NONNEGATIVE,
+                    "tasks": _NONNEGATIVE,
+                },
+                closed=True,
+            )
+        },
+        {},
+    ),
     "SESSION_OUT_OF_SCOPE": ({"reason": STRING, "session_id": STRING, "scope_project_id": _nullable(STRING)}, {}),
     "MCP_TOOL_REFRESH_FAILED": ({"session_id": STRING, "reason": STRING}, {"server": STRING}),
     "CORRUPT_STATE": ({"resource": STRING}, {}),

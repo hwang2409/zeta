@@ -395,7 +395,10 @@ The limits are fixed, not settings:
   Ordinary controller replay and interaction replay do not count toward this
   limit. Both still use the existing bounded replay and output queues.
 - Three parked or closing sessions per connection: only a swap that parks the
-  outgoing session counts; one that parks a fourth gets `-32004` with
+  outgoing session counts. Before exceeding three, the server auto-closes the
+  least recently used idle parked session of that connection (never one with
+  running work) or finishes an already-closing parked slot; only when all three
+  parked sessions still hold running work does the swap return `-32004` with
   `data.reason: "parked_limit"`. A swap that closes the outgoing session, or
   switches to one of the connection's parked sessions, never gets this error.
   Its `data.parked` list contains only sessions charged to that connection.
@@ -683,6 +686,7 @@ ordinary request on the same connection runs (see "ordering and lifecycle rules"
 | `upgrade_plan` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_status` | `1.2` | `upgrade_v1` | `read` | no |
 | `upgrade_apply` | `1.2` | `upgrade_v1` | `controller_write` | no |
+| `session_close` | `1.0` | `session_close_v1` | `controller_write` | no |
 <!-- /generated:methods -->
 
 ## common JSON-RPC shapes
@@ -1268,7 +1272,10 @@ state_unavailable` and deletes nothing. Not covered: the lists
 resident sessions (`session_history`, `content_read`, `child_run_*`) are
 reached only through `resume`, except the two read-only child reads above.
 
-`delete_session` returns `{session_id, index_repair}`. The removal of the
+`delete_session` returns `{session_id, index_repair}`. It refuses any session
+that is currently resident in this serve—including one attached to or parked by
+the calling connection—with `-32005` (`data.code: "active_session"`); close the
+session first (for example with `session_close`) before deleting it. The removal of the
 session directory is the commit point: a result means the session is gone, and
 a retry returns a not-found error. Deletion also removes the session's project
 link. `index_repair` is `null`, or a warning string when the project still links
@@ -1437,8 +1444,13 @@ the swap is the same as without the feature.
   no deadline while the controller stays connected. `resume` of a session that
   is closing waits for the close to end, then opens the session from disk.
 - At most 3 sessions per connection can be parked or closing at a time. Only a
-  swap that parks the outgoing session counts: one that would park one more
-  returns `-32004` with
+  swap that parks the outgoing session counts. Before a swap would exceed the
+  limit of 3, the server auto-closes the least recently used idle parked session
+  of that connection (never one with running work: an active turn, pending
+  approval, running child, running background task, pending task exit delivery,
+  or live role lanes) or awaits an already-closing parked slot so the new attach
+  succeeds. Only when all 3 parked sessions still hold running work does a swap
+  that would park a fourth return `-32004` with
   `data: {"reason": "parked_limit", "parked": [session ids]}`, listing the
   parked and closing sessions. A swap that closes an idle outgoing session never
   returns this error, and neither does `resume` of a parked session, because it
@@ -1481,6 +1493,39 @@ the swap is the same as without the feature.
 ```json
 {"jsonrpc":"2.0","id":6,"result":{"session":{"session_id":"abc123","provider":"claude","model":"claude-sonnet-4-6"},"attached":"live_turn"}}
 ```
+
+#### closing a session (`session_close_v1` feature)
+
+`session_close` (`controller_write`, resolved as owned) immediately closes a
+session that the calling connection currently has attached or parked, with no
+reconnect grace.
+
+Params: required `session_id` (non-empty string), optional `stop_work` (boolean,
+default `false`). Undeclared fields return `-32602`.
+
+Result: `{"session_id": "<id>", "stopped": {"children": <n>, "tasks": <n>}}`,
+reporting how many running background children and background tasks were
+stopped by the close (`0` each for an idle close). The response is sent only
+after the session runtime closes and releases its execution lease, so an
+immediate `delete_session` succeeds without `active_session`.
+
+- If the session is not attached to or parked by this connection (including a
+  stored non-resident session, a session held by another connection, a session
+  in reconnect grace, or an unknown id), the server returns `-32003` with
+  `data.code: "session_not_owned"`.
+- If the session has running work (an active turn, pending approval, running
+  background child, or running background task) and `stop_work` is omitted or
+  `false`, the server returns `-32004` with `data.code: "session_busy"` and
+  `data.work: {"turn": <bool>, "approvals": <n>, "children": <n>, "tasks": <n>}`.
+- With `stop_work: true`, the server aborts any active turn and pending
+  approvals and runs the normal session close (stopping background children and
+  background tasks through the same close path as a swap close).
+- Closing the connection's attached session leaves a multi-controller
+  connection sessionless (and replaces the attached slot in legacy mode with an
+  unopened session); closing a parked session leaves the attached session
+  unchanged and emits `parked_session_changed` (`state: "closed"`).
+- Observers receive `-32008` (`observer_read_only`). A server running on a
+  borrowed TUI runtime does not negotiate `session_close_v1`.
 
 ### `mcp_refresh_tools` (`mcp_refresh_tools` feature)
 
@@ -5654,6 +5699,8 @@ Error descriptors are:
 | `device_limit` | `-32005` | `device_limit` | 32 devices are already paired |
 | `device_not_found` | `-32004` | `device_not_found` | no paired device has this id |
 | `web_devices_unavailable` | `-32005` | `web_devices_unavailable` | the home is below the web-devices storage epoch, or its devices file is refused |
+| `session_busy` | `-32004` | `session_busy` | session has active work; pass stop_work: true to close it |
+| `session_not_owned` | `-32003` | `session_not_owned` | the session is not attached to or parked by this connection |
 <!-- /generated:errors -->
 
 Error objects have `code` and `message`, and may have a method-specific
@@ -6795,7 +6842,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `resume_attach` | none | none | `resume` of the active session during a busy turn attaches without a swap: it keeps the turn, approvals, and children, re-supplies `mcp_bindings` and `host_commands`, and returns `attached: "live_turn"` |
 | `turn_reconnect` | `approval_reconnect` | none | a controller disconnect keeps a running turn for the reconnect grace instead of cancelling it, a reclaiming controller's `hello` takes it over, and expiry cancels it with reason `disconnect` (see "reconnecting sessions and background completions") |
 | `in_flight_replay` | `session_replay_seq` | none | a `session_history_and_subscribe` join during a reply starts its stream with the reply text, thinking, and running-tool output streamed so far, as ordinary `assistant_delta` and `tool_output` events (see "joining during a reply") |
-| `session_park` | `resume_attach` | none | `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
+| `session_park` | `resume_attach` | none | `new_session` and `resume` of another session park a busy attached session instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes once idle, at most 3 per connection are parked or closing (auto-closing the least recently used idle parked session before refusing with `-32004` `data.reason: "parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session") |
 | `tool_approval_origin` | none | none | adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history `tool_use` calls |
 | `tool_timing_v1` | none | none | adds `started_at` to live `tool_start` and `started_at`/`ended_at` to `tool_result` on live `tool_end` and history rows (needs an advanced storage epoch) |
 | `telemetry_read_v1` | none | none | enables the read-only `telemetry_status`, `telemetry_sessions`, `telemetry_trace`, `telemetry_overview`, `telemetry_models`, `telemetry_tools`, `telemetry_errors`, `telemetry_series`, `telemetry_agent_tree`, and `telemetry_session_detail` methods |
@@ -6848,6 +6895,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 | `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |
 | `state_sessions_query_v1` | `state_read_v1` | none | `state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and session rows add `preview` (at most 160 code points) and `cwd` |
+| `session_close_v1` | none | none | adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature) |
 <!-- /generated:features -->
 
 These features are available on protocol 1.1 and 1.2. `content_read` row handles are stateless locators. They remain valid across reconnect, reattach, and restart while the row exists, but clients must treat them as opaque and session-scoped. A 1.2 client that sends

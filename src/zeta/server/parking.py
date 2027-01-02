@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -116,17 +117,42 @@ class ParkedPairs:
 
     def close(
         self, control: ServeControl, settlement_timeout: float | None = None
-    ) -> None:
+    ) -> asyncio.Task[None] | None:
         """Close a parked pair now; its turn ends ``disconnect``."""
-        if control in self._controllers.parked_controls():
-            session_id = control.runtime.session_id
-            task = self._controllers.retire(self._controllers.record_for(control), settlement_timeout)
-            # The close releases the resident slot even when cleanup fails.
-            self._publish(
-                control,
-                {"session_id": session_id, "state": "closed", "pending_approvals": 0},
-                after=task,
+        if control not in self._controllers.parked_controls():
+            return None
+        session_id = control.runtime.session_id
+        task = self._controllers.retire(self._controllers.record_for(control), settlement_timeout)
+        # The close releases the resident slot even when cleanup fails.
+        self._publish(
+            control,
+            {"session_id": session_id, "state": "closed", "pending_approvals": 0},
+            after=task,
+        )
+        return task
+
+    async def make_room(
+        self, connection: object, *, target: SessionController | None = None
+    ) -> None:
+        """Before ``connection`` would exceed its parked limit, auto-close its
+        least recently used idle parked session (never one with running work)
+        or finish an already-closing parked slot."""
+        while True:
+            idle, closing_task = self._controllers.next_evictable_parked(
+                connection,
+                target=target,
+                is_idle=lambda record: not record.control.holds_work() and not keeps_lanes(record.control),
             )
+            if idle is not None:
+                task = self.close(idle.control)
+                if task is None:
+                    return
+            elif closing_task is not None:
+                task = closing_task
+            else:
+                return
+            with contextlib.suppress(Exception):  # _report_close logs it; finally already freed the slot
+                await asyncio.shield(task)
 
     async def claim(
         self, keep: bool, *, reconnect: bool, require_host_binding: bool

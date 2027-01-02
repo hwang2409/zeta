@@ -194,9 +194,9 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
     FeatureDescriptor.SESSION_PARK: (
         '`new_session` and `resume` of another session park a busy attached session '
         'instead of returning `-32004`, `resume` attaches a parked session again, a parked session closes '
-        'once idle, at most 3 per connection are parked or closing (`-32004` with `data.reason: '
-        '"parked_limit"`), `status` adds `parked_sessions`, and the controller gets `parked_session_changed` '
-        'events (see "parking a busy session")'
+        'once idle, at most 3 per connection are parked or closing (auto-closing the least recently used '
+        'idle parked session before refusing with `-32004` `data.reason: "parked_limit"`), `status` adds '
+        '`parked_sessions`, and the controller gets `parked_session_changed` events (see "parking a busy session")'
     ),
     FeatureDescriptor.TOOL_APPROVAL_ORIGIN: (
         'adds `approval_origin: "automatic" | "user"` to live `tool_start` calls and replayed history '
@@ -390,6 +390,10 @@ FEATURE_EFFECTS: dict[FeatureDescriptor, str] = {
         '`state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for '
         'case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and '
         'session rows add `preview` (at most 160 code points) and `cwd`'
+    ),
+    FeatureDescriptor.SESSION_CLOSE_V1: (
+        'adds controller-only `session_close {session_id, stop_work?}` to close an attached or parked '
+        'session immediately with no grace; see [closing a session](#closing-a-session-session_close_v1-feature)'
     ),
 }
 

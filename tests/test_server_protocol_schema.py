@@ -337,6 +337,16 @@ _CHILD = {"child_instance_id": "c1", "child_session_path": "agents/1", "descript
     ("/errors/fleet_target_offline/data", {"code": "fleet_target_offline"}),
     ("/errors/fleet_operation_conflict/data", {"code": "fleet_operation_conflict"}),
     ("/errors/fleet_spool_full/data", {"code": "fleet_spool_full"}),
+    ("/methods/session_close/params", {"session_id": _HEX}),
+    ("/methods/session_close/params", {"session_id": _HEX, "stop_work": True}),
+    ("/methods/session_close/params", {"session_id": _HEX, "stop_work": False}),
+    ("/methods/session_close/result", {"session_id": _HEX, "stopped": {"children": 0, "tasks": 0}}),
+    ("/methods/session_close/result", {"session_id": _HEX, "stopped": {"children": 2, "tasks": 1}}),
+    ("/errors/session_busy/data", {
+        "code": "session_busy",
+        "work": {"turn": True, "approvals": 1, "children": 0, "tasks": 2},
+    }),
+    ("/errors/session_not_owned/data", {"code": "session_not_owned", "session_id": _HEX}),
 ])
 def test_schema_accepts_real_wire_payloads(pointer: str, value: dict[str, object]) -> None:
     from tests.support.serve_contract import check_schema
@@ -510,6 +520,26 @@ def test_fleet_send_schema_rejects_invalid_params_and_open_error_data(
     }),
 ])
 def test_s2a_serve_schema_rejects_invalid_params_and_read_scope(
+    pointer: str, value: dict[str, object],
+) -> None:
+    from tests.support.serve_contract import check_schema
+
+    with pytest.raises(AssertionError):
+        check_schema(value, pointer)
+
+
+@pytest.mark.parametrize(("pointer", "value"), [
+    ("/methods/session_close/params", {}),
+    ("/methods/session_close/params", {"session_id": ""}),
+    ("/methods/session_close/params", {"session_id": _HEX, "stop_work": "yes"}),
+    ("/methods/session_close/params", {"session_id": _HEX, "extra": 1}),
+    ("/methods/session_close/result", {"session_id": _HEX, "stopped": {"children": -1, "tasks": 0}}),
+    ("/errors/session_busy/data", {"code": "session_busy"}),
+    ("/errors/session_busy/data", {
+        "code": "session_busy", "work": {"turn": True, "approvals": 0, "children": 0},
+    }),
+])
+def test_session_close_schema_rejects_invalid_payloads(
     pointer: str, value: dict[str, object],
 ) -> None:
     from tests.support.serve_contract import check_schema

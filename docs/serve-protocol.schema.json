@@ -7330,6 +7330,50 @@
       "data_code": "secret_detected",
       "meaning": "document looks like it contains a secret"
     },
+    "session_busy": {
+      "code": -32004,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_busy"
+          },
+          "work": {
+            "additionalProperties": false,
+            "properties": {
+              "approvals": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "children": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tasks": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "turn": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "approvals",
+              "children",
+              "tasks",
+              "turn"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "code",
+          "work"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_busy",
+      "meaning": "session has active work; pass stop_work: true to close it"
+    },
     "session_controlled": {
       "code": -32014,
       "data": {
@@ -7458,6 +7502,25 @@
       },
       "data_code": "session_not_found",
       "meaning": "the requested session does not exist"
+    },
+    "session_not_owned": {
+      "code": -32003,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "session_not_owned"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "data_code": "session_not_owned",
+      "meaning": "the session is not attached to or parked by this connection"
     },
     "session_out_of_scope": {
       "code": -32602,
@@ -12589,6 +12652,10 @@
       "requires": []
     },
     "served_turn_end": {
+      "implies": [],
+      "requires": []
+    },
+    "session_close_v1": {
       "implies": [],
       "requires": []
     },
@@ -19446,6 +19513,58 @@
         "type": "object"
       },
       "since": "1.1"
+    },
+    "session_close": {
+      "access": "controller_write",
+      "control_lane": false,
+      "feature": "session_close_v1",
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "stop_work": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "stopped": {
+            "additionalProperties": false,
+            "properties": {
+              "children": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tasks": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "children",
+              "tasks"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "session_id",
+          "stopped"
+        ],
+        "type": "object"
+      },
+      "since": "1.0"
     },
     "session_compact": {
       "access": "session_mutation",

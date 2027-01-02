@@ -62,6 +62,7 @@ def negotiate_hello(client: _Client, params: dict[str, Any]) -> HelloNegotiation
         offered = {item for item in offered if not item.startswith("projects")}
     if client.server._borrowed:
         offered.discard("session_park")
+        offered.discard("session_close_v1")
     offered.difference_update(storage_gated_off(client.server.manager.observed_storage_epoch))
     if protocol_version == "1.1":
         offered.discard(FeatureDescriptor.NOTIFICATION_CONTEXT_V1)

@@ -183,6 +183,18 @@ async def _session_swap(
     server = self.server
     outgoing = controller.control
     multi = server.controllers.controller_mode == "multi"
+    if not multi and park and keeps_resident(outgoing):
+        await server.parking.make_room(self)
+    elif multi and "session_park" in self.features:
+        current = server.controllers.session_of(self)
+        if (
+            current is not None
+            and current.runtime.opened is not None
+            and not current.control.unhealthy()
+            and current.runtime.session_id != target_id
+            and keeps_resident(current.control)
+        ):
+            await server.parking.make_room(self)
     if not multi and (not park or not keeps_resident(outgoing)):
         with outgoing.reserve_session_swap(), stage_attention_forms(self, outgoing):
             server.connections.replay_session_replaced()
@@ -749,6 +761,17 @@ async def _resume_resident(
     acquisition = None
     target_use = None
     try:
+        if "session_park" in self.features:
+            current = self.server.controllers.session_of(self)
+            if (
+                current is not None
+                and current is not resident
+                and current.runtime.opened is not None
+                and not current.control.unhealthy()
+                and current.runtime.session_id != session_id
+                and keeps_resident(current.control)
+            ):
+                await self.server.parking.make_room(self, target=resident)
         with _outgoing(self, session_id, resident) as leaving:
             acquisition = self.server.controllers.reserve_existing(self, session_id)
             target_use = self.server.controllers.use_acquisition(acquisition)
