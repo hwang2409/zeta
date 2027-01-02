@@ -606,14 +606,16 @@ async def test_multi_acquisition_waits_for_lost_controller(
         await a.send(3, "list_sessions", {})
         await await_or_fail(started.wait(), what="A list_sessions handler started")
         _lose(a)
-        await _settle_until(lambda: any(s.lost for s in server.connections._connections.values()))
+        await _spin(lambda: any(s.lost for s in server.connections._connections.values()), what="A marked lost")
 
         if route == "resume":
             resume = asyncio.create_task(b.request(2, "resume", {"session_id": target}))
         else:
             hello = {"protocol_version": "1.1", "features": list(features), "session_id": target}
             resume = asyncio.create_task(b.request(1, "hello", hello))
-        await _settle_until(lambda: resume.done() or _multi_contended(server))
+        # B reaches the wait only after its resume checks run in worker threads, so
+        # wait for the outcome itself, not for a fixed number of loop turns.
+        await _spin(lambda: resume.done() or _multi_contended(server), what="B resume waits or ends")
         gate.set()
         response = await await_or_fail(resume, what=f"B {route} reply")
         assert "result" in response, response
@@ -681,10 +683,12 @@ async def test_failed_mid_acquisition_hello_of_lost_controller_releases_waiter(
         await await_or_fail(started.wait(), what="A hello parked mid-acquisition")
         assert server.controllers.holder_of(target) is not None
         _lose(a)
-        await _settle_until(lambda: any(s.lost for s in server.connections._connections.values()))
+        await _spin(lambda: any(s.lost for s in server.connections._connections.values()), what="A marked lost")
 
         resume = asyncio.create_task(b.request(2, "resume", {"session_id": target}))
-        await _settle_until(lambda: resume.done() or _multi_contended(server))
+        # B reaches the wait only after its resume checks run in worker threads, so
+        # wait for the outcome itself, not for a fixed number of loop turns.
+        await _spin(lambda: resume.done() or _multi_contended(server), what="B resume waits or ends")
         assert not resume.done() and _multi_contended(server), "B must wait for lost A"
         gate.set()
         response = await await_or_fail(resume, what="B resume after A's failed hello released")
