@@ -421,8 +421,13 @@ def _exec_alias(alias: Path, lock_fd: int) -> None:
     try:
         os.execve(alias, [str(alias), *sys.argv], env)
     except OSError as exc:
-        # Keep running unnamed: an upgrade relaunch still holds its handoff in this image.
+        if upgrade_hooks.HANDOFF_ENV not in os.environ:
+            raise
+        # An upgrade relaunch keeps running unnamed: its handoff is still in this image.
+        from ..upgrade import _fallback, _launch
+
         _no_rename("alias.exec", exc)
+        _fallback.record(_launch._home(), None, "alias_exec", exc)
     finally:
         os.close(lock_fd)
 
