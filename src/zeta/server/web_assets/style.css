@@ -570,7 +570,7 @@ h1 { font-size: 1.5rem; line-height: 1.15; letter-spacing: -.025em; }
   .session-heading { flex-direction: row; align-items: baseline; gap: .4rem; }
   .session-head-details { flex: 1 0 100%; margin-top: 0; }
   .session-actions:not(:empty) { margin-top: 0; flex: 0 1 auto; }
-  .session-actions button { flex: 0 0 auto; }
+  .session-actions button { flex: 0 0 auto; margin-bottom: 0; }
   /* The landscape head is one row, so its panel buttons cost no height and stay out of More. */
   .transcript:not([data-head-open="true"]) :is(#open-children, #open-approvals):not([hidden]) { display: inline-flex; }
   .work-status p:not(:empty) { padding-block: .1rem; }
