@@ -6,9 +6,10 @@ import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
-from ..agent.presets import AgentPreset, compose_system_prompt
+from ..agent.child_context import compose_child_project_context
+from ..agent.presets import AgentPreset
 from ..config.settings import ResolvedConfig, Settings
 from ..config.tool_policy import ToolPolicy
 from ..core.project_context import ProjectContext
@@ -19,7 +20,6 @@ from ..models.classes import (
     resolve_model_class,
 )
 from ..skills.agent_catalog import AgentCatalog, discover_session_agents
-from .prompt import CHILD_PROFILE_BODY, child_profile_contribution
 
 RootProfileReason = Literal["profile_not_found", "model_class_not_found", "invalid_profile"]
 
@@ -60,6 +60,19 @@ def _provider_for(model: str | None) -> str | None:
 
 def _known_classes(model_classes: Mapping[str, tuple[str, ...]]) -> frozenset[str]:
     return frozenset(PACKAGED_MODEL_CLASSES) | frozenset(model_classes)
+
+
+def _find_root_preset(catalog: AgentCatalog, profile: str) -> AgentPreset:
+    try:
+        preset = catalog.find(profile)
+    except ValueError:
+        raise RootProfileError("profile_not_found", f"unknown profile {profile!r}") from None
+    if preset.harness is not None:
+        raise RootProfileError(
+            "invalid_profile",
+            f"external harness profile {profile!r} cannot be used for a root session",
+        )
+    return preset
 
 
 def _require_model_class(name: str, known: frozenset[str]) -> None:
@@ -103,15 +116,7 @@ def resolve_root_profile(
             if agent_catalog is not None
             else discover_session_agents(home=home, project_dir=repo_root, known_model_classes=known)
         )
-        try:
-            preset = catalog.find(profile)
-        except ValueError:
-            raise RootProfileError("profile_not_found", f"unknown profile {profile!r}") from None
-        if preset.harness is not None:
-            raise RootProfileError(
-                "invalid_profile",
-                f"external harness profile {profile!r} cannot be used for a root session",
-            )
+        preset = _find_root_preset(catalog, profile)
     if model_class is not None:
         _require_model_class(model_class, known)
 
@@ -185,25 +190,10 @@ def apply_profile_prompt(context: ProjectContext, preset: AgentPreset) -> Projec
     """Apply ``preset`` preamble and custom body while keeping owned prompt spans valid."""
     if not preset.preamble and not preset.prompt_suffix:
         return context
-    prompt = compose_system_prompt(context.system_prompt, preset.preamble)
-    body = child_profile_contribution(preset.prompt_suffix)
-    if body:
-        prompt = cast(str, prompt) + body
-    shift = len(preset.preamble) + 2 if preset.preamble and isinstance(prompt, str) else 0
-    components = {
-        key: {**component, "offset": int(component["offset"]) + shift}
-        for key, component in context.prompt_components.items()
-        if key != CHILD_PROFILE_BODY and isinstance(prompt, str)
-    }
     return replace(
-        context,
-        system_prompt=cast(str, prompt),
-        memory_offset=(
-            context.memory_offset + shift if context.memory_offset is not None else None
-        ),
+        compose_child_project_context(context, preset),
         has_override=True,
-        prompt_recipe="custom" if context.prompt_recipe is not None else None,
-        prompt_components=components,
+        prompt_recipe="custom",
     )
 
 
@@ -254,17 +244,7 @@ def validate_slash_new_target(
 ) -> None:
     """In-memory validation for TUI ``/new`` before exiting the active session."""
     known = _known_classes(model_classes)
-    preset: AgentPreset | None = None
-    if profile is not None:
-        try:
-            preset = agent_catalog.find(profile)
-        except ValueError:
-            raise RootProfileError("profile_not_found", f"unknown profile {profile!r}") from None
-        if preset.harness is not None:
-            raise RootProfileError(
-                "invalid_profile",
-                f"external harness profile {profile!r} cannot be used for a root session",
-            )
+    preset = _find_root_preset(agent_catalog, profile) if profile is not None else None
     if model_class is not None:
         _require_model_class(model_class, known)
     elif preset is not None and preset.model_class is not None:

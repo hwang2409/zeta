@@ -361,6 +361,8 @@ def _profile_params(self, params: dict[str, Any]) -> tuple[str | None, str | Non
 def _profile_error(exc: RootProfileError) -> ProtocolError:
     if exc.reason == "profile_not_found":
         return ProtocolError(ErrorDescriptor.PROFILE_NOT_FOUND, str(exc), {"reason": "profile_not_found"})
+    if exc.reason == "invalid_profile":
+        return ProtocolError(ErrorDescriptor.INVALID_PROFILE, str(exc), {"reason": "invalid_profile"})
     if exc.reason == "model_class_not_found":
         return ProtocolError(ErrorDescriptor.MODEL_CLASS_NOT_FOUND, str(exc), {"reason": "model_class_not_found"})
     return ProtocolError(ErrorDescriptor.INVALID_PARAMS, str(exc))

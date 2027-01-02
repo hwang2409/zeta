@@ -6619,6 +6619,26 @@
       "data_code": null,
       "meaning": "params have the wrong shape, value, or negotiated capability"
     },
+    "invalid_profile": {
+      "code": -32602,
+      "data": {
+        "properties": {
+          "code": {
+            "const": "invalid_profile"
+          },
+          "reason": {
+            "const": "invalid_profile"
+          }
+        },
+        "required": [
+          "code",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "data_code": "invalid_profile",
+      "meaning": "the requested agent profile cannot be used for a root session"
+    },
     "invalid_request": {
       "code": -32600,
       "data": {

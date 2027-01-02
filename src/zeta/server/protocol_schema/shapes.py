@@ -663,6 +663,7 @@ ERROR_DATA_FIELDS: dict[str, tuple[dict[str, object], dict[str, object]]] = {
     "OBSERVER_READ_ONLY": ({"method": STRING}, {"reason": {"const": "observer_read_only"}}),
     "PROJECT_NOT_FOUND": ({"project_id": STRING}, {}),
     "PROFILE_NOT_FOUND": ({"reason": {"const": "profile_not_found"}}, {}),
+    "INVALID_PROFILE": ({"reason": {"const": "invalid_profile"}}, {}),
     "MODEL_CLASS_NOT_FOUND": ({"reason": {"const": "model_class_not_found"}}, {}),
     "SESSION_GRANT_NOT_FOUND": ({"grant": STRING}, {}),
     "SESSION_ID_AMBIGUOUS": ({"session_id": STRING, "candidates": STRINGS}, {}),

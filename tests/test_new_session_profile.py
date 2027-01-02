@@ -36,6 +36,15 @@ def _seed_home(home: Path) -> None:
         "Audit carefully before reporting.\n",
         encoding="utf-8",
     )
+    (agents / "external.md").write_text(
+        "---\n"
+        "name: external\n"
+        "description: external harness profile\n"
+        "harness: agy\n"
+        "---\n"
+        "External worker.\n",
+        encoding="utf-8",
+    )
 
 
 @pytest.mark.asyncio
@@ -62,6 +71,11 @@ def _seed_home(home: Path) -> None:
             id="unknown-profile",
         ),
         pytest.param(
+            {"profile": "external"},
+            {"ok": False, "code": -32602, "reason": "invalid_profile"},
+            id="invalid-profile",
+        ),
+        pytest.param(
             {"model_class": "fast"},
             {
                 "ok": True,
@@ -74,6 +88,21 @@ def _seed_home(home: Path) -> None:
                 "prompt_contains": None,
             },
             id="class-ok",
+        ),
+        pytest.param(
+            {"model_class": "fast"},
+            {
+                "ok": True,
+                "provider": "claude",
+                "model": "claude-haiku-4-5",
+                "profile": None,
+                "model_class": "fast",
+                "tool_allow": None,
+                "deny_agent": False,
+                "prompt_contains": None,
+                "resume": True,
+            },
+            id="class-resume",
         ),
         pytest.param(
             {"model_class": "missing"},
@@ -103,16 +132,20 @@ async def test_serve_new_session_profile_and_model_class(
     cwd = tmp_path / "work"
     cwd.mkdir()
     _seed_home(home)
-    server = ZetaServer(
-        home=home,
-        cwd=cwd,
-        port=0,
-        provider="codex",
-        auto_memory=False,
-        backend_factory=lambda _provider, model, _home: (FakeBackend([]), model or "gpt-5.4-mini"),
-    )
+    def _make_server() -> ZetaServer:
+        return ZetaServer(
+            home=home,
+            cwd=cwd,
+            port=0,
+            provider="codex",
+            auto_memory=False,
+            backend_factory=lambda _provider, model, _home: (FakeBackend([]), model or "gpt-5.4-mini"),
+        )
+
+    server = _make_server()
     await server.start()
     reader, writer = await open_serve_tcp(server)
+    session_id: str | None = None
     try:
         hello = (await request(reader, writer, 1, "hello", {
             "protocol_version": "1.2",
@@ -128,6 +161,7 @@ async def test_serve_new_session_profile_and_model_class(
             return
 
         session = response["result"]["session"]
+        session_id = session["session_id"]
         assert session["provider"] == expected["provider"]
         assert session["model"] == expected["model"]
         assert session.get("profile") == expected["profile"]
@@ -141,16 +175,36 @@ async def test_serve_new_session_profile_and_model_class(
         runtime = server.controllers.attached().runtime
         assert runtime.loop is not None
         assert runtime.loop.root_failover is not None
-        assert runtime.loop.root_failover._class == expected["model_class"]
+        assert runtime.loop.root_failover.model_class == expected["model_class"]
 
         listed = (await request(reader, writer, 3, "state_sessions", {}))[-1]
         row = next(
             item for item in listed["result"]["items"]
-            if item["session_id"] == session["session_id"]
+            if item["session_id"] == session_id
         )
         assert row["profile"] == expected["profile"]
     finally:
         await close_serve(server, writer)
+
+    if expected.get("resume"):
+        assert session_id is not None
+        reopened = _make_server()
+        await reopened.start()
+        reader2, writer2 = await open_serve_tcp(reopened)
+        try:
+            await request(reader2, writer2, 1, "hello", {
+                "protocol_version": "1.2",
+                "features": ["new_session_profile_v1", "state_read_v1"],
+            })
+            resumed = (await request(reader2, writer2, 2, "resume", {"session_id": session_id}))[-1]
+            assert resumed["result"]["session"]["session_id"] == session_id
+            assert resumed["result"]["session"].get("model_class") == expected["model_class"]
+            resumed_runtime = reopened.controllers.attached().runtime
+            assert resumed_runtime.loop is not None
+            assert resumed_runtime.loop.root_failover is not None
+            assert resumed_runtime.loop.root_failover.model_class == expected["model_class"]
+        finally:
+            await close_serve(reopened, writer2)
 
 
 def test_session_meta_profile_and_model_class_round_trip(tmp_path: Path) -> None:

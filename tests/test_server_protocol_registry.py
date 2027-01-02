@@ -1952,6 +1952,12 @@ STRUCTURED_ERROR_FIXTURES = (
         b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"unknown profile \'missing\'","data":{"code":"profile_not_found","reason":"profile_not_found"}}}\n',
     ),
     (
+        ErrorDescriptor.INVALID_PROFILE,
+        "external harness profile 'agy-fixture' cannot be used for a root session",
+        {"reason": "invalid_profile"},
+        b'{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"external harness profile \'agy-fixture\' cannot be used for a root session","data":{"code":"invalid_profile","reason":"invalid_profile"}}}\n',
+    ),
+    (
         ErrorDescriptor.MODEL_CLASS_NOT_FOUND,
         "unknown model class 'missing'",
         {"reason": "model_class_not_found"},

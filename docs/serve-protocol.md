@@ -1045,8 +1045,9 @@ session's initial model from the class and makes the root fail over through the
 class like settings `model_class`, persisting across resume. An explicit `model`
 wins over both `profile` and `model_class`. Passing `profile` or `model_class`
 without negotiating `new_session_profile_v1` returns `-32602`. An unknown
-profile returns `-32602` with `data.reason: "profile_not_found"`; an unknown
-model class returns `-32602` with `data.reason: "model_class_not_found"`.
+profile returns `-32602` with `data.reason: "profile_not_found"`; an
+external-harness profile returns `-32602` with `data.reason: "invalid_profile"`;
+an unknown model class returns `-32602` with `data.reason: "model_class_not_found"`.
 Existing `model_unavailable` and `setup_required` error shapes are kept.
 
 #### Recovering an uncertain `new_session` reply
@@ -5633,6 +5634,7 @@ Error descriptors are:
 | `session_mismatch` | `-32003` | `session_mismatch` | the requested session is not the attached session |
 | `mcp_tool_refresh_failed` | `-32005` | `mcp_tool_refresh_failed` | an MCP tools/list refresh failed |
 | `profile_not_found` | `-32602` | `profile_not_found` | the requested agent profile does not exist |
+| `invalid_profile` | `-32602` | `invalid_profile` | the requested agent profile cannot be used for a root session |
 | `model_class_not_found` | `-32602` | `model_class_not_found` | the requested model class does not exist |
 | `invalid_telemetry_params` | `-32602` | `invalid_params` | telemetry read parameters or cursor are invalid |
 | `invalid_state_params` | `-32602` | `invalid_params` | state read parameters or cursor are invalid |
