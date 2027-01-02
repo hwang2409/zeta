@@ -33,6 +33,7 @@ _KEY_SET_CHECK_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
     ("zeta.config.settings", "_validated_anthropic", "settings"),
     ("zeta.config.settings", "_validated_approval", "settings"),
     ("zeta.config.settings", "_validated_voice", "settings"),
+    ("zeta.config.settings", "_validated_web", "settings"),
     ("zeta.config.settings", "_validated_sandbox", "settings"),
     ("zeta.config.settings", "_openai_endpoints", "settings"),
     ("zeta.config.settings", "_openai_endpoint", "settings"),

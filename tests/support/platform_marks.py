@@ -74,6 +74,7 @@ _MODULES = {
     "zeta.upgrade.coordinator": FILE_LOCKS,
     "zeta.upgrade.pane": PROCESSES,
     "zeta.remote_sync.ssh": PROCESSES,
+    "zeta.web_service": PROCESSES,
     "scripts.bench.telemetry_capture_gate": PROCESSES,
     "zeta.telemetry.receiver.app": SIGNALS,
     "zeta.telemetry.receiver.autostart": PROCESSES,
