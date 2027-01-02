@@ -130,6 +130,20 @@ def fake_venv(tmp_path: Path, repo: Path, pytest_body: str) -> dict[str, str]:
     return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
 
 
+def assert_not_running(pid: int) -> None:
+    """The runner killed pid. On Darwin the killed orphan's parent is launchd, which
+    reaps it asynchronously, so it may still be a zombie (kill(pid, 0) succeeds)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    state = subprocess.run(
+        ["ps", "-o", "state=", "-p", str(pid)],
+        capture_output=True, text=True, timeout=hang_guard(10), check=False,
+    ).stdout.strip()
+    assert not state or state.startswith("Z"), f"pid {pid} still runs (state {state!r})"
+
+
 def run_with_default_record(tmp_path: Path, worktree: Path, home: Path, override: Path | None = None):
     env = fake_venv(tmp_path, worktree, "printf '1 passed\\n'\n")
     env.pop("ZETA_TEST_RECORD_DIR", None)
@@ -874,8 +888,7 @@ def test_runner_owns_lifecycle(
         assert proc.returncode == expected, (stdout, stderr)
         escaped_pid = int(escaped.read_text())
         unrelated_pid = int(unrelated_file.read_text())
-        with pytest.raises(ProcessLookupError):
-            os.kill(escaped_pid, 0)
+        assert_not_running(escaped_pid)
         if stage != "sync-failure":
             assert not Path(scratch_file.read_text().strip()).parents[1].exists()
         if stage == "exec-failure":
@@ -908,8 +921,7 @@ def test_runner_owns_lifecycle(
             result = run_runner(runner_repo, env, record, target)
             assert result.returncode == 0, result.stdout + result.stderr
             assert record.read_text().count("pytest exit 0") == 1
-            with pytest.raises(ProcessLookupError):
-                os.kill(int(escaped.read_text()), 0)
+            assert_not_running(int(escaped.read_text()))
             assert not Path(scratch_file.read_text().strip()).parents[1].exists()
         # The caller started this child before exec, in the public runner's
         # own group. It has no ownership relationship with the test worker.
