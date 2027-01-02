@@ -872,8 +872,30 @@ class SessionControllers:
                 {"reason": "parked_limit", "parked": held},
             )
 
+    def _held_parked(
+        self, connection: object, target: SessionController | None = None
+    ) -> list[str]:
+        """The parked and closing session ids charged to ``connection``, excluding ``target``."""
+        if self._controller_mode == "multi":
+            return [
+                held.closing_session_id if held.closing_session_id is not None else held.runtime.session_id
+                for held in self._records.values()
+                if held.parked_by is connection and held is not target
+            ]
+        return [
+            *(sid for sid, record in self._parked.items() if record is not target),
+            *(
+                record.closing_session_id
+                for record in self._records.values()
+                if record is not target
+                and record.closing
+                and record is not self._attached
+                and record.closing_session_id
+            ),
+        ]
+
     def require_legacy_parked_room(self) -> None:
-        self._require_parked_room([*self._parked, *self.closing_session_ids()])
+        self._require_parked_room(self._held_parked(None))
 
     def session_of(self, connection: object) -> SessionController | None:
         """The connection's committed session record, or None."""
@@ -888,10 +910,7 @@ class SessionControllers:
         self._require_open()
         self.require_lifecycle_idle(record)
         assert record.parked_by is None
-        self._require_parked_room([
-            held.closing_session_id if held.closing_session_id is not None else held.runtime.session_id
-            for held in self._records.values() if held.parked_by is connection and held is not target
-        ])
+        self._require_parked_room(self._held_parked(connection, target))
         record.parked_by = connection
         try:
             yield
@@ -912,6 +931,7 @@ class SessionControllers:
         assert not record.closing
         record.parked_by = connection
         record.parked_scoped = self._controller_mode == "multi"
+        self._parked.pop(record.runtime.session_id, None)
         self._parked[record.runtime.session_id] = record
         return record
 
@@ -935,6 +955,90 @@ class SessionControllers:
 
     def parked_record(self, session_id: str) -> SessionController | None:
         return self._parked.get(session_id)
+
+    def owned_session(
+        self, connection: Any, session_id: str
+    ) -> tuple[SessionController, bool] | None:
+        """Return ``(record, is_attached)`` for an open session attached to or
+        parked by ``connection``, or ``None`` if this connection does not hold it."""
+        self._require_open()
+        if self._controller_mode == "multi":
+            current = self._by_connection.get(connection)
+            if (
+                current is not None
+                and not current.closing
+                and current.runtime.opened is not None
+                and current.runtime.session_id == session_id
+            ):
+                return current, True
+            parked = self._parked.get(session_id)
+            if (
+                parked is not None
+                and not parked.closing
+                and parked.parked_scoped
+                and parked.parked_by is connection
+                and parked.runtime.opened is not None
+                and parked.runtime.session_id == session_id
+            ):
+                return parked, False
+            return None
+        current = self._attached
+        if (
+            not current.closing
+            and current.runtime.opened is not None
+            and current.runtime.session_id == session_id
+        ):
+            return current, True
+        parked = self._parked.get(session_id)
+        if (
+            parked is not None
+            and not parked.closing
+            and not parked.parked_scoped
+            and parked.runtime.opened is not None
+            and parked.runtime.session_id == session_id
+        ):
+            return parked, False
+        return None
+
+    def retire_owned(self, record: SessionController) -> asyncio.Task[None]:
+        """Retire a session record owned by a controller immediately, with no grace.
+        In legacy mode, replaces the attached slot with a fresh unopened record first."""
+        if record.close_task is not None:
+            return record.close_task
+        self.require_lifecycle_idle(record)
+        if self._controller_mode != "multi" and record is self._attached:
+            source = record.control
+            with self.register(lambda: source.server._make_sibling_control(source.runtime)) as fresh:
+                self._attached = fresh.record
+                self._sessionless = fresh.record
+            self._snapshot_retention_eligibility()
+            self.bind_retention_planner()
+            if source.server.connections is not None:
+                source.server.connections.replay_session_replaced()
+        return self.retire(record)
+
+    def next_evictable_parked(
+        self,
+        connection: object,
+        *,
+        target: SessionController | None = None,
+        is_idle: Callable[[SessionController], bool],
+    ) -> SessionController | None:
+        """When ``connection`` is at ``MAX_PARKED_RECORDS``, return its least
+        recently used idle parked record to auto-close; ``None`` otherwise."""
+        if self._frozen or len(self._held_parked(connection, target)) < MAX_PARKED_RECORDS:
+            return None
+        return next(
+            (
+                record
+                for record in self.parked_records(connection)
+                if record is not target
+                and not record.closing
+                and self.parked_can_retire(record.control)
+                and is_idle(record)
+            ),
+            None,
+        )
 
     def closing_session_ids(self) -> list[str]:
         """The sessions of detached records still closing."""

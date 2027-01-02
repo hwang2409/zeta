@@ -252,6 +252,8 @@ RESOLVE: dict[MethodDescriptor | tuple[str, str], Resolve] = {
     ("session_history_read_v1", "session_history_read"): _V,
     # session_tree_budget_set_v1
     ("session_tree_budget_set_v1", "session_tree_budget_set"): _O,
+    # session_close_v1
+    ("session_close_v1", "session_close"): _O,
 }
 
 
