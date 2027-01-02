@@ -3,6 +3,9 @@
 Defense in depth, not a boundary: the 2026-12-06 root death was an agent's
 `cp -al` of a live session. Zeta's own storage writes never pass through
 approval, so only tool calls (model, `!cmd`, custom-command spans) are checked.
+Accepted gap: it catches literal shell-level writes (`cp -al`, `rm`, redirects);
+writes through indirection (variables, command substitution output, strings that
+Bash re-evaluates, programs that run their argument text) are not covered, as on main.
 """
 
 from __future__ import annotations
@@ -13,16 +16,18 @@ import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from itertools import pairwise
+from itertools import dropwhile, pairwise
 from pathlib import PurePath
 from typing import Protocol
 
 from ..bash_commands import (
     _BASH_COMMAND_SEPARATORS,
+    _SHELL_NAMES,
     BASH_WRAPPERS,
     _parse_bash_commands,
 )
 from ._path import _canonical_path
+from ._shell_words import Lexed, SimpleCommand, simple_commands
 
 SESSIONS_PROTECTED = (
     "zeta session files are protected: delete a session with `zeta session delete <id>`, "
@@ -32,7 +37,15 @@ SESSIONS_PROTECTED = (
 
 _WRITE_TOOLS = frozenset({"write", "edit"})
 _FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
+# Quote-blind: any `>` counts as a redirect, so it over-denies.
 _REDIRECT = re.compile(r"(?<![<>])[0-9&]?>>?\|?[ \t]*(?!&)([^ \t;&|<>()]+)")
+# Commands that run text given as input or arguments: shells, `eval`, `trap`, and
+# awk and perl, whose quoted programs write files with `>`.
+_RUNS_TEXT = frozenset(
+    _SHELL_NAMES | {".", "source", "eval", "trap", "awk", "gawk", "mawk", "nawk", "perl"}
+)
+# Option values (`--compress-program=sh`, `env -S 'sh -c'`) can name one too.
+_WORD_PARTS = re.compile(r"[=\s]")
 
 class _Capability(Protocol):
     tool: str
@@ -92,7 +105,13 @@ def path_in_sessions(word: str, cwd: str | None, sessions: str, *, ancestor: boo
 
 def command_mutates_sessions(command: str, cwd: str | None, sessions: str) -> bool:
     """Classify each simple command, tracking `cd` for later relative paths."""
-    for argv, redirects in _simple_commands(command, sessions):
+    return any(
+        _commands_mutate(commands, cwd, sessions) for commands in _readings(command, sessions)
+    )
+
+
+def _commands_mutate(commands: list[SimpleCommand], cwd: str | None, sessions: str) -> bool:
+    for argv, redirects in commands:
         # A redirect writes one file, so only the root or a path inside it counts.
         if any(path_in_sessions(target, cwd, sessions, ancestor=False) for target in redirects):
             return True
@@ -118,21 +137,59 @@ def _cd(args: list[str], cwd: str | None) -> str | None:
         return cwd
 
 
-def _simple_commands(
-    command: str, sessions: str
-) -> list[tuple[list[str], tuple[str, ...]]]:
+def _readings(command: str, sessions: str) -> list[list[SimpleCommand]]:
+    """Return the readings to check; the command mutates if any reading does.
+
+    The quote-blind scan is the decision; the lexer only adds a reading and
+    drops quote-blind redirects whose `>` it proves is text (see `_data_redirects`).
+    """
     parsed = _parse_bash_commands(command)
     if parsed is not None:
-        return [(argv, ()) for argv in parsed]
-    # shortcut: quote-blind segments with home variables expanded; other
-    # variables, `xargs`, and interpreters stay accepted gaps.
-    home = os.path.dirname(sessions)
-    user = os.path.expanduser("~")
-    commands: list[tuple[list[str], tuple[str, ...]]] = []
-    for segment in _BASH_COMMAND_SEPARATORS.split(command):
-        for name, value in (("ZETA_HOME", home), ("HOME", user)):
+        return [[(argv, ()) for argv in parsed]]
+    # shortcut: only the home variables expand; other variables stay literal.
+    home = {"ZETA_HOME": os.path.dirname(sessions), "HOME": os.path.expanduser("~")}
+    try:
+        lexed = simple_commands(command, home, _runs_text)
+    except (ValueError, RecursionError):
+        return [_quote_blind_commands(command, home, frozenset())]
+    data = _data_redirects(lexed, home)
+    return [_quote_blind_commands(command, home, data), lexed[0]]
+
+
+def _data_redirects(lexed: Lexed, home: Mapping[str, str]) -> frozenset[int]:
+    """Return the offsets of `>` the quote-blind scan may skip as redirects.
+
+    A `>` in quotes, a heredoc body, a comment, or `$((...))` is text, unless
+    some command may run text: then nothing is skipped.
+    """
+    commands, data = lexed
+    if any(">" in value for value in home.values()):
+        return frozenset()  # the expanded text's `>` no longer match the command's
+    if any(_runs_text(argv) for argv, _ in commands):
+        return frozenset()
+    return data
+
+
+def _quote_blind_commands(
+    command: str, home: Mapping[str, str], data: frozenset[int]
+) -> list[SimpleCommand]:
+    """Split on separators and treat every `>` as a redirect, except those in `data`."""
+    commands: list[SimpleCommand] = []
+    start = 0
+    for separator in (*_BASH_COMMAND_SEPARATORS.finditer(command), None):
+        end = separator.start() if separator else len(command)
+        segment = command[start:end]
+        # Home values hold no `>`, so the n-th `>` after expansion is the n-th before it.
+        arrows = [start + index for index, char in enumerate(segment) if char == ">"]
+        start = separator.end() if separator else end
+        for name, value in home.items():
             segment = segment.replace("${" + name + "}", value).replace("$" + name, value)
-        redirects = tuple(target.strip("'\"") for target in _REDIRECT.findall(segment))
+        redirects = tuple(
+            match.group(1).strip("'\"")
+            for match in _REDIRECT.finditer(segment)
+            if not data
+            or arrows[segment.count(">", 0, segment.index(">", match.start()))] not in data
+        )
         try:
             argv = shlex.split(_REDIRECT.sub(" ", segment).rstrip(" \t\\"))
         except ValueError:
@@ -141,16 +198,51 @@ def _simple_commands(
     return commands
 
 
-def _argv_mutates(argv: list[str], cwd: str | None, sessions: str) -> bool:
+def _command_words(argv: list[str]) -> list[str]:
+    """Drop wrappers (`sudo`, `env X=1`) and their options before the command name."""
     words = list(argv)
     while words and (
         os.path.basename(words[0]) in BASH_WRAPPERS
-        or (words[0][:1].isalpha() and "=" in words[0])
+        or _assignment(words[0])
         or (len(words) < len(argv) and words[0].startswith("-"))
     ):
         words.pop(0)
+    return words
+
+
+def _runs_text(argv: list[str]) -> bool:
+    """Report whether a command may run text (`cat <<E | env -u cat sh`), so none is data.
+
+    Wrapper options are not parsed, so every word and option value counts, and a
+    command name from a variable, substitution, or brace expansion (`$X`, `{sh,}`)
+    may be any command.
+    """
+    names = list(dropwhile(_assignment, argv))
+    if names and os.path.basename(names[0]) not in BASH_WRAPPERS:
+        names = names[:1]
+    return any("$" in name or "{" in name for name in names) or any(
+        os.path.basename(part) in _RUNS_TEXT for word in argv for part in _WORD_PARTS.split(word)
+    )
+
+
+def _assignment(word: str) -> bool:
+    return word[:1].isalpha() and "=" in word
+
+
+def _argv_mutates(argv: list[str], cwd: str | None, sessions: str) -> bool:
+    words = _command_words(argv)
     if not words:
         return False
+    if _command_mutates(words, cwd, sessions):
+        return True
+    # `env -u cat rm ...`: the word after a wrapper option may be its value, not the command.
+    start = len(argv) - len(words)
+    return start > 0 and argv[start - 1].startswith("-") and _argv_mutates(
+        [argv[0], *words[1:]], cwd, sessions
+    )
+
+
+def _command_mutates(words: list[str], cwd: str | None, sessions: str) -> bool:
     family = _FAMILIES.get(os.path.basename(words[0]))
     if family is None:
         return False  # includes `zeta`: its own CLI keeps the storage invariants.
@@ -222,6 +314,11 @@ def _shell(command: _Command) -> bool:
     return False
 
 
+def _eval(command: _Command) -> bool:
+    # Bash joins the arguments with spaces and runs the result.
+    return command_mutates_sessions(" ".join(command.args), command.cwd, command.sessions)
+
+
 _FAMILIES: dict[str, Callable[[_Command], bool]] = {
     **dict.fromkeys((
         "rm", "rmdir", "unlink", "mv", "ln", "link", "shred", "truncate", "touch", "tee",
@@ -231,4 +328,5 @@ _FAMILIES: dict[str, Callable[[_Command], bool]] = {
     "find": _find,
     **dict.fromkeys(("cp", "rsync", "ditto"), _copier),
     **dict.fromkeys(("sh", "bash", "zsh", "dash", "ksh"), _shell),
+    "eval": _eval,
 }
