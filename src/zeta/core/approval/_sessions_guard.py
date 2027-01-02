@@ -214,12 +214,13 @@ def _runs_text(argv: list[str]) -> bool:
     """Report whether a command may run text (`cat <<E | env -u cat sh`), so none is data.
 
     Wrapper options are not parsed, so every word and option value counts, and a
-    command name from a variable or substitution (`$X`) may be any command.
+    command name from a variable, substitution, or brace expansion (`$X`, `{sh,}`)
+    may be any command.
     """
     names = list(dropwhile(_assignment, argv))
     if names and os.path.basename(names[0]) not in BASH_WRAPPERS:
         names = names[:1]
-    return any("$" in name for name in names) or any(
+    return any("$" in name or "{" in name for name in names) or any(
         os.path.basename(part) in _RUNS_TEXT for word in argv for part in _WORD_PARTS.split(word)
     )
 

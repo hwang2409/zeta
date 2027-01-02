@@ -173,7 +173,8 @@ class _Lexer:
                 raw = self.text[start:self.pos]
                 if self.peek() in ("<", ">") and (raw.isdigit() or raw[:1] + raw[-1:] == "{}"):
                     continue  # `2>`, `{fd}>`: a descriptor, not an argument
-                if raw in _UNMODELED and _at_command(argv):
+                # Any position: `time -p case ...` still starts a `case`.
+                if raw in _UNMODELED:
                     raise ValueError(f"`{raw}` this reader does not model")
                 argv.append(word)
 
