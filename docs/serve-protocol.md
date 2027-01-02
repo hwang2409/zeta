@@ -5337,10 +5337,14 @@ and whether it is `idle`, the backup size against `free_bytes` and the 20 GiB
 `state` (`none`, `draining`, `committing`, `done`, `aborted`,
 `recovery_required`, or `interrupted`), `running`, and recovery `steps`. The
 attempt names its `backup`, the `parked` host PIDs that closed for it and the
-`reopened` ones that came back, and the detached coordinator's `log` file.
+`reopened` ones that came back, the `recreated` ones among them that had exited
+and were started again in their recorded tmux slot, `failed` (one line for each
+host whose reopen fell back to an ordinary launch, with the step and the error),
+and the detached coordinator's `log` file.
 Both replies are cut to the connection's read scope: `hosts` lists only hosts
 with a root the scope may read (and this server itself), each with only those
-roots; `parked` and `reopened` list only those hosts; and a blocker or attempt
+roots; `parked`, `reopened`, and `recreated` list only those hosts; `failed`
+drops lines about any other host or root; and a blocker or attempt
 `error` that names any other host or root is replaced by
 `a host outside this connection's read scope`. `up_to_date` is `false` while
 any SHA or epoch is unknown (`null`).
@@ -5977,7 +5981,13 @@ fields, as with the other 1.1 extensions. No feature negotiation is required.
     controller `hello` then waits up to one handoff deadline (10 s) for that
     slot and succeeds, instead of being refused at once. A controller slot held
     by a *live* holder still refuses a second controller `hello` immediately
-    with `-32001`. Old clients are otherwise unchanged.
+    with `-32001`. In multi-controller mode, a lost controller keeps its
+    sessions the same way; a `resume` of one of them, or a controller `hello`
+    with its `session_id`, waits up to one handoff deadline for the release
+    instead of failing at once with `-32014 session_controlled`. As in legacy
+    mode, a waiting acquisition cancels the lost holder's running request if it
+    has not ended within a short drain (5 s) after the wait starts. Old clients
+    are otherwise unchanged.
 
 ## size and pagination rules
 

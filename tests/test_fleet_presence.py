@@ -612,6 +612,57 @@ async def test_marker_io_does_not_block_other_root_activation(tmp_path: Path, mo
             await asyncio.to_thread(manager.project_registry._storage_lease.close)
 
 
+@pytest.mark.asyncio
+async def test_exit_during_activation_write_still_removes_the_row_on_close(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from zeta.runtime.loop import fleet_presence
+
+    home = tmp_path / "home"
+    await asyncio.to_thread(advance, home, expected_epoch=0, target_epoch=WRITER_EPOCH)
+    manager = await asyncio.to_thread(SessionManager, home, owner_surface="tui")
+    root = await asyncio.to_thread(
+        manager.create, provider="codex", model="offline", cwd=tmp_path, auto_project=False
+    )
+    sid = root.metadata.session_id
+    loop = AgentLoop(FakeBackend([]), root.store, skill_catalog=SkillCatalog.empty(), budget_home=home)
+    loop.session_metadata = root.metadata
+    committed = threading.Event()
+    release = threading.Event()
+    real_activate = fleet_presence.activate_root_presence
+    task = None
+
+    def commit_then_park(*args, **kwargs):
+        record = real_activate(*args, **kwargs)
+        committed.set()
+        release.wait(hang_guard())
+        return record
+
+    try:
+        # test-contract: seam park the activation worker after its row commits
+        monkeypatch.setattr(fleet_presence, "activate_root_presence", commit_then_park)
+        task = asyncio.create_task(loop.activate())
+        assert await asyncio.to_thread(committed.wait, hang_guard())
+        # A TUI exit during activation cancels the activation task here.
+        task.cancel()
+        release.set()
+        await await_or_fail(asyncio.gather(task, return_exceptions=True), what="cancelled activation")
+        assert task.cancelled()
+        await loop.close()
+        assert await asyncio.to_thread(_registered_activation, home, sid) is None, (
+            "graceful close left the activation row of a cancelled activation"
+        )
+    finally:
+        release.set()
+        if task is not None:
+            await await_or_fail(asyncio.gather(task, return_exceptions=True), what="activation cleanup")
+        await loop.close()
+        await asyncio.to_thread(root.store.close)
+        await asyncio.to_thread(manager._storage_lease.close)
+        if manager.project_registry is not None:
+            await asyncio.to_thread(manager.project_registry._storage_lease.close)
+
+
 def test_fleet_list_page_bounds_presence_probes(tmp_path: Path, monkeypatch) -> None:
     from zeta.fleet import presence
 

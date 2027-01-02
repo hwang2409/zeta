@@ -10,6 +10,7 @@ attributes the tests override.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import socket
 from collections.abc import Callable
@@ -18,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.fake_backend import FakeBackend
-from tests.support.owned import await_or_fail
+from tests.support.owned import await_or_fail, hang_guard
 from tests.support.replay_transport import (
     ReplayClient,
     Transport,
@@ -29,8 +30,10 @@ from tests.support.replay_transport import (
 from zeta.server import ZetaServer
 from zeta.server import control as control_module
 from zeta.server.connections import MAX_CONNECTIONS
+from zeta.server.control import ServeControl
 from zeta.server.handlers import registry
 from zeta.server.protocol import EventDescriptor, MethodDescriptor
+from zeta.server.session_controllers import _MultiGrace
 
 pytest_plugins = ("tests.support.socket_fixtures",)
 
@@ -558,6 +561,145 @@ async def test_parked_output_drain_on_lost_holder_releases_slot(tmp_path: Path) 
         monkeypatch.undo()
         for publish in publishes:
             publish.cancel()
+        await a.close()
+        await b.close()
+        await server.close()
+
+
+def _multi_contended(server: ZetaServer) -> bool:
+    return any(
+        state.lost and state.contended.is_set()
+        for state in server.connections._connections.values()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ("unix", "websocket"))
+@pytest.mark.parametrize("route", ("resume", "hello"))
+async def test_multi_acquisition_waits_for_lost_controller(
+    tmp_path: Path, transport: Transport, route: str,
+) -> None:
+    """ZETA-655 (fail-first): a multi controller that loses its connection while
+    one of its requests runs still charges its session until that request ends.
+    A second controller's resume (or hello with its session_id) must wait for the lost holder
+    to release (as a legacy controller hello does), not fail at once with
+    -32014 session_controlled. The held request keeps its side effect."""
+    server = await _make_server(tmp_path, transport)
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    cancelled = asyncio.Event()
+    finished = asyncio.Event()
+    monkeypatch = pytest.MonkeyPatch()
+    features = ("multi_controller", "resume_attach", "approval_reconnect", "turn_reconnect")
+    a = await connect_replay(server, transport)
+    b = await connect_replay(server, transport)
+    resume: asyncio.Task[dict[str, object]] | None = None
+    try:
+        assert "result" in await negotiate(a, replay=False, extra=features)
+        if route == "resume":
+            assert "result" in await negotiate(b, replay=False, extra=features)
+        target = (await a.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        _gate_handler(
+            MethodDescriptor.LIST_SESSIONS, monkeypatch,
+            started=started, gate=gate, cancelled=cancelled, finished=finished,
+        )
+        await a.send(3, "list_sessions", {})
+        await await_or_fail(started.wait(), what="A list_sessions handler started")
+        _lose(a)
+        await _spin(lambda: any(s.lost for s in server.connections._connections.values()), what="A marked lost")
+
+        if route == "resume":
+            resume = asyncio.create_task(b.request(2, "resume", {"session_id": target}))
+        else:
+            hello = {"protocol_version": "1.1", "features": list(features), "session_id": target}
+            resume = asyncio.create_task(b.request(1, "hello", hello))
+        # B reaches the wait only after its resume checks run in worker threads, so
+        # wait for the outcome itself, not for a fixed number of loop turns.
+        await _spin(lambda: resume.done() or _multi_contended(server), what="B resume waits or ends")
+        gate.set()
+        response = await await_or_fail(resume, what=f"B {route} reply")
+        assert "result" in response, response
+        assert finished.is_set() and not cancelled.is_set(), "the lost holder's request lost its side effect"
+    finally:
+        monkeypatch.undo()
+        gate.set()
+        if resume is not None and not resume.done():
+            resume.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(resume, hang_guard())
+        await a.close()
+        await b.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ("unix", "websocket"))
+async def test_failed_mid_acquisition_hello_of_lost_controller_releases_waiter(
+    tmp_path: Path, transport: Transport, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ZETA-655 (fail-first): lost connection A's multi hello holds its session
+    reservation when the hello fails. B's resume waits for A, so A's last claim
+    going away must wake B at once, not after the handoff deadline."""
+    server = await _make_server(tmp_path, transport)
+    # test-contract: no deadline expires in this test; the hang guard catches a missed release.
+    monkeypatch.setattr(control_module, "CONTROLLER_HANDOFF_DEADLINE_SECONDS", 3600.0)
+    server.lost_request_contended_drain = 3600.0
+    attach = ("multi_controller", "resume_attach")
+    expire, started, gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    claimed = ServeControl.controller_claimed
+    parked: list[ServeControl] = []
+
+    async def held_deadline() -> None:
+        await await_or_fail(expire.wait(), what="grace deadline", timeout=60)
+
+    async def park_first_claim(self: ServeControl, **kwargs: object) -> bool:
+        if parked:
+            return await claimed(self, **kwargs)
+        parked.append(self)
+        started.set()
+        await await_or_fail(gate.wait(), what="A hello gate")
+        return False  # the claim fails, so A's hello fails
+
+    owner = await connect_replay(server, transport)
+    a = await connect_replay(server, transport)
+    b = await connect_replay(server, transport)
+    resume: asyncio.Task[dict[str, object]] | None = None
+    try:
+        assert "result" in await negotiate(owner, replay=False, extra=attach)
+        target = (await owner.request(2, "new_session", {}))["result"]["session"]["session_id"]
+        record = server.controllers.resident(target)
+        assert record is not None
+        # test-contract: seam an event in place of the wall-clock grace deadline.
+        monkeypatch.setattr(record.control, "_grace_deadline", held_deadline)
+        await owner.close()
+        await _spin(
+            lambda: isinstance(server.controllers.owner_of(record), _MultiGrace)
+            and not server.controllers._controller_members,
+            what="the session in grace",
+        )
+        assert "result" in await negotiate(b, replay=False, extra=attach)
+        monkeypatch.setattr(ServeControl, "controller_claimed", park_first_claim)
+        await a.send(1, "hello", {"protocol_version": "1.1", "features": list(attach), "session_id": target})
+        await await_or_fail(started.wait(), what="A hello parked mid-acquisition")
+        assert server.controllers.holder_of(target) is not None
+        _lose(a)
+        await _spin(lambda: any(s.lost for s in server.connections._connections.values()), what="A marked lost")
+
+        resume = asyncio.create_task(b.request(2, "resume", {"session_id": target}))
+        # B reaches the wait only after its resume checks run in worker threads, so
+        # wait for the outcome itself, not for a fixed number of loop turns.
+        await _spin(lambda: resume.done() or _multi_contended(server), what="B resume waits or ends")
+        assert not resume.done() and _multi_contended(server), "B must wait for lost A"
+        gate.set()
+        response = await await_or_fail(resume, what="B resume after A's failed hello released")
+        assert response.get("result", {}).get("session", {}).get("session_id") == target, response
+    finally:
+        expire.set()
+        gate.set()
+        if resume is not None and not resume.done():
+            resume.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(resume, hang_guard())
         await a.close()
         await b.close()
         await server.close()

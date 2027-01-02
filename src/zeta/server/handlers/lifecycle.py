@@ -716,6 +716,7 @@ async def _multi_resident(
     record per session id); retire an unhealthy one so the resume reopens it."""
     controllers = self.server.controllers
     session_id = target.session_id
+    await self.wait_for_lost_holder(session_id, control_module.CONTROLLER_HANDOFF_DEADLINE_SECONDS)
     await controllers.wait_closed(session_id)
     exact_attach = "resume_attach" in self.features and target.exact
     resident = controllers.acquisition_target(self, session_id, reconnect=exact_attach)

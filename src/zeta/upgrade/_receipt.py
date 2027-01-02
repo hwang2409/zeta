@@ -14,6 +14,8 @@ from zeta._unix_permissions import _acl_has_no_grants
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _LIMIT = 256 * 1024
+# The coordinator's journal of its current or last attempt.
+JOURNAL = "coordinator.json"
 
 
 def _inode(info):

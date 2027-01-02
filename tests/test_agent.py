@@ -8801,10 +8801,33 @@ def test_legacy_tree_budget_fields_are_tolerated(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_background_grandchild_keeps_its_own_notification(tmp_path: Path) -> None:
+async def test_background_grandchild_keeps_its_own_notification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     backend = ForegroundNestedBackgroundBackend(background_child=True)
     store = ConversationStore(tmp_path)
     root_woke = asyncio.Event()
+    mirror_durable = asyncio.Event()
+    produce = pending_delivery_module.StepDeliveryFlow.produce
+
+    async def hold_root_mirror(flow, item, /):
+        # The parent receipt is delivered before the root mirror, so the woken
+        # child can start its turn first. Force that order on every run.
+        mirror = (
+            flow.store is store
+            and getattr(item, "kind", None) == "child_completion"
+            and item.data.get("display_only") is True
+        )
+        if mirror:
+            await await_or_fail(
+                backend.child_notification_started.wait(), what="child notification turn",
+            )
+        result = await produce(flow, item)
+        if mirror:
+            mirror_durable.set()
+        return result
+
+    monkeypatch.setattr(pending_delivery_module.StepDeliveryFlow, "produce", hold_root_mirror)
     loop = AgentLoop(backend, store, max_turns=1, skill_catalog=SkillCatalog.empty())
     loop.set_background_wake_callback(root_woke.set)
     child_store: ConversationStore | None = None
@@ -8815,6 +8838,7 @@ async def test_background_grandchild_keeps_its_own_notification(tmp_path: Path) 
         await asyncio.wait_for(backend.grandchild_started.wait(), timeout=10)
         backend.release_grandchild.set()
         await asyncio.wait_for(backend.child_notification_started.wait(), timeout=10)
+        await await_or_fail(mirror_durable.wait(), what="root display mirror")
 
         child_store = ConversationStore(store.session_dir / "agents", session_id="1")
         root_notifications = store.agent_notifications(pending_only=False)

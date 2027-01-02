@@ -28,6 +28,7 @@ from ..storage_format import (
 )
 from ..upgrade.host import park_finished
 from ..upgrade.lifecycle import RecoveryRequired
+from ..upgrade.pane import restart_argv
 from .relay import add_relay_parser
 from .resident import add_resident_parser
 from .retention import create_tui_app
@@ -1110,34 +1111,11 @@ def _run_tui_lifecycle_captured(
                 current_session_id=current_session_id,
             )
     return exit_status, restart_session_id
-def _restart_argv(entrypoint: str, argv: list[str], session_id: str) -> list[str]:
-    """Replace the original session selector while preserving all other flags."""
-    rewritten: list[str] = []
-    index = 0
-    while index < len(argv):
-        token = argv[index]
-        if token in {"--continue", "-c", "--no-session", "--new"}:
-            index += 1
-            continue
-        if token.startswith(("--resume=", "--role=")):
-            index += 1
-            continue
-        if token == "--role":
-            index += 2
-            continue
-        if token == "--resume":
-            index += 1
-            if index < len(argv) and not argv[index].startswith("-"):
-                index += 1
-            continue
-        rewritten.append(token)
-        index += 1
-    return [entrypoint, *rewritten, "--resume", session_id]
 def _exec_restart(entrypoint: str, argv: list[str], session_id: str) -> int:
     from ..core.session_execution import RESTARTED_SESSION_ENV
     from ..tui.stderr_capture import restore_stderr_for_cli
     restore_stderr_for_cli()
-    command = _restart_argv(entrypoint, argv, session_id)
+    command = restart_argv(entrypoint, argv, session_id)
     # The resumed root's first lease reads this and shows the resume line.
     os.environ[RESTARTED_SESSION_ENV] = session_id
     park_finished(command=tuple(command))

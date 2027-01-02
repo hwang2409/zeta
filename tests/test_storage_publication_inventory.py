@@ -148,6 +148,8 @@ _RAW_PUBLICATION = {
 _RAW_DELETION = {
     ("core/store/session_scrub.py", "_rewrite", "unlink"),  # own sanitized staging file
     ("core/store/session_scrub.py", "_drop_caches", "unlink"),  # rebuildable indexes, offline
+    # rebuildable history indexes of an idle store dir, under its retention lock set
+    ("session_retention/index_prune.py", "_store", "unlink"),
 
     ("session_incarnation/__init__.py", "_create", "unlink"),
     # the temporary file of a failed upgrade receipt publication

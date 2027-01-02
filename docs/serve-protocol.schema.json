@@ -23929,6 +23929,12 @@
                       }
                     ]
                   },
+                  "failed": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
                   "from_epoch": {
                     "type": "integer"
                   },
@@ -23997,6 +24003,12 @@
                     },
                     "type": "array"
                   },
+                  "recreated": {
+                    "items": {
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  },
                   "reopened": {
                     "items": {
                       "type": "integer"
@@ -24021,11 +24033,13 @@
                   "attempt_id",
                   "backup",
                   "error",
+                  "failed",
                   "from_epoch",
                   "from_sha",
                   "hosts",
                   "log",
                   "parked",
+                  "recreated",
                   "reopened",
                   "step",
                   "to_epoch",

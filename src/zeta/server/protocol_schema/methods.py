@@ -67,6 +67,7 @@ _UPGRADE_STATUS = _object({
         "attempt_id": STRING, "step": STRING, "from_sha": _SHA, "to_sha": _SHA, "from_epoch": INTEGER,
         "to_epoch": INTEGER, "backup": _nullable(STRING), "error": _nullable(STRING), "hosts": _UPGRADE_HOSTS,
         "reopened": {"type": "array", "items": INTEGER}, "parked": {"type": "array", "items": INTEGER},
+        "recreated": {"type": "array", "items": INTEGER}, "failed": STRINGS,
         "log": _nullable(STRING), "updated": {"type": "number"},
     }, closed=True)),
 }, closed=True)

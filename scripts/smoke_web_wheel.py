@@ -452,9 +452,15 @@ def retire_resident_sessions(
         if not kept:
             kept = [to_retire.pop()]
         for sid in [*to_retire, kept[0]]:
-            resp = call(ws, "resume", {"session_id": sid})
-            if "error" in resp:
-                raise AssertionError(f"retire resume({sid}) failed: {resp!r}")
+            # Chromium closes a closed context's sockets after Playwright returns, so the
+            # tab can still be sid's live controller until serve reads that close (ZETA-655).
+            # Only serve's answer shows the release: retry session_controlled until it lands.
+            deadline = time.monotonic() + 10
+            while "error" in (resp := call(ws, "resume", {"session_id": sid})):
+                code = (resp["error"].get("data") or {}).get("code")
+                if code != "session_controlled" or time.monotonic() > deadline:
+                    raise AssertionError(f"retire resume({sid}) failed: {resp!r}")
+                time.sleep(0.05)
 
 
 def check_replay(browser, base, tokens, release, artifacts):
