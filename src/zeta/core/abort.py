@@ -50,7 +50,8 @@ class AbortGenerationRegistry:
     def __init__(self) -> None:
         self._next_generation = 0
         self._aborted: set[int] = set()
-        self._waiters: dict[int, asyncio.Future[None]] = {}
+        # one wake future per generation, kept only while someone awaits it
+        self._waiters: dict[int, _Waiter] = {}
 
     def _allocate_generation(self) -> int:
         self._next_generation += 1
@@ -64,8 +65,8 @@ class AbortGenerationRegistry:
             return
         self._aborted.add(generation)
         waiter = self._waiters.pop(generation, None)
-        if waiter is not None and not waiter.done():
-            waiter.set_result(None)
+        if waiter is not None and not waiter.wake.done():
+            waiter.wake.set_result(None)
 
     def is_aborted(self, generation: int) -> bool:
         return generation in self._aborted
@@ -73,9 +74,22 @@ class AbortGenerationRegistry:
     async def wait(self, generation: int) -> None:
         if generation in self._aborted:
             return
-        loop = asyncio.get_running_loop()
         waiter = self._waiters.get(generation)
         if waiter is None:
-            waiter = loop.create_future()
+            waiter = _Waiter(asyncio.get_running_loop().create_future())
             self._waiters[generation] = waiter
-        await asyncio.shield(waiter)
+        waiter.awaiters += 1
+        try:
+            await asyncio.shield(waiter.wake)
+        finally:
+            waiter.awaiters -= 1
+            # the last awaiter left before an abort: a finished batch must not
+            # keep its wake future, and a later wait() makes a fresh one.
+            if waiter.awaiters == 0 and self._waiters.get(generation) is waiter:
+                del self._waiters[generation]
+
+
+@dataclass(slots=True)
+class _Waiter:
+    wake: asyncio.Future[None]
+    awaiters: int = 0
