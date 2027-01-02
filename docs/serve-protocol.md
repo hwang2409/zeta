@@ -169,22 +169,49 @@ socket.addEventListener("message", ({data}) => {
 
 `zeta serve --web` hosts the web shell and the JSON-RPC socket on a single
 loopback WebSocket listener. Add `--ws PORT` to fix the port; otherwise the
-OS chooses one. Open the printed URL. Paste the `controller_token` or
-`observer_token` from the printed local discovery file and select the matching
-role. The page does not retain the token across disconnects or reloads.
+OS chooses one. Open the printed URL; the app signs in by itself. It never asks
+for or holds a serve token.
 
 The shell has exact `GET` and `HEAD` routes for `/` and the packaged assets.
-Its browser upgrade uses `/web/socket` with the bearer subprotocol only, an
-exact browser `Origin`, and the corresponding `Host`. The app's browser
-allowlist does not add entries to `--ws-origin`, and the legacy upgrade at `/`
-is unchanged.
+Its browser upgrade uses `/web/socket` with the subprotocol `zeta.v1` alone;
+a `zeta.bearer.` credential there gets HTTP 401 (serve tokens belong on the
+native socket at `/`). Every asset request and the socket upgrade pass one of
+two admission rules, or get HTTP 403 with no detail:
+
+| kind | the request must have | admitted as |
+| --- | --- | --- |
+| `tailnet` | TCP peer `127.0.0.1`/`::1`; `Host` equal to the `--web-origin` authority; exactly one `Tailscale-User-Login` whose value is an allowed login; no `Tailscale-Funnel-Request` | controller, with that login |
+| `local` | TCP peer `127.0.0.1`/`::1`; `Host` `127.0.0.1:<port>` or `localhost:<port>`; none of `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`, or any `Tailscale-*` header; the client socket owned by a process of serve's own OS user | controller |
+
+The socket upgrade also needs exactly one `Origin` equal to the admitted origin
+(`https://<web-origin>`, or `http://127.0.0.1:<port>` / `http://localhost:<port>`);
+an asset request may omit `Origin`. The own-user check reads
+`/proc/net/tcp{,6}` on Linux and libproc (this user's processes only) on macOS;
+a lookup that cannot run refuses the request. Funnel traffic and tagged nodes
+carry no user login, so they are refused.
+
+Allowed logins come from the global setting `[web] allowed_logins = ["..."]`
+in `$ZETA_HOME/settings.toml` (a project settings file must not set `[web]`;
+the same `[web]` table also holds `port` and `https_port` for
+`zeta web install`). `allowed_logins` is read once at serve start, so editing
+it requires restarting `zeta serve` (changing `port` or `https_port` takes
+effect on the next `zeta web install`, which updates and restarts the service).
+When `allowed_logins` is unset, the only allowed login is the owner of this
+Tailscale node (`tailscale status --json`: `User[Self.UserID].LoginName`), read
+at serve start and again at most once per 60 seconds when an unknown login
+arrives. If it cannot be read, no tailnet login is admitted and serve prints
+one warning.
+
+A socket that negotiated `web_identity_v1` gets `web_identity` in its `hello`
+result: `{"kind": "tailnet", "login": "<login>"}` or `{"kind": "local"}`.
+Other transports never carry it.
 
 For a **private HTTPS** reverse proxy, pass the canonical external origin
 with `--web-origin` as well as `--web`. Use a `*.ts.net` hostname or private
 IP literal, lowercase and without a trailing slash, path or explicit `:443`.
-Keep the proxy private (for example, Tailscale Serve, not Funnel). Forward it
-to the loopback port without rewriting `Host` or `Origin`; zeta ignores
-forwarded headers. The listener itself never binds to a non-loopback address.
+Use Tailscale Serve (not Funnel): it replaces any client-sent
+`Tailscale-User-Login` with the signed-in tailnet user and keeps `Host` and
+`Origin`. The listener itself never binds to a non-loopback address.
 
 ## handshake
 
@@ -6916,6 +6943,7 @@ negotiate a feature sees the behavior from before the feature existed.
 | `account_failover_v1` | none | none | adds the live `account_failover` event: a child continued on another account or model of its class; see [account failover](#account-failover-account_failover_v1-feature) |
 | `account_login_remote_v1` | `account_list_idle_v1`, `login_callback_submit_v1` | none | enables [host-owned remote login](#remote-login-account_login_remote_v1-feature): `login_start {account, remote: true}` and `login_complete` by `login_id` |
 | `web_devices_v1` | none | none | enables [web-device pairing](#web-device-pairing-web_devices_v1-feature): `zeta.pair.` and `zeta.device.` WebSocket auth and the `device_*` methods |
+| `web_identity_v1` | none | none | adds `web_identity` `{kind, login?}` (kind `tailnet` or `local`) to the `hello` result of a hosted web app socket (see [Packaged web client](#packaged-web-client)) |
 | `upgrade_v1` | none | none | protocol 1.2: adds `upgrade_plan`, `upgrade_status`, and `upgrade_apply` for this home; see [local upgrade](#local-upgrade-upgrade_v1-feature) |
 | `home_read_scope_v1` | none | none | hello adds `capabilities.read_scope` (`"home"` or `"launch"`), reporting whether serve was started with `--read-scope home` or the default launch scope; see [session visibility](#session-visibility) |
 | `state_sessions_query_v1` | `state_read_v1` | none | `state_sessions` accepts optional `query` (1-200 characters, bound to the cursor) for case-insensitive substring matching on `title`, `preview`, `cwd`, or a `session_id` prefix, and session rows add `preview` (at most 160 code points) and `cwd` |

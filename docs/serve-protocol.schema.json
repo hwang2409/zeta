@@ -12885,6 +12885,10 @@
       "implies": [],
       "requires": []
     },
+    "web_identity_v1": {
+      "implies": [],
+      "requires": []
+    },
     "zeta_updated": {
       "implies": [],
       "requires": []
@@ -13012,6 +13016,23 @@
             "home_epoch",
             "target_epoch",
             "unavailable_features"
+          ],
+          "type": "object"
+        },
+        "web_identity": {
+          "properties": {
+            "kind": {
+              "enum": [
+                "tailnet",
+                "local"
+              ]
+            },
+            "login": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         }

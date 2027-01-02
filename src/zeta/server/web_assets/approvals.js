@@ -345,7 +345,6 @@ export function approvalView(reconcile, onPanelChange = null) {
     $("approval-help").textContent = [
       cards.size && !writable ? (
         next.disconnected ? "Connection lost. You can decide after the session reconnects." :
-        next.observer ? "Read-only observer. A controller must decide." :
         next.readOnly ? "Read-only. Join live work or resume this session to decide." : "Updating live state…"
       ) : "",
       next.truncated ? "Serve limited this list. Reload the transcript to check for more requests." : "",

@@ -90,13 +90,8 @@ def _retired_message(manager, project_id, sender):
     assert result["result"] == "applied", result
 
 
-def login(page, base, tokens, observer=False):
+def login(page, base):
     page.goto(base)
-    if observer:
-        page.get_by_label("Connect as").select_option("observer")
-    field = page.get_by_label("Serve token")
-    field.fill(tokens["observer_token" if observer else "controller_token"])
-    field.press("Enter")
     expect(page.locator("#connection")).to_have_text("Connected")
 
 
@@ -109,7 +104,7 @@ def inbox(page, project, view="action"):
     return get("#inbox-rows")
 
 
-def check_queue(page, observer, project, root, owner_id, ids, writes, home, artifacts, page_errors):
+def check_queue(page, project, root, owner_id, ids, writes, home, artifacts, page_errors):
     rows = inbox(page, project)
     expect(rows.get_by_text("Pick a route", exact=True)).to_be_visible()
     expect(rows.get_by_text("Read this FYI", exact=True)).to_have_count(0)
@@ -320,26 +315,6 @@ def check_queue(page, observer, project, root, owner_id, ids, writes, home, arti
         assert not _HEX32.search(page.locator("#inbox-feedback").inner_text())
     assert not page_errors, f"B1 pageerror: {page_errors!r}"
 
-    inbox(observer, project, "inbox")
-    # an observer sees that a message was retired, never the operator's free-text reason
-    observer_retired = observer.locator("#inbox-rows > li", has_text="Stranded question")
-    expect(observer_retired.get_by_text("retired", exact=True)).to_be_visible()
-    expect(observer_retired).not_to_contain_text("Synthetic gone root")
-    observer.get_by_role("button", name="Read message: Re: Waiting for reply", exact=True).click()
-    expect(observer.locator("#inbox-detail")).to_have_text("Message bodies require controller access.")
-    observer.get_by_role("button", name="New project message").click()
-    expect(observer.get_by_role("button", name="Send message", exact=True)).to_be_disabled()
-    expect(observer.locator("#inbox-body")).to_be_disabled()
-    expect(observer.locator("#inbox-body")).not_to_be_focused()
-    expect(observer.locator("#inbox-write-help")).to_contain_text("Observers")
-    observer.get_by_label("View", exact=True).select_option("fyi")
-    obs_btn = observer.locator("#inbox-rows > li button").first
-    expect(obs_btn).to_have_text("View")
-    obs_btn.click()
-    expect(observer.locator("#inbox-question")).to_have_text("Question details require controller access.")
-    expect(observer.locator("#inbox-body")).to_be_disabled()
-    expect(observer.locator("#inbox-body")).not_to_be_focused()
-
 
 def check_missing_card_feature(context, base, tokens, project):
     legacy = context.new_page()
@@ -360,7 +335,7 @@ def check_missing_card_feature(context, base, tokens, project):
         upstream.on_message(client.send)
 
     legacy.route_web_socket("**/web/socket", strip_card)
-    login(legacy, base, tokens)
+    login(legacy, base)
     inbox(legacy, project, "fyi")
     legacy.locator("#inbox-rows > li button").first.click()
     expect(legacy.locator("#inbox-question")).to_have_text(
@@ -386,7 +361,7 @@ def check_card_switch_no_detail_rpc(context, base, tokens, project):
         upstream.on_message(client.send)
 
     card_page.route_web_socket("**/web/socket", track)
-    login(card_page, base, tokens)
+    login(card_page, base)
     inbox(card_page, project, "action")
     expect(card_page.get_by_role("button", name="Review actions: Pick a route")).to_be_visible()
     before_clicks = len(methods)
@@ -429,7 +404,7 @@ def check_unknown_session_fallback(context, base, tokens, project):
         upstream.on_message(response)
 
     page.route_web_socket("**/web/socket", rewrite_session)
-    login(page, base, tokens)
+    login(page, base)
     rows = inbox(page, project, "action")
     first_meta = rows.locator("> li .meta").first
     expect(first_meta).to_be_visible()
@@ -581,7 +556,7 @@ def check_background_work(browser):
                 base = f"http://127.0.0.1:{tokens['port']}/"
                 with browser.new_context(viewport={"width": 1100, "height": 760}, color_scheme="light") as ctx:
                     page = ctx.new_page()
-                    login(page, base, tokens)
+                    login(page, base)
                     page.get_by_role("button", name="Background owner", exact=True).click()
                     expect(page.locator("#access")).to_have_text("Stored · read-only")
                     page.get_by_role("button", name="Resume session").click(timeout=5000)
@@ -654,7 +629,7 @@ def check_background_work(browser):
                         upstream.on_message(resp)
 
                     poll_page.route_web_socket("**/web/socket", route_bg_poll)
-                    login(poll_page, base, tokens)
+                    login(poll_page, base)
                     poll_page.get_by_role("button", name="Background owner", exact=True).click()
                     # A new tab never owned the session: it reads, and taking it back is an explicit choice.
                     expect(poll_page.locator("#acquire")).to_have_text("Join live work", timeout=15000)
@@ -720,7 +695,7 @@ def check_background_work(browser):
                         upstream.on_message(resp)
 
                     fallback.route_web_socket("**/web/socket", strip_bg_reads)
-                    login(fallback, base, tokens)
+                    login(fallback, base)
                     fallback.get_by_role("button", name="Background fallback", exact=True).click()
                     fallback.get_by_role("button", name="Resume session").click(timeout=5000)
                     expect(fallback.locator("#access")).to_have_text("Live · owner")
@@ -802,7 +777,7 @@ def check_attention(browser, base, tokens, home, artifacts):
             upstream.on_message(response)
 
         owner.route_web_socket("**/web/socket", route)
-        login(owner, base, tokens)
+        login(owner, base)
         owner.get_by_role("button", name="Approval owner", exact=True).click()
         expect(owner.locator("#access")).to_have_text("Stored · read-only")
         owner.get_by_role("button", name="Resume session").click(timeout=5000)
@@ -840,12 +815,12 @@ def check_attention(browser, base, tokens, home, artifacts):
         owner.get_by_role("button", name="Cancel", exact=True).click()
 
         peer = context.new_page()
-        login(peer, base, tokens)
+        login(peer, base)
         peer.get_by_role("button", name="Approval owner", exact=True).click()
         expect(peer.locator("#approval-cards .approval-id code")).to_have_text(request_id)
         expect(peer.get_by_role("button", name="Deny", exact=True)).to_be_disabled()
         peer.reload()
-        login(peer, base, tokens)
+        login(peer, base)
         peer.get_by_role("button", name="Approval owner", exact=True).click()
         peer.get_by_role("button", name="Join live work").click()
         block_tail = True  # Let a real competing decision win before the owner sees its event.
@@ -958,39 +933,9 @@ def check_attention(browser, base, tokens, home, artifacts):
         assert not drop_approve_reply
         assert writes[before_m6:] == [("approve", {"request_id": m6_id})]
 
-        observer = context.new_page()
-        observer_attention_rows = []
-
-        def track_observer(client):
-            upstream = client.connect_to_server()
-            att_ids = set()
-
-            def req(raw):
-                frame = json.loads(raw)
-                if frame.get("method") == "state_attention":
-                    att_ids.add(frame["id"])
-                upstream.send(raw)
-
-            def resp(raw):
-                frame = json.loads(raw)
-                if frame.get("id") in att_ids and "result" in frame:
-                    att_ids.discard(frame["id"])
-                    observer_attention_rows.extend(frame["result"].get("items") or [])
-                client.send(raw)
-
-            client.on_message(req)
-            upstream.on_message(resp)
-
-        observer.route_web_socket("**/web/socket", track_observer)
-        login(observer, base, tokens, observer=True)
         check_card_switch_no_detail_rpc(context, base, tokens, project)
         check_unknown_session_fallback(context, base, tokens, project)
-        check_queue(owner, observer, project, root, owner_id, ids, writes, home, artifacts, page_errors)
-        assert observer_attention_rows, "expected observer to load at least one state_attention row"
-        for obs_row in observer_attention_rows:
-            assert not ({"options", "default", "recommendation", "why"} & set(obs_row)), (
-                f"observer received card fields: {obs_row!r}"
-            )
+        check_queue(owner, project, root, owner_id, ids, writes, home, artifacts, page_errors)
         check_missing_card_feature(context, base, tokens, project)
         # A detached control retained across selection must not send to the old
         # root or to a newly opened one, regardless of its disabled DOM state.
@@ -998,16 +943,6 @@ def check_attention(browser, base, tokens, home, artifacts):
         expect(owner.locator("#send")).to_be_enabled()
         draft.press("Control+Enter")
         expect(cards).to_have_count(1)
-        # m-4: read-only observer sees observer-specific approval text and no "tap Approvals to review" CTA.
-        observer.set_viewport_size({"width": 390, "height": 844})
-        observer.get_by_role("button", name="Approval owner", exact=True).click()
-        expect(observer.locator("#session-status")).to_contain_text("1 approval waiting", timeout=15000)
-        expect(observer.locator("#session-status")).not_to_contain_text("tap Approvals to review")
-        observer.locator("#open-approvals").click()
-        expect(observer.locator("#approval-help")).to_have_text("Read-only observer. A controller must decide.")
-        expect(observer.locator("#approval-help")).not_to_contain_text("Join live work")
-        observer.locator("#close-approvals").click()
-        observer.set_viewport_size({"width": 1280, "height": 900})
         stale = cards.get_by_role("button", name="Deny").element_handle()
         owner.get_by_role("button", name="Stored predecessor", exact=True).click()
         expect(owner.locator("#session-title")).to_have_text("Stored predecessor")

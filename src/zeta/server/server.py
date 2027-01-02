@@ -89,6 +89,7 @@ from .session_replay import ReplayScopeId
 from .session_visibility import ReadScope, read_scope
 from .transport import TcpDiscovery, WebSocketServer, _UnixSocketListener
 from .web import configure_web
+from .web.access import WebIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +159,8 @@ class ZetaServer:
             raise ValueError("choose socket_path or port, not both")
         if port is not None and not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
-        ws_port, web_app = configure_web(ws_port, web, web_origin)
+        self.home = Path(home).expanduser() if home is not None else env_home()
+        ws_port, web_app = configure_web(ws_port, web, web_origin, self.home)
         if ws_port is None and ws_origins:
             raise ValueError("ws_origins requires ws_port")
         if ws_port is None and ws_discovery is not None:
@@ -167,7 +169,6 @@ class ZetaServer:
             ws_discovery = Path(ws_discovery).expanduser()
             if not ws_discovery.is_absolute():
                 raise ValueError("ws_discovery must be an absolute path")
-        self.home = Path(home).expanduser() if home is not None else env_home()
         # set by a signal or an upgrade drain; `run_server` then takes the ordinary close
         self.stop_requested = asyncio.Event()
         self.socket_path = (
@@ -740,6 +741,8 @@ class _Client:
         # web_devices_v1: the paired device of a zeta.device. connection, the code hash of a zeta.pair. one
         self.device_id: str | None = getattr(reader, "device_id", None)
         self.pairing_code: str | None = getattr(reader, "pairing_code", None)
+        # web_identity_v1: how the hosted web app's socket was admitted; None on other transports
+        self.web_identity: WebIdentity | None = getattr(reader, "web_identity", None)
         self.protocol_version = "1.0"
         self.features: frozenset[str] = frozenset()
         self._write_lock = asyncio.Lock()

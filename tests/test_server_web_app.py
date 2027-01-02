@@ -19,6 +19,7 @@ from zeta.server import ZetaServer
 from zeta.server.web import _ASSETS, validate_web_origin
 
 _PROXY = "https://machine.tail123.ts.net"
+_LOGIN = "owner@example.com"
 _FEATURES = ["multi_controller", "serve_observers", "list_sessions_paging", "session_in_scope"]
 pytestmark = pytest.mark.platform
 
@@ -52,7 +53,14 @@ def test_web_flags_and_proxy_origin() -> None:
         ZetaServer(web_origin=_PROXY)
 
 
+def _allow(home: Path, *logins: str) -> None:
+    """Pin the allowed tailnet logins, so no test reads this machine's tailscale owner."""
+    quoted = ", ".join(f'"{login}"' for login in logins)
+    (home / "settings.toml").write_text(f"[web]\nallowed_logins = [{quoted}]\n")
+
+
 async def test_web_assets_and_printed_locations(tmp_path: Path, capsys) -> None:
+    _allow(tmp_path, _LOGIN)
     server = ZetaServer(home=tmp_path, port=0, web=True, web_origin=_PROXY, provider="codex")
     await server.start()
     try:
@@ -64,11 +72,11 @@ async def test_web_assets_and_printed_locations(tmp_path: Path, capsys) -> None:
         printed = capsys.readouterr().err
         assert f"web app: http://127.0.0.1:{port}/" in printed
         assert f"web proxy URL: {_PROXY}/" in printed
-        assert f"web credentials file: {ws.path}" in printed
+        assert "credentials" not in printed
         secrets = (ws.controller_token, ws.observer_token)
         assert all(token and token not in printed for token in secrets)
         for path, mime in (
-            ("/", "text/html"), ("/web/style.css", "text/css"),
+            ("/", "text/html"), ("/web/style.css", "text/css"), ("/web/refused.css", "text/css"),
             ("/web/approvals.js", "text/javascript"), ("/web/inbox.js", "text/javascript"),
             ("/web/resume.js", "text/javascript"),
             ("/web/markdown.js", "text/javascript"), ("/web/tool-summary.js", "text/javascript"),
@@ -91,8 +99,31 @@ async def test_web_assets_and_printed_locations(tmp_path: Path, capsys) -> None:
         assert (await _fetch(port, "/?mode=other", headers=host))[0] == 401
         assert (await _fetch(port, "/", headers="Host: localhost\r\n"))[0] == 403
         assert (await _fetch(port, "/", headers=host + f"Origin: {_PROXY}\r\n"))[0] == 403
-        status, fields, _ = await _fetch(port, "/", headers="Host: machine.tail123.ts.net\r\n")
-        assert status == 200 and "wss://machine.tail123.ts.net/web/socket" in fields["content-security-policy"]
+        proxied = f"Host: machine.tail123.ts.net\r\nTailscale-User-Login: {_LOGIN}\r\nX-Forwarded-For: 100.64.0.9\r\n"
+        status, fields, _ = await _fetch(port, "/", headers=proxied)
+        assert status == 200
+        assert "connect-src 'self' wss://machine.tail123.ts.net/web/socket" in fields["content-security-policy"]
+        # the entry page refusal on the trusted proxy path names the login and next step, with a stylesheet and no script
+        forged = "Host: machine.tail123.ts.net\r\nTailscale-User-Login: <evil>@example.com\r\n"
+        status, fields, body = await _fetch(port, "/", headers=forged)
+        assert status == 403 and fields["content-type"] == "text/html; charset=utf-8"
+        assert b"Access limited" in body and b"&lt;evil&gt;@example.com" in body and b"<input" not in body
+        assert b"[web] allowed_logins" in body and b"/web/refused.css" in body
+        assert "script-src" not in fields["content-security-policy"]
+        assert "style-src 'self'" in fields["content-security-policy"]
+        assert (await _fetch(port, "/web/refused.css", headers=forged))[0] == 200
+        assert (await _fetch(port, "/web/app.js", headers=forged))[0] == 403
+        # a forged login header on a non-proxy Host or Funnel request is never echoed
+        for untrusted in (
+            host + "Tailscale-User-Login: forged@example.com\r\n",
+            "Host: evil.example\r\nTailscale-User-Login: forged@example.com\r\n",
+            "Host: machine.tail123.ts.net\r\nTailscale-User-Login: forged@example.com\r\nTailscale-Funnel-Request: ?1\r\n",
+        ):
+            status, _, body = await _fetch(port, "/", headers=untrusted)
+            assert status == 403 and b"Access limited" in body and b"forged@example.com" not in body
+        # a wrong local host with no proxy headers points the user at the loopback URL
+        status, _, body = await _fetch(port, "/", headers=f"Host: localhost.:{port}\r\n")
+        assert status == 403 and f"http://127.0.0.1:{port}/".encode() in body
     finally:
         await close_serve(server)
 
@@ -169,8 +200,9 @@ async def _rpc(socket, method: str, **params):
         return json.loads(await socket.recv())
 
 
-async def test_web_upgrade_keeps_legacy_origins_and_roles_separate(tmp_path: Path) -> None:
+async def test_web_upgrade_admits_by_identity_and_keeps_legacy_tokens_separate(tmp_path: Path) -> None:
     legacy = "https://legacy.example:443"
+    _allow(tmp_path, _LOGIN)
     server = ZetaServer(
         home=tmp_path, port=0, web=True, web_origin=_PROXY, ws_origins=(legacy,), provider="codex",
     )
@@ -180,44 +212,57 @@ async def test_web_upgrade_keeps_legacy_origins_and_roles_separate(tmp_path: Pat
         assert ws is not None
         uri = f"ws://127.0.0.1:{ws.port}"
         local = f"http://127.0.0.1:{ws.port}"
+        app = ["zeta.v1"]
         controller = ["zeta.v1", f"zeta.bearer.{ws.controller_token}"]
-        observer = ["zeta.v1", f"zeta.bearer.{ws.observer_token}"]
-        for suffix, origin, protocols, status in (
-            ("/web/socket", local, ["zeta.v1", "zeta.bearer.incorrect"], 401),
-            ("/web/socket", local, ["zeta.v1"], 401),
-            ("/web/socket", None, controller, 403),
-            ("/web/socket", legacy, controller, 403),
-            ("/web/socket", _PROXY, controller, 403),  # proxy origin needs proxy Host
-            ("/", local, controller, 403),             # local app origin isn't a legacy grant
+        tailnet = {"Tailscale-User-Login": _LOGIN, "X-Forwarded-For": "100.64.0.9"}
+        for suffix, origin, protocols, headers, status in (
+            ("/web/socket", local, controller, {}, 401),  # a serve token belongs on the native socket
+            ("/web/socket", None, app, {}, 403),
+            ("/web/socket", legacy, app, {}, 403),
+            ("/web/socket", _PROXY, app, {}, 403),  # proxy origin needs proxy Host
+            ("/web/socket", local, app, {"X-Forwarded-For": "100.64.0.9"}, 403),
+            ("/web/socket", local, app, {"Tailscale-User-Login": _LOGIN}, 403),
+            ("/", local, controller, {}, 403),  # local app origin isn't a legacy grant
         ):
             with pytest.raises(InvalidStatus) as refused:
-                async with connect(uri + suffix, origin=origin, subprotocols=protocols):
+                async with connect(uri + suffix, origin=origin, subprotocols=protocols, additional_headers=headers):
                     pytest.fail("unexpected browser admission")
-            assert refused.value.response.status_code == status
+            assert refused.value.response.status_code == status, (suffix, origin, headers)
 
         # Model the proxy's upstream request, retaining the external Host and Origin.
+        proxied = "ws://machine.tail123.ts.net/web/socket"
+        for login in ("intruder@example.com", None):
+            headers = {"Tailscale-User-Login": login} if login else {}
+            with pytest.raises(InvalidStatus) as refused:
+                async with connect(
+                    proxied, host="127.0.0.1", port=ws.port, proxy=None, origin=_PROXY,
+                    subprotocols=app, additional_headers=headers,
+                ):
+                    pytest.fail("a proxied request without an allowed login was admitted")
+            assert refused.value.response.status_code == 403
         async with connect(
-            "ws://machine.tail123.ts.net/web/socket", host="127.0.0.1", port=ws.port,
-            proxy=None, origin=_PROXY, subprotocols=observer,
+            proxied, host="127.0.0.1", port=ws.port, proxy=None, origin=_PROXY,
+            subprotocols=app, additional_headers=tailnet,
         ) as socket:
-            assert "result" in await _rpc(socket, "hello", protocol_version="1.2", role="observer", features=_FEATURES)
+            hello = await _rpc(socket, "hello", protocol_version="1.2", features=[*_FEATURES, "web_identity_v1"])
+            assert hello["result"]["web_identity"] == {"kind": "tailnet", "login": _LOGIN}
 
-        # Both a configured legacy browser and a native query-auth client still upgrade.
+        # Both a configured legacy browser and a native query-auth client still upgrade at `/`.
         for origin, protocols, path in ((legacy, controller, "/"), (None, None, f"/?token={ws.controller_token}")):
             async with connect(uri + path, origin=origin, subprotocols=protocols) as socket:
-                assert "result" in await _rpc(socket, "hello", protocol_version="1.0")
+                hello = await _rpc(socket, "hello", protocol_version="1.2", features=["web_identity_v1"])
+                assert "web_identity" not in hello["result"]
 
-        async with connect(uri + "/web/socket", origin=local, subprotocols=observer) as rejected:
-            refused = await _rpc(rejected, "hello", protocol_version="1.2", features=_FEATURES)
-            assert refused["error"]["message"] == "credential permits observer role only"
-
-        async with connect(uri + "/web/socket", origin=local, subprotocols=controller) as first, connect(
-            uri + "/web/socket", origin=local, subprotocols=controller,
-        ) as second, connect(uri + "/web/socket", origin=local, subprotocols=observer) as reader:
+        async with connect(uri + "/web/socket", origin=local, subprotocols=app) as first, connect(
+            f"ws://localhost:{ws.port}/web/socket", host="127.0.0.1", port=ws.port,
+            origin=f"http://localhost:{ws.port}", subprotocols=app,
+        ) as second, connect(uri + "/web/socket", origin=local, subprotocols=app) as reader:
             for socket in (first, second):
-                hello = await _rpc(socket, "hello", protocol_version="1.2", features=_FEATURES)
+                hello = await _rpc(socket, "hello", protocol_version="1.2", features=[*_FEATURES, "web_identity_v1"])
                 assert "multi_controller" in hello["result"]["capabilities"]["features"]
+                assert hello["result"]["web_identity"] == {"kind": "local"}
             hello = await _rpc(reader, "hello", protocol_version="1.2", features=_FEATURES, role="observer")
+            assert "web_identity" not in hello["result"]  # not negotiated
             assert "resume" not in hello["result"]["capabilities"]["requests"]
             page = await _rpc(reader, "list_sessions", offset=0, limit=20)
             assert page["result"] == {"sessions": [], "next_offset": None}
