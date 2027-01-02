@@ -40,6 +40,9 @@ class ContextCalibrationRecord:
     ratio: float | None = None
     estimate: int | None = None
     actual: int | None = None
+    # the provider the ratio was measured on; None for records written before
+    # calibration carried one
+    provider: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +157,12 @@ def context_calibration_record(entry: ConversationEntry) -> ContextCalibrationRe
     if type(estimate) is not int:
         estimate = None
     if type(persisted) in {int, float}:
-        return ContextCalibrationRecord(ratio=float(persisted), estimate=estimate)
+        provider = metadata.get("context_calibration_provider")
+        return ContextCalibrationRecord(
+            ratio=float(persisted),
+            estimate=estimate,
+            provider=provider if isinstance(provider, str) and provider else None,
+        )
     usage = metadata.get("provider_usage")
     if not isinstance(usage, Mapping) or estimate is None:
         return None

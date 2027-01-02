@@ -162,9 +162,9 @@ class ContextAssembler(ContextMarkerMixin):
         self.last_context: AssembledContext | None = None
         self.last_usage: dict[str, Any] = {}
         self._token_counts = MessageTokenCounts()
-        calibration_records = self.store.context_calibration_records()
         self._request_budget = ContextRequestBudget(
-            calibration_records,
+            self.store.context_calibration_records(),
+            backend=backend,
             provider_limit=self.token_budget,
             safety_margin=self.safety_margin,
             normal_target_ratio=TARGET_RATIO,
@@ -284,7 +284,7 @@ class ContextAssembler(ContextMarkerMixin):
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the session backend without bypassing request admission."""
-
+        self._request_budget.bind_backend(backend)
         self.backend = backend
         self._request_admission.update_backend(backend)
         self.compaction_policy.backend = self._request_admission
