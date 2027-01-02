@@ -381,6 +381,8 @@ def read_session_groups(home, params, fits, active, *, scope, registry):
         groups.sort(key=lambda group: group[0], reverse=True)
         more = len(groups) > limit
         rows = []
+        if not groups:  # an empty home may have no sessions directory yet
+            return rows, more
         with session_root(root) as root_fd:
             for (latest, _), project, items in groups[:limit]:
                 sessions = []
