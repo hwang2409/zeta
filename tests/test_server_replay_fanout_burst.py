@@ -255,13 +255,15 @@ async def test_a_write_older_than_the_stall_time_keeps_up_while_its_peer_reads(
         transport_buffer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         # the observer's socket reads nothing while frames arrive, so one write waits on its peer
         peer_socket.pause_reading()
-        published = 0
-        while not pending() and published < 8_000_000:
+        # publish until a write waits, at most 8 MB: far past the 512 KB high mark plus the
+        # few KB the shrunken kernel buffers hold
+        for published in range(48_000, 8_000_000, 48_000):
             connections.publish_connection(
                 state.connection, EventDescriptor.ASSISTANT_DELTA, session_id, delta="x" * 48_000,
             )
-            published += 48_000
             await asyncio.sleep(0)
+            if pending():
+                break
         assert pending(), (
             f"no write waited on the peer after {published} bytes: "
             f"transport holds {transport_buffer.get_write_buffer_size()}"
