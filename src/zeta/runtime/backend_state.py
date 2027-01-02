@@ -74,31 +74,16 @@ def prepare_backend_state(loop: Any, backend: CompletionBackend) -> PreparedBack
     return PreparedBackendState(backend, token_budget)
 
 
-def _provider_changed(previous: object, replacement: object) -> bool:
-    previous_provider = getattr(previous, "provider", None)
-    next_provider = getattr(replacement, "provider", None)
-    return (
-        isinstance(previous_provider, str)
-        and bool(previous_provider)
-        and isinstance(next_provider, str)
-        and bool(next_provider)
-        and previous_provider != next_provider
-    )
-
-
 def apply_backend_state(
     loop: Any, state: PreparedBackendState
 ) -> OwnedCompletionBackend | None:
     if isinstance(state.backend, ContextWindowBackend):
         state.backend.set_token_budget(state.token_budget)
     previous = loop.backend
-    provider_changed = _provider_changed(previous, state.backend)
     loop.openai_metadata = state.openai_metadata
     loop.backend = state.backend
     loop.context_assembler.update_backend(state.backend)
-    loop.context_assembler.update_token_budget(
-        state.token_budget, provider_changed=provider_changed
-    )
+    loop.context_assembler.update_token_budget(state.token_budget)
     if loop.step_delivery is not None:
         loop.step_delivery.capacity_changed()
     if state.backend is previous:

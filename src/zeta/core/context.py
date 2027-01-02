@@ -173,6 +173,7 @@ class ContextAssembler(ContextMarkerMixin):
                 self._token_counts.count(message, counter)
             ),
         )
+        self._request_budget.bind_backend(backend)
         self._request_admission = SessionRequestAdmission(
             estimate=self.estimate_request,
             budget=lambda: self.estimator_token_budget,
@@ -274,17 +275,17 @@ class ContextAssembler(ContextMarkerMixin):
     def estimator_token_budget(self) -> int:
         """Return the calibrated whole-request budget in estimator units."""
         return self._request_budget.estimator_budget(self.token_budget)
-    def update_token_budget(self, token_budget: int, *, provider_changed: bool = False) -> None:
+    def update_token_budget(self, token_budget: int) -> None:
         """Apply one current-model budget to all derived context limits."""
         if token_budget <= 0:
             raise ValueError("token budget must be positive")
         self.token_budget = token_budget
-        self._request_budget.update_provider_limit(token_budget, provider_changed=provider_changed)
+        self._request_budget.update_provider_limit(token_budget)
         self._preparation_owner.discard()
 
     def update_backend(self, backend: CompletionBackend) -> None:
         """Replace the session backend without bypassing request admission."""
-        self._request_budget.update_backend(self.backend, backend)
+        self._request_budget.bind_backend(backend)
         self.backend = backend
         self._request_admission.update_backend(backend)
         self.compaction_policy.backend = self._request_admission

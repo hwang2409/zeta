@@ -1351,54 +1351,79 @@ async def test_context_calibration_allows_below_one_with_floor_and_guards(
         assert reopened.calibration_ratio == pytest.approx(1.0)
         assert reopened.estimator_token_budget == 400_000
 
-    # Cross-provider switch lifts sub-1 calibration to >= 1.0 and marks it
-    # unmeasured so the first observation on the new provider replaces it;
-    # same-provider switches (e.g. account switches) preserve calibration.
-    class _ProviderBackend(CompletionBackend):
-        def __init__(self, provider: str, model: str) -> None:
-            self.provider = provider
-            self.model = model
 
-        def complete(self, messages, tool_schemas, *, control):
-            raise AssertionError("unexpected completion")
+class _ProviderBackend(CompletionBackend):
+    def __init__(self, provider: str) -> None:
+        self.provider = provider
+        self.model = f"{provider}-model"
 
-    with ConversationStore(tmp_path, session_id=session_id) as switch_store:
-        codex_a = _ProviderBackend("codex", "gpt-5.6-sol")
-        codex_b = _ProviderBackend("codex", "gpt-5.6-sol")
-        claude = _ProviderBackend("claude", "claude-sonnet-4-6")
+    def complete(self, messages, tool_schemas, *, control):
+        raise AssertionError("unexpected completion")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "opened_on", "switched_to", "bound_ratio", "observed_ratio"),
+    [
+        # live cross-provider switch: the codex ratio does not transfer
+        pytest.param((0.45, "codex"), "codex", "claude", 1.0, 1.2, id="live-cross-provider"),
+        # account switch on the same provider keeps the measured ratio
+        pytest.param((0.45, "codex"), "codex", "codex", 0.45, 0.825, id="live-same-provider"),
+        # resume on another provider (--force-provider builds the loop on it)
+        pytest.param((0.45, "codex"), "claude", None, 1.0, 1.2, id="resume-cross-provider"),
+        pytest.param((0.45, "codex"), "codex", None, 0.45, 0.825, id="resume-same-provider"),
+        # records written before calibration stored its provider
+        pytest.param((1.3, None), "claude", None, 1.3, 1.25, id="legacy-at-least-one"),
+        pytest.param((0.45, None), "claude", None, 1.0, 1.2, id="legacy-below-one"),
+    ],
+)
+async def test_context_calibration_belongs_to_the_provider_it_was_measured_on(
+    tmp_path: Path,
+    stored: tuple[float, str | None],
+    opened_on: str,
+    switched_to: str | None,
+    bound_ratio: float,
+    observed_ratio: float,
+) -> None:
+    ratio, provider = stored
+    metadata: dict[str, object] = {"context_calibration_ratio": ratio}
+    if provider is not None:
+        metadata["context_calibration_provider"] = provider
+    with ConversationStore(tmp_path) as store:
+        store.append_message(
+            with_message_origin(text(MessageRole.USER, "work"), MessageOrigin.USER)
+        )
+        store.append_message(
+            Message(MessageRole.ASSISTANT, [TextContent("done")], metadata=metadata)
+        )
+        session_id = store.session_id
+
+    with ConversationStore(tmp_path, session_id=session_id) as reopened:
         loop = AgentLoop(
-            codex_a,
-            switch_store,
+            _ProviderBackend(opened_on),
+            reopened,
             token_budget=400_000,
             skill_catalog=SkillCatalog.empty(),
         )
         try:
-            assert loop.context_assembler.calibration_ratio == pytest.approx(0.45)
+            assembler = loop.context_assembler
+            if switched_to is not None:
+                assert assembler.calibration_ratio == pytest.approx(ratio)
+                loop.apply_backend_state(
+                    PreparedBackendState(_ProviderBackend(switched_to), 400_000)
+                )
+            assert assembler.calibration_ratio == pytest.approx(bound_ratio)
 
-            # Same-provider account switch keeps the 0.45 calibration.
-            loop.apply_backend_state(PreparedBackendState(codex_b, 400_000))
-            assert loop.context_assembler.calibration_ratio == pytest.approx(0.45)
-
-            # Cross-provider switch lifts sub-1 ratio to 1.0 and marks unmeasured.
-            loop.apply_backend_state(PreparedBackendState(claude, 400_000))
-            assert loop.context_assembler.calibration_ratio >= 1.0
-            assert loop.context_assembler.calibration_ratio == pytest.approx(1.0)
-            assert loop.context_assembler.estimator_token_budget == 400_000
-
-            # First observation on the new provider replaces (not EMA-blends) it.
-            loop.context_assembler.begin_provider_attempt([], estimated_tokens=100_000)
-            loop.context_assembler.record_usage({"input_tokens": 120_000})
-            assert loop.context_assembler.calibration_ratio == pytest.approx(1.2)
-
-            # Switching back from >1.0 keeps max(ratio, 1.0) until measured,
-            # then the first observation replaces it directly.
-            loop.apply_backend_state(PreparedBackendState(codex_a, 400_000))
-            assert loop.context_assembler.calibration_ratio == pytest.approx(1.2)
-            loop.context_assembler.begin_provider_attempt([], estimated_tokens=100_000)
-            loop.context_assembler.record_usage({"input_tokens": 45_000})
-            assert loop.context_assembler.calibration_ratio == pytest.approx(0.45)
+            # after a reset the first observation replaces the ratio; a kept
+            # measurement blends with it
+            assembler.begin_provider_attempt([], estimated_tokens=100_000)
+            assembler.record_usage({"input_tokens": 120_000})
+            assert assembler.calibration_ratio == pytest.approx(observed_ratio)
+            assert assembler.completion_metadata()["context_calibration_provider"] == (
+                switched_to or opened_on
+            )
         finally:
-            await await_or_fail(loop.close(), what="close calibration switch loop")
+            await await_or_fail(loop.close(), what="close calibration loop")
 
 
 @pytest.mark.asyncio

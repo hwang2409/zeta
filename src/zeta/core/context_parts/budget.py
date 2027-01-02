@@ -51,25 +51,12 @@ class ContextRequestBudget:
     def estimator_budget(self, provider_limit: int) -> int:
         return self.calibration.estimator_budget(provider_limit)
 
-    def update_provider_limit(
-        self, provider_limit: int, *, provider_changed: bool = False
-    ) -> None:
-        self.calibration.update_provider_limit(
-            provider_limit, provider_changed=provider_changed
-        )
+    def update_provider_limit(self, provider_limit: int) -> None:
+        self.calibration.update_provider_limit(provider_limit)
         self.provider_budgets = self.calibration.provider_budgets
 
-    def update_backend(self, previous: object, backend: object) -> None:
-        previous_provider = getattr(previous, "provider", None)
-        next_provider = getattr(backend, "provider", None)
-        if (
-            isinstance(previous_provider, str)
-            and previous_provider
-            and isinstance(next_provider, str)
-            and next_provider
-            and previous_provider != next_provider
-        ):
-            self.calibration.reset_for_provider_change()
+    def bind_backend(self, backend: object) -> None:
+        self.calibration.bind_provider(getattr(backend, "provider", None))
 
     def count_messages(self, messages: Sequence[Message]) -> int:
         return sum(self._token_counter(message) for message in messages)

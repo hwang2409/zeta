@@ -43,12 +43,17 @@ class ContextCalibration:
         self.ratio = 1.0
         self.has_measurement = False
         self.provider_token_total: int | None = None
+        # the provider the ratio was measured on; None until bound or when the
+        # newest record predates stored providers
+        self.provider: str | None = None
         for record in records:
             if record.ratio is not None:
                 self.ratio = min(_MAX_RATIO, max(_MIN_RATIO, record.ratio))
                 self.has_measurement = True
+                self.provider = record.provider
             elif record.estimate is not None and record.actual is not None:
                 self._observe(record.estimate, record.actual)
+                self.provider = record.provider
 
     def calibrate(
         self,
@@ -116,24 +121,31 @@ class ContextCalibration:
     def estimator_budget(self, provider_budget: int) -> int:
         return max(1, math.floor(provider_budget / self.ratio))
 
-    def update_provider_limit(
-        self, provider_limit: int, *, provider_changed: bool = False
-    ) -> None:
-        """Change the current model limit, lifting sub-1 calibration on provider switch."""
+    def update_provider_limit(self, provider_limit: int) -> None:
+        """Change the current model limit without discarding measured calibration."""
 
         if provider_limit <= 0:
             raise ValueError("provider limit must be positive")
         self._provider_limit = provider_limit
         self.provider_token_total = None
-        if provider_changed:
-            self.reset_for_provider_change()
 
-    def reset_for_provider_change(self) -> None:
-        """Lift sub-1 calibration on a cross-provider switch and mark it unmeasured."""
+    def bind_provider(self, provider: object) -> None:
+        """Bind the calibration to the provider that will serve the next request.
 
-        self.ratio = max(self.ratio, 1.0)
-        self.has_measurement = False
-        self.provider_token_total = None
+        A ratio measured on another provider (or on an unknown one, when below
+        1.0) does not transfer: it is lifted to at least 1.0 and marked
+        unmeasured, so the first observation on this provider replaces it.
+        """
+
+        if not isinstance(provider, str) or not provider:
+            return
+        if provider != self.provider and (
+            self.provider is not None or self.ratio < 1.0
+        ):
+            self.ratio = max(self.ratio, 1.0)
+            self.has_measurement = False
+            self.provider_token_total = None
+        self.provider = provider
 
     def reset_provider_total(self) -> None:
         self.provider_token_total = None
@@ -147,6 +159,8 @@ class ContextCalibration:
             if type(value := usage.get(key)) is int and value >= 0
         }
         metadata: dict[str, Any] = {"context_calibration_ratio": self.ratio}
+        if self.provider is not None:
+            metadata["context_calibration_provider"] = self.provider
         if persisted_usage:
             metadata["provider_usage"] = persisted_usage
         if estimated is not None:
